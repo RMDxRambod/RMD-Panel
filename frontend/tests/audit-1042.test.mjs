@@ -84,22 +84,28 @@ test('5. reseller edit never keeps the previous password or drops fields', () =>
   for (const name of ['neon_color', 'traffic_cap_gb', 'expires_at']) {
     assert.ok(unified.includes(`<Form.Item name="${name}"`), `form field ${name}`)
   }
-  // Save always sends the three fields, expires_at as unix seconds.
-  assert.match(unified, /traffic_cap_gb: Number\(values\.traffic_cap_gb \?\? 0\) \|\| 0/)
-  // Round 3: an invalid date throws instead of silently becoming 0.
-  assert.match(unified, /const expiresMs = values\.expires_at \? new Date\(values\.expires_at as string\)\.getTime\(\) : 0/)
-  assert.match(unified, /if \(values\.expires_at && !Number\.isFinite\(expiresMs\)\)/)
+  // Save always sends the fields; traffic cap is validated, never
+  // coerced from a cleared field to 0/unlimited.
+  assert.match(unified, /traffic_cap_gb: values\.traffic_cap_gb,/)
+  assert.match(unified, /typeof values\.traffic_cap_gb !== 'number'/)
+  // Round 3/16: an invalid date throws instead of silently becoming 0.
+  assert.match(unified, /const ms = new Date\(v as string\)\.getTime\(\)/)
+  assert.match(unified, /if \(!Number\.isFinite\(ms\)\) throw/)
   // Reset on cancel and on save success; modal destroyed when hidden.
   assert.match(unified, /const closeResellerForm = \(\) => \{\s*form\.resetFields\(\)/)
   assert.match(unified, /onCancel=\{closeResellerForm\}/)
-  assert.match(unified, /onSuccess: \(\) => \{ form\.resetFields\(\); setEdit\(null\)/)
+  assert.match(unified, /onSuccess: \(row\) => \{/)
+  assert.match(unified, /form\.resetFields\(\); setEdit\(null\)/)
   assert.ok(unified.split('destroyOnHidden').length - 1 >= 2)
   assert.match(unified, /<Input\.Password dir="ltr" autoComplete="new-password" \/>/)
 })
 
 test('6. wide tables hide secondary columns on mobile, actions stay', () => {
-  // Unified: resellers (5) + nested recent-queries (4) hidden columns.
-  assert.ok(unified.split("responsive: ['md']").length - 1 >= 9)
+  // Unified: secondary columns hidden on mobile, but round 16 keeps
+  // panel type / user cap / expiry visible (table scrolls).
+  assert.ok(unified.split("responsive: ['md']").length - 1 >= 7)
+  assert.ok(unified.includes("{ title: L(f, 'نوع پنل', 'Panel type'), render:"))
+  assert.ok(unified.includes("{ title: L(f, 'کاربران', 'Users'), render:"))
   // ApiGateway: keys (3) + webhooks (2) + deliveries (2) hidden columns.
   assert.ok(apiGateway.split("responsive: ['md']").length - 1 >= 7)
   // No Actions column is ever the hidden one.

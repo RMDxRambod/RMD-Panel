@@ -263,7 +263,12 @@
       if (display) display.textContent = formatBytesUnit(usedBytes) + ' / ' + unlimited;
       if (left) left.textContent = left.getAttribute('data-unlimited') || '';
       if (fill) fill.style.width = '0%';
-      if (meter) meter.setAttribute('aria-valuenow', '0');
+      // Unlimited is not 0%: drop the numeric value and announce
+      // the same localized word the Go paint used (round 16).
+      if (meter) {
+        meter.removeAttribute('aria-valuenow');
+        meter.setAttribute('aria-valuetext', unlimited);
+      }
       return;
     }
 
@@ -276,7 +281,10 @@
     // "%.2f GB %s" in Go, the same three pieces in the same order here.
     if (left) left.textContent = remaining.toFixed(2) + ' GB ' + (left.getAttribute('data-word') || '');
     if (fill) fill.style.width = percent.toFixed(1) + '%';
-    if (meter) meter.setAttribute('aria-valuenow', percent.toFixed(1));
+    if (meter) {
+      meter.removeAttribute('aria-valuetext');
+      meter.setAttribute('aria-valuenow', percent.toFixed(1));
+    }
   }
 
   /* --- The sync button ------------------------------------------------------- */

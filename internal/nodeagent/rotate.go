@@ -90,7 +90,7 @@ func loadExistingInstanceID(cfg *InstanceConfig) (string, error) {
 	}
 	path := filepath.Join(cfg.DataDir, "identity.json")
 	var id identity
-	if err := readJSONFile(path, &id); err != nil {
+	if err := readJSONFileBounded(path, &id, 64<<10); err != nil {
 		return "", fmt.Errorf("فایل هویت نود (%s) خوانده نشد؛ توکن جدید صادر نشد و چیزی تغییر نکرد", path)
 	}
 	if !validInstanceID(id.InstanceID) {

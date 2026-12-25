@@ -152,7 +152,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "node: warning: multi-panel config: ignoring -join-code/-join-code-file/"+EnvJoinCode+"; each panel connection uses only its own join_code_file")
 		}
 	case *joinCodeFile != "":
-		raw, err := os.ReadFile(*joinCodeFile)
+		raw, err := readStateFileBounded(*joinCodeFile, 4096)
 		if err != nil {
 			fmt.Fprintln(stderr, "node: read join code file:", err)
 			return 1

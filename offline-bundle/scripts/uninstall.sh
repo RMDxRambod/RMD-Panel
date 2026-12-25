@@ -130,6 +130,17 @@ if ! flock -n 9; then
     exit 1
 fi
 
+# Round 16: a symlinked install root archives as just the link
+# (tar stores the symlink, verification passes on a tiny
+# archive) and rm -rf removes only the link -- the target's
+# data stays orphaned while success is claimed. Refuse before
+# anything is archived, stopped or deleted; the target data
+# is not touched.
+if [ -L "${INSTALL_DIR}" ] || { [ -e "${INSTALL_DIR}" ] && [ ! -d "${INSTALL_DIR}" ]; }; then
+    echo -e "${RED}[Error] ${INSTALL_DIR} is a symlink or not a real directory; refusing to continue. Its target data was NOT touched. Replace the link with the real directory (move the target to ${INSTALL_DIR}) or handle the target manually, then re-run.${NC}" >&2
+    exit 1
+fi
+
 echo -e "${RED}${BOLD}=========================================================================${NC}"
 echo -e "${RED}${BOLD} WhitePrivateDns Clean & Complete Uninstaller${NC}"
 echo -e "${RED}${BOLD}=========================================================================${NC}"

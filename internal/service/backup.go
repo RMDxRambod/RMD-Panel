@@ -411,11 +411,17 @@ func restoreBackupArchiveLocked(db *database.DB, archive []byte, passphrase stri
 	fallback := masterFallback{}
 	if !present.resellers {
 		if list, err := db.ListResellers(); err == nil {
+			modes := map[string]string{}
+			if wallets, err := db.ListResellerWallets(); err == nil {
+				for _, w := range wallets {
+					modes[w.ResellerID] = w.BillingMode
+				}
+			}
 			fallback.caps = map[string]int{}
 			for _, r := range list {
 				fallback.resellers = append(fallback.resellers, r.ID)
-				if r.UserCapEnforced && r.MaxUsers > 0 {
-					fallback.caps[r.ID] = r.MaxUsers
+				if capUsers, ok := enforcedUserCap(&r, modes[r.ID]); ok {
+					fallback.caps[r.ID] = capUsers
 				}
 			}
 		}
@@ -940,6 +946,21 @@ type masterFallback struct {
 	caps map[string]int
 }
 
+// enforcedUserCap mirrors checkResellerClientCaps (round 16):
+// legacy/trial/manual panels always enforce MaxUsers; a PAYG
+// panel enforces it only when the offer/admin marked it
+// (UserCapEnforced). Import used to look at the flag alone, so
+// a manual/trial archive over its cap restored cleanly.
+func enforcedUserCap(r *database.Reseller, mode string) (int, bool) {
+	if r == nil || r.MaxUsers <= 0 {
+		return 0, false
+	}
+	if mode == database.BillingPayg && !r.UserCapEnforced {
+		return 0, false
+	}
+	return r.MaxUsers, true
+}
+
 // validHexHash reports a hex SHA-256 digest (credential/join/update
 // hashes are stored in exactly that form).
 func validHexHash(v string) bool {
@@ -985,6 +1006,11 @@ func validateMasterRefs(payload *backupPayload, present masterPresence, fallback
 		resellers[id] = true
 	}
 	names := map[string]bool{}
+	telegramIDs := map[string]bool{}
+	resellerByID := map[string]*database.Reseller{}
+	for i := range payload.Resellers {
+		resellerByID[payload.Resellers[i].ID] = &payload.Resellers[i]
+	}
 	for _, r := range payload.Resellers {
 		if r.ID == "" || r.Username == "" || names[r.Username] {
 			return fmt.Errorf("backup contains an incomplete or duplicate reseller record")
@@ -1012,6 +1038,18 @@ func validateMasterRefs(payload *backupPayload, present masterPresence, fallback
 				return fmt.Errorf("backup reseller %q has invalid allowed plan %q", r.ID, plan)
 			}
 		}
+		// Round 16: one Telegram id per panel (the sales-bot
+		// identity), numeric shape only.
+		if tg := strings.TrimSpace(r.TelegramUserID); tg != "" {
+			if n, err := strconv.ParseInt(tg, 10, 64); err != nil || n <= 0 ||
+				strconv.FormatInt(n, 10) != tg {
+				return fmt.Errorf("backup reseller %q has invalid telegram_user_id", r.ID)
+			}
+			if telegramIDs[tg] {
+				return fmt.Errorf("backup contains duplicate telegram_user_id %q", tg)
+			}
+			telegramIDs[tg] = true
+		}
 	}
 	// Duplicate reseller IDs inside the archive itself.
 	seenResellerIDs := map[string]bool{}
@@ -1035,8 +1073,30 @@ func validateMasterRefs(payload *backupPayload, present masterPresence, fallback
 		default:
 			return fmt.Errorf("backup contains an invalid billing mode")
 		}
-		if w.TrialEndsAt < 0 || w.LastBilledAt < 0 || w.ManualTrafficUsedBytes < 0 {
+		if w.TrialEndsAt < 0 || w.LastBilledAt < 0 || w.ManualTrafficUsedBytes < 0 ||
+			w.ManualCarryBytes < 0 {
 			return fmt.Errorf("backup wallet for %q has negative timestamps", w.ResellerID)
+		}
+		for _, seen := range w.ManualTrafficSeen {
+			if seen < 0 {
+				return fmt.Errorf("backup wallet for %q has negative manual traffic baseline", w.ResellerID)
+			}
+		}
+		// Round 16 manual/trial invariants, exactly as create
+		// enforces them: a manual panel needs a fixed term, a
+		// trial needs its end. An archive missing either would
+		// restore a panel that serves forever (manual) or
+		// flips to balance-driven service (trial).
+		switch w.BillingMode {
+		case database.BillingManual:
+			if r := resellerByID[w.ResellerID]; r != nil &&
+				r.PanelOfferExpiresAt <= 0 && r.ExpiresAt <= 0 {
+				return fmt.Errorf("backup manual reseller %q has no fixed term", w.ResellerID)
+			}
+		case database.BillingTrial:
+			if w.TrialEndsAt <= 0 {
+				return fmt.Errorf("backup trial reseller %q has no trial end", w.ResellerID)
+			}
 		}
 	}
 	txIDs := map[string]bool{}
@@ -1176,9 +1236,14 @@ func validateMasterRefs(payload *backupPayload, present masterPresence, fallback
 	for id, capUsers := range fallback.caps {
 		enforcedCaps[id] = capUsers
 	}
-	for _, r := range payload.Resellers {
-		if r.UserCapEnforced && r.MaxUsers > 0 {
-			enforcedCaps[r.ID] = r.MaxUsers
+	walletModes := map[string]string{}
+	for _, w := range payload.ResellerWallets {
+		walletModes[w.ResellerID] = w.BillingMode
+	}
+	for i := range payload.Resellers {
+		r := &payload.Resellers[i]
+		if capUsers, ok := enforcedUserCap(r, walletModes[r.ID]); ok {
+			enforcedCaps[r.ID] = capUsers
 		} else {
 			delete(enforcedCaps, r.ID)
 		}
@@ -1223,8 +1288,24 @@ func containsString(list []string, want string) bool {
 // so PAYG paths never meet a wallet-less reseller), and an empty
 // gateway approval status (awaiting join).
 func normalizeMasterPayload(payload *backupPayload, present masterPresence) {
+	walletModes := map[string]string{}
+	for _, w := range payload.ResellerWallets {
+		walletModes[w.ResellerID] = w.BillingMode
+	}
 	for i := range payload.Resellers {
 		r := &payload.Resellers[i]
+		r.TelegramUserID = strings.TrimSpace(r.TelegramUserID)
+		if walletModes[r.ID] == database.BillingManual {
+			// Round 16: manual invariants exactly as create
+			// lands them — the cap always binds (0 = explicitly
+			// unlimited) and the term lives in
+			// PanelOfferExpiresAt, never the legacy expiry.
+			r.UserCapEnforced = true
+			if r.PanelOfferExpiresAt <= 0 && r.ExpiresAt > 0 {
+				r.PanelOfferExpiresAt = r.ExpiresAt
+			}
+			r.ExpiresAt = 0
+		}
 		if r.NodeMode == "" {
 			if len(r.AllowedNodeIDs) > 0 {
 				r.NodeMode = database.NodeModeMaster

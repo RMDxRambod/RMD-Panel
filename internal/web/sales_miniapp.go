@@ -1149,12 +1149,12 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 			_, _ = rt.ws.billResellerWallet(existing.ID, rt.now)
 			balance := int64(0)
 			mode := database.BillingLegacy
-			var trialEnds int64
 			var trafficUsed int64
+			var heldWallet *database.ResellerWallet
 			if wallet, _ := rt.ws.db.GetResellerWallet(existing.ID); wallet != nil {
+				heldWallet = wallet
 				balance = wallet.BalanceMicro / paygMicro
 				mode = wallet.BillingMode
-				trialEnds = wallet.TrialEndsAt
 				trafficUsed = wallet.ManualTrafficUsedBytes
 			}
 			panel["has_panel"] = true
@@ -1166,13 +1166,9 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 			if existing.UserCapEnforced || mode != database.BillingPayg {
 				capUsers = existing.MaxUsers
 			}
-			remainDays := 0
-			if mode == database.BillingTrial && trialEnds > rt.now {
-				remainDays = int((trialEnds - rt.now + 86399) / 86400)
-			} else if existing.PanelOfferExpiresAt > rt.now {
-				remainDays = int((existing.PanelOfferExpiresAt - rt.now + 86399) / 86400)
-			}
+			remainDays, termExpired := panelTermState(existing, heldWallet, rt.now)
 			panel["current_duration_days"] = remainDays
+			panel["current_expired"] = termExpired
 			panel["current_max_users"] = capUsers
 			panel["offer_expires_at"] = existing.PanelOfferExpiresAt
 			panel["billing_mode"] = mode

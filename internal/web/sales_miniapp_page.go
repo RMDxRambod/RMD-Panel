@@ -210,7 +210,7 @@ copyReferral:"📋 کپی لینک دعوت",txns:"تراکنش‌ها",orders:"
 panelUser:"نام کاربری پنل: {name} · موجودی پنل: {balance} · حداقل شارژ: {min}",
 panelCost:"هزینه: ثابت {fixed}/ساعت + هر کاربر فعال {user}/ساعت · حداقل موجودی شروع: {min}",
 panelCaps:"مدت: {duration} · سقف کاربر: {cap}",panelCapsCurrent:"سقف‌های فعلی پنل شما: ",panelCapsRenew:"تمدید پنل: ",panelCapsTrial:"تست رایگان: ",
-panelDurationDays:"{n} روز",panelNoDuration:"بدون محدودیت زمان (تا وقتی موجودی هست)",panelCapUsers:"{n} کاربر",
+panelDurationDays:"{n} روز",panelNoDuration:"بدون محدودیت زمان (تا وقتی موجودی هست)",panelExpired:"منقضی شده (نیاز به تمدید)",panelCapUsers:"{n} کاربر",
 panelRenewBtn:"🔄 تمدید پنل",panelChargeBtn:"➕ شارژ پنل",panelManual:"دستی",panelTraffic:"سقف حجم: {cap}",panelPrice:"قیمت: {price}",panelSelectProduct:"اول یک محصول پنل انتخاب کنید.",panelType:"نوع پنل: {type}",panelUsed:"مصرف‌شده: {used} گیگ",panelNoProduct:"فعلاً محصول پنلی برای فروش فعال نیست.",
 trustChannel:"✅ کانال اعتماد",
 referralPercent:"پورسانت هر خرید زیرمجموعه: {percent}٪ · ",referralInvited:"زیرمجموعه: {n}",referralEarned:"پورسانت گرفته‌شده: {amount}",
@@ -248,7 +248,7 @@ copyReferral:"📋 Copy invite link",txns:"Transactions",orders:"Orders",newTick
 panelUser:"Panel username: {name} · Panel balance: {balance} · Minimum charge: {min}",
 panelCost:"Cost: fixed {fixed}/hour + {user}/hour per active user · Minimum starting balance: {min}",
 panelCaps:"Duration: {duration} · User cap: {cap}",panelCapsCurrent:"Your current panel caps: ",panelCapsRenew:"Panel renewal: ",panelCapsTrial:"Free trial: ",
-panelDurationDays:"{n} day(s)",panelNoDuration:"no fixed duration (while balance remains)",panelCapUsers:"{n} user(s)",
+panelDurationDays:"{n} day(s)",panelNoDuration:"no fixed duration (while balance remains)",panelExpired:"expired (renewal needed)",panelCapUsers:"{n} user(s)",
 panelRenewBtn:"🔄 Renew panel",panelChargeBtn:"➕ Charge panel",panelManual:"Manual",panelTraffic:"Traffic cap: {cap}",panelPrice:"Price: {price}",panelSelectProduct:"Select a panel product first.",panelType:"Panel type: {type}",panelUsed:"Used: {used} GB",panelNoProduct:"No panel product is on sale right now.",
 trustChannel:"✅ Trust channel",
 referralPercent:"Referral commission per purchase: {percent}% · ",referralInvited:"Invited: {n}",referralEarned:"Commission earned: {amount}",
@@ -467,16 +467,19 @@ function panelModeText(mode){
   if (mode==="legacy") return LANG==="en" ? "Legacy" : "قدیمی";
   return "Pay as you go";
 }
-function panelCapsText(days, cap){
+function panelCapsText(days, cap, mode, expired){
   const num = n => Number(n||0).toLocaleString(LANG==="en"?"en-US":"fa-IR");
-  return t("panelCaps",{
-    duration: days > 0 ? t("panelDurationDays",{n:num(days)}) : t("panelNoDuration"),
+  // A held fixed-term panel at zero days is expired, not the
+  // PAYG no-fixed-end shape (round 16, mirrors the bot label).
+  const duration = days > 0 ? t("panelDurationDays",{n:num(days)})
+    : (expired && mode && mode!=="payg" ? t("panelExpired") : t("panelNoDuration"));
+  return t("panelCaps",{duration: duration,
     cap: cap > 0 ? t("panelCapUsers",{n:num(cap)}) : t("unlimited")});
 }
 function panelProductText(p){
   const P = S.panel||{};
   let line = (p.name ? p.name+" ("+panelModeText(p.billing_mode)+")" : panelModeText(p.billing_mode))
-    + " · " + panelCapsText(p.duration_days, p.max_users);
+    + " · " + panelCapsText(p.duration_days, p.max_users, p.billing_mode, false);
   if (p.billing_mode==="manual"){
     line += " · " + t("panelTraffic",{cap:p.traffic_cap_gb>0 ? p.traffic_cap_gb+" "+t("gb") : t("unlimited")});
     line += " · " + t("panelPrice",{price:fmt(p.price)});
@@ -511,7 +514,12 @@ function renderPanelProducts(){
     (sel&&sel.id===p.id?" sel":"")+'" data-panel-product="'+esc(p.id)+'"><span>'+
     esc(panelProductText(p))+'</span></button>').join("");
   document.querySelectorAll("[data-panel-product]").forEach(el=>{
-    el.onclick=()=>{ selectedPanelProduct = el.dataset.panelProduct; hideCardBoxes(); renderPanel(); bindPay(); };
+    el.onclick=()=>{ selectedPanelProduct = el.dataset.panelProduct; hideCardBoxes(); renderPanel(); bindPay();
+      // Re-render replaced the button: hand keyboard focus back
+      // to the selected product instead of dropping it to body.
+      document.querySelectorAll("[data-panel-product]").forEach(b=>{
+        if (b.dataset.panelProduct===selectedPanelProduct) b.focus();
+      }); };
   });
 }
 
@@ -526,7 +534,7 @@ function renderPanel(){
       ? t("panelType",{type:panelModeText(P.billing_mode)})+" · "+(P.username||"")
       : t("panelUser",{name:P.username||"",balance:fmt(P.balance),min:fmt(P.min_charge)})
         +" · "+t("panelType",{type:panelModeText(P.billing_mode)});
-    let caps = t("panelCapsCurrent") + panelCapsText(P.current_duration_days, P.current_max_users);
+    let caps = t("panelCapsCurrent") + panelCapsText(P.current_duration_days, P.current_max_users, P.billing_mode, !!P.current_expired);
     if (manual){
       caps += " · " + t("panelTraffic",{cap:P.traffic_cap_gb>0 ? P.traffic_cap_gb+" "+t("gb") : t("unlimited")})
         + " · " + t("panelUsed",{used:P.traffic_used_gb||0});
@@ -539,7 +547,7 @@ function renderPanel(){
   } else {
     panelRenewMode = false;
     $("panelInfo").textContent = "";
-    $("panelCaps").textContent = t("panelCapsTrial") + panelCapsText(P.trial_days, P.trial_max_users);
+    $("panelCaps").textContent = t("panelCapsTrial") + panelCapsText(P.trial_days, P.trial_max_users, "trial", false);
     $("panelAmount").classList.add("hide");
     $("panelTrial").classList.remove("hide");
     $("panelRenewToggle").classList.add("hide");

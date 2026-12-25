@@ -8,13 +8,14 @@ import { useTranslation } from 'react-i18next'
 import { post, request } from '../api/client'
 import { LoadError } from '../components/ui'
 import CapInput from '../components/CapInput'
-import { panelModelLabel, type PanelBillingMode } from '../lib/panelModels'
+import CopyButton from '../components/CopyButton'
+import { PANEL_PRODUCT_LIMITS, panelModelLabel, resellerTerm, type PanelBillingMode } from '../lib/panelModels'
 import { copyText, useRole, useSeedOnStoredChange } from '../lib/panel'
 import {
   isReinstallActive, nodeReinstallCommand, nodeReinstallRequest, nodeReinstallView,
   nodeTokenState, type NodeReinstallFields, type NodeReinstallPhase,
 } from '../lib/nodeReinstall'
-import { fmtDate, fmtNum, fmtUnixDateTime } from '../lib/locale'
+import { fmtDate, fmtNum, fmtUnixDateTime, localeNumberProps } from '../lib/locale'
 
 // Master pages: resellers (multi-tenant panels + PAYG wallet) and
 // nodes (gateways joined outbound-only + logical nodes), mirroring
@@ -61,9 +62,12 @@ interface ResellerRow {
   sub_locked?: boolean
   neon_color?: string
   expires_at?: number
+  // A Manual panel's real term end (expires_at is zeroed for
+  // manual); the list/form must read this, not expires_at.
+  panel_offer_expires_at?: number
   traffic_cap_bytes?: number
-  manual_price?: number
-  manual_duration_days?: number
+  manual_traffic_used_bytes?: number
+  billing_mode?: string
   has_bot_token: boolean
   bot_username?: string
   wallet?: WalletView
@@ -80,6 +84,7 @@ interface PaygSettings {
   sell_mode: string
   panel_sales_cap: number
   panel_max_users?: number
+  panel_products_set?: boolean
 }
 interface LogicalNode {
   id: string
@@ -1098,6 +1103,18 @@ export function Resellers() {
   // form for that model appears.
   const [createMode, setCreateMode] = useState<PanelBillingMode | null>(null)
   const [walletFor, setWalletFor] = useState<ResellerRow | null>(null)
+  // Delivery card after a create: login address + username, the
+  // same neutral reseller surface the bot hands buyers (never the
+  // master admin path).
+  const [created, setCreated] = useState<ResellerRow | null>(null)
+  // Remount key for the create/edit form: a cancelled draft (or a
+  // previous reseller's values, CapInput state included) must never
+  // resurface in the next open.
+  const [formKey, setFormKey] = useState(0)
+  const chooserRef = useRef<HTMLDivElement | null>(null)
+  const focusSoon = (el: HTMLElement | null | undefined) => {
+    if (el) requestAnimationFrame(() => el.focus())
+  }
   const [form] = Form.useForm()
   const [walletForm] = Form.useForm()
   const [paygForm] = Form.useForm()
@@ -1131,50 +1148,91 @@ export function Resellers() {
 
   const save = useMutation({
     mutationFn: (values: Record<string, unknown>) => {
-      // Always send neon_color / traffic_cap_gb / expires_at so an edit
-      // can never silently drop (or keep stale) values; expires_at goes
-      // on the wire as unix seconds (0 = lifetime), not the form string.
-      const expiresMs = values.expires_at ? new Date(values.expires_at as string).getTime() : 0
-      if (values.expires_at && !Number.isFinite(expiresMs)) {
-        throw new Error(L(f, 'تاریخ انقضا معتبر نیست', 'Expiry date is not valid'))
-      }
-      const maxUsers = values.max_users
-      if (values.traffic_cap_gb === null || values.traffic_cap_gb === undefined) {
-        throw new Error(L(f, 'سقف حجم را وارد کنید یا «نامحدود» را روشن کنید', 'Enter the traffic cap, or turn on Unlimited'))
-      }
+      // Exact resellerInput contract: a Manual term travels as
+      // duration_days (create / extension) or panel_offer_expires_at
+      // (the real stored end). There is no manual_price field in
+      // the backend — an admin-created panel stores no price, so
+      // the form does not ask for one to silently drop.
       const billingMode = edit ? String(values.billing_mode ?? edit.wallet?.billing_mode ?? 'legacy') : createMode
       if (!edit && !billingMode) {
         throw new Error(L(f, 'اول نوع پنل را انتخاب کنید: Pay as you go یا دستی', 'Pick the panel type first: Pay as you go or Manual'))
       }
-      let manualExpiresAt = 0
-      if (!edit && billingMode === 'manual') {
-        if (values.manual_duration_days === null || values.manual_duration_days === undefined) {
-          throw new Error(L(f, 'مدت پنل دستی را وارد کنید یا «نامحدود» را روشن کنید', 'Enter the Manual panel duration, or turn on Unlimited'))
-        }
-        if (typeof values.manual_price !== 'number' || values.manual_price <= 0) {
-          throw new Error(L(f, 'قیمت ثابت پنل دستی را وارد کنید', 'Enter the fixed Manual panel price'))
-        }
-        const manualDays = values.manual_duration_days as number
-        manualExpiresAt = manualDays > 0
-          ? Math.floor(Date.now() / 1000) + manualDays * 86400
-          : 0
+      const maxUsers = values.max_users
+      if (typeof maxUsers !== 'number' || !Number.isInteger(maxUsers) || maxUsers < 0 || maxUsers > PANEL_PRODUCT_LIMITS.maxUsers) {
+        throw new Error(L(f, 'سقف کاربر را وارد کنید یا «نامحدود» را روشن کنید (عدد صحیح، حداکثر ۱٬۰۰۰٬۰۰۰)', 'Enter the user cap or turn on Unlimited (integer, at most 1,000,000)'))
       }
-      if (typeof maxUsers !== 'number' || !Number.isInteger(maxUsers) || maxUsers < 0) {
-        throw new Error(L(f, 'سقف کاربر باید عدد صحیح نامنفی باشد (۰ = نامحدود)', 'User cap must be a non-negative integer (0 = unlimited)'))
+      if (typeof values.traffic_cap_gb !== 'number' || !Number.isFinite(values.traffic_cap_gb) || values.traffic_cap_gb < 0) {
+        throw new Error(L(f, 'سقف حجم را وارد کنید یا «نامحدود» را روشن کنید', 'Enter the traffic cap, or turn on Unlimited'))
       }
-      const payload = {
-        ...values,
+      const parseLocal = (v: unknown): number => {
+        if (!v) return 0
+        const ms = new Date(v as string).getTime()
+        if (!Number.isFinite(ms)) throw new Error(L(f, 'تاریخ انقضا معتبر نیست', 'Expiry date is not valid'))
+        return Math.floor(ms / 1000)
+      }
+      const nowSec = Math.floor(Date.now() / 1000)
+      const payload: Record<string, unknown> = {
+        username: values.username,
+        password: values.password ?? '',
+        brand_name: values.brand_name ?? '',
+        neon_color: typeof values.neon_color === 'string' ? values.neon_color.trim() : '',
+        node_mode: values.node_mode,
+        allowed_node_ids: values.allowed_node_ids ?? [],
         billing_mode: billingMode,
         max_users: maxUsers,
-        neon_color: typeof values.neon_color === 'string' ? values.neon_color.trim() : '',
-        traffic_cap_gb: Number(values.traffic_cap_gb ?? 0) || 0,
-        expires_at: !edit && billingMode === 'manual' ? manualExpiresAt : values.expires_at ? Math.floor(expiresMs / 1000) : 0,
+        traffic_cap_gb: values.traffic_cap_gb,
+        sub_theme_id: values.sub_theme_id ?? '',
+        sub_locked: !!values.sub_locked,
+        enabled: values.enabled !== false,
+      }
+      if (billingMode === 'manual') {
+        const days = values.duration_days
+        const offerEnd = parseLocal(values.panel_offer_expires_at)
+        if (!edit) {
+          // Backend: manual creation needs a positive fixed term;
+          // "unlimited duration" is rejected, so the form has no
+          // such switch and validates here too.
+          if (typeof days !== 'number' || !Number.isInteger(days) || days <= 0 || days > PANEL_PRODUCT_LIMITS.durationDays) {
+            throw new Error(L(f, 'مدت پنل دستی باید بیشتر از صفر روز باشد؛ دستی نامحدود نمی‌شود', 'Manual duration must be more than zero days; Manual is never unlimited'))
+          }
+          payload.duration_days = days
+        } else {
+          // Edit/conversion: the stored end is shown and sent
+          // explicitly; an optional positive extension renews from
+          // max(now, current end) server-side. Converting to
+          // Manual without a future end or an extension is the
+          // exact state the backend rejects — say so here first.
+          const extending = typeof days === 'number' && Number.isInteger(days) && days > 0
+          if (days !== null && days !== undefined && days !== 0 && !extending) {
+            throw new Error(L(f, 'تمدید مدت باید عدد صحیح مثبت باشد یا خالی بماند', 'Term extension must be a positive integer or stay empty'))
+          }
+          if (offerEnd <= nowSec && !extending) {
+            throw new Error(L(f, 'برای پنل دستی انقضای آینده یا تمدید مدت لازم است؛ مدت نامحدود برای دستی وجود ندارد', 'A Manual panel needs a future expiry or a term extension; Manual has no unlimited duration'))
+          }
+          payload.panel_offer_expires_at = offerEnd
+          if (extending) payload.duration_days = days as number
+        }
+        // Manual term lives in panel_offer_expires_at; expires_at
+        // is zeroed server-side, so never send a stale one.
+        payload.expires_at = 0
+      } else {
+        payload.expires_at = parseLocal(values.expires_at)
+        if (edit && (edit.panel_offer_expires_at ?? 0) > 0) {
+          payload.panel_offer_expires_at = parseLocal(values.panel_offer_expires_at)
+        }
       }
       return edit
-        ? request(`/api/resellers/${edit.id}`, { method: 'PUT', body: JSON.stringify(payload) })
-        : post('/api/resellers', payload)
+        ? request<ResellerRow>(`/api/resellers/${edit.id}`, { method: 'PUT', body: JSON.stringify(payload) })
+        : post<ResellerRow>('/api/resellers', payload)
     },
-    onSuccess: () => { form.resetFields(); setEdit(null); setCreateOpen(false); setCreateMode(null); invalidate(); message.success(L(f, 'ذخیره شد', 'Saved')) },
+    onSuccess: (row) => {
+      const wasCreate = !edit
+      form.resetFields(); setEdit(null); setCreateOpen(false); setCreateMode(null)
+      setFormKey((k) => k + 1)
+      invalidate()
+      if (wasCreate && row?.username) setCreated(row)
+      else message.success(L(f, 'ذخیره شد', 'Saved'))
+    },
     onError: (e: Error) => message.error(e.message),
   })
   const remove = useMutation({
@@ -1247,16 +1305,19 @@ export function Resellers() {
     // Never carry a password typed for a previous reseller into this edit.
     password: '',
     max_users: r.max_users ?? 0, node_mode: r.node_mode,
-    allowed_node_ids: r.allowed_node_ids ?? [], billing_mode: r.wallet?.billing_mode ?? 'legacy',
+    allowed_node_ids: r.allowed_node_ids ?? [], billing_mode: r.wallet?.billing_mode ?? r.billing_mode ?? 'legacy',
     telegram_user_id: r.telegram_user_id,
     sub_theme_id: r.sub_theme_id ?? '', sub_locked: !!r.sub_locked,
     neon_color: r.neon_color ?? '',
     traffic_cap_gb: r.traffic_cap_bytes ? r.traffic_cap_bytes / 1024 ** 3 : 0,
-    manual_price: r.manual_price ?? null,
-    manual_duration_days: r.manual_duration_days ?? 0,
+    // Manual: the real stored term end + an empty optional
+    // extension. No price field exists to prefill.
+    duration_days: null,
+    panel_offer_expires_at: unixToLocalInput(r.panel_offer_expires_at),
     expires_at: unixToLocalInput(r.expires_at),
   })
   const openEdit = (r: ResellerRow) => {
+    setFormKey((k) => k + 1)
     setEdit(r)
     form.setFieldsValue(resellerFormValues(r))
   }
@@ -1265,16 +1326,65 @@ export function Resellers() {
   useEffect(() => {
     if (edit) form.setFieldsValue(resellerFormValues(edit))
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [edit])
+  }, [edit, formKey])
   const closeResellerForm = () => {
     form.resetFields()
     setEdit(null)
     setCreateOpen(false)
     setCreateMode(null)
+    // Drop the whole draft, hidden model-specific fields included.
+    setFormKey((k) => k + 1)
   }
-  const openCreate = () => { form.resetFields(); setCreateMode(null); setCreateOpen(true) }
-  const editMode = edit?.wallet?.billing_mode ?? 'legacy'
-
+  const openCreate = () => {
+    form.resetFields()
+    setCreateMode(null)
+    setFormKey((k) => k + 1)
+    setCreateOpen(true)
+    focusSoon(chooserRef.current)
+  }
+  // Switching the model (create or conversion) clears the other
+  // model's draft fields: they must not ride along hidden and
+  // resurface as if they belonged to the new model.
+  const pickCreateMode = (mode: PanelBillingMode) => {
+    setCreateMode(mode)
+    form.setFieldsValue({
+      billing_mode: mode,
+      duration_days: mode === 'manual' ? 30 : null,
+      panel_offer_expires_at: '',
+      expires_at: '',
+    })
+    focusSoon(chooserRef.current)
+  }
+  const editMode = edit?.wallet?.billing_mode ?? edit?.billing_mode ?? 'legacy'
+  // The form follows the SELECTED model during a conversion, not
+  // the stored one: converting to Manual shows duration/expiry,
+  // converting away hides the Manual fields.
+  const watchedMode = Form.useWatch('billing_mode', form) as string | undefined
+  const formMode = edit ? (watchedMode ?? editMode) : createMode
+  const termText = (r: ResellerRow) => {
+    const term = resellerTerm(
+      r.wallet?.billing_mode ?? r.billing_mode ?? 'legacy',
+      r.panel_offer_expires_at,
+      r.expires_at,
+      Math.floor(Date.now() / 1000),
+    )
+    switch (term.kind) {
+      case 'expired':
+        return (
+          <Tag color="red">
+            {term.unix > 0
+              ? L(f, `منقضی شده (${fmtDate(f, new Date(term.unix * 1000))})`, `Expired (${fmtDate(f, new Date(term.unix * 1000))})`)
+              : L(f, 'منقضی شده', 'Expired')}
+          </Tag>
+        )
+      case 'date':
+        return <span>{fmtDate(f, new Date(term.unix * 1000))}</span>
+      case 'balance':
+        return <span>{L(f, 'تا وقتی موجودی هست', 'While balance remains')}</span>
+      default:
+        return <span>{L(f, 'نامحدود', 'Lifetime')}</span>
+    }
+  }
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
@@ -1294,13 +1404,21 @@ export function Resellers() {
             { title: L(f, 'نام کاربری', 'Username'), dataIndex: 'username' },
             { title: L(f, 'برند', 'Brand'), render: (_, r) => r.brand_name || r.name || '—' },
             { title: L(f, 'حالت سرور', 'Server mode'), responsive: ['md'], render: (_, r) => r.node_mode === 'master' ? L(f, 'نودهای مستر', 'Master nodes') : L(f, 'نود خودش', 'Own nodes') },
-            { title: L(f, 'نوع پنل', 'Panel type'), responsive: ['md'], render: (_, r) => panelModelLabel(r.wallet?.billing_mode ?? 'legacy', f) },
-            { title: L(f, 'موجودی پنل (تومان)', 'Panel balance (Toman)'), responsive: ['md'], render: (_, r) => r.wallet?.balance_toman ?? '0' },
-            { title: L(f, 'کاربران', 'Users'), responsive: ['md'], render: (_, r) => userCapText(f, r.users ?? 0, r.max_users) },
+            { title: L(f, 'نوع پنل', 'Panel type'), render: (_, r) => panelModelLabel(r.wallet?.billing_mode ?? r.billing_mode ?? 'legacy', f) },
+            {
+              title: L(f, 'موجودی / حجم', 'Balance / volume'),
+              responsive: ['md'],
+              render: (_, r) =>
+                (r.wallet?.billing_mode ?? r.billing_mode) === 'manual'
+                  ? L(f,
+                      `${fmtBytes(r.manual_traffic_used_bytes)} از ${r.traffic_cap_bytes ? fmtBytes(r.traffic_cap_bytes) : 'نامحدود'}`,
+                      `${fmtBytes(r.manual_traffic_used_bytes)} of ${r.traffic_cap_bytes ? fmtBytes(r.traffic_cap_bytes) : 'unlimited'}`)
+                  : `${r.wallet?.balance_toman ?? '0'} ${L(f, 'تومان', 'Toman')}`,
+            },
+            { title: L(f, 'کاربران', 'Users'), render: (_, r) => userCapText(f, r.users ?? 0, r.max_users) },
             {
               title: L(f, 'انقضا', 'Expiry'),
-              responsive: ['md'],
-              render: (_, r) => (r.expires_at ? fmtDate(f, new Date(r.expires_at * 1000)) : L(f, 'نامحدود', 'Lifetime')),
+              render: (_, r) => termText(r),
             },
             {
               title: L(f, 'تم ساب', 'Sub theme'),
@@ -1320,7 +1438,7 @@ export function Resellers() {
               render: (_, r) => (
                 <Space wrap>
                   <Button size="small" aria-label={`${L(f, 'ویرایش نماینده', 'Edit reseller')}: ${r.username}`} onClick={() => openEdit(r)}>{L(f, 'ویرایش', 'Edit')}</Button>
-                  <Button size="small" aria-label={`${L(f, 'کیف پول نماینده', 'Reseller wallet')}: ${r.username}`} onClick={() => { walletForm.resetFields(); setWalletFor(r) }}>{L(f, 'کیف پول پنل', 'Panel wallet')}</Button>
+                  <Button size="small" aria-label={`${(r.wallet?.billing_mode ?? r.billing_mode) === 'manual' ? L(f, 'مدت و حجم نماینده دستی', 'Manual term and volume') : L(f, 'کیف پول نماینده', 'Reseller wallet')}: ${r.username}`} onClick={() => { walletForm.resetFields(); setWalletFor(r) }}>{(r.wallet?.billing_mode ?? r.billing_mode) === 'manual' ? L(f, 'مدت و حجم', 'Term & volume') : L(f, 'کیف پول پنل', 'Panel wallet')}</Button>
                   <Popconfirm title={L(f, `حذف نماینده «${r.username}» و کاربرانش؟`, `Delete reseller “${r.username}” and its users?`)}
                     okText={L(f, 'بله، حذف کن', 'Yes, delete')} cancelText={L(f, 'انصراف', 'Cancel')}
                     okButtonProps={{ danger: true, loading: remove.isPending, disabled: remove.isPending }}
@@ -1340,16 +1458,16 @@ export function Resellers() {
           onFinish={(v) => savePayg.mutate(v)}>
           <Space wrap align="start">
             <Form.Item name="fixed_hourly" label={L(f, 'هزینه ثابت (تومان/ساعت)', 'Fixed fee (Toman/hour)')}>
-              <InputNumber min={0} />
+              <InputNumber min={0} {...localeNumberProps(f)} />
             </Form.Item>
             <Form.Item name="user_hourly" label={L(f, 'هر کاربر فعال (تومان/ساعت)', 'Per active user (Toman/hour)')}>
-              <InputNumber min={0} />
+              <InputNumber min={0} {...localeNumberProps(f)} />
             </Form.Item>
             <Form.Item name="min_charge" label={L(f, 'حداقل شارژ (تومان)', 'Minimum charge (Toman)')}>
-              <InputNumber min={0} />
+              <InputNumber min={0} {...localeNumberProps(f)} />
             </Form.Item>
             <Form.Item name="panel_min_balance" label={L(f, 'حداقل موجودی شروع پنل', 'Panel minimum balance')}>
-              <InputNumber min={0} />
+              <InputNumber min={0} {...localeNumberProps(f)} />
             </Form.Item>
             <Form.Item name="panel_default_node_mode" label={L(f, 'حالت سرور پیش‌فرض پنل جدید', 'Default server mode')}>
               <Select style={{ width: 180 }} options={[
@@ -1365,15 +1483,18 @@ export function Resellers() {
               ]} />
             </Form.Item>
             <Form.Item name="panel_sales_cap" label={L(f, 'سقف فروش پنل (۰=نامحدود)', 'Panel sales cap (0=unlimited)')}>
-              <InputNumber min={0} step={1} precision={0} />
+              <InputNumber min={0} step={1} precision={0} {...localeNumberProps(f)} />
             </Form.Item>
             <Form.Item name="panel_max_users" label={L(f, 'سقف کاربر پنل فروخته‌شده (۰ = نامحدود)', 'Sold panel user cap (0 = unlimited)')}
               rules={[userCapRule(f)]}
-              extra={L(f, 'روی پنل‌های تازه‌ای که از ربات فروخته می‌شوند اعمال می‌شود؛ سقف هر نماینده را می‌شود جداگانه در ویرایش نماینده تغییر داد.', 'Applies to new panels sold from the bot; each reseller cap can still be changed in Edit reseller.')}>
-              <InputNumber min={0} step={1} precision={0} />
+              extra={data.data?.payg?.panel_products_set
+                ? L(f, 'کاتالوگ محصول پنل فعال است؛ سقف کاربر روی هر محصول در پنل تحت وب ربات تنظیم می‌شود و این فیلد سراسری دیگر اثری ندارد.', 'The panel-product catalogue is active; the user cap lives on each product in the bot web panel and this global field no longer applies.')
+                : L(f, 'روی پنل‌های تازه‌ای که از ربات فروخته می‌شوند اعمال می‌شود؛ سقف هر نماینده را می‌شود جداگانه در ویرایش نماینده تغییر داد.', 'Applies to new panels sold from the bot; each reseller cap can still be changed in Edit reseller.')}>
+              <InputNumber min={0} step={1} precision={0} max={PANEL_PRODUCT_LIMITS.maxUsers}
+                disabled={!!data.data?.payg?.panel_products_set} {...localeNumberProps(f)} />
             </Form.Item>
             <Form.Item name="display_dns_price" label={L(f, 'قیمت نمایشی DNS (تومان)', 'Displayed DNS price (Toman)')}>
-              <InputNumber min={0} />
+              <InputNumber min={0} {...localeNumberProps(f)} />
             </Form.Item>
           </Space>
           <Button type="primary" htmlType="submit" loading={savePayg.isPending} disabled={!data.data?.payg || savePayg.isPending}>{L(f, 'ذخیره', 'Save')}</Button>
@@ -1388,35 +1509,41 @@ export function Resellers() {
         destroyOnHidden
         onOk={() => form.submit()} confirmLoading={save.isPending}>
         {!edit && !createMode && (
-          <Space direction="vertical" size={12} style={{ width: '100%' }}>
-            <Typography.Text strong>{L(f, 'نوع پنل نمایندگی را انتخاب کنید', 'Choose the reseller panel type')}</Typography.Text>
-            <Button block size="large" style={{ height: 'auto', padding: '14px 16px', textAlign: 'start' }}
-              onClick={() => { setCreateMode('payg'); form.setFieldsValue({ billing_mode: 'payg' }) }}>
-              <div>
-                <div style={{ fontWeight: 800 }}>Pay as you go</div>
-                <Typography.Text type="secondary">
-                  {L(f, 'کیف پول پنل؛ هزینهٔ ثابت + هر کاربر فعال، با حداقل شارژ. تا وقتی موجودی هست پنل فعال است.', 'Panel wallet; fixed fee + per active user, with a minimum charge. Active while balance remains.')}
-                </Typography.Text>
-              </div>
-            </Button>
-            <Button block size="large" style={{ height: 'auto', padding: '14px 16px', textAlign: 'start' }}
-              onClick={() => { setCreateMode('manual'); form.setFieldsValue({ billing_mode: 'manual' }) }}>
-              <div>
-                <div style={{ fontWeight: 800 }}>{L(f, 'دستی', 'Manual')}</div>
-                <Typography.Text type="secondary">
-                  {L(f, 'مدت ثابت، سقف تعداد کاربر، سقف حجم ترافیک و قیمت ثابت؛ بعد از تمام‌شدن مدت یا حجم، پنل و کاربران تا تمدید غیرفعال می‌شوند و داده پاک نمی‌شود.', 'Fixed duration, user cap, traffic cap and a fixed price; when duration or volume ends, the panel and its users pause until renewal and no data is deleted.')}
-                </Typography.Text>
-              </div>
-            </Button>
-          </Space>
+          <div ref={chooserRef} tabIndex={-1}>
+            <Space direction="vertical" size={12} style={{ width: '100%' }}>
+              <Typography.Text strong>{L(f, 'نوع پنل نمایندگی را انتخاب کنید', 'Choose the reseller panel type')}</Typography.Text>
+              <Button block size="large" style={{ height: 'auto', padding: '14px 16px', textAlign: 'start' }}
+                onClick={() => pickCreateMode('payg')}>
+                <div>
+                  <div style={{ fontWeight: 800 }}>Pay as you go</div>
+                  <Typography.Text type="secondary">
+                    {L(f, 'کیف پول پنل؛ هزینهٔ ثابت + هر کاربر فعال، با حداقل شارژ. تا وقتی موجودی هست پنل فعال است.', 'Panel wallet; fixed fee + per active user, with a minimum charge. Active while balance remains.')}
+                  </Typography.Text>
+                </div>
+              </Button>
+              <Button block size="large" style={{ height: 'auto', padding: '14px 16px', textAlign: 'start' }}
+                onClick={() => pickCreateMode('manual')}>
+                <div>
+                  <div style={{ fontWeight: 800 }}>{L(f, 'دستی', 'Manual')}</div>
+                  <Typography.Text type="secondary">
+                    {L(f, 'مدت ثابت (نامحدود نمی‌شود)، سقف تعداد کاربر و سقف حجم ترافیک؛ بعد از تمام‌شدن مدت یا حجم، پنل و کاربران تا تمدید غیرفعال می‌شوند و داده پاک نمی‌شود. ساخت دستی توسط مدیر قیمت ذخیره نمی‌کند.', 'Fixed duration (never unlimited), user cap and traffic cap; when duration or volume ends, the panel and its users pause until renewal and no data is deleted. An admin-created Manual panel stores no price.')}
+                  </Typography.Text>
+                </div>
+              </Button>
+            </Space>
+          </div>
         )}
-        <div style={{ display: !edit && !createMode ? 'none' : undefined }}>
-        <Form form={form} layout="vertical" onFinish={(v) => save.mutate(v)}
-          initialValues={{ node_mode: 'own', enabled: true, max_users: 0, traffic_cap_gb: 0, manual_duration_days: 30 }}>
+        {/* The form only mounts once a model is chosen (edit: always),
+            so no hidden section can hold a stale draft of the other
+            model. key={formKey} drops cancelled drafts wholesale. */}
+        {(edit || createMode) && (
+        <div ref={chooserRef} tabIndex={-1}>
+        <Form key={formKey} form={form} layout="vertical" onFinish={(v) => save.mutate(v)}
+          initialValues={{ node_mode: 'own', enabled: true, duration_days: 30 }}>
           {!edit && createMode && (
             <Space wrap style={{ marginBottom: 12 }}>
               <Tag color="blue">{panelModelLabel(createMode, f)}</Tag>
-              <Button size="small" type="text" onClick={() => setCreateMode(null)}>
+              <Button size="small" type="text" onClick={() => { setCreateMode(null); form.setFieldsValue({ duration_days: null, expires_at: '', panel_offer_expires_at: '' }); focusSoon(chooserRef.current) }}>
                 {L(f, 'تغییر نوع پنل', 'Change panel type')}
               </Button>
             </Space>
@@ -1425,6 +1552,10 @@ export function Resellers() {
             <Space wrap style={{ marginBottom: 12 }}>
               <Typography.Text type="secondary">{L(f, 'نوع پنل:', 'Panel type:')}</Typography.Text>
               <Tag color="blue">{panelModelLabel(editMode, f)}</Tag>
+              {formMode !== editMode && (
+                <Tag color="orange">{L(f, `در حال تبدیل به ${panelModelLabel(formMode ?? '', f)}`, `Converting to ${panelModelLabel(formMode ?? '', f)}`)}</Tag>
+              )}
+              <span>{termText(edit)}</span>
             </Space>
           )}
           <Form.Item name="username" label={L(f, 'نام کاربری', 'Username')} rules={[{ required: true }]}>
@@ -1450,47 +1581,68 @@ export function Resellers() {
           </Form.Item>
           {edit && (
             <Form.Item name="billing_mode" label={L(f, 'نوع پنل', 'Panel type')}>
-              <Select options={[
-                { value: 'payg', label: 'Pay as you go' },
-                { value: 'manual', label: L(f, 'دستی', 'Manual') },
-                { value: 'trial', label: L(f, 'تست', 'Trial') },
-                { value: 'legacy', label: L(f, 'قدیمی', 'Legacy') },
-              ]} />
+              <Select
+                options={[
+                  { value: 'payg', label: 'Pay as you go' },
+                  { value: 'manual', label: L(f, 'دستی', 'Manual') },
+                  { value: 'trial', label: L(f, 'تست', 'Trial') },
+                  { value: 'legacy', label: L(f, 'قدیمی', 'Legacy') },
+                ]}
+                onChange={(mode: string) => {
+                  // Conversion: clear the other model's draft fields
+                  // so they cannot ride along hidden.
+                  if (mode === 'manual') form.setFieldsValue({ expires_at: '' })
+                  else form.setFieldsValue({ duration_days: null })
+                }}
+              />
             </Form.Item>
           )}
-          {(createMode === 'payg' || (edit && editMode === 'payg')) && (
+          {formMode === 'payg' && (
             <Alert type="info" showIcon style={{ marginBottom: 16 }} message={L(f,
               `Pay as you go: کیف پول پنل با هزینهٔ ثابت ${fmtNum(f, data.data?.payg?.fixed_hourly ?? 0)} تومان/ساعت + هر کاربر فعال ${fmtNum(f, data.data?.payg?.user_hourly ?? 0)} تومان/ساعت و حداقل شارژ ${fmtNum(f, data.data?.payg?.min_charge ?? 0)} تومان؛ قیمت‌ها در کارت «فروش پنل Pay as you go» تنظیم می‌شوند.`,
               `Pay as you go: panel wallet at a fixed ${fmtNum(f, data.data?.payg?.fixed_hourly ?? 0)} Toman/hour + ${fmtNum(f, data.data?.payg?.user_hourly ?? 0)} Toman/hour per active user, minimum charge ${fmtNum(f, data.data?.payg?.min_charge ?? 0)} Toman; prices live in the Pay-as-you-go panel sales card.`)} />
           )}
-          {!edit && createMode === 'manual' && (
+          {!edit && formMode === 'manual' && (
+            <Form.Item name="duration_days" label={L(f, 'مدت پنل دستی (روز)', 'Manual panel duration (days)')}
+              extra={L(f, 'مدت دستی ثابت و بیشتر از صفر است؛ «نامحدود» برای دستی وجود ندارد و سرور آن را رد می‌کند.', 'Manual duration is fixed and positive; there is no unlimited Manual term and the server rejects it.')}
+              rules={[{ validator: (_: unknown, v: unknown) => typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= PANEL_PRODUCT_LIMITS.durationDays ? Promise.resolve() : Promise.reject(new Error(L(f, 'مدت پنل دستی باید بیشتر از صفر روز باشد', 'Manual duration must be more than zero days'))) }]}>
+              <CapInput fa={f} integer allowUnlimited={false} max={PANEL_PRODUCT_LIMITS.durationDays} unit={L(f, 'روز', 'days')} ariaLabel={L(f, 'مدت پنل دستی (روز)', 'Manual panel duration (days)')} />
+            </Form.Item>
+          )}
+          {edit && formMode === 'manual' && (
             <>
-              <Form.Item name="manual_duration_days" label={L(f, 'مدت پنل دستی', 'Manual panel duration')}
-                rules={[{ validator: (_: unknown, v: unknown) => typeof v === 'number' && v >= 0 ? Promise.resolve() : Promise.reject(new Error(L(f, 'مدت را وارد کنید یا «نامحدود» را روشن کنید', 'Enter the duration, or turn on Unlimited'))) }]}>
-                <CapInput fa={f} integer max={36500} unit={L(f, 'روز', 'days')} ariaLabel={L(f, 'مدت پنل دستی (روز)', 'Manual panel duration (days)')} />
+              <Alert type="info" showIcon style={{ marginBottom: 16 }} message={L(f,
+                `انقضای واقعی این پنل دستی: ${(edit.panel_offer_expires_at ?? 0) > 0 ? fmtUnixDateTime(f, edit.panel_offer_expires_at ?? 0) : 'ثبت نشده'}${(edit.panel_offer_expires_at ?? 0) <= Math.floor(Date.now() / 1000) ? ' — منقضی شده است و تا تمدید غیرفعال می‌ماند.' : ''} حجم مصرف‌شده: ${fmtBytes(edit.manual_traffic_used_bytes)} از ${edit.traffic_cap_bytes ? fmtBytes(edit.traffic_cap_bytes) : 'نامحدود'}.`,
+                `This Manual panel's real expiry: ${(edit.panel_offer_expires_at ?? 0) > 0 ? fmtUnixDateTime(f, edit.panel_offer_expires_at ?? 0) : 'not recorded'}${(edit.panel_offer_expires_at ?? 0) <= Math.floor(Date.now() / 1000) ? ' — expired; it stays paused until renewed.' : ''} Volume used: ${fmtBytes(edit.manual_traffic_used_bytes)} of ${edit.traffic_cap_bytes ? fmtBytes(edit.traffic_cap_bytes) : 'unlimited'}.`)} />
+              <Form.Item name="panel_offer_expires_at" label={L(f, 'انقضای پنل دستی', 'Manual panel expiry')}
+                extra={f ? 'تقویم انتخابگر میلادی است؛ تاریخ شمسی در فهرست نماینده‌ها دیده می‌شود.' : undefined}>
+                <Input type="datetime-local" dir="ltr" />
               </Form.Item>
-              <Form.Item name="manual_price" label={L(f, 'قیمت ثابت (تومان)', 'Fixed price (Toman)')}
-                rules={[{ required: true, type: 'number', min: 1, message: L(f, 'قیمت ثابت را وارد کنید', 'Enter the fixed price') }]}>
-                <InputNumber min={0} style={{ width: '100%' }} />
+              <Form.Item name="duration_days" label={L(f, 'تمدید مدت (روز، اختیاری)', 'Extend term (days, optional)')}
+                extra={L(f, 'خالی = بدون تمدید. عدد مثبت از دیرترِ «الان/انقضای فعلی» اضافه می‌شود و حجم مصرف‌شده از نو شروع می‌شود.', 'Empty = no extension. A positive number extends from the later of now/current expiry and restarts the volume counter.')}
+                rules={[{ validator: (_: unknown, v: unknown) => v === null || v === undefined || (typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= PANEL_PRODUCT_LIMITS.durationDays) ? Promise.resolve() : Promise.reject(new Error(L(f, 'تمدید باید عدد صحیح مثبت باشد یا خالی بماند', 'Extension must be a positive integer or stay empty'))) }]}>
+                <InputNumber min={1} max={PANEL_PRODUCT_LIMITS.durationDays} step={1} precision={0} style={{ width: '100%' }} {...localeNumberProps(f)} />
               </Form.Item>
             </>
           )}
-          {edit && editMode === 'manual' && (
-            <Form.Item name="manual_price" label={L(f, 'قیمت ثابت (تومان)', 'Fixed price (Toman)')}>
-              <InputNumber min={0} style={{ width: '100%' }} />
-            </Form.Item>
-          )}
-          <Form.Item name="max_users" label={L(f, 'سقف کاربر (۰ = نامحدود)', 'User cap (0 = unlimited)')}
-            rules={[userCapRule(f)]}
-            extra={edit ? L(f, `مصرف فعلی: ${userCapText(f, edit.users ?? 0, edit.max_users)} — سقف برای پنل PAYG هم اعمال می‌شود و حذف کاربر جا باز می‌کند.`, `Current usage: ${userCapText(f, edit.users ?? 0, edit.max_users)} — the cap also applies to PAYG panels, and deleting a user frees a slot.`) : L(f, 'سقف برای هر دو مدل Pay as you go و دستی اعمال می‌شود.', 'The cap applies to both Pay as you go and Manual panels.')}>
-            <CapInput fa={f} integer unit={L(f, 'کاربر', 'users')} ariaLabel={L(f, 'سقف کاربر', 'User cap')} />
+          <Form.Item name="max_users" label={L(f, 'سقف کاربر', 'User cap')}
+            rules={[{ validator: (_: unknown, v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= PANEL_PRODUCT_LIMITS.maxUsers ? Promise.resolve() : Promise.reject(new Error(L(f, 'سقف کاربر را وارد کنید یا «نامحدود» را روشن کنید', 'Enter the user cap, or turn on Unlimited'))) }]}
+            extra={edit ? L(f, `مصرف فعلی: ${userCapText(f, edit.users ?? 0, edit.max_users)} — سقف برای پنل PAYG هم اعمال می‌شود و حذف کاربر جا باز می‌کند.`, `Current usage: ${userCapText(f, edit.users ?? 0, edit.max_users)} — the cap also applies to PAYG panels, and deleting a user frees a slot.`) : L(f, 'پیش‌فرض نامحدود نیست؛ عدد بدهید یا آگاهانه «نامحدود» را روشن کنید. سقف برای هر دو مدل اعمال می‌شود.', 'Not unlimited by default; enter a number or deliberately turn on Unlimited. The cap applies to both models.')}>
+            <CapInput fa={f} integer max={PANEL_PRODUCT_LIMITS.maxUsers} unit={L(f, 'کاربر', 'users')} ariaLabel={L(f, 'سقف کاربر', 'User cap')} />
           </Form.Item>
           <Form.Item name="traffic_cap_gb" label={L(f, 'سقف حجم ترافیک', 'Traffic cap')}
-            rules={[{ validator: (_: unknown, v: unknown) => typeof v === 'number' && v >= 0 ? Promise.resolve() : Promise.reject(new Error(L(f, 'سقف حجم را وارد کنید یا «نامحدود» را روشن کنید', 'Enter the traffic cap, or turn on Unlimited'))) }]}>
-            <CapInput fa={f} unit="GB" ariaLabel={L(f, 'سقف حجم (گیگ)', 'Traffic cap (GB)')} />
+            rules={[{ validator: (_: unknown, v: unknown) => typeof v === 'number' && v >= 0 ? Promise.resolve() : Promise.reject(new Error(L(f, 'سقف حجم را وارد کنید یا «نامحدود» را روشن کنید', 'Enter the traffic cap, or turn on Unlimited'))) }]}
+            extra={!edit ? L(f, 'پیش‌فرض نامحدود نیست؛ عدد بدهید یا آگاهانه «نامحدود» را روشن کنید.', 'Not unlimited by default; enter a number or deliberately turn on Unlimited.') : undefined}>
+            <CapInput fa={f} unit="GB" max={PANEL_PRODUCT_LIMITS.trafficGB} ariaLabel={L(f, 'سقف حجم (گیگ)', 'Traffic cap (GB)')} />
           </Form.Item>
-          {(edit || createMode === 'payg') && (
+          {formMode !== 'manual' && (
             <Form.Item name="expires_at" label={L(f, 'انقضای نماینده (خالی=نامحدود)', 'Reseller expiry (empty=lifetime)')} extra={f ? 'تقویم انتخابگر میلادی است؛ تاریخ شمسی نماینده در فهرست نماینده‌ها دیده می‌شود.' : undefined}>
+              <Input type="datetime-local" dir="ltr" />
+            </Form.Item>
+          )}
+          {edit && formMode !== 'manual' && (edit.panel_offer_expires_at ?? 0) > 0 && (
+            <Form.Item name="panel_offer_expires_at" label={L(f, 'انقضای مدت خریداری‌شدهٔ پنل', 'Purchased panel term expiry')}
+              extra={L(f, 'این پایان مدت خریداری‌شده است و جدا از انقضای نماینده اعمال می‌شود.', 'This purchased-term end applies separately from the reseller expiry.')}>
               <Input type="datetime-local" dir="ltr" />
             </Form.Item>
           )}
@@ -1501,12 +1653,44 @@ export function Resellers() {
           <Form.Item name="enabled" label={L(f, 'فعال', 'Enabled')} valuePropName="checked"><Switch /></Form.Item>
         </Form>
         </div>
+        )}
       </Modal>
-      <Modal open={!!walletFor} title={L(f, 'کیف پول پنل', 'Panel wallet')}
+      <Modal open={!!created}
+        title={L(f, 'نماینده ساخته شد — اطلاعات تحویل', 'Reseller created — delivery details')}
+        onCancel={() => setCreated(null)}
+        footer={[<Button key="ok" type="primary" onClick={() => setCreated(null)}>{L(f, 'فهمیدم', 'Done')}</Button>]}>
+        {created && (
+          <Space direction="vertical" size={10} style={{ width: '100%' }}>
+            <div>
+              <Typography.Text type="secondary">{L(f, 'آدرس ورود نماینده:', 'Reseller login address:')}</Typography.Text>
+              <Space wrap>
+                <Typography.Text code dir="ltr" style={{ overflowWrap: 'anywhere' }}>{`${window.location.origin}/reseller/login`}</Typography.Text>
+                <CopyButton text={`${window.location.origin}/reseller/login`} label={L(f, 'کپی آدرس ورود', 'Copy login address')} />
+              </Space>
+            </div>
+            <div>
+              <Typography.Text type="secondary">{L(f, 'نام کاربری:', 'Username:')}</Typography.Text>{' '}
+              <Typography.Text code dir="ltr">{created.username}</Typography.Text>{' '}
+              <CopyButton text={created.username} label={L(f, 'کپی نام کاربری', 'Copy username')} />
+            </div>
+            <div>
+              <Typography.Text type="secondary">{L(f, 'نوع پنل:', 'Panel type:')}</Typography.Text>{' '}
+              <Tag color="blue">{panelModelLabel(created.wallet?.billing_mode ?? created.billing_mode ?? 'legacy', f)}</Tag>
+              {termText(created)}
+            </div>
+            <Typography.Text type="secondary">
+              {L(f, 'رمز عبور همان است که در فرم وارد کردید و اینجا دوباره نشان داده نمی‌شود؛ آدرس و نام کاربری را برای نماینده بفرستید.', 'The password is the one you entered in the form and is not shown again here; send the address and username to the reseller.')}
+            </Typography.Text>
+          </Space>
+        )}
+      </Modal>
+      <Modal open={!!walletFor} title={(walletFor?.wallet?.billing_mode ?? walletFor?.billing_mode) === 'manual' ? L(f, 'مدت و حجم پنل دستی', 'Manual panel term & volume') : L(f, 'کیف پول پنل', 'Panel wallet')}
         closable={!walletMove.isPending} maskClosable={!walletMove.isPending} keyboard={!walletMove.isPending}
         destroyOnHidden
         onCancel={() => { if (!walletMove.isPending) { walletForm.resetFields(); setWalletFor(null) } }}
-        footer={[
+        footer={(walletFor?.wallet?.billing_mode ?? walletFor?.billing_mode) === 'manual'
+          ? [<Button key="close" type="primary" onClick={() => setWalletFor(null)}>{L(f, 'بستن', 'Close')}</Button>]
+          : [
           <Button key="cancel" disabled={walletMove.isPending}
             onClick={() => { walletForm.resetFields(); setWalletFor(null) }}>{L(f, 'انصراف', 'Cancel')}</Button>,
           <Popconfirm key="ok"
@@ -1521,22 +1705,42 @@ export function Resellers() {
             </Button>
           </Popconfirm>,
         ]}>
-        <Typography.Paragraph>
-          {walletFor?.username} · {L(f, 'موجودی', 'Balance')}:{' '}
-          {(data.data?.resellers.find((r) => r.id === walletFor?.id) ?? walletFor)?.wallet?.balance_toman ?? '0'} {L(f, 'تومان', 'Toman')}
-        </Typography.Paragraph>
-        <Form form={walletForm} layout="vertical" onFinish={(v) => walletMove.mutate(v)}
-          initialValues={{ kind: 'credit', amount: 10000 }}>
-          <Form.Item name="kind" label={L(f, 'عملیات', 'Operation')}>
-            <Select options={[
-              { value: 'credit', label: L(f, 'شارژ', 'Credit') },
-              { value: 'debit', label: L(f, 'کسر', 'Debit') },
-            ]} />
-          </Form.Item>
-          <Form.Item name="amount" label={L(f, 'مبلغ (تومان)', 'Amount (Toman)')} rules={[{ required: true, type: 'number', min: 1, message: L(f, 'مبلغ باید بیشتر از صفر باشد', 'Amount must be greater than zero') }]}>
-            <InputNumber min={1} style={{ width: '100%' }} />
-          </Form.Item>
-        </Form>
+        {(walletFor?.wallet?.billing_mode ?? walletFor?.billing_mode) === 'manual' ? (
+          <Space direction="vertical" size={8} style={{ width: '100%' }}>
+            <Typography.Paragraph style={{ margin: 0 }}>
+              {walletFor?.username} · <Tag color="blue">{L(f, 'دستی', 'Manual')}</Tag> {walletFor && termText(walletFor)}
+            </Typography.Paragraph>
+            <Typography.Text>
+              {L(f,
+                `حجم مصرف‌شده: ${fmtBytes(walletFor?.manual_traffic_used_bytes)} از ${walletFor?.traffic_cap_bytes ? fmtBytes(walletFor.traffic_cap_bytes) : 'نامحدود'} · سقف کاربر: ${userCapText(f, walletFor?.users ?? 0, walletFor?.max_users)}`,
+                `Volume used: ${fmtBytes(walletFor?.manual_traffic_used_bytes)} of ${walletFor?.traffic_cap_bytes ? fmtBytes(walletFor.traffic_cap_bytes) : 'unlimited'} · User cap: ${userCapText(f, walletFor?.users ?? 0, walletFor?.max_users)}`)}
+            </Typography.Text>
+            <Typography.Text type="secondary">
+              {L(f,
+                'پنل دستی کیف پول Pay as you go ندارد؛ شارژ/کسر موجودی روی آن اثری ندارد. برای تمدید، در «ویرایش نماینده» مدت را تمدید کنید.',
+                'A Manual panel has no Pay-as-you-go wallet; crediting/debiting a balance does nothing for it. Renew the term in Edit reseller.')}
+            </Typography.Text>
+          </Space>
+        ) : (
+          <>
+            <Typography.Paragraph>
+              {walletFor?.username} · {L(f, 'موجودی', 'Balance')}:{' '}
+              {(data.data?.resellers.find((r) => r.id === walletFor?.id) ?? walletFor)?.wallet?.balance_toman ?? '0'} {L(f, 'تومان', 'Toman')}
+            </Typography.Paragraph>
+            <Form form={walletForm} layout="vertical" onFinish={(v) => walletMove.mutate(v)}
+              initialValues={{ kind: 'credit', amount: 10000 }}>
+              <Form.Item name="kind" label={L(f, 'عملیات', 'Operation')}>
+                <Select options={[
+                  { value: 'credit', label: L(f, 'شارژ', 'Credit') },
+                  { value: 'debit', label: L(f, 'کسر', 'Debit') },
+                ]} />
+              </Form.Item>
+              <Form.Item name="amount" label={L(f, 'مبلغ (تومان)', 'Amount (Toman)')} rules={[{ required: true, type: 'number', min: 1, message: L(f, 'مبلغ باید بیشتر از صفر باشد', 'Amount must be greater than zero') }]}>
+                <InputNumber min={1} style={{ width: '100%' }} {...localeNumberProps(f)} />
+              </Form.Item>
+            </Form>
+          </>
+        )}
       </Modal>
     </Space>
   )

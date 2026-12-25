@@ -141,28 +141,37 @@ func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident 
 				pubErr(w, http.StatusInternalServerError, "internal", err.Error())
 				return
 			}
-			views := make([]resellerView, 0, len(all))
-			for i := range all {
-				views = append(views, ws.viewResellerForIdent(&all[i], now, ident))
+			views := ws.viewResellers(all, now)
+			if ident.readOnlyFor(publicapi.ScopeResellersWrite) {
+				for i := range views {
+					views[i].BotCardNumber, views[i].BotCardHolder = "", ""
+					views[i].TelegramUserID, views[i].BotAdminTelegramID = "", ""
+					views[i].BotWebhookURL, views[i].BotWebhookError = "", ""
+				}
 			}
 			limit, offset := pubPagination(r)
 			page, total := pubPage(views, limit, offset)
 			pubOK(w, http.StatusOK, map[string]any{"items": page, "total": total, "limit": limit, "offset": offset})
 		case http.MethodPost:
-			var in resellerInput
-			if !pubDecode(w, r, &in) {
-				return
-			}
-			reseller, err := ws.createReseller(in, now)
-			if err != nil {
-				if isInternalOp(err) {
-					pubErr(w, http.StatusInternalServerError, "internal", err.Error())
-				} else {
-					pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			// Round 16: Idempotency-Key honoured like the wallet
+			// operations — a retried create replays instead of
+			// minting (or colliding with) a second panel.
+			ws.pubIdempotent(w, r, ident, func(w http.ResponseWriter) {
+				var in resellerInput
+				if !pubDecode(w, r, &in) {
+					return
 				}
-				return
-			}
-			pubOK(w, http.StatusCreated, ws.viewReseller(reseller, now))
+				reseller, err := ws.createReseller(in, now)
+				if err != nil {
+					if isInternalOp(err) {
+						pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+					} else {
+						pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+					}
+					return
+				}
+				pubOK(w, http.StatusCreated, ws.viewReseller(reseller, now))
+			})
 		default:
 			methodNotAllowed(w, "GET, HEAD, POST")
 		}
@@ -187,35 +196,42 @@ func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident 
 	case http.MethodGet, http.MethodHead:
 		pubOK(w, http.StatusOK, ws.viewResellerForIdent(reseller, now, ident))
 	case http.MethodPut, http.MethodPatch:
-		var raw map[string]json.RawMessage
-		body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-		if err := json.Unmarshal(body, &raw); err != nil {
-			pubErr(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
-			return
-		}
-		var in resellerInput
-		if err := json.Unmarshal(body, &in); err != nil {
-			pubErr(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
-			return
-		}
-		present := map[string]bool{}
-		for k := range raw {
-			present[k] = true
-		}
-		if err := ws.updateReseller(reseller, in, now, present); err != nil {
-			if isInternalOp(err) {
-				pubErr(w, http.StatusInternalServerError, "internal", err.Error())
-			} else {
-				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		// Round 16: a manual renewal (billing_mode=manual +
+		// duration_days) is a money operation — retrying it
+		// extended the term and re-granted volume again. The
+		// whole update honours Idempotency-Key like the wallet
+		// charge, so a retry replays the first response.
+		ws.pubIdempotent(w, r, ident, func(w http.ResponseWriter) {
+			var raw map[string]json.RawMessage
+			body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+			if err := json.Unmarshal(body, &raw); err != nil {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+				return
 			}
-			return
-		}
-		fresh, err := ws.db.GetReseller(reseller.ID)
-		if err != nil || fresh == nil {
-			pubErr(w, http.StatusInternalServerError, "internal", "reseller reload failed")
-			return
-		}
-		pubOK(w, http.StatusOK, ws.viewReseller(fresh, now))
+			var in resellerInput
+			if err := json.Unmarshal(body, &in); err != nil {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+				return
+			}
+			present := map[string]bool{}
+			for k := range raw {
+				present[k] = true
+			}
+			if err := ws.updateReseller(reseller, in, now, present); err != nil {
+				if isInternalOp(err) {
+					pubErr(w, http.StatusInternalServerError, "internal", err.Error())
+				} else {
+					pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				}
+				return
+			}
+			fresh, err := ws.db.GetReseller(reseller.ID)
+			if err != nil || fresh == nil {
+				pubErr(w, http.StatusInternalServerError, "internal", "reseller reload failed")
+				return
+			}
+			pubOK(w, http.StatusOK, ws.viewReseller(fresh, now))
+		})
 	default:
 		methodNotAllowed(w, "GET, HEAD, PUT, PATCH")
 	}
@@ -459,7 +475,7 @@ func orderViewFor(o *salesBotOrder, ident *pubIdentity) map[string]any {
 		}
 	}
 	// Receipt material and gateway references never leave via API.
-	return map[string]any{
+	view := map[string]any{
 		"id": o.ID, "kind": o.Kind, "status": o.Status,
 		"telegram_user_id": o.TelegramUserID, "username": o.Username,
 		"plan_id": o.PlanID, "profile": o.Profile, "price_toman": o.Price,
@@ -469,6 +485,23 @@ func orderViewFor(o *salesBotOrder, ident *pubIdentity) map[string]any {
 		"paid": o.Paid, "paid_at": o.PaidAt, "wallet_used_toman": o.WalletUsed,
 		"panel_client_id": o.PanelClientID, "created_at": o.CreatedAt, "updated_at": o.UpdatedAt,
 	}
+	if isPanelOrderKind(o.Kind) {
+		// Round 16: panel orders carry their product snapshot
+		// in the API view and the order.paid webhook — model
+		// (payg|manual), duration/user/traffic caps — so an
+		// external system can reconcile what was bought
+		// without guessing from the price. panel_reseller_id
+		// is the target panel (PlanID's meaning for panel
+		// kinds), named explicitly.
+		view["panel_reseller_id"] = o.PlanID
+		view["panel_product_id"] = o.PanelProductID
+		view["panel_billing_mode"] = orderPanelMode(o)
+		view["panel_offer_snapshot"] = o.PanelOfferSnapshot
+		view["panel_duration_days"] = o.PanelDurationDays
+		view["panel_max_users"] = o.PanelMaxUsers
+		view["panel_traffic_cap_gb"] = o.PanelTrafficCapGB
+	}
+	return view
 }
 
 func (ws *WebServer) pubOrders(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {

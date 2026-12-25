@@ -1,5 +1,5 @@
 import { BookOutlined, EyeInvisibleOutlined, EyeOutlined, ReloadOutlined } from '@ant-design/icons'
-import { Alert, App, Button, Card, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tabs, Tag, Typography } from 'antd'
+import { Alert, App, Button, Card, Input, InputNumber, Modal, Select, Space, Switch, Table, Tabs, Tag, Typography } from 'antd'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -287,19 +287,25 @@ function ScopedKeysCard() {
   const qc = useQueryClient()
   const [name, setName] = useState('')
   const [scopes, setScopes] = useState<string[]>(['read'])
-  const [rate, setRate] = useState(300)
+  const [rate, setRate] = useState<number | null>(300)
   const [editing, setEditing] = useState<ScopedKey | null>(null)
-  // Minting/upgrading/rotating a write-capable key (any scope beyond
-  // read) from a session needs reauth server-side (current_password +
-  // TOTP when on); the pending action waits here while ReauthModal
-  // collects it. Read-only keys stay reauth-free, like the server.
+  // Session reauth server-side (current_password + TOTP when on):
+  // creating or rotating ANY key (read-only included), revoking a
+  // key, upgrading scopes, and raising the effective rate limit
+  // (0 = the 300/min default, capped at 10000). Only a rename, a
+  // scope downgrade or a rate cut stays reauth-free.
   const sensitiveScopes = (list: string[]) => list.some((s) => s !== 'read')
+  const effectiveRate = (v: number) => (v <= 0 ? 300 : Math.min(v, 10000))
   const [reauthFor, setReauthFor] = useState<
-    { kind: 'create' } | { kind: 'update' } | { kind: 'rotate'; key: ScopedKey } | null
+    | { kind: 'create' }
+    | { kind: 'update' }
+    | { kind: 'rotate'; key: ScopedKey }
+    | { kind: 'revoke'; key: ScopedKey }
+    | null
   >(null)
   const [editName, setEditName] = useState('')
   const [editScopes, setEditScopes] = useState<string[]>([])
-  const [editRate, setEditRate] = useState(300)
+  const [editRate, setEditRate] = useState<number | null>(300)
   const keys = useQuery({
     queryKey: ['public-api-keys'],
     queryFn: () => request<{ ok: boolean; data: { items: ScopedKey[] } }>('/api/public-api/api-keys'),
@@ -320,7 +326,7 @@ function ScopedKeysCard() {
       post<{ ok: boolean; data: { api_key: string } }>('/api/public-api/api-keys', {
         name: name || 'API key',
         scopes,
-        rate_per_min: rate,
+        rate_per_min: rate ?? 300,
         ...(r ?? {}),
       }),
     onSuccess: (r) => {
@@ -335,7 +341,7 @@ function ScopedKeysCard() {
     mutationFn: (r?: Reauth) =>
       request(`/api/public-api/api-keys/${editing?.id}`, {
         method: 'PATCH',
-        body: JSON.stringify({ name: editName, scopes: editScopes, rate_per_min: editRate, ...(r ?? {}) }),
+        body: JSON.stringify({ name: editName, scopes: editScopes, rate_per_min: editRate ?? 0, ...(r ?? {}) }),
       }),
     onSuccess: () => {
       invalidate()
@@ -349,7 +355,10 @@ function ScopedKeysCard() {
     mutationFn: (v: { id: string; kind: 'rotate' | 'revoke'; reauth?: Reauth }) =>
       v.kind === 'rotate'
         ? post<{ ok: boolean; data: { api_key: string } }>(`/api/public-api/api-keys/${v.id}/rotate`, { ...(v.reauth ?? {}) })
-        : request(`/api/public-api/api-keys/${v.id}`, { method: 'DELETE' }),
+        : request(`/api/public-api/api-keys/${v.id}`, {
+            method: 'DELETE',
+            body: JSON.stringify({ ...(v.reauth ?? {}) }),
+          }),
     onSuccess: (r: any, v) => {
       invalidate()
       setReauthFor(null)
@@ -377,8 +386,10 @@ function ScopedKeysCard() {
             options={API_SCOPES.map((s) => ({ value: s, label: s }))}
             placeholder={L('scopes', 'دسترسی‌ها')}
           />
-          <InputNumber value={rate} min={1} max={100000} onChange={(v) => setRate(v ?? 300)} addonAfter={L('/min', 'در دقیقه')} />
-          <Button type="primary" loading={create.isPending} disabled={scopes.length === 0 || create.isPending} onClick={() => { if (create.isPending) return; if (sensitiveScopes(scopes)) setReauthFor({ kind: 'create' }); else create.mutate(undefined) }}>
+          <InputNumber value={rate} min={1} max={10000} status={rate === null ? 'error' : undefined}
+            aria-invalid={rate === null || undefined} aria-label={L('Rate limit (requests/minute)', 'سقف درخواست در دقیقه')}
+            onChange={(v) => setRate(typeof v === 'number' ? v : null)} addonAfter={L('/min', 'در دقیقه')} />
+          <Button type="primary" loading={create.isPending} disabled={scopes.length === 0 || rate === null || create.isPending} onClick={() => { if (!create.isPending && rate !== null) setReauthFor({ kind: 'create' }) }}>
             {L('Create key', 'ساخت کلید')}
           </Button>
         </Space>
@@ -425,37 +436,12 @@ function ScopedKeysCard() {
                     >
                       {L('Edit', 'ویرایش')}
                     </Button>
-                    {sensitiveScopes(k.scopes) ? (
-                      <Button size="small" loading={act.isPending} disabled={act.isPending} onClick={() => { if (!act.isPending) setReauthFor({ kind: 'rotate', key: k }) }}>
-                        {L('Rotate', 'چرخش')}
-                      </Button>
-                    ) : (
-                      <Popconfirm
-                        title={L(
-                          `Rotate key “${k.name}”? The old key stops working immediately.`,
-                          `کلید «${k.name}» بچرخد؟ کلید قبلی همین حالا از کار می‌افتد.`,
-                        )}
-                        okText={L('Yes, rotate', 'بله، بچرخان')}
-                        cancelText={L('Cancel', 'انصراف')}
-                        okButtonProps={{ danger: true, loading: act.isPending, disabled: act.isPending }}
-                        onConfirm={() => { if (!act.isPending) act.mutate({ id: k.id, kind: 'rotate' }) }}
-                      >
-                        <Button size="small" loading={act.isPending} disabled={act.isPending}>
-                          {L('Rotate', 'چرخش')}
-                        </Button>
-                      </Popconfirm>
-                    )}
-                    <Popconfirm
-                      title={L(`Revoke key “${k.name}”? It stops working immediately.`, `کلید «${k.name}» لغو شود؟ همین حالا از کار می‌افتد.`)}
-                      okText={L('Yes, revoke', 'بله، لغو کن')}
-                      cancelText={L('Cancel', 'انصراف')}
-                      okButtonProps={{ danger: true, loading: act.isPending, disabled: act.isPending }}
-                      onConfirm={() => { if (!act.isPending) act.mutate({ id: k.id, kind: 'revoke' }) }}
-                    >
-                      <Button size="small" danger loading={act.isPending} disabled={act.isPending}>
-                        {L('Revoke', 'لغو')}
-                      </Button>
-                    </Popconfirm>
+                    <Button size="small" loading={act.isPending} disabled={act.isPending} onClick={() => { if (!act.isPending) setReauthFor({ kind: 'rotate', key: k }) }}>
+                      {L('Rotate', 'چرخش')}
+                    </Button>
+                    <Button size="small" danger loading={act.isPending} disabled={act.isPending} onClick={() => { if (!act.isPending) setReauthFor({ kind: 'revoke', key: k }) }}>
+                      {L('Revoke', 'لغو')}
+                    </Button>
                   </Space>
                 ),
             },
@@ -472,8 +458,13 @@ function ScopedKeysCard() {
         maskClosable={!update.isPending}
         keyboard={!update.isPending}
         cancelButtonProps={{ disabled: update.isPending }}
-        okButtonProps={{ disabled: editScopes.length === 0 || update.isPending }}
-        onOk={() => { if (update.isPending) return; if (sensitiveScopes(editScopes)) setReauthFor({ kind: 'update' }); else update.mutate(undefined) }}
+        okButtonProps={{ disabled: editScopes.length === 0 || editRate === null || update.isPending }}
+        onOk={() => {
+          if (update.isPending || editRate === null) return
+          const rateRaise = editing !== null && effectiveRate(editRate) > effectiveRate(editing.rate_per_min || 0)
+          if (sensitiveScopes(editScopes) || rateRaise) setReauthFor({ kind: 'update' })
+          else update.mutate(undefined)
+        }}
         onCancel={() => { if (!update.isPending) setEditing(null) }}
       >
         <Space orientation="vertical" size={12} style={{ width: '100%' }}>
@@ -497,34 +488,53 @@ function ScopedKeysCard() {
             <InputNumber
               value={editRate}
               min={0}
-              max={100000}
+              max={10000}
+              status={editRate === null ? 'error' : undefined}
+              aria-invalid={editRate === null || undefined}
               style={{ width: '100%' }}
-              onChange={(v) => setEditRate(v ?? 300)}
+              onChange={(v) => setEditRate(typeof v === 'number' ? v : null)}
             />
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {L('0 = the 300/minute default. Raising the effective limit needs your password.', '۰ یعنی پیش‌فرض ۳۰۰ در دقیقه. بالا بردن سقف مؤثر رمز عبور می‌خواهد.')}
+            </Typography.Text>
           </div>
         </Space>
       </Modal>
       <ReauthModal
         open={!!reauthFor}
-        danger={reauthFor?.kind === 'rotate'}
+        danger={reauthFor?.kind === 'rotate' || reauthFor?.kind === 'revoke'}
         title={L('Confirm with your password', 'تأیید با رمز عبور')}
-        body={L(
-          'A write-capable key is a durable credential, so creating, upgrading or rotating one needs your current password (and the two-factor code when it is on).',
-          'کلید دارای دسترسی نوشتن یک اعتبار ماندگار است؛ برای ساخت، ارتقا یا چرخش آن رمز فعلی‌تان لازم است (و کد دومرحله‌ای اگر فعال باشد).',
-        )}
+        body={
+          reauthFor?.kind === 'revoke'
+            ? L(
+                `Revoke key “${reauthFor.key.name}”? It stops working immediately. Revoking needs your current password (and the two-factor code when it is on).`,
+                `کلید «${reauthFor.key.name}» لغو شود؟ همین حالا از کار می‌افتد. لغو کلید رمز فعلی‌تان را می‌خواهد (و کد دومرحله‌ای اگر فعال باشد).`,
+              )
+            : reauthFor?.kind === 'rotate'
+              ? L(
+                  `Rotate key “${reauthFor.key.name}”? The old key stops working immediately. Rotating needs your current password (and the two-factor code when it is on).`,
+                  `کلید «${reauthFor.key.name}» بچرخد؟ کلید قبلی همین حالا از کار می‌افتد. چرخش کلید رمز فعلی‌تان را می‌خواهد (و کد دومرحله‌ای اگر فعال باشد).`,
+                )
+              : L(
+                  'An API key is a durable credential, so creating one, upgrading its scopes or raising its rate limit needs your current password (and the two-factor code when it is on).',
+                  'کلید API یک اعتبار ماندگار است؛ برای ساخت آن، ارتقای دسترسی یا بالا بردن سقف درخواستش رمز فعلی‌تان لازم است (و کد دومرحله‌ای اگر فعال باشد).',
+                )
+        }
         okText={
           reauthFor?.kind === 'create'
             ? L('Create key', 'ساخت کلید')
             : reauthFor?.kind === 'rotate'
               ? L('Yes, rotate', 'بله، بچرخان')
-              : L('Save changes', 'ذخیرهٔ تغییرات')
+              : reauthFor?.kind === 'revoke'
+                ? L('Yes, revoke', 'بله، لغو کن')
+                : L('Save changes', 'ذخیرهٔ تغییرات')
         }
         onCancel={() => setReauthFor(null)}
         onSubmit={async (r) => {
           if (!reauthFor) return
           if (reauthFor.kind === 'create') await create.mutateAsync(r)
           else if (reauthFor.kind === 'update') await update.mutateAsync(r)
-          else await act.mutateAsync({ id: reauthFor.key.id, kind: 'rotate', reauth: r })
+          else await act.mutateAsync({ id: reauthFor.key.id, kind: reauthFor.kind, reauth: r })
         }}
       />
     </Card>
@@ -544,6 +554,18 @@ function WebhooksCard() {
   const [editEvents, setEditEvents] = useState<string[]>([])
   const [editEnabled, setEditEnabled] = useState(true)
   const [editSecret, setEditSecret] = useState('')
+  // Webhook management from a session needs reauth server-side
+  // (create / edit / toggle / delete / rotate-secret): a stolen
+  // session must not repoint signed money events. Only the test
+  // ping is reauth-free. The pending action waits here.
+  const [reauthFor, setReauthFor] = useState<
+    | { kind: 'create' }
+    | { kind: 'update' }
+    | { kind: 'toggle'; hook: WebhookRow; enabled: boolean }
+    | { kind: 'delete'; hook: WebhookRow }
+    | { kind: 'rotate'; hook: WebhookRow }
+    | null
+  >(null)
   const hooks = useQuery({
     queryKey: ['public-webhooks'],
     queryFn: () => request<{ ok: boolean; data: { items: WebhookRow[] } }>('/api/public-api/webhooks'),
@@ -558,10 +580,11 @@ function WebhooksCard() {
     void qc.invalidateQueries({ queryKey: ['public-webhook-deliveries'] })
   }
   const create = useMutation({
-    mutationFn: () =>
-      post<{ ok: boolean; data: { secret: string } }>('/api/public-api/webhooks', { name, url, events }),
+    mutationFn: (r: Reauth) =>
+      post<{ ok: boolean; data: { secret: string } }>('/api/public-api/webhooks', { name, url, events, ...r }),
     onSuccess: (r) => {
       invalidate()
+      setReauthFor(null)
       setName('')
       setUrl('')
       modal.success({
@@ -580,10 +603,11 @@ function WebhooksCard() {
         ),
       })
     },
-    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
+    // Errors surface inside ReauthModal.
+    onError: () => {},
   })
   const update = useMutation({
-    mutationFn: () =>
+    mutationFn: (r: Reauth) =>
       request(`/api/public-api/webhooks/${editing?.id}`, {
         method: 'PATCH',
         body: JSON.stringify({
@@ -592,20 +616,24 @@ function WebhooksCard() {
           events: editEvents,
           enabled: editEnabled,
           ...(editSecret.trim() ? { secret: editSecret.trim() } : {}),
+          ...r,
         }),
       }),
     onSuccess: () => {
       invalidate()
+      setReauthFor(null)
       setEditing(null)
       setEditSecret('')
       void message.success(L('Webhook updated', 'وبهوک ویرایش شد'))
     },
-    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
+    onError: () => {},
   })
   const rotateSecret = useMutation({
-    mutationFn: (id: string) => post<{ ok: boolean; data: { secret: string } }>(`/api/public-api/webhooks/${id}/rotate-secret`, {}),
+    mutationFn: (v: { id: string; reauth: Reauth }) =>
+      post<{ ok: boolean; data: { secret: string } }>(`/api/public-api/webhooks/${v.id}/rotate-secret`, { ...v.reauth }),
     onSuccess: (r) => {
       invalidate()
+      setReauthFor(null)
       modal.success({
         title: L('Webhook secret — shown only once', 'سیکرت وبهوک — فقط یک بار نشان داده می‌شود'),
         content: (
@@ -616,15 +644,19 @@ function WebhooksCard() {
         ),
       })
     },
-    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
+    onError: () => {},
   })
   const act = useMutation({
-    mutationFn: (v: { id: string; kind: 'test' | 'toggle' | 'delete'; enabled?: boolean }) => {
+    mutationFn: (v: { id: string; kind: 'test' | 'toggle' | 'delete'; enabled?: boolean; reauth?: Reauth }) => {
       if (v.kind === 'test') return post<any>(`/api/public-api/webhooks/${v.id}/test`, {})
-      if (v.kind === 'delete') return request(`/api/public-api/webhooks/${v.id}`, { method: 'DELETE' })
+      if (v.kind === 'delete')
+        return request(`/api/public-api/webhooks/${v.id}`, {
+          method: 'DELETE',
+          body: JSON.stringify({ ...(v.reauth ?? {}) }),
+        })
       return request(`/api/public-api/webhooks/${v.id}`, {
         method: 'PATCH',
-        body: JSON.stringify({ enabled: v.enabled }),
+        body: JSON.stringify({ enabled: v.enabled, ...(v.reauth ?? {}) }),
       })
     },
     onSuccess: (r: any, v) => {
@@ -637,8 +669,13 @@ function WebhooksCard() {
             : L(`Ping failed: ${d?.error ?? 'unknown'}`, `پینگ ناموفق: ${friendlyApiError(d?.error ?? '')}`),
         )
       } else void message.success(L('Done', 'انجام شد'))
+      if (v.kind !== 'test') setReauthFor(null)
     },
-    onError: (e) => void message.error(errText(e, L('Failed', 'انجام نشد'))),
+    onError: (e, v) => {
+      // Reauth-gated actions report inside ReauthModal; the test
+      // ping keeps its toast.
+      if (v.kind === 'test') void message.error(errText(e, L('Failed', 'انجام نشد')))
+    },
   })
   return (
     <Card title={L('Webhooks', 'وب‌هوک‌ها')}>
@@ -660,7 +697,7 @@ function WebhooksCard() {
             options={WEBHOOK_EVENTS.map((e) => ({ value: e, label: e }))}
             placeholder="events"
           />
-          <Button type="primary" loading={create.isPending} disabled={!url.trim() || events.length === 0 || create.isPending} onClick={() => { if (!create.isPending) create.mutate() }}>
+          <Button type="primary" loading={create.isPending} disabled={!url.trim() || events.length === 0 || create.isPending} onClick={() => { if (!create.isPending) setReauthFor({ kind: 'create' }) }}>
             {L('Add webhook', 'افزودن وبهوک')}
           </Button>
         </Space>
@@ -688,7 +725,7 @@ function WebhooksCard() {
             {
               title: L('Enabled', 'فعال'),
               render: (_, h) => (
-                <Switch checked={h.enabled} loading={act.isPending} disabled={act.isPending} onChange={(v) => { if (!act.isPending) act.mutate({ id: h.id, kind: 'toggle', enabled: v }) }} aria-label={`${L('Webhook enabled', 'فعال بودن وبهوک')}: ${h.url}`} />
+                <Switch checked={h.enabled} loading={act.isPending} disabled={act.isPending} onChange={(v) => { if (!act.isPending) setReauthFor({ kind: 'toggle', hook: h, enabled: v }) }} aria-label={`${L('Webhook enabled', 'فعال بودن وبهوک')}: ${h.url}`} />
               ),
             },
             {
@@ -724,31 +761,16 @@ function WebhooksCard() {
                       {L('Enable to test', 'برای تست فعال کنید')}
                     </Typography.Text>
                   )}
-                  <Popconfirm
-                    title={L(
-                      `Rotate the secret of “${h.name || h.url}”? The old secret stops working immediately.`,
-                      `سیکرت «${h.name || h.url}» بچرخد؟ سیکرت قبلی همین حالا از کار می‌افتد.`,
-                    )}
-                    okText={L('Yes, rotate', 'بله، بچرخان')}
-                    cancelText={L('Cancel', 'انصراف')}
-                    okButtonProps={{ danger: true, loading: rotateSecret.isPending, disabled: rotateSecret.isPending }}
-                    onConfirm={() => { if (!rotateSecret.isPending) rotateSecret.mutate(h.id) }}
-                  >
-                    <Button size="small" loading={rotateSecret.isPending} disabled={rotateSecret.isPending}>
-                      {L('Rotate secret', 'چرخش سیکرت')}
-                    </Button>
-                  </Popconfirm>
-                  <Popconfirm
-                    title={L(`Delete webhook “${h.name || h.url}”?`, `وبهوک «${h.name || h.url}» حذف شود؟`)}
-                    okText={L('Yes, delete', 'بله، حذف کن')}
-                    cancelText={L('Cancel', 'انصراف')}
-                    okButtonProps={{ danger: true, loading: act.isPending, disabled: act.isPending }}
-                    onConfirm={() => { if (!act.isPending) act.mutate({ id: h.id, kind: 'delete' }) }}
-                  >
-                    <Button size="small" danger loading={act.isPending} disabled={act.isPending}>
-                      {L('Delete', 'حذف')}
-                    </Button>
-                  </Popconfirm>
+                  <Button size="small" loading={rotateSecret.isPending} disabled={rotateSecret.isPending}
+                    aria-label={`${L('Rotate secret', 'چرخش سیکرت')}: ${h.name || h.url}`}
+                    onClick={() => { if (!rotateSecret.isPending) setReauthFor({ kind: 'rotate', hook: h }) }}>
+                    {L('Rotate secret', 'چرخش سیکرت')}
+                  </Button>
+                  <Button size="small" danger loading={act.isPending} disabled={act.isPending}
+                    aria-label={`${L('Delete webhook', 'حذف وبهوک')}: ${h.name || h.url}`}
+                    onClick={() => { if (!act.isPending) setReauthFor({ kind: 'delete', hook: h }) }}>
+                    {L('Delete', 'حذف')}
+                  </Button>
                 </Space>
               ),
             },
@@ -785,7 +807,7 @@ function WebhooksCard() {
         keyboard={!update.isPending}
         cancelButtonProps={{ disabled: update.isPending }}
         okButtonProps={{ disabled: !editUrl.trim() || editEvents.length === 0 || update.isPending }}
-        onOk={() => update.mutate()}
+        onOk={() => { if (!update.isPending) setReauthFor({ kind: 'update' }) }}
         onCancel={() => { if (!update.isPending) { setEditSecret(''); setEditing(null) } }}
       >
         <Space orientation="vertical" size={12} style={{ width: '100%' }}>
@@ -814,10 +836,49 @@ function WebhooksCard() {
           </div>
           <Space>
             <Switch checked={editEnabled} onChange={setEditEnabled} aria-label={L('Enabled', 'فعال')} />
-            <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
+            <button type="button" tabIndex={-1} onClick={() => setEditEnabled(!editEnabled)}
+              style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', font: 'inherit', color: 'inherit' }}>
+              <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
+            </button>
           </Space>
         </Space>
       </Modal>
+      <ReauthModal
+        open={!!reauthFor}
+        danger={reauthFor?.kind === 'delete' || reauthFor?.kind === 'rotate'}
+        title={L('Confirm with your password', 'تأیید با رمز عبور')}
+        body={
+          reauthFor?.kind === 'delete'
+            ? L(`Delete webhook “${reauthFor.hook.name || reauthFor.hook.url}”? Managing webhooks needs your current password (and the two-factor code when it is on).`,
+                `وبهوک «${reauthFor.hook.name || reauthFor.hook.url}» حذف شود؟ مدیریت وبهوک رمز فعلی‌تان را می‌خواهد (و کد دومرحله‌ای اگر فعال باشد).`)
+            : reauthFor?.kind === 'rotate'
+              ? L(`Rotate the secret of “${reauthFor.hook.name || reauthFor.hook.url}”? The old secret stops working immediately.`,
+                  `سیکرت «${reauthFor.hook.name || reauthFor.hook.url}» بچرخد؟ سیکرت قبلی همین حالا از کار می‌افتد.`)
+              : reauthFor?.kind === 'toggle'
+                ? L(`${reauthFor.enabled ? 'Enable' : 'Disable'} webhook “${reauthFor.hook.name || reauthFor.hook.url}”? Managing webhooks needs your current password (and the two-factor code when it is on).`,
+                    `وبهوک «${reauthFor.hook.name || reauthFor.hook.url}» ${reauthFor.enabled ? 'فعال' : 'غیرفعال'} شود؟ مدیریت وبهوک رمز فعلی‌تان را می‌خواهد (و کد دومرحله‌ای اگر فعال باشد).`)
+                : L('Managing webhooks needs your current password (and the two-factor code when it is on), so a stolen session cannot repoint signed events.',
+                    'مدیریت وبهوک رمز فعلی‌تان را می‌خواهد (و کد دومرحله‌ای اگر فعال باشد) تا نشست دزدیده‌شده نتواند رویدادهای امضاشده را به مقصد دیگری بفرستد.')
+        }
+        okText={
+          reauthFor?.kind === 'create'
+            ? L('Add webhook', 'افزودن وبهوک')
+            : reauthFor?.kind === 'delete'
+              ? L('Yes, delete', 'بله، حذف کن')
+              : reauthFor?.kind === 'rotate'
+                ? L('Yes, rotate', 'بله، بچرخان')
+                : L('Save changes', 'ذخیرهٔ تغییرات')
+        }
+        onCancel={() => setReauthFor(null)}
+        onSubmit={async (r) => {
+          if (!reauthFor) return
+          if (reauthFor.kind === 'create') await create.mutateAsync(r)
+          else if (reauthFor.kind === 'update') await update.mutateAsync(r)
+          else if (reauthFor.kind === 'rotate') await rotateSecret.mutateAsync({ id: reauthFor.hook.id, reauth: r })
+          else if (reauthFor.kind === 'delete') await act.mutateAsync({ id: reauthFor.hook.id, kind: 'delete', reauth: r })
+          else await act.mutateAsync({ id: reauthFor.hook.id, kind: 'toggle', enabled: reauthFor.enabled, reauth: r })
+        }}
+      />
     </Card>
   )
 }

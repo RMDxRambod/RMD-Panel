@@ -138,6 +138,8 @@ type Agent struct {
 	transportsErr  string
 	acmeStatus     string
 	acmeSeqApplied int64
+	acmeDomain     string
+	acmeStateReady bool
 	certNotAfter   int64
 	acmeMu         sync.Mutex
 	acmeIssue      func(domain, email string) (certPEM, keyPEM []byte, err error)
@@ -548,7 +550,7 @@ func (a *Agent) joinConnectionLocked(ctx context.Context, conn *panelConnection,
 	}
 	joinCode := strings.TrimSpace(suppliedCode)
 	if joinCode == "" && conn.joinCodeFile != "" {
-		raw, err := os.ReadFile(conn.joinCodeFile)
+		raw, err := readStateFileBounded(conn.joinCodeFile, 4096)
 		if err != nil {
 			return fmt.Errorf("panel %s: read join code file: %w", conn.label(), err)
 		}
@@ -1649,13 +1651,18 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 	if desired != nil {
 		a.setEnabledFor(conn, *desired)
 	}
+	// Round 16: a config-apply (or cache-persist) failure must not
+	// swallow the corrective update/reinstall directive riding
+	// the same heartbeat -- the update is exactly what fixes a
+	// binary that cannot apply the new snapshot. The failure is
+	// remembered and returned after the directives are handled.
+	var applyErr error
 	if resp.Config == nil {
 		// No fresh snapshot (light ConfigUnchanged or verdict
 		// only): retry a pending cache write here, or it would
 		// never land and a restart would resurrect stale config.
 		if err := a.retryPendingPersist(conn); err != nil {
-			a.writeStatus()
-			return err
+			applyErr = err
 		}
 	}
 	if resp.Config != nil {
@@ -1671,8 +1678,7 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 		}
 		if err := a.applyRemoteConfigFor(conn, cfg, true); err != nil {
 			log.Printf("[Node] panel %s: config apply failed: %v", conn.label(), err)
-			a.writeStatus()
-			return err
+			applyErr = err
 		}
 		if resp.ConfigHash != "" {
 			a.mu.Lock()
@@ -1722,18 +1728,20 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 	// conflicting process went away), and clear the offline mark
 	// now this panel answered again.
 	a.mu.Lock()
-	if !a.serving && a.table.Load().anyEnabled() {
+	if applyErr == nil && !a.serving && a.table.Load().anyEnabled() {
 		conn.lastErr = ""
 		a.reconcileLocked()
+	} else if !a.serving && a.table.Load().anyEnabled() {
+		a.reconcileLocked()
 	}
-	if a.serving && conn.state == "offline" {
+	if applyErr == nil && a.serving && conn.state == "offline" {
 		conn.state = "serving"
 		conn.lastErr = ""
 	}
 	a.syncLegacyLocked()
 	a.mu.Unlock()
 	a.writeStatus()
-	return nil
+	return applyErr
 }
 
 func (a *Agent) currentConfigVersion() int64 {

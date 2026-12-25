@@ -118,8 +118,8 @@ test('8. refetch does not wipe typing (per-field seeding)', () => {
 test('9. one save per card; payg state refreshed after save', () => {
   assert.equal(bot.split("L('Save all', 'ذخیره همه')").length - 1, 2)
   assert.doesNotMatch(bot, /Save sell mode|Save panel pricing|Save alert/)
-  assert.match(bot, /await ctx\.actAsync\('save_shop', ctx\.shop\)/)
-  assert.match(bot, /const r = await ctx\.actAsync\('save_payg', p\)/)
+  assert.match(bot, /await ctx\.actAsync\('save_shop', ctx\.shop, true\)/)
+  assert.match(bot, /const r = await ctx\.actAsync\('save_payg', payload, true\)/)
   assert.match(bot, /if \(r\.panel\?\.payg\) setPaygState\(r\.panel\.payg\)/)
 })
 

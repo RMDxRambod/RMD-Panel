@@ -914,6 +914,60 @@ require_contained_config_path() { # <field> <path>
         || die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: $1 ($2) بیرون پوشهٔ همین نمونه است یا از symlink می‌گذرد؛ چیزی تغییر نکرد. مسیر را داخل ${INST_DIR_REAL} برگردانید."
 }
 
+# Reserved instance infrastructure (round 16): containment alone
+# let data_dir/join_code_file sit ON the instance machinery --
+# data_dir=certs (root chmod/chown/scrub over node.key),
+# data_dir=backups|bin (connection delete moved the backups or
+# the binary to trash), join_code_file=certs/node.key (the join
+# code overwrote, then deleted, the node key). The Go config
+# loader enforces the same rules; the root installer must refuse
+# before it mkdir/writes/deletes anything.
+config_path_reserved() { # <normalized> <dir|file> [allow-dir...]
+    local normalized="$1" kind="$2"; shift 2
+    local reserved allow
+    [ "${normalized}" = "${INST_DIR_REAL}" ] && return 0
+    for reserved in bin certs backups logs run nodes; do
+        for allow in "$@"; do
+            [ "${reserved}" = "${allow}" ] && continue 2
+        done
+        if [ "${kind}" = "dir" ]; then
+            case "${normalized}" in
+                "${INST_DIR_REAL}/${reserved}"|\
+                "${INST_DIR_REAL}/${reserved}/"*) return 0 ;;
+            esac
+            case "${INST_DIR_REAL}/${reserved}" in
+                "${normalized}/"*) return 0 ;;
+            esac
+        else
+            case "${normalized}" in
+                "${INST_DIR_REAL}/${reserved}"|\
+                "${INST_DIR_REAL}/${reserved}/"*) return 0 ;;
+            esac
+        fi
+    done
+    case "${normalized}" in
+        "${INST_DIR_REAL}/node.json"|"${INST_DIR_REAL}/config.json"|\
+        "${INST_DIR_REAL}/.rmd-node-instance"|\
+        "${INST_DIR_REAL}/.rmd-node-keep-data") return 0 ;;
+    esac
+    if [ "${normalized}" = "${INST_DIR_REAL}/data/panels" ]; then
+        return 0
+    fi
+    if [ "${kind}" = "file" ] \
+        && [ "${normalized}" = "${INST_DIR_REAL}/data" ]; then
+        return 0
+    fi
+    return 1
+}
+require_nonreserved_config_path() { # <field> <path> <dir|file> [allow...]
+    local field="$1" path="$2" kind="$3"; shift 3
+    require_contained_config_path "${field}" "${path}"
+    if config_path_reserved "$(normalize_config_path "${path}")" \
+            "${kind}" "$@"; then
+        die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: ${field} (${path}) روی زیرساخت رزروشدهٔ نمونه (bin/certs/backups/logs/run/nodes یا فایل‌های خود نمونه) نشسته است؛ چیزی تغییر نکرد. یک پوشه/فایل اختصاصی داخل ${INST_DIR_REAL}/data انتخاب کنید."
+    fi
+}
+
 # The instance data_dir the agent actually stages updates in
 # (round 10): a custom data_dir in node.json used to kill
 # staged updates -- the watcher path unit and the root helper
@@ -933,7 +987,9 @@ instance_data_dir_real() {
         _data="$(preserved_config_values "${INST_CONFIG}" 2>/dev/null \
             | sed -n 's/^data_dir=//p' | head -n 1)"
     fi
-    if [ -n "${_data}" ] && config_path_contained "${_data}"; then
+    if [ -n "${_data}" ] && config_path_contained "${_data}" \
+        && ! config_path_reserved \
+            "$(normalize_config_path "${_data}")" dir; then
         normalize_config_path "${_data}"
     else
         printf '%s/data' "${INST_DIR_REAL}"
@@ -992,8 +1048,8 @@ load_panels() {
                 esac
                 [ -n "${pdata}" ] || pdata="$(panel_canonical_data_dir "${pname}")"
                 [ -n "${pjoin}" ] || pjoin="${pdata}/join-code"
-                require_contained_config_path "data_dir اتصال «${pname}»" "${pdata}"
-                require_contained_config_path "join_code_file اتصال «${pname}»" "${pjoin}"
+                require_nonreserved_config_path "data_dir اتصال «${pname}»" "${pdata}" dir
+                require_nonreserved_config_path "join_code_file اتصال «${pname}»" "${pjoin}" file
                 pdata="$(normalize_config_path "${pdata}")"
                 pjoin="$(normalize_config_path "${pjoin}")"
                 if panel_index "${pname}" >/dev/null; then
@@ -1946,6 +2002,20 @@ ${name}"*) found="${found} ${name}" ;;
     fi
 }
 
+# preflight_existing_instance: this run targets an instance
+# that already exists (manifest present). Round 16: the resource
+# gates below killed a healthy reinstall on a busy server --
+# MemAvailable is low BECAUSE the node and its neighbours are
+# running, and free disk is low because the existing data and
+# backups already occupy it. A reinstall replaces in place and
+# its snapshot space is checked exactly later; low resources
+# are a warning there, not a refusal. Fresh installs keep the
+# hard gate.
+preflight_existing_instance() {
+    [ -n "${NAME:-}" ] || return 1
+    [ -f "${ROOT}/opt/rmd-node-${NAME}/.rmd-node-instance" ]
+}
+
 resources_report() {
     # منابع: RAM/CPU فقط خوانده می‌شود؛ کمبود شدید قبل از هر تغییری
     # متوقف می‌کند، کمبود خفیف فقط هشدار است.
@@ -1958,7 +2028,11 @@ resources_report() {
         *)
             info "RAM آزاد: $((mem_kb / 1024))MB"
             if [ "${mem_kb}" -lt 262144 ]; then
-                die "RAM آزاد کمتر از 256MB است؛ نصب متوقف شد و چیزی تغییر نکرد."
+                if preflight_existing_instance; then
+                    warn "RAM آزاد کمتر از 256MB است؛ چون این نصب مجدد نمونهٔ موجود است ادامه می‌دهیم (سرور شلوغ است و خود نود هم RAM گرفته)؛ اگر وسط کار کم آورد، rollback خودکار برمی‌گردد."
+                else
+                    die "RAM آزاد کمتر از 256MB است؛ نصب متوقف شد و چیزی تغییر نکرد."
+                fi
             fi
             if [ "${mem_kb}" -lt 524288 ]; then
                 warn "RAM آزاد کمتر از 512MB است؛ کنار پنل‌های دیگر ممکن است کند شود."
@@ -1984,7 +2058,11 @@ disk_report() {
     avail_mb=$((avail_kb / 1024))
     info "فضای آزاد دیسک: ${avail_mb}MB"
     if [ "${avail_mb}" -lt 512 ]; then
-        die "فضای آزاد دیسک کمتر از 512MB است؛ نصب متوقف شد و چیزی تغییر نکرد."
+        if preflight_existing_instance; then
+            warn "فضای آزاد دیسک کمتر از 512MB است؛ چون این نصب مجدد نمونهٔ موجود است ادامه می‌دهیم و فضای دقیق اسنپ‌شات قبل از هر تغییری جدا بررسی می‌شود."
+        else
+            die "فضای آزاد دیسک کمتر از 512MB است؛ نصب متوقف شد و چیزی تغییر نکرد."
+        fi
     fi
     if [ "${avail_mb}" -lt 2048 ]; then
         warn "فضای آزاد دیسک کمتر از 2GB است؛ برای لاگ و بکاپ نمونه جا کم می‌آورید."
@@ -2399,8 +2477,30 @@ write_node_config() { # write_node_config <path>
     done <<EOF_PRESERVED
 $(preserved_config_values "${path}")
 EOF_PRESERVED
-    require_contained_config_path "data_dir" "${cfg_data_dir}"
+    require_nonreserved_config_path "data_dir" "${cfg_data_dir}" dir
+    case "$(normalize_config_path "${cfg_data_dir}")" in
+        "${INST_DIR_REAL}/data/panels/"*)
+            die "کانفیگ ${INST_DIR_REAL}/node.json خراب است: data_dir (${cfg_data_dir}) داخل پوشهٔ مشترک اتصال‌ها (data/panels) است؛ چیزی تغییر نکرد." ;;
+    esac
     cfg_data_dir="$(normalize_config_path "${cfg_data_dir}")"
+    require_nonreserved_config_path "log_file" "${cfg_log_file}" file logs
+    cfg_log_file="$(normalize_config_path "${cfg_log_file}")"
+    if [ -n "${cfg_credential}" ]; then
+        require_nonreserved_config_path "credential_file" \
+            "${cfg_credential}" file
+        cfg_credential="$(normalize_config_path "${cfg_credential}")"
+    fi
+    if [ -n "${tls_cert}" ] && [ -n "${tls_key}" ] \
+        && [ -f "$(config_fs_path "${tls_cert}")" ] \
+        && [ -f "$(config_fs_path "${tls_key}")" ]; then
+        # An EXISTING custom pair must be contained (round 16);
+        # a pair whose files are gone falls back to the
+        # instance default below, as before (round 14).
+        require_nonreserved_config_path "tls.cert_file" "${tls_cert}" file certs
+        require_nonreserved_config_path "tls.key_file" "${tls_key}" file certs
+        tls_cert="$(normalize_config_path "${tls_cert}")"
+        tls_key="$(normalize_config_path "${tls_key}")"
+    fi
     INST_CFG_DATA_DIR_REAL="${cfg_data_dir}"
     HEALTH_STATUS_FILE="$(config_fs_path "${cfg_data_dir}")/status.json"
     HEALTH_EXPECTED_NAME="${cfg_name}"
@@ -2905,6 +3005,10 @@ HELPER
     # extra paths are exactly what the official installer child
     # of a panel reinstall writes (this instance's units, the rmd
     # CLI, the instance system user); nothing else is writable.
+    # TimeoutStartSec=2400 (round 16): worst case is flock wait
+    # 240s + installer download 180s + reinstall run 1500s +
+    # queue/health tail -- the old 1800s could kill a healthy
+    # panel reinstall that had queued behind a manual operation.
     unit_tmp="$(mktemp "$(dirname "${INST_UPDATE_UNIT_FILE}")/.unit.XXXXXX")" \
         || die "یونیت آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
     cat > "${unit_tmp}" <<EOF
@@ -2915,7 +3019,7 @@ After=network.target
 [Service]
 Type=oneshot
 ExecStart=/bin/bash $(systemd_escape_path "${INST_UPDATE_HELPER_REAL}")
-TimeoutStartSec=1800s
+TimeoutStartSec=2400s
 SyslogIdentifier=rmd-node-${INST_NAME}-update
 ProtectSystem=strict
 ReadWritePaths=$(systemd_escape_path "${INST_DIR_REAL}") $(systemd_escape_path "${INST_ETC_REAL}") /run/lock /etc/systemd/system -/usr/local/bin -/etc/passwd -/etc/group -/etc/shadow -/etc/gshadow
@@ -6170,7 +6274,7 @@ connection_data_dir_removable() {
     for protected in "${INST_DIR}/data" "${INST_DIR}/data/panels" \
                      "${INST_DIR}/bin" "${INST_DIR}/certs" \
                      "${INST_DIR}/logs" "${INST_DIR}/backups" \
-                     "${INST_DIR}/nodes"; do
+                     "${INST_DIR}/run" "${INST_DIR}/nodes"; do
         # dir is the protected dir or an ancestor of it.
         case "${protected}" in
             "${dir}"|"${dir}/"*) return 1 ;;

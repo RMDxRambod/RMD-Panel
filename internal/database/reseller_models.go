@@ -151,8 +151,16 @@ type ResellerWallet struct {
 	ManualTrafficUsedBytes int64            `json:"manual_traffic_used_bytes,omitempty"`
 	ManualTrafficSeen      map[string]int64 `json:"manual_traffic_seen,omitempty"`
 	ManualOrderID          string           `json:"manual_order_id,omitempty"`
-	CreatedAt              int64            `json:"created_at"`
-	UpdatedAt              int64            `json:"updated_at"`
+	// ManualCarryBytes is the unconsumed volume of the previous
+	// manual term, folded atomically with the accumulator reset
+	// that starts the term ManualOrderID names (round 16). The
+	// renewal adds it on top of the new product's traffic cap;
+	// persisting it here means a settle retry after the reset
+	// landed but before the cap save still applies the exact
+	// carry instead of recomputing it from a zeroed accumulator.
+	ManualCarryBytes int64 `json:"manual_carry_bytes,omitempty"`
+	CreatedAt        int64 `json:"created_at"`
+	UpdatedAt        int64 `json:"updated_at"`
 }
 
 // ResellerWalletTx is one ledger row. A non-empty OrderID makes the

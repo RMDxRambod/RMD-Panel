@@ -1,3 +1,18 @@
+# RMD PANEL v1.0.58
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.58
+
+- **دور شانزدهم ممیزی** در هر چهار مسیر بسته شد.
+- **پول و مدل دستی سرور**: reset/delete پیش از sync دیگر سقف حجم دستی را دور نمی‌زند؛ حذف/جابه‌جایی پنل وسط سفارش پنل تازه نمی‌سازد و پنل دیگر را تمدید نمی‌کند؛ reject پس از settle جزئی refund روی تمدید نشسته نمی‌دهد؛ تمدید دستی روی پنل غیرفعال و تبدیل مدل پیش از تکمیل پرداخت درست شد؛ انقضای مدت PAYG همان لحظه در کش نود و ایندکس اعمال می‌شود؛ تمدید دستی API عمومی idempotent شد؛ یکتایی آیدی تلگرام نماینده، فهرست نماینده‌ها بدون اسکن کامل، ایمپورت بکاپ با invariantهای دستی، baseline حجم اتمیک و وبهوک order.paid با مدل و سقف‌های محصول.
+- **هاست**: کش نود پایان مدت/حجم دستی را همان heartbeat اعمال می‌کند؛ reset مصرف سقف دستی را دور نمی‌زند؛ بعد از پایان مدت PAYG شارژ ساعتی متوقف می‌شود؛ فروشگاه نماینده تمام‌شده دیگر نمی‌فروشد؛ سقف فروش تمدید پنل موجود را نمی‌بندد و تست رایگان سقف را رعایت می‌کند؛ خرید پنل غیرفعال‌شده آن را فعال نمی‌کند؛ تمدید کاربر از مدت پنل رد نمی‌شود؛ تبدیل مدل پایان مدت قبلی را نگه نمی‌دارد؛ شارژ همگانی با پنل دستی نمی‌خوابد؛ فرم مدت دستی و صفحه کیف پول دستی و سقف حجم دقیق شد.
+- **فرانت**: کرش صفحه «پنل» با محصول موجود رفع شد و مدل محصول دقیقاً قرارداد بک‌اند شد؛ اعتبارسنجی فرم محصول آینه بک‌اند؛ ساخت/ویرایش نماینده و انقضای دستی درست؛ پیش‌نمایش و ذخیره صادقانه؛ پیش‌فرض‌های امن بدون نامحدود خودکار؛ متن دستی منقضی؛ عدد فارسی؛ CapInput و فوکوس و حذف با تأیید؛ موبایل بدون سرریز و مودال تحویل نماینده؛ reauth وبهوک و کلید API در فرانت.
+- **نصب و نود**: مسیرهای رزروشده نمونه برای data_dir/join_code_file ممنوع؛ marker نصب تازه داده کامل را پاک نمی‌کند؛ operation guard fail-closed؛ trap برگشت rmd برای backup/پورت/دامنه؛ meta خراب staged update پارک می‌شود؛ ریشه legacy symlink رد می‌شود؛ gate مهاجرت v1 پیش از حذف؛ restore pin و journal و mask درست؛ ACME ماندگار؛ خواندن state سقف‌دار؛ grace کش ۷۲ ساعته؛ خطای apply آپدیت اصلاحی را نمی‌بلعد؛ guard آپدیت و مسیرهای سفارشی و preflight reinstall و جمع‌آوری موقت‌های یتیم.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.58: sixteenth audit round closed across Go backend, host panel, frontend and installer/node: manual traffic-cap reset/delete bypass, panel order target pinning, partial-settle reject, disabled-panel renewal, model conversion atomicity, PAYG term expiry in node cache/index, idempotent public-API manual renewal, reseller Telegram-ID uniqueness, grouped reseller listing, backup-import manual invariants, atomic manual baseline, order.paid model/caps; host node-cache term/traffic boundary, PAYG accrual stop, exhausted reseller store, sales cap vs renewal/trial, disabled panel purchase, user renewal clamp, model conversion term clearing, bulk charge with manual panels, manual term form/wallet page, exact traffic caps; frontend panel-products crash and contract alignment, validation mirroring, honest preview/save, safe defaults, Persian numerals, CapInput/focus/mobile, webhook/API-key reauth UI; reserved node paths, fresh-install marker data safety, fail-closed operation guard, rmd interrupt traps, staged-update meta parking, legacy symlink roots, v1 migration gate, restore pin/journal, persistent ACME state, bounded state reads, 72h cache grace, corrective update directives, update guard, custom path containment, reinstall preflight, orphan sweep. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.57
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

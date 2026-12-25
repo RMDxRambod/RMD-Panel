@@ -311,6 +311,135 @@ if [ -f /opt/rmd-panel/config.json ] || systemctl is-active --quiet rmd-panel 2>
     exit 1
 fi
 
+
+# --- Pre-deletion gate (rounds 6+7+16) -----------------------
+# Everything the installer would only discover AFTER the legacy
+# install was deleted is checked here, before the confirmation
+# prompt: symlinked roots (archive/rm would only touch the
+# link, orphaning the target while claiming success),
+# destination conflicts (an existing v2/RMD install or unit,
+# a foreign wpdns), invalid env domain/email, and required
+# ports held by a foreign service. Gate failure deletes and
+# stops nothing.
+# Fixed empty in production; tests extract the gate and
+# point it at a fake root.
+MIGRATE_PREFIX=""
+migrate_gate_fail() {
+    say "${RED}Error: $1 Migration refused; nothing was deleted or stopped.${NC}"
+    exit 1
+}
+migrate_validate_domain() {
+    local d="$1" label
+    d="$(printf '%s' "$d" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+    d="${d%.}"
+    case "$d" in
+        ""|.*|*.|*..*|*[!a-z0-9.-]*) return 1 ;;
+        *.*) : ;;
+        *) return 1 ;;
+    esac
+    case "$d" in
+        example.*|*.example.*|*.example|*example.com*|*example.net*|*example.org*|\
+        yourdomain*|*.yourdomain*|your-domain*|*.your-domain*|mydomain*|*.mydomain*|\
+        placeholder*|*.placeholder*|localhost|*.localhost|*.local|*.test|*.invalid)
+            return 1 ;;
+    esac
+    case "$d" in *[!0-9.]*) : ;; *) return 1 ;; esac
+    local IFS=.
+    for label in $d; do
+        case "$label" in ""|-*|*-) return 1 ;; esac
+        [ "${#label}" -le 63 ] || return 1
+    done
+    case "${d##*.}" in *[!0-9]*) : ;; *) return 1 ;; esac
+    [ "${#d}" -le 253 ]
+}
+migrate_preflight_gate() {
+    local root
+    for root in /opt/hyperdns /etc/hyperdns /var/log/hyperdns \
+            /opt/whiteprivatedns /opt/rmd-panel; do
+        if [ -L "${MIGRATE_PREFIX}${root}" ] \
+            || { [ -e "${MIGRATE_PREFIX}${root}" ] \
+                 && [ ! -d "${MIGRATE_PREFIX}${root}" ]; }; then
+            migrate_gate_fail "${root} is a symlink or not a real directory; its target data would survive the sweep while success was claimed. Replace the link with the real directory or handle the target manually."
+        fi
+    done
+    # Destination conflicts: an existing v2 install (data or a
+    # live/enabled/masked unit) must not be wiped by a v1
+    # migration, and a current RMD panel is never migrated over.
+    if [ -d "${MIGRATE_PREFIX}/opt/whiteprivatedns" ] \
+        && [ -n "$(ls -A "${MIGRATE_PREFIX}/opt/whiteprivatedns" 2>/dev/null)" ]; then
+        migrate_gate_fail "/opt/whiteprivatedns already exists and is not empty (an existing v2 install); migration would destroy it."
+    fi
+    if [ -e "${MIGRATE_PREFIX}/etc/systemd/system/whiteprivatedns.service" ] \
+        || systemctl is-active --quiet whiteprivatedns 2>/dev/null \
+        || systemctl is-enabled --quiet whiteprivatedns 2>/dev/null; then
+        migrate_gate_fail "a whiteprivatedns service already exists on this server."
+    fi
+    if [ -d "${MIGRATE_PREFIX}/opt/rmd-panel" ] \
+        && [ -n "$(ls -A "${MIGRATE_PREFIX}/opt/rmd-panel" 2>/dev/null)" ]; then
+        migrate_gate_fail "/opt/rmd-panel already exists and is not empty (a current RMD PANEL install)."
+    fi
+    if [ -e "${MIGRATE_PREFIX}/etc/systemd/system/rmd-panel.service" ] \
+        || systemctl is-active --quiet rmd-panel 2>/dev/null \
+        || systemctl is-enabled --quiet rmd-panel 2>/dev/null; then
+        migrate_gate_fail "an rmd-panel service already exists on this server."
+    fi
+    # A foreign wpdns would be overwritten by the installer.
+    local wpdns="${MIGRATE_PREFIX}/usr/local/bin/wpdns"
+    if [ -e "$wpdns" ] || [ -L "$wpdns" ]; then
+        if [ ! -L "$wpdns" ] \
+            || [ "$(readlink "$wpdns" 2>/dev/null)" != "/opt/whiteprivatedns/whiteprivatedns" ]; then
+            migrate_gate_fail "/usr/local/bin/wpdns already exists and is not this install's link; the installer would overwrite it."
+        fi
+    fi
+    # Env domain/email are validated by the installer only
+    # after deletion; validate them here with the same grammar.
+    if [ -n "${WHITEPRIVATEDNS_DOMAIN:-}" ] \
+        && ! migrate_validate_domain "${WHITEPRIVATEDNS_DOMAIN}"; then
+        migrate_gate_fail "WHITEPRIVATEDNS_DOMAIN='${WHITEPRIVATEDNS_DOMAIN}' is not a valid hostname."
+    fi
+    if [ -n "${WHITEPRIVATEDNS_EMAIL:-}" ]; then
+        case "${WHITEPRIVATEDNS_EMAIL}" in
+            *[!A-Za-z0-9@._%+-]*|*@*@*|@*|*@|*..*)
+                migrate_gate_fail "WHITEPRIVATEDNS_EMAIL is not a valid email address." ;;
+            *@*.*) : ;;
+            *) migrate_gate_fail "WHITEPRIVATEDNS_EMAIL is not a valid email address." ;;
+        esac
+    fi
+    # Required ports held by a foreign service: the installer
+    # would fail deep in, after v1 was deleted. Legacy hyperdns
+    # listeners (stopped by the migration) and systemd-resolved
+    # on 53 (the installer frees it) are allowed.
+    if command -v ss >/dev/null 2>&1; then
+        local port line pid exe
+        for port in 53 80 443 853 8443 2099 5222 5223 8393; do
+            while IFS= read -r line; do
+                [ -n "$line" ] || continue
+                pid="$(printf '%s' "$line" \
+                    | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -n 1)"
+                if [ -z "$pid" ]; then
+                    migrate_gate_fail "port ${port} is already held by another service (owner unknown)."
+                fi
+                exe="$(readlink "/proc/${pid}/exe" 2>/dev/null || true)"
+                if legacy_exe_path "$exe"; then
+                    continue
+                fi
+                if [ "$port" = "53" ]; then
+                    case "$exe" in
+                        */systemd-resolved) continue ;;
+                    esac
+                fi
+                migrate_gate_fail "port ${port} is already held by another service (${exe:-pid $pid}); stop it or free the port first."
+            done <<EOF_PORTS
+$(ss -tulnp 2>/dev/null | awk -v p=":${port}" '$5 ~ p"$" {print}')
+EOF_PORTS
+        done
+    else
+        warn "ss is unavailable; required-port occupation could not be verified before deletion."
+    fi
+    ok "pre-deletion gate passed (roots, destination, domain/email, ports)"
+}
+migrate_preflight_gate
+
 # ── What did this server actually carry? ─────────────────────────────────────
 step "1/8" "Detecting the old install"
 

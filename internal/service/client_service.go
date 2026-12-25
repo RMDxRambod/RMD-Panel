@@ -193,6 +193,17 @@ type ClientService struct {
 	// the counter was zeroed and its next heartbeat resurrects the
 	// pre-reset usage on the panel.
 	nodeBump func(nodeID string) error
+	// trafficSettle, when wired by the web layer, folds a client's
+	// usage into its owning panel's billing BEFORE a reset or
+	// delete erases the counter (round 16): a manual («دستی»)
+	// panel's accumulator only learns consumption at sync time,
+	// so resetting/deleting first gifted the whole delta since
+	// the last sync. A settle error aborts the reset/delete.
+	trafficSettle func(client *database.Client) error
+	// lastEligibilitySweep is the previous sweep instant, for
+	// detecting reseller term/trial boundaries crossed since
+	// (round 16 internal-index expiry).
+	lastEligibilitySweep int64
 }
 
 // SetNodeBumpHook wires the external-gateway config bumper.
@@ -200,6 +211,24 @@ func (s *ClientService) SetNodeBumpHook(fn func(nodeID string) error) {
 	if s != nil {
 		s.nodeBump = fn
 	}
+}
+
+// SetTrafficSettleHook wires the pre-reset/pre-delete billing
+// settle (round 16). Nil (node-local service, tests) is a no-op:
+// manual-panel accounting lives on the panel, not the node.
+func (s *ClientService) SetTrafficSettleHook(fn func(client *database.Client) error) {
+	if s != nil {
+		s.trafficSettle = fn
+	}
+}
+
+// settleTrafficBeforeErase runs the settle hook for one client
+// about to lose its counter (reset/delete/cycle rollover).
+func (s *ClientService) settleTrafficBeforeErase(client *database.Client) error {
+	if s == nil || s.trafficSettle == nil || client == nil || client.OwnerResellerID == "" {
+		return nil
+	}
+	return s.trafficSettle(client)
 }
 
 // bumpNodeForReset notifies the owning gateway after a traffic
@@ -1558,6 +1587,11 @@ func (s *ClientService) ListClients() ([]database.Client, error) {
 
 func (s *ClientService) DeleteClient(id string) error {
 	before, _ := s.db.GetClient(id)
+	// Round 16: fold the usage into the owning manual panel's
+	// accumulator before the row (and its counter) disappears.
+	if err := s.settleTrafficBeforeErase(before); err != nil {
+		return err
+	}
 	err := s.db.DeleteClient(id)
 	if err == nil {
 		s.reloadCache()
@@ -1621,12 +1655,57 @@ func (s *ClientService) sweepClients(now time.Time) {
 	}
 	changed := s.deactivateExpired(clients, now)
 	changed += s.applyTrafficCycles(clients, now)
+	s.reloadIndexOnEligibilityFlip(now)
 	if changed > 0 {
 		// Targeted refresh of the changed rows is done inside the
 		// two passes; a full reload here re-decrypted every record
 		// and rebuilt the index under the query lock each tick
 		// that changed anything.
 		_ = changed
+	}
+}
+
+// reloadIndexOnEligibilityFlip rebuilds the internal index when
+// a reseller term boundary crossed since the previous sweep
+// (round 16): the purchased offer duration (PanelOfferExpiresAt),
+// a legacy/manual expiry, or a trial end flips
+// ResellerServiceActive with no write to any client row, so
+// nothing else rebuilt the index and the internal engine kept
+// serving the panel's users past the boundary until an
+// unrelated reload. The first sweep only records the instant
+// (boot already built the index with current eligibility).
+func (s *ClientService) reloadIndexOnEligibilityFlip(now time.Time) {
+	if s.db == nil {
+		return
+	}
+	nowUnix := now.Unix()
+	prev := s.lastEligibilitySweep
+	s.lastEligibilitySweep = nowUnix
+	if prev == 0 || nowUnix <= prev {
+		return
+	}
+	crossed := func(at int64) bool { return at > prev && at <= nowUnix }
+	flip := false
+	if resellers, err := s.db.ListResellers(); err == nil {
+		for i := range resellers {
+			if crossed(resellers[i].PanelOfferExpiresAt) || crossed(resellers[i].ExpiresAt) {
+				flip = true
+				break
+			}
+		}
+	}
+	if !flip {
+		if wallets, err := s.db.ListResellerWallets(); err == nil {
+			for i := range wallets {
+				if wallets[i].BillingMode == database.BillingTrial && crossed(wallets[i].TrialEndsAt) {
+					flip = true
+					break
+				}
+			}
+		}
+	}
+	if flip {
+		s.reloadCache()
 	}
 }
 
@@ -1675,6 +1754,17 @@ func (s *ClientService) deactivateExpired(clients []database.Client, now time.Ti
 func (s *ClientService) ResetClientTraffic(id string) error {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
+
+	// Round 16: settle first — the owning manual panel's
+	// accumulator must fold the pre-reset total (stored +
+	// pending) before either is zeroed, or the delta since the
+	// last sync is free volume. A settle failure aborts the
+	// reset instead of gifting it.
+	if before, err := s.db.GetClient(id); err == nil && before != nil {
+		if err := s.settleTrafficBeforeErase(before); err != nil {
+			return err
+		}
+	}
 
 	// Discard the unpersisted count first. Leaving it would let the next flush
 	// add pre-reset bytes on top of the zero written here.

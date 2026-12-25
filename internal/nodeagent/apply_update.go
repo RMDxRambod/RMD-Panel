@@ -119,37 +119,61 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 		return err
 	}
 	defer release()
+	// parkMeta moves a permanently-invalid staged meta aside
+	// (round 16): the .path watcher fires on PathExists, so a
+	// corrupt meta left in place re-ran this helper in a tight
+	// failure loop forever. Parked as .failed it is inspectable,
+	// the watcher goes quiet, and a fresh panel directive
+	// re-stages cleanly (the agent rewrites a missing meta).
+	parkMeta := func() {
+		_ = os.Rename(a.cfg.stagedUpdateMeta(),
+			a.cfg.stagedUpdateMeta()+".failed")
+		_ = syncDir(a.cfg.DataDir)
+	}
 	metaRaw, err := readStateFileBounded(a.cfg.stagedUpdateMeta(), 64<<10)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil // path unit fired with nothing staged
 		}
-		return fmt.Errorf("read staged update metadata: %w", err)
+		// Oversized/non-regular/unreadable meta can never become
+		// valid by retrying; park it instead of looping.
+		parkMeta()
+		return fmt.Errorf("read staged update metadata: %w; metadata parked as .failed", err)
 	}
 	var meta stagedUpdate
 	if err := json.Unmarshal(metaRaw, &meta); err != nil {
-		return fmt.Errorf("staged update metadata is corrupt; nothing changed: %w", err)
+		parkMeta()
+		return fmt.Errorf("staged update metadata is corrupt and was parked as .failed; nothing changed: %w", err)
 	}
 	want := strings.ToLower(strings.TrimSpace(meta.SHA256))
 	if _, ok := parseUpdateVersion(meta.Version); !ok || len(want) != 64 {
-		return fmt.Errorf("staged update metadata is incomplete; nothing changed")
+		parkMeta()
+		return fmt.Errorf("staged update metadata is incomplete and was parked as .failed; nothing changed")
 	}
 	if _, err := hex.DecodeString(want); err != nil || meta.StagedAt < 0 || meta.IssuedAt < 0 {
-		return fmt.Errorf("staged update metadata is corrupt; nothing changed")
+		parkMeta()
+		return fmt.Errorf("staged update metadata is corrupt and was parked as .failed; nothing changed")
 	}
 	if meta.StagedAt > a.now().Unix()+3600 {
-		return fmt.Errorf("staged update metadata has a future staged_at; nothing changed")
+		parkMeta()
+		return fmt.Errorf("staged update metadata has a future staged_at and was parked as .failed; nothing changed")
 	}
 	staged := a.cfg.stagedUpdateBinary()
 	got, err := fileSHA256(staged)
 	if err != nil {
+		if os.IsNotExist(err) {
+			parkMeta()
+			return fmt.Errorf("staged update binary is missing; metadata parked as .failed: %w", err)
+		}
 		return fmt.Errorf("read staged update binary: %w", err)
 	}
 	if got != want {
-		return fmt.Errorf("staged update checksum mismatch; current binary untouched")
+		parkMeta()
+		return fmt.Errorf("staged update checksum mismatch; metadata parked as .failed, current binary untouched")
 	}
 	if err := checkELFArch(staged); err != nil {
-		return err
+		parkMeta()
+		return fmt.Errorf("%w; metadata parked as .failed", err)
 	}
 	current, err := fileSHA256(a.binaryPath)
 	if err != nil {
@@ -554,7 +578,8 @@ func copyFileAtomic(src, dst string, perm os.FileMode) error {
 // a crashed applier is stolen only when it is provably stale:
 // older than the current boot (power cut / reboot — the boot
 // check must still apply a staged update) or older than 15
-// minutes (the helper unit times out at 180s).
+// minutes (the helper unit times out at 2400s; a staged apply
+// itself is bounded by the 45s health wait plus restarts).
 func acquireApplyLock(dataDir string, now time.Time) (func(), error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err

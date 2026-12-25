@@ -145,7 +145,22 @@ func (ws *WebServer) viewReseller(r *database.Reseller, now int64) resellerView 
 			AllowedPlans: []string{"gaming"}, AllowedNodeIDs: []string{},
 		}}
 	}
-	v := resellerView{Reseller: *r, HasBotToken: r.BotToken != ""}
+	wallet, active := ws.resellerWalletState(r, now, true)
+	users := 0
+	// Billing heads, not raw records: counting users never needs
+	// a per-client secret decryption (round 16).
+	if heads, err := ws.db.ListClientBillingHeads(); err == nil {
+		for i := range heads {
+			if heads[i].OwnerResellerID == r.ID {
+				users++
+			}
+		}
+	}
+	return buildResellerView(r, wallet, active, users, ws.loadPaygSettings())
+}
+
+func buildResellerView(r *database.Reseller, wallet *database.ResellerWallet, active bool, users int, prices paygSettings) resellerView {
+	v := resellerView{Reseller: *r, HasBotToken: r.BotToken != "", Users: users}
 	v.PasswordHash, v.BotToken, v.BotWebhookSecret = "", "", ""
 	v.BotGatewaysJSON, v.BotPlansJSON = "", ""
 	if v.AllowedPlans == nil {
@@ -154,21 +169,50 @@ func (ws *WebServer) viewReseller(r *database.Reseller, now int64) resellerView 
 	if v.AllowedNodeIDs == nil {
 		v.AllowedNodeIDs = []string{}
 	}
-	wallet, active := ws.resellerWalletState(r, now, true)
 	v.ServiceActive = active
 	if wallet != nil {
-		v.Wallet = walletView(wallet, ws.loadPaygSettings())
+		v.Wallet = walletView(wallet, prices)
 		v.BillingMode = wallet.BillingMode
 		v.ManualTrafficUsedBytes = wallet.ManualTrafficUsedBytes
 	}
-	if clients, err := ws.db.ListClientsRaw(); err == nil {
-		for _, c := range clients {
-			if c.OwnerResellerID == r.ID {
-				v.Users++
+	return v
+}
+
+// viewResellers builds the list view in O(R + C), not O(R x C)
+// (round 16): one grouped billing sweep settles every wallet
+// (the per-record view re-scanned every client, node and
+// gateway for each reseller's manual sync / PAYG segments, and
+// decrypted every client record to count users), then wallets,
+// user counts and prices are each loaded once and grouped.
+func (ws *WebServer) viewResellers(all []database.Reseller, now int64) []resellerView {
+	ws.billAllResellerWallets(now)
+	wallets, _ := ws.db.ListResellerWallets()
+	walletByID := make(map[string]*database.ResellerWallet, len(wallets))
+	for i := range wallets {
+		walletByID[wallets[i].ResellerID] = &wallets[i]
+	}
+	counts := map[string]int{}
+	if heads, err := ws.db.ListClientBillingHeads(); err == nil {
+		for i := range heads {
+			if heads[i].OwnerResellerID != "" {
+				counts[heads[i].OwnerResellerID]++
 			}
 		}
 	}
-	return v
+	prices := ws.loadPaygSettings()
+	views := make([]resellerView, 0, len(all))
+	for i := range all {
+		r := &all[i]
+		wallet := walletByID[r.ID]
+		if wallet == nil {
+			// No wallet row yet (legacy panel never billed):
+			// materialise it exactly like the single view did.
+			wallet, _ = ws.ensureResellerWallet(r.ID, database.BillingLegacy, now, 0)
+		}
+		active := database.ResellerServiceActive(r, wallet, now)
+		views = append(views, buildResellerView(r, wallet, active, counts[r.ID], prices))
+	}
+	return views
 }
 
 func walletView(w *database.ResellerWallet, prices paygSettings) map[string]any {
@@ -244,6 +288,46 @@ func (ws *WebServer) resellerAllowedPlans(reseller *database.Reseller) []string 
 // must not both pass the check.
 var subDomainMu sync.Mutex
 
+// telegramUserIDMu serialises TelegramUserID uniqueness check +
+// save (round 16): the id is the buyer's panel identity in the
+// sales bot (resellerByTelegramID returns the first match), so
+// two panels carrying one id made renewals/credits land on an
+// arbitrary panel. Lock order: cap lock -> telegramUserIDMu;
+// create/provision take it alone around check+save.
+var telegramUserIDMu sync.Mutex
+
+// validateTelegramUserID: empty is allowed (admin panel without
+// a bot identity); a set id must be a positive numeric Telegram
+// id, exactly the shape resellerByTelegramID matches.
+func validateTelegramUserID(id string) error {
+	if id == "" {
+		return nil
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != id {
+		return fmt.Errorf("آیدی عددی تلگرام نماینده نامعتبر است")
+	}
+	return nil
+}
+
+// checkTelegramUserIDFree refuses an id another panel already
+// carries. Caller holds telegramUserIDMu across check+save.
+func (ws *WebServer) checkTelegramUserIDFree(id, selfID string) error {
+	if id == "" {
+		return nil
+	}
+	all, err := ws.db.ListResellers()
+	if err != nil {
+		return internalOpErr(err)
+	}
+	for i := range all {
+		if all[i].ID != selfID && all[i].TelegramUserID == id {
+			return fmt.Errorf("این آیدی تلگرام قبلاً برای پنل دیگری ثبت شده است")
+		}
+	}
+	return nil
+}
+
 // checkDaysCap bounds every day-count a reseller surface accepts
 // (round 13): int64(days)*86400 and time.Duration(days)*24h both
 // wrap for huge inputs, landing the expiry in the past instead
@@ -294,10 +378,7 @@ func (ws *WebServer) handleAdminResellers(w http.ResponseWriter, r *http.Request
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 			return
 		}
-		views := make([]resellerView, 0, len(all))
-		for i := range all {
-			views = append(views, ws.viewReseller(&all[i], now))
-		}
+		views := ws.viewResellers(all, now)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"resellers": views, "payg": ws.loadPaygSettings(),
 		})
@@ -362,6 +443,9 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 		return nil, err
 	}
 	if err := checkDaysCap(in.DurationDays); err != nil {
+		return nil, err
+	}
+	if err := validateTelegramUserID(strings.TrimSpace(in.TelegramUserID)); err != nil {
 		return nil, err
 	}
 	enabled := true
@@ -431,9 +515,18 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 	if in.TrafficCapGB > 0 {
 		reseller.TrafficCapBytes = trafficGBToBytes(in.TrafficCapGB)
 	}
+	// Round 16: Telegram id uniqueness check + save are one
+	// section (see telegramUserIDMu).
+	telegramUserIDMu.Lock()
+	if err := ws.checkTelegramUserIDFree(reseller.TelegramUserID, reseller.ID); err != nil {
+		telegramUserIDMu.Unlock()
+		return nil, err
+	}
 	if err := ws.db.SaveReseller(*reseller); err != nil {
+		telegramUserIDMu.Unlock()
 		return nil, internalOpErr(err)
 	}
+	telegramUserIDMu.Unlock()
 	// From here a failure must not leave an orphan reseller (with
 	// or without a wallet) behind a reported error.
 	compensate := func(err error) (*database.Reseller, error) {
@@ -629,6 +722,11 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	if err := checkDaysCap(in.DurationDays); err != nil {
 		return err
 	}
+	if has("telegram_user_id") {
+		if err := validateTelegramUserID(strings.TrimSpace(in.TelegramUserID)); err != nil {
+			return err
+		}
+	}
 	// Round 14: the edit runs under the tenant's cap lock (the
 	// delete cascade takes it too) on a freshly reloaded row. The
 	// old path mutated the caller's snapshot unlocked and upserted
@@ -636,6 +734,15 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	// concurrent edits silently lost each other's fields.
 	unlock := lockResellerCaps(reseller.ID)
 	defer unlock()
+	if has("telegram_user_id") {
+		// Round 16: uniqueness check + save are one section
+		// (lock order cap -> telegramUserIDMu).
+		telegramUserIDMu.Lock()
+		defer telegramUserIDMu.Unlock()
+		if err := ws.checkTelegramUserIDFree(strings.TrimSpace(in.TelegramUserID), reseller.ID); err != nil {
+			return err
+		}
+	}
 	fresh, err := ws.db.GetReseller(reseller.ID)
 	if err != nil || fresh == nil {
 		return fmt.Errorf("نماینده پیدا نشد؛ ممکن است حذف شده باشد")
@@ -644,13 +751,11 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	if err := ws.settleResellerBilling(reseller.ID, now); err != nil {
 		return internalOpErr(err)
 	}
-	// Current model + manual volume before the edit, for
-	// conversion/renewal accounting below.
+	// Current model before the edit, for conversion/renewal
+	// accounting below.
 	currentMode := database.BillingLegacy
-	var manualUsedBefore int64
 	if wallet, err := ws.db.GetResellerWallet(reseller.ID); err == nil && wallet != nil {
 		currentMode = wallet.BillingMode
-		manualUsedBefore = wallet.ManualTrafficUsedBytes
 	}
 	oldTrafficCap := reseller.TrafficCapBytes
 	if in.Username != "" && in.Username != reseller.Username {
@@ -733,8 +838,8 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	}
 	// Converting to manual, or an explicit manual renewal
 	// (billing_mode=manual + duration_days), starts a fresh
-	// volume: the accumulator resets after the save and any
-	// unconsumed volume carries over on top of a newly set cap.
+	// volume: any unconsumed volume carries over on top of a
+	// newly set cap.
 	manualRenewal := in.BillingMode == database.BillingManual &&
 		(currentMode != database.BillingManual ||
 			(has("duration_days") && in.DurationDays > 0))
@@ -747,14 +852,22 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 		}
 		reseller.ExpiresAt = 0
 		reseller.UserCapEnforced = true
-		if manualRenewal && has("traffic_cap_gb") &&
-			currentMode == database.BillingManual &&
+	}
+	if manualRenewal {
+		// Round 16: fold + carry + accumulator reset + baseline
+		// in one paygMu section (beginManualTerm), after every
+		// validation above and before the reseller save. The
+		// old flow computed the carry from a stale sync, saved,
+		// then baselined with a swallowed read error —
+		// consumption in between was free, and a failed baseline
+		// emptied the seen map.
+		carry, err := ws.beginManualTerm(reseller.ID, "", oldTrafficCap, now)
+		if err != nil {
+			return internalOpErr(err)
+		}
+		if has("traffic_cap_gb") && currentMode == database.BillingManual &&
 			oldTrafficCap > 0 && reseller.TrafficCapBytes > 0 {
-			remaining := oldTrafficCap - manualUsedBefore
-			if remaining < 0 {
-				remaining = 0
-			}
-			reseller.TrafficCapBytes = saturatingAddInt64(remaining, reseller.TrafficCapBytes)
+			reseller.TrafficCapBytes = saturatingAddInt64(carry, reseller.TrafficCapBytes)
 		}
 	}
 	reseller.UpdatedAt = now
@@ -764,13 +877,11 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	if in.Password != "" && ws.sessions != nil {
 		ws.sessions.DeleteForUser("reseller:" + reseller.ID)
 	}
-	if in.BillingMode != "" {
-		var baseline map[string]int64
-		if manualRenewal {
-			baseline = ws.manualTrafficBaseline(reseller.ID)
-		}
+	if in.BillingMode != "" && !manualRenewal {
 		// Under paygMu on the freshest row: the old unlocked
 		// read-modify-write lost concurrent bill/credit updates.
+		// A manual renewal already landed its wallet step in
+		// beginManualTerm above.
 		err := ws.setWalletBillingMode(reseller.ID, in.BillingMode, now, 0, func(wallet *database.ResellerWallet) {
 			switch in.BillingMode {
 			case database.BillingTrial:
@@ -782,11 +893,6 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 				wallet.Suspended = false
 			case database.BillingManual:
 				wallet.TrialEndsAt = 0
-				if manualRenewal {
-					wallet.ManualTrafficUsedBytes = 0
-					wallet.ManualTrafficSeen = baseline
-					wallet.ManualOrderID = ""
-				}
 				wallet.Suspended = false
 			case database.BillingPayg:
 				wallet.TrialEndsAt = 0
@@ -1353,6 +1459,18 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 				return
 			}
 		case "reset-traffic":
+			// Round 16: settle first so the manual accumulator
+			// folds the pre-reset total; the delta since the
+			// last sync must not become free volume. Pending
+			// local bytes are discarded with the stored zero,
+			// exactly like the service reset.
+			if err := ws.settleResellerBilling(reseller.ID, now); err != nil {
+				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+				return
+			}
+			if ws.clients != nil {
+				ws.clients.DiscardPendingTraffic(client.ID)
+			}
 			client.TrafficUsedBytes = 0
 			// Strictly increasing: the node applies a reset only
 			// when the stamp advances past the last one it saw,
@@ -1528,6 +1646,12 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			if err != nil && first == nil {
 				first = err
 			}
+		}
+		// Round 16: fold usage into the manual accumulator
+		// before the counter disappears with the user.
+		if err := ws.settleResellerBilling(reseller.ID, now); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
 		}
 		// Round 12: delete + ended segment in ONE transaction.
 		deleteErr := ws.db.DeleteClientsAndEndBilling([]string{client.ID}, now, true)

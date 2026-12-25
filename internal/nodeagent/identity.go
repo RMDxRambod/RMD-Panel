@@ -59,7 +59,7 @@ func loadOrCreateNodeIdentity(cfg *InstanceConfig, instanceID string) (*nodeIden
 	csrPath := filepath.Join(cfg.DataDir, "node.csr.pem")
 
 	var priv ed25519.PrivateKey
-	if raw, err := os.ReadFile(keyPath); err == nil {
+	if raw, err := readStateFileBounded(keyPath, 64<<10); err == nil {
 		block, _ := pem.Decode(raw)
 		if block == nil {
 			return nil, fmt.Errorf("node key file %s is not PEM; remove it to generate a new identity (the node will need re-approval)", keyPath)
@@ -106,7 +106,7 @@ func loadOrCreateNodeIdentity(cfg *InstanceConfig, instanceID string) (*nodeIden
 		fingerprint: hex.EncodeToString(sum[:]),
 	}
 
-	certPEM, err := os.ReadFile(certPath)
+	certPEM, err := readStateFileBounded(certPath, 64<<10)
 	if err != nil || !certMatchesIdentity(certPEM, pub) {
 		certPEM, err = selfSignedCertPEM(priv, cfg, instanceID)
 		if err != nil {
@@ -118,7 +118,7 @@ func loadOrCreateNodeIdentity(cfg *InstanceConfig, instanceID string) (*nodeIden
 	}
 	id.certPEM = certPEM
 
-	csrPEM, err := os.ReadFile(csrPath)
+	csrPEM, err := readStateFileBounded(csrPath, 64<<10)
 	if err != nil || !csrMatchesIdentity(csrPEM, pub) {
 		csrPEM, err = csrFor(priv, cfg, instanceID)
 		if err != nil {

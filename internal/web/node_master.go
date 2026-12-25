@@ -647,6 +647,12 @@ func (ws *WebServer) gatewayConfigErrBoundary(g *database.Gateway, now int64) (m
 		}
 		for i := range resellers {
 			noteBoundary(resellers[i].ExpiresAt)
+			// Round 16: the purchased offer duration flips
+			// service-active exactly like a legacy expiry, so
+			// it must bound the heartbeat hash cache too — a
+			// PAYG panel whose offer ran out kept serving from
+			// the cached snapshot until an unrelated bump.
+			noteBoundary(resellers[i].PanelOfferExpiresAt)
 		}
 		for i := range wallets {
 			noteBoundary(wallets[i].TrialEndsAt)
@@ -1641,6 +1647,35 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			byID[rep.id] = rep
 			ids = append(ids, rep.id)
 		}
+		// Round 16: a node-reported reset rewinds the stored
+		// counter below; settle the owning panels first so the
+		// manual accumulator folds the pre-reset total instead
+		// of losing the delta since the last sync. (A panel-
+		// initiated reset already settled at reset time; this
+		// second fold is a no-op then.) A settle failure keeps
+		// the old counter: the heartbeat answers 500 and the
+		// node retries, rather than the usage being gifted.
+		owners := map[string]bool{}
+		for _, rep := range reports {
+			c := clientByID[rep.id]
+			if c != nil && c.OwnerResellerID != "" &&
+				validTrafficResetStamp(rep.resetAt, now) &&
+				rep.resetAt > c.TrafficManualResetAt {
+				owners[c.OwnerResellerID] = true
+			}
+		}
+		for ownerID := range owners {
+			if err := ws.settleResellerBilling(ownerID, now); err != nil {
+				log.Printf("[Node] heartbeat reset settle for reseller %s failed: %v", ownerID, err)
+				if usageErr == nil {
+					usageErr = err
+				}
+			}
+		}
+		if usageErr != nil {
+			nodeAPIError(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
 		err := ws.db.MutateClients(ids, func(fresh *database.Client) bool {
 			rep, ok := byID[fresh.ID]
 			if !ok || fresh.NodeID != rep.nodeID {
@@ -2344,6 +2379,12 @@ func (ws *WebServer) deleteGatewayCascade(g *database.Gateway, now int64) error 
 		if nodeIDs[c.NodeID] {
 			clientIDs = append(clientIDs, c.ID)
 		}
+	}
+	// Round 16: settle the owning panels before their users'
+	// counters disappear with the cascade (manual accumulator
+	// fold + PAYG segment charge), like the node delete path.
+	if err := ws.settleBillingForGateway(g.ID, now); err != nil {
+		return err
 	}
 	if err := ws.db.DeleteClientsAndEndBilling(clientIDs, now, false); err != nil {
 		if ws.clients != nil {

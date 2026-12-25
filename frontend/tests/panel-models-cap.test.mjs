@@ -92,13 +92,16 @@ test('panel create starts with the type choice and no default', () => {
   assert.ok(unified.includes('useState<PanelBillingMode | null>(null)'))
   assert.ok(!unified.includes("billing_mode: 'payg', enabled: true"))
   assert.ok(unified.includes("L(f, 'نوع پنل نمایندگی را انتخاب کنید', 'Choose the reseller panel type')"))
-  assert.ok(unified.includes("setCreateMode('payg')"))
-  assert.ok(unified.includes("setCreateMode('manual')"))
+  assert.ok(unified.includes("pickCreateMode('payg')"))
+  assert.ok(unified.includes("pickCreateMode('manual')"))
   assert.ok(unified.includes("billing_mode: billingMode"))
-  // Manual form: fixed duration + fixed price; caps in both models.
-  assert.ok(unified.includes('name="manual_duration_days"'))
-  assert.ok(unified.includes('name="manual_price"'))
-  assert.ok(unified.includes("L(f, 'سقف کاربر (۰ = نامحدود)', 'User cap (0 = unlimited)')"))
+  // Manual form: fixed positive duration (duration_days on the
+  // wire, no unlimited switch, no price field the backend drops);
+  // caps in both models.
+  assert.ok(unified.includes('name="duration_days"'))
+  assert.ok(!unified.includes('name="manual_price"'))
+  assert.ok(!unified.includes('name="manual_duration_days"'))
+  assert.ok(unified.includes("L(f, 'سقف کاربر', 'User cap')"))
   // Edit shows the model type.
   assert.ok(unified.includes('panelModelLabel(editMode, f)'))
   assert.ok(unified.includes("{ value: 'manual', label: L(f, 'دستی', 'Manual') }"))
@@ -111,12 +114,12 @@ test('adding a bot panel product starts with the type choice and no default', ()
   assert.ok(bot.includes("setNewProductMode('payg')"))
   assert.ok(bot.includes("setNewProductMode('manual')"))
   assert.ok(bot.includes('panel_products'))
-  assert.ok(bot.includes('panelProductPreview(x, ctx.fa)'))
+  assert.ok(bot.includes('panelProductPreview(x, ctx.fa, prices)'))
   assert.ok(bot.includes("L('Add panel product', 'افزودن محصول پنل')"))
 })
 
 test('manual and payg products validate and preview their caps', () => {
-  const manual = { ...newPanelProduct('manual'), title: 'Pro', price: 500000, duration_days: 30, max_users: 50, traffic_cap_gb: 200 }
+  const manual = { ...newPanelProduct('manual'), name: 'Pro', price: 500000, duration_days: 30, max_users: 50, traffic_cap_gb: 200 }
   assert.equal(panelProductValid(manual), true)
   const faPreview = panelProductPreview(manual, true)
   assert.ok(faPreview.includes('دستی'))
@@ -130,10 +133,17 @@ test('manual and payg products validate and preview their caps', () => {
   const unlimited = { ...manual, max_users: 0, traffic_cap_gb: 0 }
   assert.equal(panelProductValid(unlimited), true)
   assert.ok(panelProductPreview(unlimited, true).includes('نامحدود'))
-  const payg = { ...newPanelProduct('payg'), fixed_hourly: 70, user_hourly: 70, min_charge: 10000 }
+  // PAYG carries no own hourly price/traffic cap: global wallet
+  // prices render in the preview, and a fresh product is an
+  // incomplete draft until duration + user cap are chosen.
+  const fresh = newPanelProduct('payg')
+  assert.equal(panelProductValid(fresh), false)
+  const payg = { ...fresh, duration_days: 0, max_users: 0 }
   assert.equal(panelProductValid(payg), true)
-  assert.ok(panelProductPreview(payg, true).includes('Pay as you go'))
-  assert.equal(panelProductValid({ ...payg, min_charge: null }), false)
+  const paygPreview = panelProductPreview(payg, true, { fixed_hourly: 70, user_hourly: 70, panel_min_balance: 10000 })
+  assert.ok(paygPreview.includes('Pay as you go'))
+  assert.ok(paygPreview.includes('حجم نامحدود'))
+  assert.equal(panelProductValid({ ...payg, traffic_cap_gb: 100 }), false)
 })
 
 test('fa/en docs document both models and the frozen node command stays', () => {

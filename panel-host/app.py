@@ -11,6 +11,7 @@ no UI, route, bot flow or customer API.
 import base64
 import calendar
 import csv
+import decimal
 import io
 import hashlib
 import hmac
@@ -10153,13 +10154,20 @@ def cap_field_html(name, value, lang="fa", step="1", max_value=None,
     switch off, 0/None renders the switch on and the number hidden
     and empty (never a stale value beside an on switch)."""
     en = lang == "en"
+    # Exact decimal rendering: "%g" kept only 6 significant
+    # digits, so a plain edit silently rewrote a stored cap
+    # (e.g. 123456789 bytes) to a different byte count.
     try:
-        num = float(value or 0)
-    except (TypeError, ValueError):
-        num = 0
+        num = decimal.Decimal(str(value or 0))
+        if not num.is_finite():
+            num = decimal.Decimal(0)
+    except (decimal.InvalidOperation, ValueError):
+        num = decimal.Decimal(0)
     unlimited = num <= 0
-    shown = "" if unlimited else (
-        str(int(num)) if num == int(num) else "%g" % num)
+    with decimal.localcontext() as ctx:
+        ctx.prec = 60
+        shown = "" if unlimited else format(
+            num.normalize(), "f")
     label = unlimited_label or ("Unlimited" if en else "نامحدود")
     return (
         '<div data-cap-field>'
@@ -10187,7 +10195,7 @@ def parse_cap_field(form, name, allow_float=False):
     number empty/zero -> error (never silently unlimited). No cap
     UI marker (legacy post) -> old meaning, empty = 0."""
     if form.get(name + "_unlimited"):
-        return 0.0 if allow_float else 0, None
+        return decimal.Decimal(0) if allow_float else 0, None
     raw = str(form.get(name) or "").strip()
     for fa_digit, en_digit in zip("۰۱۲۳۴۵۶۷۸۹", "0123456789"):
         raw = raw.replace(fa_digit, en_digit)
@@ -10204,21 +10212,47 @@ def parse_cap_field(form, name, allow_float=False):
     if not raw:
         if form.get(name + "_cap_ui"):
             return None, name
-        return 0.0 if allow_float else 0, None
+        return decimal.Decimal(0) if allow_float else 0, None
     if not re.fullmatch(
             r"\d+(\.\d+)?|\.\d+" if allow_float else r"\d+",
             raw):
         return None, name
     try:
-        value = float(raw) if allow_float else int(raw)
-    except ValueError:
+        # Decimal, not float: an exact GB decimal rendered from
+        # stored bytes must parse back to the same bytes.
+        value = decimal.Decimal(raw) if allow_float else int(raw)
+    except (ValueError, decimal.InvalidOperation):
         return None, name
-    if value < 0 or value != value or value in (
-            float("inf"), float("-inf")):
+    if value < 0 or (allow_float and not value.is_finite()):
         return None, name
     if form.get(name + "_cap_ui") and value == 0:
         return None, name
     return value, None
+
+
+def format_cap_gb_value(cap_bytes):
+    """Exact GB decimal text for a stored byte cap.
+
+    The edit form round-trips through this text, so it must be
+    lossless: bytes / 2**30 is a terminating decimal and is
+    rendered in full (never "%g")."""
+    cap = int(cap_bytes or 0)
+    if cap <= 0:
+        return "0"
+    with decimal.localcontext() as ctx:
+        ctx.prec = 60
+        value = (decimal.Decimal(cap)
+                 / decimal.Decimal(1024 ** 3)).normalize()
+    return format(value, "f")
+
+
+def cap_bytes_from_gb(cap_gb):
+    """Byte cap from a GB value (Decimal/int/str), exact."""
+    with decimal.localcontext() as ctx:
+        ctx.prec = 60
+        return int((decimal.Decimal(str(cap_gb or 0))
+                    * (1024 ** 3)).to_integral_value(
+                        rounding=decimal.ROUND_HALF_UP))
 
 
 def panel_mode_label(mode, lang="fa"):
@@ -10380,7 +10414,8 @@ def offer_card_html(index, offer, lang="fa"):
            " checked" if vol_unlimited else "",
            "Unlimited" if en else "نامحدود",
            index,
-           "" if vol_unlimited else ("%g" % offer["volume_gb"]),
+           "" if vol_unlimited else format(
+               decimal.Decimal(str(offer["volume_gb"])), "f"),
            " hidden disabled" if vol_unlimited else "",
            "Price (Toman)" if en else "قیمت (تومان)",
            index, _fmt_toman(offer["price"]) if offer["price"] else "",
@@ -15373,6 +15408,26 @@ def _gateway_config_fingerprint(conn, gateway):
                 digest.update(
                     repr(tuple(row)).encode("utf-8"))
                 digest.update(b"\x01")
+        # Manual volume exhaustion is a config flip driven by
+        # usage_bytes, which the fingerprint otherwise excludes
+        # (volatile): without this flag a cached "unchanged"
+        # served an exhausted manual panel for up to 24h. Only
+        # the exhausted/not boolean enters, so ordinary traffic
+        # still hits the cache.
+        digest.update(b"\x00manual")
+        for row in conn.execute(
+                "SELECT w.reseller_id,r.traffic_cap_bytes "
+                "FROM reseller_wallets w JOIN resellers r "
+                "ON r.id=w.reseller_id "
+                "WHERE w.billing_mode='manual' AND "
+                "(w.reseller_id IN " + referenced +
+                " OR w.reseller_id=" + owner + ") "
+                "ORDER BY w.reseller_id", (gid, gid)):
+            cap = int(row[1] or 0)
+            exhausted = bool(cap > 0 and manual_projected_used(
+                conn, get_reseller_wallet(conn, row[0]),
+                row[0]) >= cap)
+            digest.update(repr((row[0], exhausted)).encode())
         return digest.hexdigest()
     except Exception:
         return ""
@@ -15713,9 +15768,14 @@ def gateway_config(conn, gateway, now=None, app=None,
         if _exp and now < int(_exp) < valid_until:
             valid_until = int(_exp)
     for _reseller in resellers.values():
-        _exp = _reseller["expires_at"]
-        if _exp and now < int(_exp) < valid_until:
-            valid_until = int(_exp)
+        # expires_at AND the purchased-product/manual term end:
+        # missing panel_offer_expires_at let a cached
+        # "unchanged" serve a manual panel up to ~24h past
+        # its term.
+        for _key in ("expires_at", "panel_offer_expires_at"):
+            _exp = _row_value(_reseller, _key)
+            if _exp and now < int(_exp) < valid_until:
+                valid_until = int(_exp)
     for _wallet in wallets.values():
         _exp = _wallet["trial_ends_at"] \
             if "trial_ends_at" in _wallet.keys() else None
@@ -16827,8 +16887,8 @@ def handle_nodes(app, req, conn):
                            "username": user["username"],
                            "plan": user["plan"],
                            "registered_ip": user["registered_ip"],
-                           "traffic_cap_gb": ("%g" % cap_gb)
-                           if cap_gb else "0",
+                           "traffic_cap_gb": format_cap_gb_value(
+                               user["traffic_cap_bytes"]),
                            "max_clients": user["max_clients"] or 0,
                            "expires_at_input": expires_value,
                            "download_enabled": (
@@ -17503,7 +17563,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.57"
+PANEL_VERSION = "1.0.58"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -19917,7 +19977,7 @@ def parse_node_user_form(req, existing_registered_ip="",
         # PAYG traffic is unlimited by model; never store a
         # cap that would not be enforced.
         "traffic_cap_bytes": 0 if billing_mode == "payg"
-        else int(cap_gb * 1024 ** 3),
+        else cap_bytes_from_gb(cap_gb),
         "max_clients": max_clients, "expires_at": expires_at,
         "download_enabled": download_enabled,
         "custom_policies": custom_policies,
@@ -20062,9 +20122,7 @@ def handle_node_user_action(app, req, conn, user_id, action):
         conn.commit()
         return redirect(req, "/admin/nodes?msg=user_saved")
     if action == "reset-usage":
-        conn.execute(
-            "UPDATE node_users SET usage_bytes=0,usage_reset_at=?,"
-            "updated_at=? WHERE id=?", (now, now, user_id))
+        reset_node_user_usage(conn, user, now)
         bump_gateway_config(conn, gateway_id, now)
         log_node_event(conn, gateway_id, "user_usage_reset",
                        "username=%s" % user["username"], req.ip, now,
@@ -20351,6 +20409,50 @@ def manual_traffic_baseline(conn, reseller_id):
         (reseller_id,)).fetchall()}
 
 
+def manual_projected_used(conn, wallet, reseller_id):
+    """Term traffic including not-yet-synced user usage.
+
+    Read-only twin of sync_manual_wallet's accounting: stored
+    accumulator plus each user's delta since last seen (a
+    post-reset counter counts its new bytes again). Surfaces
+    that must not write (config-cache fingerprint, shop
+    listing) use this so manual volume exhaustion is seen at
+    once instead of at the next sync."""
+    seen = _manual_seen(wallet)
+    used = max(0, int(_row_value(
+        wallet, "manual_traffic_used_bytes") or 0))
+    for user_id, usage in conn.execute(
+            "SELECT id,usage_bytes FROM node_users "
+            "WHERE reseller_id=?", (reseller_id,)).fetchall():
+        total = max(0, int(usage or 0))
+        prev = seen.get(user_id)
+        if prev is None:
+            used += total
+        elif total >= prev:
+            used += total - prev
+        else:
+            used += total
+    return used
+
+
+def reseller_service_active_readonly(conn, reseller, now):
+    """reseller_service_active plus unsynced manual volume.
+
+    No writes: safe for listings/sellability checks. The
+    stored-state check alone misses traffic reported since
+    the last manual sync, so an exhausted manual panel kept
+    selling until delivery failed."""
+    if not reseller:
+        return False
+    wallet = get_reseller_wallet(conn, reseller["id"])
+    if wallet is not None and wallet["billing_mode"] == "manual":
+        cap = int(reseller["traffic_cap_bytes"] or 0)
+        if cap > 0 and manual_projected_used(
+                conn, wallet, reseller["id"]) >= cap:
+            return False
+    return reseller_service_active(reseller, wallet, now)
+
+
 def sync_manual_wallet(conn, wallet, reseller, now):
     """Fold the manual panel's users' traffic into the term
     accumulator and flip suspension when the term or the traffic
@@ -20528,6 +20630,19 @@ def settle_reseller_billing(conn, reseller_id, now):
         bill_reseller_wallet(conn, reseller_id, int(now))
 
 
+def reset_node_user_usage(conn, user, now):
+    """Zero one user's usage counter, manual-cap safe.
+
+    Settle/sync the owning panel FIRST: resetting before the
+    manual sync discarded the not-yet-synced bytes (seen >
+    new total counted as a fresh reset), handing the manual
+    volume cap back. Caller bumps/commits."""
+    settle_reseller_billing(conn, user["reseller_id"], int(now))
+    conn.execute(
+        "UPDATE node_users SET usage_bytes=0,usage_reset_at=?,"
+        "updated_at=? WHERE id=?", (int(now), int(now), user["id"]))
+
+
 def bill_reseller_wallet(conn, reseller_id, now=None,
                          prices=None):
     """Accrue fixed + per-user fees up to ``now``. Idempotent:
@@ -20593,6 +20708,16 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
             _set_wallet_suspended(conn, wallet, True, now)
         return get_reseller_wallet(conn, reseller_id)
     start = int(wallet["last_billed_at"] or now)
+    # Purchased-product term end caps accrual: a PAYG panel
+    # whose product term ran out stops serving, so hourly
+    # fixed/per-user fees must stop at that instant too (they
+    # kept draining the wallet). The billing clock still
+    # advances to now so a later renewal never back-bills the
+    # expired gap.
+    _offer_end = _row_value(reseller, "panel_offer_expires_at") \
+        if reseller is not None else None
+    horizon = min(now, int(_offer_end)) if _offer_end else now
+    term_over = horizon < now
     trial_end = wallet["trial_ends_at"]
     if wallet["billing_mode"] == "trial":
         if not trial_end or now < int(trial_end):
@@ -20615,8 +20740,17 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
                 (now, reseller_id, int(trial_end)))
         _convert_trial_user_cap(conn, reseller_id, now)
         wallet = get_reseller_wallet(conn, reseller_id)
-    if now <= start:
-        if int(wallet["balance_micro"] or 0) <= 0:
+    if horizon <= start:
+        if term_over:
+            conn.execute(
+                "UPDATE reseller_wallets SET last_billed_at=?,"
+                "updated_at=? WHERE reseller_id=? "
+                "AND last_billed_at<?",
+                (now, now, reseller_id, now))
+            wallet = get_reseller_wallet(conn, reseller_id)
+            _set_wallet_suspended(conn, wallet, True, now)
+            wallet = get_reseller_wallet(conn, reseller_id)
+        elif int(wallet["balance_micro"] or 0) <= 0:
             _set_wallet_suspended(conn, wallet, True, now)
             wallet = get_reseller_wallet(conn, reseller_id)
         return wallet
@@ -20642,7 +20776,7 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
         "LEFT JOIN gateways g ON g.id=n.gateway_id "
         "WHERE b.reseller_id=? AND b.started_at<? AND "
         "(b.ended_at IS NULL OR b.ended_at>?)",
-        (reseller_id, now, start)).fetchall()
+        (reseller_id, horizon, start)).fetchall()
     # Effective active interval per user: a disabled user accrues
     # nothing, an expired user stops at expires_at (renewing moves
     # expires_at forward and accrual resumes), and a deleted user
@@ -20674,12 +20808,13 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
         if seg_end is not None and seg_end <= seg_start:
             continue
         segments.append((seg_start, seg_end))
-    # Split [start, now] at every user start/end inside it so each
-    # active user is charged exactly for their active minutes.
-    points = {start, now}
+    # Split [start, horizon] at every user start/end inside it
+    # so each active user is charged exactly for their active
+    # minutes.
+    points = {start, horizon}
     for seg_start, seg_end in segments:
         for point in (seg_start, seg_end):
-            if point and start < point < now:
+            if point and start < point < horizon:
                 points.add(point)
     points = sorted(points)
     # Sweep line: active-user count per interval from start/end
@@ -20688,7 +20823,8 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
     _events = {}
     for seg_start, seg_end in segments:
         lo = max(seg_start, start)
-        hi = now if seg_end is None else min(seg_end, now)
+        hi = horizon if seg_end is None else min(
+            seg_end, horizon)
         if hi <= lo:
             continue
         _events[lo] = _events.get(lo, 0) + 1
@@ -20736,10 +20872,11 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
     if charge:
         _wallet_tx(
             conn, reseller_id, -charge, new_balance, "usage", now,
-            period_start=start, period_end=now,
+            period_start=start, period_end=horizon,
             detail="fixed+users user_seconds=%d" % user_seconds)
     wallet = get_reseller_wallet(conn, reseller_id)
-    _set_wallet_suspended(conn, wallet, new_balance <= 0, now)
+    _set_wallet_suspended(
+        conn, wallet, new_balance <= 0 or term_over, now)
     return get_reseller_wallet(conn, reseller_id)
 
 
@@ -21059,6 +21196,38 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
            "موجودی اولیهٔ کیف پول پنل (تومان)",
            val("initial_balance") or (
                str(prices["min_charge"]) if creating else "0")))
+    if not creating and mode == "manual":
+        # Editing an existing manual panel: the duration field
+        # is an EXTENSION. Empty = keep the current term end
+        # (the old cap field rendered 0 as an "unlimited"
+        # switch that saving silently ignored); unlimited is
+        # its own explicit switch and really clears the end.
+        duration_field = (
+            '<input type="number" name="manual_duration_days" '
+            'dir="ltr" min="0" max="36500" step="1" value="" '
+            'placeholder="0">'
+            '<label class="check"><input type="checkbox" '
+            'name="manual_term_unlimited" value="1"> %s</label>'
+            '<p class="muted small">%s</p>'
+            % ("Make the term unlimited (clear the end date)"
+               if en else
+               "نامحدود کردن مدت (حذف تاریخ پایان)",
+               "Empty = no extension, current term stays. "
+               "Typed days extend from the current end."
+               if en else
+               "خالی یعنی بدون تمدید و مدت فعلی می‌ماند؛ عدد "
+               "یعنی تمدید از پایان فعلی به همان تعداد روز."))
+        duration_label = ("Extend Manual term by (days)" if en
+                          else "تمدید مدت دستی (روز)")
+    else:
+        duration_field = cap_field_html(
+            "manual_duration_days",
+            v.get("manual_duration_days")
+            if v.get("manual_duration_days") is not None
+            else (30 if creating else 0), lang,
+            max_value=36500)
+        duration_label = ("Manual panel duration" if en
+                          else "مدت پنل دستی")
     manual_html = (
         '<div data-panel-model="manual"%s>'
         '<div class="grid2">'
@@ -21068,13 +21237,7 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
         'min="0" step="1" value="%s"></div>'
         '</div></div>'
         % ("" if (not creating and mode == "manual") else " hidden",
-           "Manual panel duration" if en else "مدت پنل دستی",
-           cap_field_html(
-               "manual_duration_days",
-               v.get("manual_duration_days")
-               if v.get("manual_duration_days") is not None
-               else (30 if creating else 0), lang,
-               max_value=36500),
+           duration_label, duration_field,
            "Fixed price (Toman)" if en else "قیمت ثابت (تومان)",
            val("manual_price")))
     type_js = (
@@ -21252,6 +21415,14 @@ def parse_reseller_form(app, req, conn, existing=None):
             "Type the Manual duration or turn Unlimited on."
             if en else
             "مدت پنل دستی را وارد کنید یا «نامحدود» را روشن کنید.")
+    manual_term_unlimited = bool(
+        form.get("manual_term_unlimited"))
+    if manual_term_unlimited and (manual_days or 0) > 0:
+        return None, (
+            "Choose either extension days or an unlimited "
+            "term, not both." if en else
+            "یا روزهای تمدید را وارد کنید یا مدت نامحدود را "
+            "انتخاب کنید، نه هر دو.")
     try:
         initial_balance = int(form.get("initial_balance") or 0)
         manual_price = int(form.get("manual_price") or 0)
@@ -21299,7 +21470,7 @@ def parse_reseller_form(app, req, conn, existing=None):
         "name": (form.get("name") or "").strip()[:80],
         "brand_name": (form.get("brand_name") or "").strip()[:80],
         "max_users": max_users,
-        "traffic_cap_bytes": int(cap_gb * 1024 ** 3),
+        "traffic_cap_bytes": cap_bytes_from_gb(cap_gb),
         "expires_at": expires_at, "allowed_plans": allowed,
         "node_ids": node_ids, "node_mode": node_mode,
         "bot_username": bot_username,
@@ -21308,6 +21479,7 @@ def parse_reseller_form(app, req, conn, existing=None):
         "billing_mode": billing_mode,
         "initial_balance": initial_balance,
         "manual_duration_days": manual_days or 0,
+        "manual_term_unlimited": manual_term_unlimited,
         "manual_price": manual_price,
     }, None
 
@@ -21430,6 +21602,18 @@ def _save_reseller(app, conn, values, existing=None):
                 "UPDATE reseller_wallets SET billing_mode=?,"
                 "last_billed_at=?,updated_at=? WHERE reseller_id=?",
                 (mode, now, now, reseller_id))
+            if mode != "manual":
+                # Conversion away from a term model (manual ->
+                # PAYG/trial/legacy, or a bought PAYG term ->
+                # legacy/trial): the old panel_offer end is not
+                # shown in this form and must not keep binding
+                # the converted panel. The form's own expiry
+                # field governs the new model.
+                conn.execute(
+                    "UPDATE resellers SET "
+                    "panel_offer_expires_at=NULL,"
+                    "panel_offer_order_id='' WHERE id=?",
+                    (reseller_id,))
             if mode == "manual":
                 days = int(values.get(
                     "manual_duration_days") or 0)
@@ -21449,6 +21633,16 @@ def _save_reseller(app, conn, values, existing=None):
                 conn.execute(
                     "UPDATE resellers SET traffic_cap_bytes=0 "
                     "WHERE id=?", (reseller_id,))
+        elif mode == "manual" and values.get(
+                "manual_term_unlimited"):
+            # Explicit unlimited-term switch on the edit form:
+            # clear the term end (a plain edit without it keeps
+            # the current end untouched).
+            conn.execute(
+                "UPDATE resellers SET expires_at=NULL,"
+                "panel_offer_expires_at=NULL WHERE id=?",
+                (reseller_id,))
+            bill_reseller_wallet(conn, reseller_id, now)
         elif mode == "manual" and int(
                 values.get("manual_duration_days") or 0) > 0:
             # Manual renewal from the edit form: extend the term
@@ -21654,7 +21848,8 @@ def handle_resellers(app, req, conn):
                    "name": reseller["name"],
                    "brand_name": reseller["brand_name"],
                    "max_users": reseller["max_users"],
-                   "traffic_cap_gb": ("%g" % cap_gb) if cap_gb else "0",
+                   "traffic_cap_gb": format_cap_gb_value(
+                       reseller["traffic_cap_bytes"]),
                    "expires_at_input": expires_value,
                    "allowed_plans": reseller_allowed_plans(reseller),
                    "node_ids": allowed_nodes,
@@ -22597,7 +22792,8 @@ def handle_admin_users(app, req, conn):
                    "customer": user["customer"],
                    "username": user["username"], "plan": user["plan"],
                    "registered_ip": user["registered_ip"],
-                   "traffic_cap_gb": ("%g" % cap_gb) if cap_gb else "0",
+                   "traffic_cap_gb": format_cap_gb_value(
+                       user["traffic_cap_bytes"]),
                    "max_clients": user["max_clients"] or 0,
                    "expires_at_input": expires_value,
                    "download_enabled": (
@@ -23950,7 +24146,8 @@ def handle_reseller_users(app, req, conn, reseller):
                    "customer": user["customer"],
                    "username": user["username"], "plan": user["plan"],
                    "registered_ip": user["registered_ip"],
-                   "traffic_cap_gb": ("%g" % cap_gb) if cap_gb else "0",
+                   "traffic_cap_gb": format_cap_gb_value(
+                       user["traffic_cap_bytes"]),
                    "max_clients": user["max_clients"] or 0,
                    "expires_at_input": expires_value,
                    "download_enabled": (
@@ -24133,10 +24330,7 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
         conn.commit()
         return redirect(req, "/reseller/users?msg=user_saved")
     if action == "reset-usage":
-        conn.execute(
-            "UPDATE node_users SET usage_bytes=0,usage_reset_at=?,"
-            "updated_at=? WHERE id=? AND reseller_id=?",
-            (now, now, user_id, reseller["id"]))
+        reset_node_user_usage(conn, user, now)
         bump_gateway_config(conn, gateway_id, now)
         conn.commit()
         return redirect(req, "/reseller/users?msg=usage_reset")
@@ -24161,9 +24355,24 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
         if user["expires_at"]:
             new_expiry = max(now, int(user["expires_at"])) + 30 * 86400
         _w = get_reseller_wallet(conn, reseller["id"])
-        if new_expiry is not None and reseller["expires_at"] and \
-                (_w is None or _w["billing_mode"] == "legacy"):
-            new_expiry = min(new_expiry, int(reseller["expires_at"]))
+        _mode = _w["billing_mode"] if _w is not None else "legacy"
+        # A user never outlives the panel term: the manual /
+        # purchased-product end (and legacy/manual expiry) caps
+        # a reseller extend exactly like create/edit/renewal.
+        _ends = [int(v) for v in (
+            reseller["expires_at"]
+            if _mode in ("legacy", "manual") else None,
+            _row_value(reseller, "panel_offer_expires_at")) if v]
+        if _ends:
+            _term_end = min(_ends)
+            if _term_end <= now:
+                return _reseller_user_error(
+                    req, reseller,
+                    "Panel term has ended; renew the panel first."
+                    if en else
+                    "مدت پنل تمام شده است؛ اول پنل را تمدید کنید.")
+            new_expiry = _term_end if new_expiry is None else \
+                min(new_expiry, _term_end)
         settle_reseller_billing(conn, reseller["id"], now)
         # Extend must not lift an operator suspension.
         conn.execute("UPDATE node_users SET expires_at=?,"
@@ -32347,10 +32556,7 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
         node = get_logical_node(conn, user["node_id"])
         gateway_id = node["gateway_id"] if node else ""
         if action_match.group(2) == "reset-traffic":
-            conn.execute(
-                "UPDATE node_users SET usage_bytes=0,"
-                "usage_reset_at=?,updated_at=? WHERE id=?",
-                (now, now, user["id"]))
+            reset_node_user_usage(conn, user, now)
             if gateway_id:
                 bump_gateway_config(conn, gateway_id, now)
                 log_node_event(

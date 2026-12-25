@@ -73,7 +73,7 @@ func loadTenantUsageLedger(path string) (*tenantUsageLedger, error) {
 		lastFlush: time.Now(),
 	}
 	var f usageLedgerFile
-	if err := readJSONFile(path, &f); err != nil {
+	if err := readJSONFileBounded(path, &f, 16<<20); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return l, nil
 		}

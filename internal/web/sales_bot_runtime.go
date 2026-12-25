@@ -3719,6 +3719,15 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 		notify("ℹ️ این سفارش در حال ساخت است؛ برای تکمیل، دوباره «تأیید» را بزنید.")
 		return
 	}
+	if action == "reject" && rt.ws.panelOrderPartiallySettled(order) {
+		// Round 16: part of this panel order already landed
+		// (term/caps extended or wallet credited) before a later
+		// settle step failed. Rejecting would refund the buyer
+		// AND keep the extension/credit. Approve again to
+		// finish it idempotently.
+		notify("ℹ️ بخشی از این سفارش پنل قبلاً اعمال شده است؛ رد کردن آن هم پول را برمی‌گرداند هم تمدید/شارژ را نگه می‌دارد. برای تکمیل، دوباره «تأیید» را بزنید.")
+		return
+	}
 	if order.Status != "pending" && order.Status != "provisioning" &&
 		order.Status != "awaiting_payment" {
 		notify("ℹ️ این سفارش قبلاً بررسی شده است.")

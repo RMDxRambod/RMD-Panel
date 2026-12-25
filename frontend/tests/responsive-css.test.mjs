@@ -57,7 +57,8 @@ test('tables fit instead of scrolling sideways', () => {
   // stays reachable at 390px. (The gateways table itself keeps its
   // pinned horizontal scroll — see node-approve.test.mjs — with the
   // same actions repeated in the banner and expanded row.)
-  assert.ok(unified.split("responsive: ['md']").length - 1 >= 9)
+  // Round 16: panel type / user cap / expiry stay visible on mobile.
+  assert.ok(unified.split("responsive: ['md']").length - 1 >= 7)
   assert.ok(apiGateway.split("responsive: ['md']").length - 1 >= 7)
   assert.doesNotMatch(apiGateway, /scroll=\{\{ x:/)
   for (const src of [unified, apiGateway]) {

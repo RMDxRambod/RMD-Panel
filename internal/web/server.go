@@ -343,6 +343,13 @@ func NewWebServer(
 	// there so an external node re-pulls and zeroes its counter.
 	if clients != nil {
 		clients.SetNodeBumpHook(ws.bumpNodeGatewayErr)
+		// Round 16: a traffic reset/delete/cycle rollover settles
+		// the owning panel first, so a manual panel's accumulator
+		// folds the delta since the last sync before the counter
+		// is erased.
+		clients.SetTrafficSettleHook(func(client *database.Client) error {
+			return ws.settleResellerBilling(client.OwnerResellerID, time.Now().Unix())
+		})
 	}
 	if setter, ok := dohHandler.(dohTokenSetter); ok {
 		ws.dohTokens = setter
@@ -2735,6 +2742,11 @@ func bumpFailed(w http.ResponseWriter, err error) bool {
 func (ws *WebServer) deleteAdminClient(id string) error {
 	before, _ := ws.clients.GetClient(id)
 	now := time.Now().Unix()
+	// Round 16: fold usage into the owning manual panel's
+	// accumulator before the counter disappears.
+	if err := ws.settleClientBilling(id, now); err != nil {
+		return err
+	}
 	if err := ws.db.DeleteClientsAndEndBilling([]string{id}, now, true); err != nil {
 		return err
 	}

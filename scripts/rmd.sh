@@ -70,6 +70,40 @@ secure_lock_open() {
 # One mutating rmd operation at a time (update/backup/port/domain/
 # uninstall/...): two terminals must not interleave restart and
 # config restore. Read-only commands never lock.
+# Transaction rollback traps (round 16): backup, port change
+# and domain change mutate live state (panel stopped, new port
+# persisted, config+marker rewritten) and only rolled back on
+# handled failures -- a Ctrl-C / SIGTERM in between left the
+# panel stopped, on a bad port, or with a half-applied domain.
+# Arm a rollback function before the mutation; the signal
+# handler runs it once, then exits with the signal's code.
+RMD_TXN_FN=""
+RMD_TXN_RUNNING=0
+rmd_txn_arm() { # rmd_txn_arm <rollback-function>
+  RMD_TXN_FN="$1"
+  RMD_TXN_RUNNING=0
+  trap 'rmd_txn_signal INT' INT
+  trap 'rmd_txn_signal TERM' TERM
+}
+rmd_txn_disarm() {
+  RMD_TXN_FN=""
+  trap - INT TERM
+}
+rmd_txn_signal() { # rmd_txn_signal <INT|TERM>
+  local sig="$1" fn="$RMD_TXN_FN"
+  trap - INT TERM
+  RMD_TXN_FN=""
+  if [ -n "$fn" ] && [ "$RMD_TXN_RUNNING" != "1" ]; then
+    RMD_TXN_RUNNING=1
+    echo "عملیات قطع شد ($sig)؛ برگشت خودکار به وضعیت قبلی…" >&2
+    "$fn" || true
+  fi
+  if [ "$sig" = "INT" ]; then
+    exit 130
+  fi
+  exit 143
+}
+
 acquire_cli_lock() {
   [ "$CLI_LOCK_HELD" = "1" ] && return 0
   CLI_LOCK_HELD=1
@@ -334,6 +368,38 @@ probe_tls_mode() { # probe_tls_mode <port> [servername]
   fi
   printf 'unknown'
 }
+RMD_PORT_OLD=""
+RMD_PORT_NEW=""
+rmd_port_rollback() {
+  RMD_TXN_RUNNING=1
+  local old_port="$RMD_PORT_OLD" port="$RMD_PORT_NEW"
+  if [ -z "$old_port" ]; then
+    echo "پورت قبلی معلوم نیست و rollback خودکار ممکن نشد؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+    rmd_txn_disarm
+    return 1
+  fi
+  # The control socket may be down with the failed restart:
+  # bring the daemon up once, then PUT the old port back.
+  if ! printf '{"port":%s}' "$old_port" \
+      | control_call PUT /v1/settings/panel-port 2>/dev/null; then
+    systemctl restart rmd-panel 2>/dev/null || true
+    sleep 2
+    printf '{"port":%s}' "$old_port" \
+      | control_call PUT /v1/settings/panel-port || {
+        echo "rollback پورت ناموفق بود؛ پورت $port در دیتابیس مانده است. لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+        rmd_txn_disarm
+        return 1
+      }
+  fi
+  if systemctl restart rmd-panel 2>/dev/null \
+      && wait_panel_answer "$old_port"; then
+    echo "به پورت قبلی $old_port برگشت و پنل روی آن جواب می‌دهد؛ تغییر پورت انجام نشد." >&2
+  else
+    echo "پورت قبلی $old_port ثبت شد ولی پنل روی آن هم جواب نداد؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+  fi
+  rmd_txn_disarm
+  return 1
+}
 set_port() {
   acquire_cli_lock
   case "$1" in ''|*[!0-9]*) echo "پورت نامعتبر است." >&2; return 1;; esac
@@ -354,9 +420,15 @@ set_port() {
   # behaves exactly like the daemon: the PUT is the check, and
   # its refusal (printed by control_call) changes nothing.
   printf '{"port":%s}' "$port" | control_call PUT /v1/settings/panel-port || return 1
+  # From here the new port is persisted: an interrupt must
+  # roll back, not strand the panel on it (round 16).
+  RMD_PORT_OLD="$old_port"
+  RMD_PORT_NEW="$port"
+  rmd_txn_arm rmd_port_rollback
   if systemctl restart rmd-panel 2>/dev/null; then
     echo "پورت پنل $port ثبت و پنل ری‌استارت شد؛ منتظر جواب پنل روی پورت تازه… (صدور گواهی ممکن است چند دقیقه طول بکشد)"
     if wait_panel_answer "$port"; then
+      rmd_txn_disarm
       echo "پنل روی پورت $port جواب می‌دهد."
       return 0
     fi
@@ -367,28 +439,7 @@ set_port() {
   # Rollback (round 9): restore the previous port in the DB
   # and restart onto it, instead of leaving the bad port
   # persisted with the panel down.
-  if [ -z "$old_port" ]; then
-    echo "پورت قبلی معلوم نیست و rollback خودکار ممکن نشد؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
-    return 1
-  fi
-  # The control socket may be down with the failed restart:
-  # bring the daemon up once, then PUT the old port back.
-  if ! printf '{"port":%s}' "$old_port" \
-      | control_call PUT /v1/settings/panel-port 2>/dev/null; then
-    systemctl restart rmd-panel 2>/dev/null || true
-    sleep 2
-    printf '{"port":%s}' "$old_port" \
-      | control_call PUT /v1/settings/panel-port || {
-        echo "rollback پورت ناموفق بود؛ پورت $port در دیتابیس مانده است. لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
-        return 1
-      }
-  fi
-  if systemctl restart rmd-panel 2>/dev/null \
-      && wait_panel_answer "$old_port"; then
-    echo "به پورت قبلی $old_port برگشت و پنل روی آن جواب می‌دهد؛ تغییر پورت انجام نشد." >&2
-  else
-    echo "پورت قبلی $old_port ثبت شد ولی پنل روی آن هم جواب نداد؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
-  fi
+  rmd_port_rollback
   return 1
 }
 
@@ -972,6 +1023,46 @@ set_domain_mode() { # set_domain_mode <domain|ip> [domain]
   # served certificate) before touching anything, so a
   # rollback restores it instead of a config guess.
   capture_prev_tls_marker "$backup"
+  local port real_mode
+  port=$(panel_real_port)
+  # rollback مشترک شکست‌های بعد از ری‌استارت: کانفیگ قبلی برمی‌گردد
+  # و مارکر حالت واقعی قبلی (ثبت‌شده پیش از تغییر) نوشته می‌شود تا
+  # بوت بعدی رکورد دیتابیس را هم به همان حالت برگرداند؛ بعد پنل
+  # دوباره ری‌استارت و جواب‌دادنش بررسی می‌شود تا برگشت هم الکی
+  # اعلام نشود.
+  rollback_domain_mode() { # rollback_domain_mode <علت>
+    RMD_TXN_RUNNING=1
+    local why="$1" prev_marker="$PREV_TLS_MARKER" prev_source="$PREV_TLS_SOURCE"
+    restore_config_backup "$backup"
+    if [ -n "$prev_marker" ]; then
+      write_tls_mode_marker "$prev_marker" || rm -f "$TLS_MODE_MARKER"
+    else
+      rm -f "$TLS_MODE_MARKER"
+    fi
+    rm -f "$backup"
+    if systemctl restart rmd-panel 2>/dev/null \
+        && wait_panel_answer "$port"; then
+      if [ -n "$prev_marker" ] && [ -e "$TLS_MODE_MARKER" ]; then
+        echo "$why کانفیگ قبلی برگشت و پنل جواب می‌دهد، ولی مارکر حالت قبلی هنوز مصرف نشده است (باینری قدیمی یا خطای نوشتن دیتابیس)؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+      elif [ -z "$prev_marker" ]; then
+        echo "$why کانفیگ قبلی برگشت و پنل جواب می‌دهد؛ حالت واقعی قبلی از دیتابیس/گواهی قابل‌استخراج نبود، پس برای برگرداندن رکورد دیتابیس مارکری نوشته نشد و ممکن است دیتابیس روی حالت تازه مانده باشد؛ وضعیت را با rmd show-info بررسی و در صورت نیاز صریح تنظیم کنید (rmd domain <دامنه> یا rmd ip)." >&2
+      elif [ "$prev_source" = "config" ]; then
+        echo "$why کانفیگ قبلی برگشت و پنل جواب می‌دهد؛ حالت قبلی از دیتابیس قابل‌خواندن نبود و از روی کانفیگ قبلی حدس زده شد، پس ممکن است رکورد دیتابیس دقیقاً حالت قبلی نباشد؛ وضعیت را با rmd show-info بررسی کنید." >&2
+      else
+        echo "$why کانفیگ و حالت واقعی قبلی برگشت و پنل روی آن جواب می‌دهد؛ تغییر انجام نشد." >&2
+      fi
+    else
+      echo "$why کانفیگ قبلی برگشت ولی پنل روی آن هم در مهلت بررسی جواب نداد؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
+    fi
+    rmd_txn_disarm
+    return 1
+  }
+  rmd_domain_txn_rollback() {
+    rollback_domain_mode "عملیات تغییر دامنه قطع شد؛"
+  }
+  # From here config/marker mutate: an interrupt must roll
+  # back instead of leaving a half-applied domain (round 16).
+  rmd_txn_arm rmd_domain_txn_rollback
   if ! python3 - "$CONFIG" "$mode" "$domain" <<'PYEOF'
 import json, os, stat, sys, tempfile
 path, mode, domain = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -1026,6 +1117,7 @@ except Exception as exc:
     raise SystemExit(1)
 PYEOF
   then
+    rmd_txn_disarm
     rm -f "$backup"
     return 1
   fi
@@ -1038,43 +1130,12 @@ PYEOF
     marker_content="ip"
   fi
   if ! write_tls_mode_marker "$marker_content"; then
+    rmd_txn_disarm
     restore_config_backup "$backup"
     rm -f "$backup"
     echo "تغییر اعمال نشد: مارکر حالت TLS در $PANEL_DIR نوشته نشد و کانفیگ قبلی برگشت؛ دسترسی نوشتن آن پوشه را بررسی کنید و دوباره اجرا کنید." >&2
     return 1
   fi
-  local port real_mode
-  port=$(panel_real_port)
-  # rollback مشترک شکست‌های بعد از ری‌استارت: کانفیگ قبلی برمی‌گردد
-  # و مارکر حالت واقعی قبلی (ثبت‌شده پیش از تغییر) نوشته می‌شود تا
-  # بوت بعدی رکورد دیتابیس را هم به همان حالت برگرداند؛ بعد پنل
-  # دوباره ری‌استارت و جواب‌دادنش بررسی می‌شود تا برگشت هم الکی
-  # اعلام نشود.
-  rollback_domain_mode() { # rollback_domain_mode <علت>
-    local why="$1" prev_marker="$PREV_TLS_MARKER" prev_source="$PREV_TLS_SOURCE"
-    restore_config_backup "$backup"
-    if [ -n "$prev_marker" ]; then
-      write_tls_mode_marker "$prev_marker" || rm -f "$TLS_MODE_MARKER"
-    else
-      rm -f "$TLS_MODE_MARKER"
-    fi
-    rm -f "$backup"
-    if systemctl restart rmd-panel 2>/dev/null \
-        && wait_panel_answer "$port"; then
-      if [ -n "$prev_marker" ] && [ -e "$TLS_MODE_MARKER" ]; then
-        echo "$why کانفیگ قبلی برگشت و پنل جواب می‌دهد، ولی مارکر حالت قبلی هنوز مصرف نشده است (باینری قدیمی یا خطای نوشتن دیتابیس)؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
-      elif [ -z "$prev_marker" ]; then
-        echo "$why کانفیگ قبلی برگشت و پنل جواب می‌دهد؛ حالت واقعی قبلی از دیتابیس/گواهی قابل‌استخراج نبود، پس برای برگرداندن رکورد دیتابیس مارکری نوشته نشد و ممکن است دیتابیس روی حالت تازه مانده باشد؛ وضعیت را با rmd show-info بررسی و در صورت نیاز صریح تنظیم کنید (rmd domain <دامنه> یا rmd ip)." >&2
-      elif [ "$prev_source" = "config" ]; then
-        echo "$why کانفیگ قبلی برگشت و پنل جواب می‌دهد؛ حالت قبلی از دیتابیس قابل‌خواندن نبود و از روی کانفیگ قبلی حدس زده شد، پس ممکن است رکورد دیتابیس دقیقاً حالت قبلی نباشد؛ وضعیت را با rmd show-info بررسی کنید." >&2
-      else
-        echo "$why کانفیگ و حالت واقعی قبلی برگشت و پنل روی آن جواب می‌دهد؛ تغییر انجام نشد." >&2
-      fi
-    else
-      echo "$why کانفیگ قبلی برگشت ولی پنل روی آن هم در مهلت بررسی جواب نداد؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
-    fi
-    return 1
-  }
   if ! systemctl restart rmd-panel 2>/dev/null \
       || ! wait_panel_answer "$port"; then
     rollback_domain_mode "پنل با تنظیم تازه در مهلت بررسی جواب نداد؛"
@@ -1087,6 +1148,7 @@ PYEOF
     rollback_domain_mode "تغییر اعمال نشد: پنل جواب می‌دهد ولی مارکر حالت TLS مصرف نشد (باینری پنل قدیمی است یا نوشتن دیتابیس ناموفق بود)؛"
     return 1
   fi
+  rmd_txn_disarm
   rm -f "$backup"
   # مارکر مصرف شده و پنل جواب می‌دهد: تغییر در دیتابیس ثبت شده است.
   # probe فقط برای دقیق‌گفتن وضعیت گواهی است، نه معیار موفقیت؛ پیش
@@ -1118,6 +1180,22 @@ verify_release_file() { # verify_release_file <asset> <path> <sums-file>
   [ -n "$got" ] && [ "$got" = "$want" ]
 }
 
+RMD_BACKUP_FILE=""
+RMD_BACKUP_WAS_ACTIVE=0
+RMD_BACKUP_DONE=0
+rmd_backup_rollback() {
+  RMD_TXN_RUNNING=1
+  if [ "$RMD_BACKUP_DONE" != "1" ] && [ -n "$RMD_BACKUP_FILE" ]; then
+    rm -f "$RMD_BACKUP_FILE"
+    echo "آرشیو ناقص بکاپ حذف شد." >&2
+  fi
+  if [ "$RMD_BACKUP_WAS_ACTIVE" = "1" ]; then
+    systemctl start rmd-panel 2>/dev/null || true
+    echo "پنل دوباره روشن شد." >&2
+  fi
+  rmd_txn_disarm
+  return 1
+}
 backup() {
   acquire_cli_lock
   local d="$PANEL_DIR/backups" f part
@@ -1185,20 +1263,34 @@ backup() {
   # Consistent copy: stop the panel while tar reads the bbolt file
   # (a live copy can tear), then start it again if it was running.
   local was_active=0
+  RMD_BACKUP_FILE=""
+  RMD_BACKUP_WAS_ACTIVE=0
+  RMD_BACKUP_DONE=0
   if systemctl is-active --quiet rmd-panel 2>/dev/null; then
     was_active=1
+    RMD_BACKUP_WAS_ACTIVE=1
+    # Arm BEFORE stopping the panel (round 16): an interrupt
+    # during stop/tar/start restarts the panel and removes
+    # the partial archive instead of stranding both.
+    rmd_txn_arm rmd_backup_rollback
     if ! systemctl stop rmd-panel 2>/dev/null \
         || systemctl is-active --quiet rmd-panel 2>/dev/null; then
+      rmd_txn_disarm
       echo "بکاپ ساخته نشد: پنل متوقف نشد تا کپی یکدست گرفته شود." >&2
       return 1
     fi
   fi
   f=$(mktemp "$d/rmd-backup-$(date +%Y%m%d-%H%M%S)-XXXXXX.tar.gz") || {
+    rmd_txn_disarm
     [ "$was_active" = "1" ] && systemctl start rmd-panel 2>/dev/null
     echo "بکاپ ساخته نشد: فایل بکاپ ساخته نشد." >&2
     return 1
   }
   chmod 0600 "$f"
+  RMD_BACKUP_FILE="$f"
+  # Panel was not active: still arm so an interrupt removes
+  # the partial archive instead of leaving a fake backup.
+  [ "$was_active" = "1" ] || rmd_txn_arm rmd_backup_rollback
   if ! tar -czf "$f" -C "$PANEL_DIR" "${parts[@]}" 2>/dev/null \
       || ! tar -tzf "$f" >/dev/null 2>&1 \
       || ! python3 -c 'import os,sys
@@ -1206,15 +1298,19 @@ for path in sys.argv[1:]:
     fd=os.open(path, os.O_RDONLY)
     try: os.fsync(fd)
     finally: os.close(fd)' "$f" "$d" 2>/dev/null; then
+    rmd_txn_disarm
     rm -f "$f"
     [ "$was_active" = "1" ] && systemctl start rmd-panel 2>/dev/null
     echo "بکاپ ساخته نشد؛ آرشیو ناقص حذف شد." >&2
     return 1
   fi
+  RMD_BACKUP_DONE=1
   if [ "$was_active" = "1" ] && ! systemctl start rmd-panel 2>/dev/null; then
+    rmd_txn_disarm
     echo "بکاپ ساخته شد: $f — ولی پنل دوباره بالا نیامد؛ لاگ: journalctl -u rmd-panel -n 80 --no-pager" >&2
     return 1
   fi
+  rmd_txn_disarm
   echo "بکاپ ساخته شد: $f"
   echo "SHA-256: $(sha256sum "$f" | awk '{print $1}')"
   # Keep the 5 newest rmd backups; never recurse through symlinks.

@@ -54,10 +54,12 @@ export const initCap = (stored: number | null | undefined): CapDraft =>
 // switch off; clearing leaves an empty editable field with the switch
 // still off — it does not become unlimited and the old number does
 // not come back.
-export const capType = (draft: CapDraft, next: number | null): CapDraft => ({
+export const capType = (_draft: CapDraft, next: number | null): CapDraft => ({
   unlimited: false,
   value: next,
-  lastValue: next !== null && next > 0 ? next : draft.lastValue,
+  // Clearing forgets the old number for good: clear -> Unlimited on
+  // -> off must come back empty, never resurrect the cleared value.
+  lastValue: next !== null && next > 0 ? next : null,
 })
 
 export const capToggle = (draft: CapDraft, unlimited: boolean): CapDraft =>
@@ -73,72 +75,197 @@ export const capStored = (draft: CapDraft): number | null =>
 
 export const capValid = (draft: CapDraft): boolean => capStored(draft) !== null
 
-// One admin-defined panel product (bot web panel). Caps use the same
-// wire convention: 0 = unlimited, null = incomplete draft.
+// One admin-defined panel product (bot web panel), shaped exactly
+// like the Go contract (panelProduct in internal/web/payg.go):
+//   { id, name, billing_mode, enabled, duration_days, max_users,
+//     traffic_cap_gb?, price? }
+// There is no per-product title and no per-product hourly price:
+// PAYG products bill at the global fixed_hourly / user_hourly and
+// start at the global panel_min_balance, and a PAYG product has no
+// fixed price and no traffic cap (the backend rejects both).
+// traffic_cap_gb and price are omitempty on the wire, so a stored
+// 0 (unlimited volume) arrives ABSENT — normalizePanelProduct is
+// the only way server rows enter the form, and it restores the 0
+// instead of leaving undefined to crash previews (NaN GB) or
+// p.title.trim() on a field that never existed.
 export interface PanelProduct {
   id: string
+  name: string
   billing_mode: PanelBillingMode
-  title: string
   enabled: boolean
-  // Manual (دستی): fixed price + fixed duration + caps.
-  price: number | null
+  // Manual: required fixed term (> 0). PAYG: 0 = no fixed term
+  // (balance-driven), > 0 = each purchase grants that many days.
   duration_days: number | null
-  // Both models: caps (0 = unlimited).
+  // Both models: 0 = unlimited, null = incomplete draft.
   max_users: number | null
+  // Manual only: 0 = unlimited. PAYG is always 0 (no volume cap).
   traffic_cap_gb: number | null
-  // Pay as you go: wallet pricing for this product.
-  fixed_hourly: number | null
-  user_hourly: number | null
-  min_charge: number | null
+  // Manual only: fixed price. PAYG is always 0.
+  price: number | null
 }
 
+// Backend bounds (validatePanelProducts): name <= 80 runes,
+// duration 0..36500 (manual > 0), max_users 0..1000000,
+// traffic 0..2^33 GB, manual price 1..10^12 Toman.
+export const PANEL_PRODUCT_LIMITS = {
+  nameRunes: 80,
+  durationDays: 36500,
+  maxUsers: 1000000,
+  trafficGB: 2 ** 33,
+  price: 1000000000000,
+  count: 50,
+} as const
+
+const numOr = (v: unknown, fallback: number): number =>
+  typeof v === 'number' && Number.isFinite(v) ? v : fallback
+
+export const normalizePanelProduct = (raw: unknown): PanelProduct => {
+  const r = (raw ?? {}) as Record<string, unknown>
+  const mode: PanelBillingMode = r.billing_mode === 'manual' ? 'manual' : 'payg'
+  return {
+    id: typeof r.id === 'string' && r.id ? r.id : `panel-${Math.random().toString(36).slice(2, 10)}`,
+    name: typeof r.name === 'string' ? r.name : '',
+    billing_mode: mode,
+    enabled: r.enabled === true,
+    duration_days: numOr(r.duration_days, 0),
+    max_users: numOr(r.max_users, 0),
+    // omitempty: absent traffic_cap_gb / price means stored 0.
+    traffic_cap_gb: mode === 'manual' ? numOr(r.traffic_cap_gb, 0) : 0,
+    price: mode === 'manual' ? numOr(r.price, 0) : 0,
+  }
+}
+
+export const normalizePanelProducts = (raw: unknown): PanelProduct[] =>
+  Array.isArray(raw) ? raw.map(normalizePanelProduct) : []
+
+// The exact wire row: only fields the backend stores, so nothing
+// the admin typed is silently dropped on save and no unsupported
+// field is ever sent.
+export const serializePanelProduct = (p: PanelProduct) => ({
+  id: p.id,
+  name: p.name.trim(),
+  billing_mode: p.billing_mode,
+  enabled: p.enabled,
+  duration_days: p.duration_days ?? 0,
+  max_users: p.max_users ?? 0,
+  traffic_cap_gb: p.billing_mode === 'manual' ? (p.traffic_cap_gb ?? 0) : 0,
+  price: p.billing_mode === 'manual' ? (p.price ?? 0) : 0,
+})
+
+// A fresh product starts incomplete on purpose: caps are empty
+// drafts the admin must fill or explicitly switch to Unlimited —
+// never a silent unlimited user/volume cap on a sellable product.
 export const newPanelProduct = (mode: PanelBillingMode): PanelProduct => ({
   id: `panel-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
   billing_mode: mode,
-  title: '',
+  name: '',
   enabled: true,
-  price: null,
-  duration_days: mode === 'manual' ? 30 : 0,
-  max_users: 0,
-  traffic_cap_gb: 0,
-  fixed_hourly: null,
-  user_hourly: null,
-  min_charge: null,
+  duration_days: mode === 'manual' ? 30 : null,
+  max_users: null,
+  traffic_cap_gb: mode === 'manual' ? null : 0,
+  price: mode === 'manual' ? null : 0,
 })
 
+const intIn = (v: number | null, min: number, max: number): boolean =>
+  v !== null && Number.isInteger(v) && v >= min && v <= max
+
+// Mirrors validatePanelProducts exactly, so the form never shows
+// as valid a state the backend would reject wholesale on save.
 export const panelProductValid = (p: PanelProduct): boolean => {
-  if (p.max_users === null || p.traffic_cap_gb === null) return false
+  if ([...p.name.trim()].length > PANEL_PRODUCT_LIMITS.nameRunes) return false
+  if (!intIn(p.max_users, 0, PANEL_PRODUCT_LIMITS.maxUsers)) return false
   if (p.billing_mode === 'manual') {
-    return p.duration_days !== null && p.price !== null && p.price > 0
+    return (
+      intIn(p.duration_days, 1, PANEL_PRODUCT_LIMITS.durationDays) &&
+      p.traffic_cap_gb !== null &&
+      Number.isFinite(p.traffic_cap_gb) &&
+      p.traffic_cap_gb >= 0 &&
+      p.traffic_cap_gb <= PANEL_PRODUCT_LIMITS.trafficGB &&
+      intIn(p.price, 1, PANEL_PRODUCT_LIMITS.price)
+    )
   }
-  return p.fixed_hourly !== null && p.user_hourly !== null && p.min_charge !== null
+  return (
+    intIn(p.duration_days, 0, PANEL_PRODUCT_LIMITS.durationDays) &&
+    p.traffic_cap_gb === 0 &&
+    p.price === 0
+  )
 }
 
-// Buyer-facing one-liner: model name first, then the caps/price the
-// buyer actually gets. An incomplete draft shows a dash, never a
-// fake "unlimited".
-export const panelProductPreview = (p: PanelProduct, fa: boolean): string => {
+export interface PaygPrices {
+  fixed_hourly?: number | null
+  user_hourly?: number | null
+  panel_min_balance?: number | null
+  min_charge?: number | null
+}
+
+// Buyer-facing one-liner: model name first, then what the buyer
+// actually gets. PAYG prices are the global wallet prices (the
+// product carries none); an incomplete draft shows a dash, never
+// a fake "unlimited" — and a Manual product with no/invalid term
+// is a dash, never "no time limit".
+export const panelProductPreview = (p: PanelProduct, fa: boolean, prices: PaygPrices = {}): string => {
   const num = (n: number) => (fa ? n.toLocaleString('fa-IR') : n.toLocaleString('en-US'))
   const cap = (v: number | null, unitFa: string, unitEn: string) =>
-    v === null ? '—' : v <= 0 ? (fa ? 'نامحدود' : 'unlimited') : `${num(v)} ${fa ? unitFa : unitEn}`
-  const title = p.title.trim() ? `${p.title.trim()} · ` : ''
+    v === null || !Number.isFinite(v)
+      ? '—'
+      : v <= 0
+        ? fa
+          ? 'نامحدود'
+          : 'unlimited'
+        : `${num(v)} ${fa ? unitFa : unitEn}`
+  const name = p.name.trim() ? `${p.name.trim()} · ` : ''
   if (p.billing_mode === 'manual') {
     const days =
-      p.duration_days === null
-        ? '—'
-        : p.duration_days <= 0
-          ? fa
-            ? 'بدون محدودیت زمان'
-            : 'no time limit'
-          : `${num(p.duration_days)} ${fa ? 'روز' : 'days'}`
+      p.duration_days !== null && p.duration_days > 0
+        ? `${num(p.duration_days)} ${fa ? 'روز' : 'days'}`
+        : '—'
     const price = p.price !== null && p.price > 0 ? `${num(p.price)} ${fa ? 'تومان' : 'Toman'}` : '—'
     return fa
-      ? `${title}دستی · ${days} · حداکثر ${cap(p.max_users, 'کاربر', 'users')} · حجم ${cap(p.traffic_cap_gb, 'گیگ', 'GB')} · ${price}`
-      : `${title}Manual · ${days} · up to ${cap(p.max_users, 'کاربر', 'users')} · volume ${cap(p.traffic_cap_gb, 'گیگ', 'GB')} · ${price}`
+      ? `${name}دستی · ${days} · حداکثر ${cap(p.max_users, 'کاربر', 'users')} · حجم ${cap(p.traffic_cap_gb, 'گیگ', 'GB')} · ${price}`
+      : `${name}Manual · ${days} · up to ${cap(p.max_users, 'کاربر', 'users')} · volume ${cap(p.traffic_cap_gb, 'گیگ', 'GB')} · ${price}`
   }
-  const hourly = (v: number | null) => (v === null ? '—' : `${num(v)} ${fa ? 'تومان/ساعت' : 'Toman/hour'}`)
-  const minCharge = p.min_charge === null ? '—' : `${num(p.min_charge)} ${fa ? 'تومان' : 'Toman'}`
+  const hourly = (v: number | null | undefined) =>
+    v === null || v === undefined || !Number.isFinite(v) ? '—' : `${num(v)} ${fa ? 'تومان/ساعت' : 'Toman/hour'}`
+  const minBalance =
+    prices.panel_min_balance === null || prices.panel_min_balance === undefined
+      ? '—'
+      : `${num(prices.panel_min_balance)} ${fa ? 'تومان' : 'Toman'}`
+  const term =
+    p.duration_days === null
+      ? '—'
+      : p.duration_days > 0
+        ? `${num(p.duration_days)} ${fa ? 'روز' : 'days'}`
+        : fa
+          ? 'بدون انقضای ثابت تا وقتی موجودی هست'
+          : 'no fixed expiry while balance remains'
   return fa
-    ? `${title}Pay as you go · هزینه ثابت ${hourly(p.fixed_hourly)} · هر کاربر فعال ${hourly(p.user_hourly)} · حداقل شارژ ${minCharge} · حداکثر ${cap(p.max_users, 'کاربر', 'users')} · حجم ${cap(p.traffic_cap_gb, 'گیگ', 'GB')}`
-    : `${title}Pay as you go · fixed ${hourly(p.fixed_hourly)} · per active user ${hourly(p.user_hourly)} · min charge ${minCharge} · up to ${cap(p.max_users, 'کاربر', 'users')} · volume ${cap(p.traffic_cap_gb, 'گیگ', 'GB')}`
+    ? `${name}Pay as you go · ${term} · هزینه ثابت ${hourly(prices.fixed_hourly)} · هر کاربر فعال ${hourly(prices.user_hourly)} · حداقل موجودی شروع ${minBalance} · حداکثر ${cap(p.max_users, 'کاربر', 'users')} · حجم نامحدود`
+    : `${name}Pay as you go · ${term} · fixed ${hourly(prices.fixed_hourly)} · per active user ${hourly(prices.user_hourly)} · min starting balance ${minBalance} · up to ${cap(p.max_users, 'کاربر', 'users')} · unlimited volume`
+}
+
+// What a reseller's term actually is, for list/form labels. A
+// Manual panel's real end is panel_offer_expires_at (expires_at is
+// zeroed for manual), so an expired Manual panel must read
+// "expired", never "lifetime" / "while balance remains".
+export type ResellerTerm =
+  | { kind: 'expired'; unix: number }
+  | { kind: 'date'; unix: number }
+  | { kind: 'balance' }
+  | { kind: 'lifetime' }
+
+export const resellerTerm = (
+  mode: string,
+  panelOfferExpiresAt: number | undefined,
+  expiresAt: number | undefined,
+  nowSec: number,
+): ResellerTerm => {
+  const offer = panelOfferExpiresAt ?? 0
+  if (mode === 'manual') {
+    return offer > nowSec ? { kind: 'date', unix: offer } : { kind: 'expired', unix: offer }
+  }
+  if (offer > 0) return offer > nowSec ? { kind: 'date', unix: offer } : { kind: 'expired', unix: offer }
+  if (mode === 'payg') return { kind: 'balance' }
+  const legacy = expiresAt ?? 0
+  if (legacy > 0) return legacy > nowSec ? { kind: 'date', unix: legacy } : { kind: 'expired', unix: legacy }
+  return { kind: 'lifetime' }
 }

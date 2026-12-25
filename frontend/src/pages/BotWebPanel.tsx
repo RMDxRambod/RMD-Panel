@@ -28,11 +28,12 @@ import ReauthModal, { type Reauth } from '../components/ReauthModal'
 import { PageHeader } from '../components/ui'
 import { errText } from '../lib/panel'
 import { SALES_TREE, salesHref } from '../lib/salesTree'
-import { fmtNum, fmtUnixDateTime, statusLabel } from '../lib/locale'
+import { fmtNum, fmtUnixDateTime, localeNumberProps, statusLabel } from '../lib/locale'
 import SalesBotSection from './settings/panelSections/SalesBotSection'
 import CapInput from '../components/CapInput'
 import {
-  newPanelProduct, panelModelLabel, panelProductPreview, panelProductValid,
+  PANEL_PRODUCT_LIMITS, newPanelProduct, normalizePanelProducts, panelModelLabel,
+  panelProductPreview, panelProductValid, serializePanelProduct,
   type PanelBillingMode, type PanelProduct,
 } from '../lib/panelModels'
 
@@ -114,7 +115,7 @@ export default function BotWebPanel() {
     setShop((s) => ({ ...s, ...patch }))
   }
   const act = useMutation({
-    mutationFn: (body: { action: string; data?: unknown }) =>
+    mutationFn: (body: { action: string; data?: unknown; silent?: boolean }) =>
       post<{ ok: boolean; result: any; panel: Panel }>('/api/sales-panel', body),
     onSuccess: (r, vars) => {
       // Only a successful shop save clears the dirty flag: any other
@@ -188,11 +189,14 @@ export default function BotWebPanel() {
         if (r.result?.pay_url) void message.success(L('Test payment link created', 'لینک پرداخت تست ساخته شد'))
         else if (r.result?.note) void message.info(friendlyApiError(String(r.result.note)))
         else void message.warning(L('Gateway test returned no payment link', 'تست درگاه لینک پرداختی برنگرداند'))
-      } else {
+      } else if (!vars.silent) {
         void message.success(L('Saved', 'ذخیره شد'))
       }
     },
     onError: (e, vars) => {
+      // Silent callers (saveAll) report the outcome themselves, so
+      // a partial save is never dressed up as a plain "Saved".
+      if (vars.silent) return
       // Reauth-gated actions show the reason inside ReauthModal.
       const data = vars.data as { current_password?: unknown } | undefined
       if (!data?.current_password) void message.error(errText(e, L('Failed', 'انجام نشد')))
@@ -204,7 +208,7 @@ export default function BotWebPanel() {
     if (act.isPending) return
     act.mutate({ action, data }, onOk ? { onSuccess: onOk } : undefined)
   }
-  const actAsync = (action: string, data?: unknown) => act.mutateAsync({ action, data })
+  const actAsync = (action: string, data?: unknown, silent = false) => act.mutateAsync({ action, data, silent })
   const saveShop = () => doAct('save_shop', shop)
 
   if (panel.isLoading) return <Card loading />
@@ -237,7 +241,7 @@ interface Ctx {
   set: (patch: Shop) => void
   saveShop: () => void
   doAct: (action: string, data?: unknown, onOk?: (r: { ok: boolean; result: any; panel: Panel }) => void) => void
-  actAsync: (action: string, data?: unknown) => Promise<{ result: any; panel: Panel }>
+  actAsync: (action: string, data?: unknown, silent?: boolean) => Promise<{ result: any; panel: Panel }>
   busy: boolean
   fa: boolean
   L: (en: string, faText: string) => string
@@ -277,7 +281,7 @@ function Field({ label, children, help }: { label: string; children: ReactNode; 
 }
 
 const grid = (children: ReactNode) => (
-  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 16 }}>{children}</div>
+  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(220px, 100%), 1fr))', gap: 16 }}>{children}</div>
 )
 
 function Num({ ctx, k, label, min, max, suffix }: { ctx: Ctx; k: string; label: string; min?: number; max?: number; suffix?: string }) {
@@ -300,7 +304,10 @@ function Toggle({ ctx, k, label, def = false }: { ctx: Ctx; k: string; label: st
   return (
     <Space>
       <Switch checked={v} onChange={(x) => ctx.set({ [k]: x })} aria-label={label} />
-      <Typography.Text>{label}</Typography.Text>
+      <button type="button" tabIndex={-1} onClick={() => ctx.set({ [k]: !v })}
+        style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', font: 'inherit', color: 'inherit' }}>
+        <Typography.Text>{label}</Typography.Text>
+      </button>
     </Space>
   )
 }
@@ -971,6 +978,7 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
 // Local PAYG edits seeded from the panel; after a save the fresh
 // server values replace the local snapshot (never a stale one).
 function usePayg(ctx: Ctx) {
+  const { message } = App.useApp()
   const [payg, setPaygState] = useState<any>(null)
   const dirty = useRef(false)
   useEffect(() => {
@@ -981,15 +989,38 @@ function usePayg(ctx: Ctx) {
     dirty.current = true
     setPaygState(next)
   }
-  // One save for the whole card: shop fields and PAYG fields together.
-  const saveAll = async () => {
+  // One save for the whole card: shop fields first, then PAYG
+  // fields. The two calls are reported as what they are — shop
+  // saved + panel settings rejected is a partial save with the
+  // reason, never a green "Saved" followed by a stray error.
+  // Returns true only when both halves landed.
+  const saveAll = async (paygOverride?: any): Promise<boolean> => {
+    const payload = paygOverride ?? p
     try {
-      await ctx.actAsync('save_shop', ctx.shop)
-      const r = await ctx.actAsync('save_payg', p)
+      await ctx.actAsync('save_shop', ctx.shop, true)
+    } catch (e) {
+      void message.error(
+        ctx.L(
+          `Nothing was saved: ${errText(e, 'shop settings were rejected')}`,
+          `چیزی ذخیره نشد: ${errText(e, 'تنظیمات فروشگاه رد شد')}`,
+        ),
+      )
+      return false
+    }
+    try {
+      const r = await ctx.actAsync('save_payg', payload, true)
       dirty.current = false
       if (r.panel?.payg) setPaygState(r.panel.payg)
-    } catch {
-      // Error already toasted; local edits stay for a retry.
+      void message.success(ctx.L('Saved', 'ذخیره شد'))
+      return true
+    } catch (e) {
+      void message.warning(
+        ctx.L(
+          `Shop settings were saved, but the panel settings/products were NOT saved: ${errText(e, 'rejected by the server')}. Your edits are still here — fix and save again.`,
+          `تنظیمات فروشگاه ذخیره شد، ولی تنظیمات/محصول‌های پنل ذخیره نشد: ${errText(e, 'سرور رد کرد')}. ویرایش‌ها همین‌جا مانده‌اند؛ اصلاح کنید و دوباره ذخیره کنید.`,
+        ),
+      )
+      return false
     }
   }
   return { p, setPayg, saveAll }
@@ -1096,24 +1127,17 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
   const setP = (patch: any) => setPayg({ ...p, ...patch })
   const active = (d.resellers ?? []).filter((r: any) => r.enabled).length
   const cap = Number(p.panel_sales_cap ?? 0)
-  // Sold-panel user cap (panel_max_users, 0 = unlimited): a
-  // non-negative integer only. Invalid input stays visible with a
-  // clear error and blocks saving — it is never silently turned
-  // into 0/unlimited.
-  const [userCapError, setUserCapError] = useState('')
-  const userCap = p.panel_max_users ?? 0
   const trialDays = Number(ctx.shop.panel_trial_days ?? 1) || 1
   const trialUsers = Number(ctx.shop.panel_trial_max_users ?? 5) || 5
-  const userCapText = Number(userCap) > 0
-    ? L(`up to ${fmt(ctx.fa, Number(userCap))} users`, `حداکثر ${fmt(ctx.fa, Number(userCap))} کاربر`)
-    : L('unlimited users', 'کاربر نامحدود')
   const num = (k: string, label: string) => (
     <Field label={label}>
       <InputNumber
         value={p[k] === null || p[k] === undefined ? null : Number(p[k])}
         min={0}
         status={p[k] === null ? 'error' : undefined}
+        aria-invalid={p[k] === null || undefined}
         style={{ width: '100%' }}
+        {...localeNumberProps(ctx.fa)}
         onChange={(v) => setP({ [k]: typeof v === 'number' ? v : null })}
       />
     </Field>
@@ -1122,69 +1146,131 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
   const numericError = numericKeys.some((k) => p[k] === null || p[k] === undefined)
     ? L('Fill every numeric field; clearing a field does not make it unlimited or zero.', 'همهٔ فیلدهای عددی را وارد کنید؛ خالی‌کردن فیلد آن را نامحدود یا صفر نمی‌کند.')
     : ''
-  // Admin-defined panel products. Adding one starts with the model
-  // choice — Pay as you go or دستی (Manual), neither pre-selected —
-  // and only then shows that model's form. Products save with the
-  // rest of this page (save_payg carries panel_products).
-  const products: PanelProduct[] = Array.isArray(p.panel_products) ? p.panel_products : []
+  // Admin-defined panel products, in the backend's exact shape
+  // (name, no per-product hourly price, PAYG has no traffic cap or
+  // fixed price). Server rows are normalized on the way in:
+  // omitempty fields (traffic_cap_gb: 0) arrive absent and must
+  // read back as unlimited, not undefined/NaN.
+  const products: PanelProduct[] = normalizePanelProducts(p.panel_products)
+  const prices = {
+    fixed_hourly: p.fixed_hourly ?? null,
+    user_hourly: p.user_hourly ?? null,
+    panel_min_balance: p.panel_min_balance ?? null,
+    min_charge: p.min_charge ?? null,
+  }
   const [newProductMode, setNewProductMode] = useState<PanelBillingMode | null>(null)
   const [addingProduct, setAddingProduct] = useState(false)
-  const setProducts = (next: PanelProduct[]) => setP({ panel_products: next })
+  // Product edits are a local draft until "Save all": the add flow
+  // and the buyer preview say so instead of implying a save.
+  const [productsDirty, setProductsDirty] = useState(false)
+  const addButtonRef = useRef<HTMLButtonElement | null>(null)
+  const chooserRef = useRef<HTMLDivElement | null>(null)
+  const productRefs = useRef<Record<string, HTMLDivElement | null>>({})
+  const focusSoon = (el: HTMLElement | null | undefined) => {
+    if (el) requestAnimationFrame(() => el.focus())
+  }
+  const setProducts = (next: PanelProduct[]) => {
+    setProductsDirty(true)
+    setP({
+      panel_products: next.map(serializePanelProduct),
+      panel_products_set: true,
+    })
+  }
   const updProduct = (id: string, patch: Partial<PanelProduct>) =>
     setProducts(products.map((x) => (x.id === id ? { ...x, ...patch } : x)))
-  const productsError = products.some((x) => !panelProductValid(x))
-    ? L('Complete every panel product: caps need a number or Unlimited, a Manual product needs duration and a fixed price, a Pay as you go product needs its wallet prices.', 'همهٔ محصول‌های پنل را کامل کنید: سقف‌ها عدد یا «نامحدود» می‌خواهند، محصول دستی مدت و قیمت ثابت و محصول Pay as you go قیمت‌های کیف پولش را می‌خواهد.')
+  const invalidProducts = products.filter((x) => !panelProductValid(x))
+  const productsError = invalidProducts.length
+    ? L(
+        `Complete every panel product before saving (${invalidProducts.map((x) => x.name.trim() || panelModelLabel(x.billing_mode, false)).join(', ')}): caps need a number or Unlimited, a Manual product needs a positive duration, traffic cap and fixed price, a Pay as you go product needs its duration and user cap. The backend validates disabled products too, so an incomplete one must be completed or deleted.`,
+        `قبل از ذخیره همهٔ محصول‌های پنل را کامل کنید (${invalidProducts.map((x) => x.name.trim() || panelModelLabel(x.billing_mode, true)).join('، ')}): سقف‌ها عدد یا «نامحدود» می‌خواهند، محصول دستی مدت مثبت و سقف حجم و قیمت ثابت و محصول Pay as you go مدت و سقف کاربر می‌خواهد. سرور محصول غیرفعال را هم بررسی می‌کند؛ محصول ناقص باید کامل یا حذف شود.`,
+      )
     : ''
+  const productLabel = (x: PanelProduct) =>
+    x.name.trim() || `${panelModelLabel(x.billing_mode, ctx.fa)} (${x.id.slice(0, 12)})`
   const productFields = (x: PanelProduct) => (
     <>
       {grid(
         <>
-          <Field label={L('Product title', 'عنوان محصول')}>
-            <Input value={x.title} onChange={(e) => updProduct(x.id, { title: e.target.value })} />
+          <Field
+            label={L('Product name (optional)', 'نام محصول (اختیاری)')}
+            help={L(`At most ${PANEL_PRODUCT_LIMITS.nameRunes} characters.`, `حداکثر ${fmt(ctx.fa, PANEL_PRODUCT_LIMITS.nameRunes)} نویسه.`)}
+          >
+            <Input
+              value={x.name}
+              maxLength={PANEL_PRODUCT_LIMITS.nameRunes}
+              onChange={(e) => updProduct(x.id, { name: e.target.value })}
+            />
           </Field>
           {x.billing_mode === 'manual' ? (
             <>
               <Field label={L('Duration', 'مدت')}>
-                <CapInput fa={ctx.fa} integer max={36500} unit={L('days', 'روز')} ariaLabel={L('Manual duration (days)', 'مدت پنل دستی (روز)')}
+                <CapInput fa={ctx.fa} integer allowUnlimited={false} max={PANEL_PRODUCT_LIMITS.durationDays} unit={L('days', 'روز')} ariaLabel={L('Manual duration (days)', 'مدت پنل دستی (روز)')}
                   value={x.duration_days} onChange={(v) => updProduct(x.id, { duration_days: v })} />
               </Field>
               <Field label={L('Fixed price (Toman)', 'قیمت ثابت (تومان)')}>
-                <InputNumber value={x.price} min={0} status={x.price === null || x.price <= 0 ? 'error' : undefined}
-                  style={{ width: '100%' }} onChange={(v) => updProduct(x.id, { price: typeof v === 'number' ? v : null })} />
+                <InputNumber value={x.price} min={0} max={PANEL_PRODUCT_LIMITS.price} status={x.price === null || x.price <= 0 ? 'error' : undefined}
+                  aria-invalid={x.price === null || x.price <= 0 || undefined}
+                  style={{ width: '100%' }} {...localeNumberProps(ctx.fa)}
+                  onChange={(v) => updProduct(x.id, { price: typeof v === 'number' ? v : null })} />
+                {(x.price === null || x.price <= 0) && (
+                  <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                    {L('A Manual product needs a fixed price above zero; clearing it does not make it free.', 'محصول دستی قیمت ثابت بالای صفر می‌خواهد؛ خالی‌کردن قیمت آن را رایگان نمی‌کند.')}
+                  </Typography.Text>
+                )}
+              </Field>
+              <Field label={L('Traffic cap', 'سقف حجم ترافیک')}>
+                <CapInput fa={ctx.fa} unit="GB" max={PANEL_PRODUCT_LIMITS.trafficGB} ariaLabel={L('Product traffic cap (GB)', 'سقف حجم محصول (گیگ)')}
+                  value={x.traffic_cap_gb} onChange={(v) => updProduct(x.id, { traffic_cap_gb: v })} />
               </Field>
             </>
           ) : (
             <>
-              <Field label={L('Fixed hourly cost (Toman)', 'هزینهٔ ثابت ساعتی (تومان)')}>
-                <InputNumber value={x.fixed_hourly} min={0} status={x.fixed_hourly === null ? 'error' : undefined}
-                  style={{ width: '100%' }} onChange={(v) => updProduct(x.id, { fixed_hourly: typeof v === 'number' ? v : null })} />
+              <Field label={L('Duration', 'مدت')}>
+                <CapInput fa={ctx.fa} integer max={PANEL_PRODUCT_LIMITS.durationDays} unit={L('days', 'روز')}
+                  unlimitedLabel={L('No fixed term (while balance remains)', 'بدون مدت ثابت (تا وقتی موجودی هست)')}
+                  ariaLabel={L('Pay as you go duration (days)', 'مدت Pay as you go (روز)')}
+                  value={x.duration_days} onChange={(v) => updProduct(x.id, { duration_days: v })} />
               </Field>
-              <Field label={L('Per active user / hour (Toman)', 'هر کاربر فعال در ساعت (تومان)')}>
-                <InputNumber value={x.user_hourly} min={0} status={x.user_hourly === null ? 'error' : undefined}
-                  style={{ width: '100%' }} onChange={(v) => updProduct(x.id, { user_hourly: typeof v === 'number' ? v : null })} />
-              </Field>
-              <Field label={L('Min panel wallet charge (Toman)', 'حداقل شارژ کیف پول پنل (تومان)')}>
-                <InputNumber value={x.min_charge} min={0} status={x.min_charge === null ? 'error' : undefined}
-                  style={{ width: '100%' }} onChange={(v) => updProduct(x.id, { min_charge: typeof v === 'number' ? v : null })} />
+              <Field label={L('Wallet prices (global)', 'قیمت‌های کیف پول (سراسری)')}>
+                <Typography.Text type="secondary">
+                  {L(
+                    `Fixed ${fmt(ctx.fa, Number(p.fixed_hourly ?? 0))} + per active user ${fmt(ctx.fa, Number(p.user_hourly ?? 0))} Toman/hour, min starting balance ${fmt(ctx.fa, Number(p.panel_min_balance ?? 0))} Toman — set in the fields above; a Pay as you go product has no own price and no traffic cap.`,
+                    `هزینهٔ ثابت ${fmt(ctx.fa, Number(p.fixed_hourly ?? 0))} + هر کاربر فعال ${fmt(ctx.fa, Number(p.user_hourly ?? 0))} تومان/ساعت و حداقل موجودی شروع ${fmt(ctx.fa, Number(p.panel_min_balance ?? 0))} تومان — در فیلدهای بالا تنظیم می‌شود؛ محصول Pay as you go قیمت جدا و سقف حجم ندارد.`,
+                  )}
+                </Typography.Text>
               </Field>
             </>
           )}
           <Field label={L('User cap', 'سقف کاربر')}>
-            <CapInput fa={ctx.fa} integer unit={L('users', 'کاربر')} ariaLabel={L('Product user cap', 'سقف کاربر محصول')}
+            <CapInput fa={ctx.fa} integer max={PANEL_PRODUCT_LIMITS.maxUsers} unit={L('users', 'کاربر')} ariaLabel={L('Product user cap', 'سقف کاربر محصول')}
               value={x.max_users} onChange={(v) => updProduct(x.id, { max_users: v })} />
-          </Field>
-          <Field label={L('Traffic cap', 'سقف حجم ترافیک')}>
-            <CapInput fa={ctx.fa} unit="GB" ariaLabel={L('Product traffic cap (GB)', 'سقف حجم محصول (گیگ)')}
-              value={x.traffic_cap_gb} onChange={(v) => updProduct(x.id, { traffic_cap_gb: v })} />
           </Field>
         </>,
       )}
       <div style={{ border: '1px dashed rgba(148,163,184,0.35)', borderRadius: 10, padding: '8px 12px', marginTop: 10, overflowWrap: 'anywhere' }}>
         <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{L('Buyer preview', 'پیش‌نمایش خریدار')}: </Typography.Text>
-        <span style={{ fontWeight: 700 }}>{panelProductPreview(x, ctx.fa)}</span>
+        <span style={{ fontWeight: 700 }}>{panelProductPreview(x, ctx.fa, prices)}</span>
+        {!x.enabled && (
+          <Typography.Text type="warning" style={{ fontSize: 12.5 }}>
+            {' '}{L('(disabled — buyers do not see it)', '(غیرفعال است؛ خریدار آن را نمی‌بیند)')}
+          </Typography.Text>
+        )}
       </div>
     </>
   )
+  const save = async () => {
+    // Always send the catalogue explicitly from this page: without
+    // panel_products_set the backend treats a lone legacy product
+    // as the old global offer and overwrites its duration/user cap
+    // from the legacy fields, silently discarding product edits.
+    const ok = await saveAll({
+      ...p,
+      panel_products: products.map(serializePanelProduct),
+      panel_products_set: true,
+    })
+    if (ok) setProductsDirty(false)
+  }
+  const enabledProducts = products.filter((x) => x.enabled)
   return (
     <Card>
       <Space orientation="vertical" size={14} style={{ width: '100%' }}>
@@ -1192,32 +1278,16 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
           <Descriptions.Item label={L('Active panels', 'پنل‌های فعال')}>{active}</Descriptions.Item>
           <Descriptions.Item label={L('Sales cap', 'سقف فروش')}>{cap || L('Unlimited', 'نامحدود')}</Descriptions.Item>
           <Descriptions.Item label={L('Free slots', 'جای خالی')}>{cap ? Math.max(0, cap - active) : '∞'}</Descriptions.Item>
-          <Descriptions.Item label={L('Sold panel user cap', 'سقف کاربر پنل فروخته‌شده')}>{userCapText}</Descriptions.Item>
+          <Descriptions.Item label={L('Panel products on sale', 'محصول‌های پنل در فروش')}>
+            {enabledProducts.length
+              ? enabledProducts.map((x) => productLabel(x)).join('، ')
+              : L('None — no panel product is on sale', 'هیچ‌کدام — محصول پنلی برای فروش نیست')}
+          </Descriptions.Item>
           <Descriptions.Item label={L('Free trial', 'تست رایگان')}>{L(`${fmt(ctx.fa, trialDays)} day(s) · up to ${fmt(ctx.fa, trialUsers)} users`, `${fmt(ctx.fa, trialDays)} روز · حداکثر ${fmt(ctx.fa, trialUsers)} کاربر`)}</Descriptions.Item>
         </Descriptions>
         {grid(
           <>
             {num('panel_sales_cap', L('Panel sales cap (0 = unlimited)', 'سقف فروش پنل (۰ = نامحدود)'))}
-            <Field label={L('User cap per sold panel (0 = unlimited)', 'سقف کاربر هر پنل فروخته‌شده (۰ = نامحدود)')}
-              help={userCapError || L('Applies to new panels sold from the bot, PAYG included; each reseller cap can still be changed in Edit reseller. Deleting a user frees a slot.', 'روی پنل‌های تازهٔ فروخته‌شده از ربات اعمال می‌شود، PAYG هم شاملش است؛ سقف هر نماینده در ویرایش نماینده جداگانه قابل تغییر است و حذف کاربر جا باز می‌کند.')}>
-              <InputNumber
-                value={userCap}
-                min={0}
-                step={1}
-                precision={0}
-                status={userCapError ? 'error' : undefined}
-                style={{ width: '100%' }}
-                onChange={(v) => {
-                  if (v === null || v === undefined || !Number.isInteger(v) || v < 0) {
-                    setUserCapError(L('User cap must be a non-negative integer (0 = unlimited).', 'سقف کاربر باید عدد صحیح نامنفی باشد (۰ = نامحدود).'))
-                    setP({ panel_max_users: v ?? null })
-                  } else {
-                    setUserCapError('')
-                    setP({ panel_max_users: v })
-                  }
-                }}
-              />
-            </Field>
             <Num ctx={ctx} k="cap_alert_remaining" label={L('Alert when free slots ≤', 'هشدار وقتی جای خالی ≤')} min={0} />
             {num('panel_min_balance', L('Min bot wallet to create panel (Toman)', 'حداقل موجودی کیف پول برای ساخت پنل (تومان)'))}
             {num('display_dns_price', L('Displayed DNS price (Toman)', 'قیمت نمایشی DNS (تومان)'))}
@@ -1240,92 +1310,164 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
             </Field>
           </>,
         )}
+        <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+          {L(
+            'The user cap lives on each product below (Pay as you go included); there is no separate global cap to drift out of sync with it.',
+            'سقف کاربر روی هر محصول پایین است (Pay as you go هم شاملش است)؛ سقف سراسری جداگانه‌ای نیست که با آن ناهماهنگ شود.',
+          )}
+        </Typography.Text>
         <div>
           <Typography.Text strong>{L('Panel products for sale', 'محصول‌های پنل برای فروش')}</Typography.Text>
           <div>
             <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
-              {L('Buyers see exactly these products. Add a Pay as you go product or a Manual (دستی) product — the type is never pre-selected.', 'خریدار دقیقاً همین محصول‌ها را می‌بیند. محصول Pay as you go یا دستی اضافه کنید؛ نوع هیچ‌وقت از قبل انتخاب‌شده نیست.')}
+              {L('Buyers see exactly the enabled products below. Add a Pay as you go product or a Manual (دستی) product — the type is never pre-selected. Product edits are a draft until “Save all”.', 'خریدار دقیقاً محصول‌های فعال پایین را می‌بیند. محصول Pay as you go یا دستی اضافه کنید؛ نوع هیچ‌وقت از قبل انتخاب‌شده نیست. ویرایش محصول تا «ذخیره همه» پیش‌نویس است و ذخیره نشده.')}
             </Typography.Text>
           </div>
+          {productsDirty && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginTop: 10 }}
+              title={L('Unsaved product changes — buyers still see the saved catalogue until you press “Save all”.', 'تغییرات محصول ذخیره نشده‌اند — تا «ذخیره همه» را نزنید، خریدار همان کاتالوگ ذخیره‌شده را می‌بیند.')}
+            />
+          )}
           <Space orientation="vertical" size={12} style={{ width: '100%', marginTop: 12 }}>
             {products.length === 0 && (
-              <Typography.Text type="secondary">{L('No panel product yet; the legacy Pay as you go offer below is what buyers get.', 'هنوز محصول پنلی نیست؛ همان پیشنهاد Pay as you go زیر به خریدار می‌رسد.')}</Typography.Text>
+              <Typography.Text type="secondary">{L('No panel product at all: buyers cannot buy a panel until you add and save one.', 'هیچ محصول پنلی نیست: تا محصولی اضافه و ذخیره نکنید، خریدار نمی‌تواند پنل بخرد.')}</Typography.Text>
             )}
-            {products.map((x) => (
-              <div key={x.id} style={{ border: '1px solid rgba(148,163,184,0.25)', borderRadius: 14, padding: 16, minWidth: 0 }}>
+            {products.map((x, idx) => (
+              <div
+                key={x.id}
+                ref={(el) => { productRefs.current[x.id] = el }}
+                tabIndex={-1}
+                aria-label={productLabel(x)}
+                style={{ border: `1px solid ${panelProductValid(x) ? 'rgba(148,163,184,0.25)' : 'rgba(255,82,109,0.65)'}`, borderRadius: 14, padding: 16, minWidth: 0 }}
+              >
                 <Space wrap style={{ marginBottom: 12 }}>
                   <Tag color="blue">{panelModelLabel(x.billing_mode, ctx.fa)}</Tag>
-                  <Switch checked={x.enabled} onChange={(v) => updProduct(x.id, { enabled: v })} aria-label={L('Product enabled', 'فعال بودن محصول')} />
-                  <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
-                  <Button size="small" danger type="text" onClick={() => setProducts(products.filter((y) => y.id !== x.id))}>
-                    {L('Delete product', 'حذف محصول')}
-                  </Button>
+                  <Switch
+                    checked={x.enabled}
+                    onChange={(v) => updProduct(x.id, { enabled: v })}
+                    aria-label={`${L('Product enabled', 'فعال بودن محصول')}: ${productLabel(x)}`}
+                  />
+                  <button type="button" tabIndex={-1} onClick={() => updProduct(x.id, { enabled: !x.enabled })}
+                    style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', font: 'inherit', color: 'inherit' }}>
+                    <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
+                  </button>
+                  <Popconfirm
+                    title={L(`Delete product “${productLabel(x)}”?`, `محصول «${productLabel(x)}» حذف شود؟`)}
+                    description={L('It leaves the draft now and the catalogue on “Save all”; panels already sold keep working.', 'همین حالا از پیش‌نویس و با «ذخیره همه» از کاتالوگ حذف می‌شود؛ پنل‌های فروخته‌شده سر جایشان می‌مانند.')}
+                    okText={L('Delete product', 'حذف محصول')}
+                    okButtonProps={{ danger: true }}
+                    cancelText={L('Cancel', 'انصراف')}
+                    onConfirm={() => {
+                      const next = products.filter((y) => y.id !== x.id)
+                      setProducts(next)
+                      // Keep keyboard focus in the list, not on body.
+                      const focusTarget = next[Math.min(idx, next.length - 1)]
+                      focusSoon(focusTarget ? productRefs.current[focusTarget.id] : addButtonRef.current)
+                    }}
+                  >
+                    <Button size="small" danger type="text" aria-label={`${L('Delete product', 'حذف محصول')}: ${productLabel(x)}`}>
+                      {L('Delete product', 'حذف محصول')}
+                    </Button>
+                  </Popconfirm>
                 </Space>
                 {productFields(x)}
               </div>
             ))}
             {!addingProduct ? (
-              <Button onClick={() => { setAddingProduct(true); setNewProductMode(null) }}>
+              <Button
+                ref={addButtonRef}
+                disabled={products.length >= PANEL_PRODUCT_LIMITS.count}
+                onClick={() => {
+                  setAddingProduct(true)
+                  setNewProductMode(null)
+                  focusSoon(chooserRef.current)
+                }}
+              >
                 {L('Add panel product', 'افزودن محصول پنل')}
               </Button>
             ) : !newProductMode ? (
-              <Space orientation="vertical" size={10} style={{ width: '100%' }}>
-                <Typography.Text strong>{L('Choose the panel product type', 'نوع محصول پنل را انتخاب کنید')}</Typography.Text>
-                <Button block size="large" style={{ height: 'auto', padding: '12px 16px', textAlign: 'start' }}
-                  onClick={() => setNewProductMode('payg')}>
-                  <div>
-                    <div style={{ fontWeight: 800 }}>Pay as you go</div>
-                    <Typography.Text type="secondary">{L('Wallet: fixed fee + per active user, minimum charge.', 'کیف پول: هزینهٔ ثابت + هر کاربر فعال، با حداقل شارژ.')}</Typography.Text>
-                  </div>
-                </Button>
-                <Button block size="large" style={{ height: 'auto', padding: '12px 16px', textAlign: 'start' }}
-                  onClick={() => setNewProductMode('manual')}>
-                  <div>
-                    <div style={{ fontWeight: 800 }}>{L('Manual', 'دستی')}</div>
-                    <Typography.Text type="secondary">{L('Fixed duration, user cap, traffic cap and a fixed price.', 'مدت ثابت، سقف کاربر، سقف حجم و قیمت ثابت.')}</Typography.Text>
-                  </div>
-                </Button>
-                <Button type="text" onClick={() => setAddingProduct(false)}>{L('Cancel', 'انصراف')}</Button>
-              </Space>
+              <div ref={chooserRef} tabIndex={-1}>
+                <Space orientation="vertical" size={10} style={{ width: '100%' }}>
+                  <Typography.Text strong>{L('Choose the panel product type', 'نوع محصول پنل را انتخاب کنید')}</Typography.Text>
+                  <Button block size="large" style={{ height: 'auto', padding: '12px 16px', textAlign: 'start' }}
+                    onClick={() => { setNewProductMode('payg'); focusSoon(chooserRef.current) }}>
+                    <div>
+                      <div style={{ fontWeight: 800 }}>Pay as you go</div>
+                      <Typography.Text type="secondary">{L('Wallet: global fixed fee + per active user, minimum starting balance, no traffic cap.', 'کیف پول: هزینهٔ ثابت سراسری + هر کاربر فعال، حداقل موجودی شروع، بدون سقف حجم.')}</Typography.Text>
+                    </div>
+                  </Button>
+                  <Button block size="large" style={{ height: 'auto', padding: '12px 16px', textAlign: 'start' }}
+                    onClick={() => { setNewProductMode('manual'); focusSoon(chooserRef.current) }}>
+                    <div>
+                      <div style={{ fontWeight: 800 }}>{L('Manual', 'دستی')}</div>
+                      <Typography.Text type="secondary">{L('Fixed duration, user cap, traffic cap and a fixed price.', 'مدت ثابت، سقف کاربر، سقف حجم و قیمت ثابت.')}</Typography.Text>
+                    </div>
+                  </Button>
+                  <Button type="text" onClick={() => { setAddingProduct(false); focusSoon(addButtonRef.current) }}>{L('Cancel', 'انصراف')}</Button>
+                </Space>
+              </div>
             ) : (
-              <Space wrap>
-                <Tag color="blue">{panelModelLabel(newProductMode, ctx.fa)}</Tag>
-                <Button type="primary" onClick={() => {
-                  setProducts([...products, newPanelProduct(newProductMode)])
-                  setAddingProduct(false)
-                  setNewProductMode(null)
-                }}>
-                  {L('Create this product', 'ساخت این محصول')}
-                </Button>
-                <Button type="text" onClick={() => setNewProductMode(null)}>{L('Change type', 'تغییر نوع')}</Button>
-              </Space>
+              <div ref={chooserRef} tabIndex={-1}>
+                <Space wrap>
+                  <Tag color="blue">{panelModelLabel(newProductMode, ctx.fa)}</Tag>
+                  <Button type="primary" onClick={() => {
+                    const created = newPanelProduct(newProductMode)
+                    setProducts([...products, created])
+                    setAddingProduct(false)
+                    setNewProductMode(null)
+                    // The draft card is where the admin works next;
+                    // it is NOT saved until "Save all".
+                    requestAnimationFrame(() => {
+                      const el = productRefs.current[created.id]
+                      el?.focus()
+                      el?.querySelector<HTMLInputElement>('input')?.focus()
+                    })
+                  }}>
+                    {L('Add to draft (not saved yet)', 'افزودن به پیش‌نویس (هنوز ذخیره نشده)')}
+                  </Button>
+                  <Button type="text" onClick={() => { setNewProductMode(null); focusSoon(chooserRef.current) }}>{L('Change type', 'تغییر نوع')}</Button>
+                  <Button type="text" onClick={() => { setAddingProduct(false); setNewProductMode(null); focusSoon(addButtonRef.current) }}>{L('Cancel', 'انصراف')}</Button>
+                </Space>
+              </div>
+            )}
+            {products.length >= PANEL_PRODUCT_LIMITS.count && (
+              <Typography.Text type="warning">
+                {L(`At most ${PANEL_PRODUCT_LIMITS.count} panel products.`, `حداکثر ${fmt(ctx.fa, PANEL_PRODUCT_LIMITS.count)} محصول پنل.`)}
+              </Typography.Text>
             )}
           </Space>
           {(productsError || numericError) && (
-            <Alert type="error" showIcon style={{ marginTop: 12 }} message={productsError || numericError} />
+            <Alert type="error" showIcon style={{ marginTop: 12 }} title={productsError || numericError} />
           )}
         </div>
         <div style={{ border: '1px dashed rgba(148,163,184,0.35)', borderRadius: 12, padding: '12px 14px' }}>
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
             {L('What the buyer gets', 'چیزی که خریدار می‌گیرد')}
+            {productsDirty ? L(' (from the unsaved draft)', ' (بر اساس پیش‌نویس ذخیره‌نشده)') : ''}
           </Typography.Text>
-          {products.some((x) => x.enabled) ? (
+          {enabledProducts.length ? (
             <Space orientation="vertical" size={6} style={{ marginTop: 6, width: '100%' }}>
-              {products.filter((x) => x.enabled).map((x) => (
-                <div key={x.id} style={{ fontWeight: 700, overflowWrap: 'anywhere' }}>{panelProductPreview(x, ctx.fa)}</div>
+              {enabledProducts.map((x) => (
+                <div key={x.id} style={{ fontWeight: 700, overflowWrap: 'anywhere' }}>{panelProductPreview(x, ctx.fa, prices)}</div>
               ))}
             </Space>
           ) : (
-          <div style={{ fontWeight: 700, marginTop: 6, overflowWrap: 'anywhere' }}>
-            {L(
-              `Pay-as-you-go panel (no fixed expiry while the panel wallet has balance) · ${userCapText} · free trial ${fmt(ctx.fa, trialDays)} day(s), up to ${fmt(ctx.fa, trialUsers)} users`,
-              `پنل Pay as you go (بدون انقضای ثابت تا وقتی کیف پول پنل موجودی دارد) · ${userCapText} · تست رایگان ${fmt(ctx.fa, trialDays)} روزه، حداکثر ${fmt(ctx.fa, trialUsers)} کاربر`,
-            )}
-          </div>
+            <div style={{ fontWeight: 700, marginTop: 6, overflowWrap: 'anywhere' }}>
+              {L(
+                'No panel product is on sale: every product is disabled or deleted, so buyers are not offered a panel at all.',
+                'هیچ محصول پنلی برای فروش نیست: همهٔ محصول‌ها غیرفعال یا حذف شده‌اند و به خریدار اصلاً پنلی پیشنهاد نمی‌شود.',
+              )}
+            </div>
           )}
+          <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+            {L(`Free trial: ${fmt(ctx.fa, trialDays)} day(s), up to ${fmt(ctx.fa, trialUsers)} users.`, `تست رایگان: ${fmt(ctx.fa, trialDays)} روز، حداکثر ${fmt(ctx.fa, trialUsers)} کاربر.`)}
+          </Typography.Text>
         </div>
         <div>
-          <Button type="primary" loading={ctx.busy} disabled={ctx.busy || !!userCapError || !!productsError || !!numericError} onClick={() => void saveAll()}>
+          <Button type="primary" loading={ctx.busy} disabled={ctx.busy || !!productsError || !!numericError} onClick={() => void save()}>
             {L('Save all', 'ذخیره همه')}
           </Button>
         </div>

@@ -239,8 +239,17 @@ func writeJSON0600(path string, v any) error {
 	return writeFileAtomic0600(path, append(data, '\n'))
 }
 
+// readJSONFile reads a state JSON file with a hard cap and
+// non-regular refusal (round 16: identity/credential/applied-
+// config/status/usage still went through unbounded os.ReadFile,
+// so a FIFO planted at a state path blocked the agent forever
+// and a huge file loaded whole into memory).
 func readJSONFile(path string, v any) error {
-	data, err := os.ReadFile(path)
+	return readJSONFileBounded(path, v, 32<<20)
+}
+
+func readJSONFileBounded(path string, v any, maxBytes int64) error {
+	data, err := readStateFileBounded(path, maxBytes)
 	if err != nil {
 		return err
 	}
@@ -255,7 +264,7 @@ func loadOrCreateIdentity(cfg *InstanceConfig) (string, error) {
 	}
 	path := filepath.Join(cfg.DataDir, "identity.json")
 	var id identity
-	if err := readJSONFile(path, &id); err == nil {
+	if err := readJSONFileBounded(path, &id, 64<<10); err == nil {
 		// An existing identity file with no/invalid id is corrupt,
 		// not absent: minting a fresh id here would change the
 		// instance the panel approved and break join idempotency.
@@ -281,7 +290,7 @@ func validInstanceID(id string) bool { return instanceIDPattern.MatchString(id) 
 
 func loadCredential(path string) (*Credential, error) {
 	var cred Credential
-	if err := readJSONFile(path, &cred); err != nil {
+	if err := readJSONFileBounded(path, &cred, 64<<10); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
@@ -335,6 +344,22 @@ func loadAppliedConfig(cfg *InstanceConfig) (*appliedConfig, error) {
 		}
 		return nil, fmt.Errorf("read cached node config: %w", err)
 	}
+	if ac.AppliedAt == 0 && (ac.Config != nil || ac.Enabled) {
+		// Round 16: a cache with applied_at=0 (legacy writer,
+		// hand-restored file, torn field) got NO grace deadline
+		// at all -- gateOpen treats deadline 0 as unbounded, so
+		// the cached snapshot served forever past the 72h cap.
+		// Age it by the file's mtime instead: the deadline is
+		// mtime+72h, already past for an old cache, and a future
+		// mtime is clamped to now so it cannot stretch grace.
+		ac.AppliedAt = time.Now().Unix()
+		if info, err := os.Stat(cfg.appliedConfigPath()); err == nil {
+			if mtime := info.ModTime().Unix(); mtime > 0 &&
+				mtime < ac.AppliedAt {
+				ac.AppliedAt = mtime
+			}
+		}
+	}
 	if err := validateAppliedConfig(&ac, time.Now()); err != nil {
 		return nil, fmt.Errorf("cached node config %s is invalid: %w", cfg.appliedConfigPath(), err)
 	}
@@ -373,7 +398,7 @@ func storeAppliedConfig(cfg *InstanceConfig, ac *appliedConfig) error {
 // instance config (for the data dir) and never touches the credential.
 func LoadStatus(cfg *InstanceConfig) (*Status, error) {
 	var st Status
-	if err := readJSONFile(cfg.statusPath(), &st); err != nil {
+	if err := readJSONFileBounded(cfg.statusPath(), &st, 4<<20); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("no status file at %s — the node has not run yet with this config", cfg.statusPath())
 		}

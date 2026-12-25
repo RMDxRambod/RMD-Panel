@@ -232,6 +232,16 @@ func (s *ClientService) anchorTrafficCycle(id string, now time.Time) bool {
 // traffic rather than of the period immediately before now. There is no history to
 // attribute it to a particular month, and the alternative is to discard it.
 func (s *ClientService) resetTrafficCycle(id string, newCount uint64, now time.Time) bool {
+	// Round 16: settle before the rollover zeroes the counter,
+	// exactly like a manual reset — otherwise the owning manual
+	// panel never sees the ending period's delta. A settle
+	// failure defers the rollover to the next sweep.
+	if before, err := s.db.GetClient(id); err == nil && before != nil {
+		if err := s.settleTrafficBeforeErase(before); err != nil {
+			log.Printf("[ClientService] Traffic cycle of %s deferred: billing settle failed: %v", id, err)
+			return false
+		}
+	}
 	// Taken, not merely cleared: the swap is atomic, so bytes a relay adds after
 	// this point belong to the new period and every byte added before it is counted
 	// in the old one. Clearing and reading separately would lose whatever landed in

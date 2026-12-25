@@ -950,7 +950,10 @@ class MiniApp:
             }
         return {
             "sellable": sellable, "card": card, "panel": panel,
-            "cap_reached": dns_sales.panel_sales_cap_reached(conn),
+            # Cap blocks only NEW panels: an existing owner
+            # still sees/renews their own panel at a full shop.
+            "cap_reached": dns_sales.panel_sales_cap_blocks(
+                conn, user_id),
             "min_balance": dns_sales.panel_min_balance(conn),
             # Both limits of a new panel, shown before the
             # buyer confirms: PAYG duration is balance-based
@@ -979,11 +982,13 @@ class MiniApp:
             } for o in dns_sales.list_offers(
                 conn, MAIN, "reseller", enabled_only=True)
                 if sellable and dns_sales.offer_sellable(
-                    conn, MAIN, o)],
+                    conn, MAIN, o, telegram_user_id=user_id,
+                    now=self.app.now())],
             "trial_days": int(self.settings_cache.get(
                 "panel_trial_days") or 0) if (
                     hasattr(self, "settings_cache")
                     and sellable and existing is None
+                    and not dns_sales.panel_sales_cap_reached(conn)
                     and not self._trial_claimed(
                         conn, "main-panel", user_id)) else 0,
         }
@@ -1046,7 +1051,8 @@ class MiniApp:
             for offer in dns_sales.list_offers(
                     conn, self.scope, "dns", enabled_only=True):
                 if not dns_sales.offer_sellable(
-                        conn, self.scope, offer):
+                        conn, self.scope, offer,
+                        now=self.app.now()):
                     continue
                 offers.append({
                     "id": offer["id"],
@@ -1602,7 +1608,8 @@ class MiniApp:
                 conn, body.get("offer_id", ""))
             if offer is None or offer["kind"] != "dns" or \
                     not dns_sales.offer_sellable(
-                        conn, self.scope, offer):
+                        conn, self.scope, offer,
+                        now=self.app.now()):
                 raise MiniAppError("این پلن فعال نیست.", 404)
             amount, off, _code = self._amount_off(
                 conn, settings, user, offer,
@@ -1617,7 +1624,8 @@ class MiniApp:
             offer = dns_sales.get_offer(conn, body.get("offer_id", ""))
             if offer is None or offer["kind"] != "dns" or \
                     not dns_sales.offer_sellable(
-                        conn, self.scope, offer):
+                        conn, self.scope, offer,
+                        now=self.app.now()):
                 raise MiniAppError("این پلن فعال نیست.", 404)
             renew_id = str(body.get("renew_user_id") or "")
             if renew_id:
@@ -2229,6 +2237,10 @@ class MiniApp:
                 if claimed or self.bot._my_panel(conn, uid):
                     raise MiniAppError(
                         "تست رایگان پنل قبلاً استفاده شده است.")
+                if dns_sales.panel_sales_cap_reached(conn):
+                    raise MiniAppError(
+                        "سقف فروش پنل تکمیل شده است؛ فعلاً پنل "
+                        "جدید (حتی تستی) ساخته نمی‌شود.")
                 offer = {"duration_months": 0, "duration_days": days,
                          "allowed_plans": '["gaming"]',
                          "plan": "gaming",
@@ -2257,13 +2269,18 @@ class MiniApp:
                 self._join_gate(conn, settings, user)
                 offer = dns_sales.get_offer(
                     conn, body.get("offer_id", ""))
+                existing = self.bot._my_panel(conn, uid)
                 if offer is None or offer["kind"] != "reseller" \
                         or offer["owner"] != MAIN or \
                         not dns_sales.offer_sellable(
-                            conn, MAIN, offer):
+                            conn, MAIN, offer,
+                            telegram_user_id=uid,
+                            renew_reseller_id=(
+                                existing["id"] if existing
+                                else ""),
+                            now=self.app.now()):
                     raise MiniAppError(
                         "این محصول پنل فعال نیست.", 404)
-                existing = self.bot._my_panel(conn, uid)
                 amount, off, code = self._amount_off(
                     conn, settings, user, offer,
                     str(body.get("discount_code") or "").strip())

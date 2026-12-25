@@ -94,6 +94,11 @@ func (a *API) settleClientBilling(clientID string) error {
 // in one transaction (round 12), then refreshes the service index
 // and fires the lifecycle hook the service delete used to fire.
 func (a *API) deleteClientAtomic(id string, before *database.Client) error {
+	// Round 16: fold usage into the owning manual panel's
+	// accumulator before the counter disappears.
+	if err := a.settleClientBilling(id); err != nil {
+		return err
+	}
 	if err := a.db.DeleteClientsAndEndBilling([]string{id}, time.Now().Unix(), true); err != nil {
 		return err
 	}
@@ -593,6 +598,12 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 	if clientID, ok := strings.CutSuffix(id, "/reset-traffic"); ok {
 		if r.Method != http.MethodPost {
 			httpx.WriteMethodNotAllowed(w, "POST")
+			return
+		}
+		// Round 16: settle the owning panel before the counter
+		// is erased (manual accumulator fold).
+		if err := a.settleClientBilling(clientID); err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 			return
 		}
 		if err := a.clients.ResetClientTraffic(clientID); err != nil {

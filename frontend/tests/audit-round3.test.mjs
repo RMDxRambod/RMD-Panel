@@ -141,11 +141,14 @@ test('18. login logo fallback + empty validation; portal Enter/busy/countdown', 
   assert.match(portal, /data-expires/)
 })
 
-test('19. write-capable API key create/upgrade/rotate send reauth', () => {
-  assert.match(apiGateway, /sensitiveScopes\(scopes\)[^}]*setReauthFor\(\{ kind: 'create' \}\)/)
-  assert.match(apiGateway, /sensitiveScopes\(editScopes\)[^}]*setReauthFor\(\{ kind: 'update' \}\)/)
-  assert.match(apiGateway, /sensitiveScopes\(k\.scopes\)/)
+test('19. API key create/upgrade/rotate/revoke/rate-raise send reauth', () => {
+  // Round 15/16: creating or rotating ANY key, revoking, scope
+  // upgrade and effective rate raise all reauth from a session.
+  assert.match(apiGateway, /setReauthFor\(\{ kind: 'create' \}\)/)
+  assert.match(apiGateway, /sensitiveScopes\(editScopes\) \|\| rateRaise/)
+  assert.match(apiGateway, /setReauthFor\(\{ kind: 'rotate', key: k \}\)/)
+  assert.match(apiGateway, /setReauthFor\(\{ kind: 'revoke', key: k \}\)/)
   assert.match(apiGateway, /create\.mutateAsync\(r\)/)
   assert.match(apiGateway, /update\.mutateAsync\(r\)/)
-  assert.match(apiGateway, /kind: 'rotate', reauth: r/)
+  assert.match(apiGateway, /kind: reauthFor\.kind, reauth: r/)
 })

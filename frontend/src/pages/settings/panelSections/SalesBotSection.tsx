@@ -8,7 +8,7 @@ import type { SalesPlan } from '../../../api/types'
 import { errText, gamingOnlyPlans, profileLabel, useSalesBot } from '../../../lib/panel'
 import { LoadError } from '../../../components/ui'
 import CapInput from '../../../components/CapInput'
-import { fmtNum, fmtUnixDateTime, statusLabel } from '../../../lib/locale'
+import { fmtNum, fmtUnixDateTime, localeNumberProps, statusLabel } from '../../../lib/locale'
 
 // Sales bot (Settings > Sales bot, also the "Orders / Sales bot" nav entry):
 // connection, plans & prices, card-to-card payment, then bot texts folded
@@ -351,7 +351,10 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
             // Exact buyer wording from the bot (sbPlanButton/sbPlanLine).
             const botDays = p.days === null ? '—' : p.days <= 0 ? L('lifetime', 'مادام‌العمر') : `${p.days} ${L('days', 'روز')}`
             const botVolume = p.traffic_gb === null ? '—' : p.traffic_gb > 0 ? `${p.traffic_gb} GB` : L('unlimited', 'نامحدود')
-            const botPrice = p.price !== null && p.price > 0 ? `${p.price.toLocaleString('en-US')} ${L('Toman', 'تومان')}` : L('free', 'رایگان')
+            // A cleared price is an incomplete draft (dash), never
+            // "free"; a stored 0 on a disabled package is "no price"
+            // and an enabled one cannot be saved without a price.
+            const botPrice = p.price === null ? '—' : p.price > 0 ? `${p.price.toLocaleString('en-US')} ${L('Toman', 'تومان')}` : L('no price', 'بدون قیمت')
             const botButton = `${botDays} · ${botVolume} · ${botPrice}`
             const displayName = (fa ? p.label_fa : p.label_en) || p.name
             const botLine = displayName && displayName !== profileLabel(p.profile_plan, fa) ? `${displayName} — ${botButton}` : botButton
@@ -387,8 +390,11 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
                   <Typography.Text strong style={{ fontSize: 15, flex: '1 1 220px', minWidth: 0 }}>{title}</Typography.Text>
                   <Space size={8}>
-                    <Switch checked={p.enabled} onChange={(v) => upd({ enabled: v })} aria-label={L('Package enabled', 'فعال بودن بسته')} />
-                    <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
+                    <Switch checked={p.enabled} onChange={(v) => upd({ enabled: v })} aria-label={`${L('Package enabled', 'فعال بودن بسته')}: ${title}`} />
+                    <button type="button" tabIndex={-1} onClick={() => upd({ enabled: !p.enabled })}
+                      style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', font: 'inherit', color: 'inherit' }}>
+                      <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
+                    </button>
                   </Space>
                 </div>
 
@@ -442,7 +448,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                   )}
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 16, marginTop: 14 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(170px, 100%), 1fr))', gap: 16, marginTop: 14 }}>
                   {field(
                     L('Volume cap', 'سقف حجم'),
                     <CapInput
@@ -459,9 +465,10 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                       value={p.price}
                       min={0}
                       placeholder={fa ? '۱۵۰٬۰۰۰' : '150,000'}
-                      formatter={(v) => (v === undefined || v === null ? '' : fmtNum(fa, Number(v)))}
-                      parser={(v) => Number(String(v ?? '').replace(/[۰-۹]/g, (c) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(c))).replace(/[^0-9]/g, '')) as 0}
+                      {...localeNumberProps(fa)}
                       style={{ width: '100%' }}
+                      status={p.price === null || (p.enabled && p.price <= 0) ? 'error' : undefined}
+                      aria-invalid={p.price === null || (p.enabled && p.price <= 0) || undefined}
                       onChange={(v) => upd({ price: typeof v === 'number' ? v : null })}
                       aria-label={L('Price (Toman)', 'قیمت (تومان)')}
                     />,
@@ -516,9 +523,17 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                   >
                     {L('Copy', 'کپی')}
                   </Button>
-                  <Button danger icon={<DeleteOutlined />} onClick={() => setPlans(plans.filter((_, j) => j !== i))}>
-                    {L('Delete', 'حذف')}
-                  </Button>
+                  <Popconfirm
+                    title={L(`Delete package “${title}”?`, `بستهٔ «${title}» حذف شود؟`)}
+                    okText={L('Delete', 'حذف')}
+                    okButtonProps={{ danger: true }}
+                    cancelText={L('Cancel', 'انصراف')}
+                    onConfirm={() => setPlans(plans.filter((_, j) => j !== i))}
+                  >
+                    <Button danger icon={<DeleteOutlined />} aria-label={`${L('Delete package', 'حذف بسته')}: ${title}`}>
+                      {L('Delete', 'حذف')}
+                    </Button>
+                  </Popconfirm>
                 </Space>
               </div>
             )
@@ -563,7 +578,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                 const profile = 'gaming'
                 setPlans([
                   ...plans,
-                  { id: `plan-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, name: profileLabel(profile, fa), profile_plan: profile, days: 30, traffic_gb: 0, price: 0, currency: 'تومان', enabled: false },
+                  { id: `plan-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, name: profileLabel(profile, fa), profile_plan: profile, days: 30, traffic_gb: null, price: null, currency: 'تومان', enabled: false },
                 ])
               }}
             >
@@ -622,7 +637,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
             ]}
           />
           <div style={{ maxWidth: 560 }}>{cfgField('brand_name', L('Brand name', 'نام برند'))}</div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 16 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(260px, 100%), 1fr))', gap: 16 }}>
             {templates.map((t) => textField(t.base, t.en, t.fa))}
           </div>
           <Space wrap align="center">
@@ -649,7 +664,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                     <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
                       {L('Leave empty to use the Telegram manager for everything.', 'خالی بگذارید تا همه‌چیز به مدیر تلگرام برود.')}
                     </Typography.Text>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 16 }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(240px, 100%), 1fr))', gap: 16 }}>
                       {cfgField('order_telegram_id', L('Order-approval chat override (empty = manager)', 'مقصد جایگزین تأیید سفارش (خالی = مدیر)'), false, true)}
                       {cfgField('alert_telegram_id', L('Alert chat override (empty = manager)', 'مقصد جایگزین هشدارها (خالی = مدیر)'), false, true)}
                       {cfgField('renewal_telegram_id', L('Renewal-reminder chat override (empty = manager)', 'مقصد جایگزین یادآوری تمدید (خالی = مدیر)'), false, true)}

@@ -165,6 +165,78 @@ def write_journal(journal, state):
     fsync_dir(journal.parent)
 
 
+def prev_pin_path(use_rmd, data_only):
+    """Root pin for the RMD .prev rollback binary (round 16).
+    The helper trusts only this pin, never the service-writable
+    .update-state.json; restore swapped .prev without touching
+    the pin, so rollback silently refused forever after."""
+    override = os.environ.get('RMD_RESTORE_PREV_PIN_FILE')
+    if override:
+        return Path(override)
+    if use_rmd and not data_only:
+        return Path('/etc/rmd-panel/rmd-panel.prev.pin')
+    return None
+
+
+def sync_prev_pin(pin, target):
+    """Point the pin at the restored .prev (SHA computed from
+    the file itself, version from the restored state when it
+    is a sane semver), or remove a stale pin when the restore
+    brought no .prev."""
+    if pin is None:
+        return
+    prev = target / 'rmd-panel.prev'
+    if not prev.is_file() or prev.is_symlink():
+        pin.unlink(missing_ok=True)
+        if pin.parent.is_dir():
+            fsync_dir(pin.parent)
+        return
+    version = ''
+    state_path = target / '.update-state.json'
+    try:
+        with state_path.open() as fh:
+            state = json.load(fh)
+        candidate = str(state.get('previous_version') or '')
+        if re.fullmatch(r'v?[0-9]+\.[0-9]+\.[0-9]+'
+                        r'(-[A-Za-z0-9][A-Za-z0-9.-]*)?', candidate):
+            version = candidate
+    except (OSError, ValueError):
+        version = ''
+    pin.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pin.with_name(pin.name + '.new')
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        fh.write('%s %s\n' % (sha256_file(prev), version))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, 0o600)
+    if os.geteuid() == 0:
+        os.chown(tmp, 0, 0)
+    os.replace(tmp, pin)
+    fsync_dir(pin.parent)
+
+
+def restore_prev_pin(pin, saved):
+    """Undo a pin sync after a swap rollback: saved is the old
+    pin content, or None when no pin existed before."""
+    if pin is None:
+        return
+    if saved is None:
+        pin.unlink(missing_ok=True)
+    else:
+        pin.parent.mkdir(parents=True, exist_ok=True)
+        tmp = pin.with_name(pin.name + '.new')
+        with open(tmp, 'w', encoding='utf-8') as fh:
+            fh.write(saved)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        if os.geteuid() == 0:
+            os.chown(tmp, 0, 0)
+        os.replace(tmp, pin)
+    if pin.parent.is_dir():
+        fsync_dir(pin.parent)
+
+
 def stage_archive(archive, stage):
     if not archive.is_file():
         fail('Backup archive does not exist or is not a file.')
@@ -509,11 +581,9 @@ def run():
             if ancestor.is_symlink():
                 fail('Restore directory and its parents must not be symlinks.')
         journal = target.parent / ("." + target.name + "-restore-journal.json")
-        if journal.exists() or journal.is_symlink():
-            fail("A previous restore journal exists at " + str(journal)
-                 + "; a restore may have been interrupted mid-swap. "
-                 "Inspect the journal and the pre-restore backup it names, "
-                 "finish or undo that restore by hand, then remove the journal.")
+        # Journal recovery runs AFTER the locks below (round
+        # 16): recovering (unmask/restart/delete) without the
+        # install lock could fight a live operation.
         # Lock the destination directory itself first (the
         # pre-round-7 restore lock): a directory another restore
         # or operator process has flocked must not be restored
@@ -572,6 +642,93 @@ def run():
             os.close(dir_lock_fd)
             fail('Another install/update/restore operation is already '
                  'running for this install; nothing was changed.')
+        if journal.exists() or journal.is_symlink():
+            # Round 16: the journal is written BEFORE mask/stop/
+            # backup, so a power cut in that window no longer
+            # leaves a masked/stopped service with no record.
+            # A pre-swap journal (nothing moved/installed) is
+            # recovered automatically here, under the locks:
+            # incomplete backup removed, mask state restored,
+            # service restarted if it was running. A swap-phase
+            # or unreadable journal still needs a human.
+            recovered = False
+            try:
+                with journal.open() as fh:
+                    old_state = json.load(fh)
+            except (OSError, ValueError):
+                old_state = None
+            if isinstance(old_state, dict) \
+                    and old_state.get('phase') in \
+                        ('preparing', 'masked', 'backup') \
+                    and not old_state.get('moved') \
+                    and not old_state.get('installed'):
+                old_backup = str(old_state.get('pre_restore_backup')
+                                 or '')
+                if old_backup and not old_state.get('backup_complete'):
+                    backup_path = Path(old_backup)
+                    if backup_path.name.startswith(
+                            'whiteprivatedns-before-restore-') \
+                            and backup_path.parent in \
+                                (Path('/root'), target.parent):
+                        backup_path.unlink(missing_ok=True)
+                if not data_only:
+                    old_prev_mask = str(old_state.get('prev_mask')
+                                        or '')
+                    old_was_active = bool(old_state.get('was_active'))
+                    if old_prev_mask != 'masked':
+                        subprocess.run(
+                            ['systemctl', 'unmask', service],
+                            check=False)
+                    if old_was_active:
+                        if old_prev_mask == 'masked':
+                            subprocess.run(
+                                ['systemctl', 'unmask', service],
+                                check=False)
+                        subprocess.run(
+                            ['systemctl', 'start', service],
+                            check=False)
+                        if old_prev_mask:
+                            remask = ['systemctl', 'mask']
+                            if old_prev_mask == 'masked-runtime':
+                                remask.append('--runtime')
+                            remask.append(service)
+                            subprocess.run(remask, check=False)
+                    elif old_prev_mask == 'masked-runtime':
+                        subprocess.run(
+                            ['systemctl', 'mask', '--runtime',
+                             service], check=False)
+                journal.unlink(missing_ok=True)
+                fsync_dir(journal.parent)
+                recovered = True
+                print('Recovered an interrupted pre-swap restore: '
+                      'incomplete backup removed, service state '
+                      'restored, journal cleared.', flush=True)
+            if not recovered:
+                fail("A previous restore journal exists at "
+                     + str(journal)
+                     + "; a restore may have been interrupted "
+                     "mid-swap. Inspect the journal and the "
+                     "pre-restore backup it names, finish or "
+                     "undo that restore by hand, then remove "
+                     "the journal.")
+        # Stale restore work dirs from a power cut (round 17):
+        # under the install lock no live restore owns them.
+        # Recovery dirs hold original files and are reported,
+        # never swept.
+        for stale in target.parent.glob('.whiteprivatedns-restore-*'):
+            if stale.name.startswith(
+                    '.whiteprivatedns-restore-stage-'):
+                continue
+            if stale.is_symlink():
+                stale.unlink(missing_ok=True)
+            elif stale.is_dir():
+                shutil.rmtree(stale, ignore_errors=True)
+        for recovery_dir in target.parent.glob(
+                'whiteprivatedns-restore-recovery-*'):
+            print('WARNING: restore recovery files retained at '
+                  + str(recovery_dir)
+                  + '; inspect and remove them manually once the '
+                  'panel is verified.', file=sys.stderr)
         for name in ALL_NAMES:
             path = target / name
             if path.exists() or path.is_symlink():
@@ -695,6 +852,15 @@ def run():
             masked = False
             prev_mask = ''
             mask_warning = ''
+            backup = ''
+            backup_complete = False
+            rollback_incomplete = False
+            pin = prev_pin_path(use_rmd, data_only)
+            saved_pin = None
+            if pin is not None and pin.is_file() \
+                    and not pin.is_symlink():
+                saved_pin = pin.read_text(encoding='utf-8',
+                                          errors='replace')
 
             def restore_mask_state():
                 """Return the service to its pre-restore mask
@@ -731,7 +897,22 @@ def run():
                 was_active = subprocess.run(
                     ['systemctl', 'is-active', '--quiet', service]
                 ).returncode == 0
+            state = {"target": str(target),
+                     "archive": str(args.archive),
+                     "archive_sha256": sha256_file(args.archive),
+                     "pre_restore_backup": "",
+                     "backup_complete": False,
+                     "phase": "preparing",
+                     "service": service if not data_only else "",
+                     "was_active": was_active,
+                     "prev_mask": "",
+                     "prev_pin_existed": saved_pin is not None,
+                     "moved": [], "installed": [], "removed": []}
             try:
+                # Journal BEFORE mask/stop/backup (round 16): a
+                # power cut anywhere after this point leaves a
+                # record the next restore can recover from.
+                write_journal(journal, state)
                 if not data_only:
                     # Round 13: persistently mask BEFORE the
                     # swap. A reboot mid-restore used to boot
@@ -757,17 +938,26 @@ def run():
                               'mask state of ' + service
                               + '; it will be unmasked after the '
                               'restore.', file=sys.stderr)
+                    state["was_active"] = was_active
+                    state["prev_mask"] = prev_mask
+                    write_journal(journal, state)
                     subprocess.run(['systemctl', 'mask', service],
                                    check=True)
                     masked = True
+                    state["phase"] = "masked"
+                    write_journal(journal, state)
                     subprocess.run(['systemctl', 'stop', service],
                                    check=True)
                     stopped = True
                     state = subprocess.check_output(['systemctl', 'show', service, '--property=ActiveState', '--value'], text=True).strip()
                     if state not in ('inactive', 'failed'):
                         fail('Service did not stop; no data was replaced.')
+                state["phase"] = "backup"
+                write_journal(journal, state)
                 fd, backup = tempfile.mkstemp(prefix='whiteprivatedns-before-restore-', suffix='.tar.gz', dir=backup_dir)
                 os.close(fd)
+                state["pre_restore_backup"] = backup
+                write_journal(journal, state)
                 with tarfile.open(backup, 'w:gz', dereference=False) as out:
                     for name in ALL_NAMES:
                         # A symlinked marker is not real state
@@ -786,13 +976,12 @@ def run():
                             with check.extractfile(member) as fh:
                                 while fh.read(1024 * 1024):
                                     pass
+                backup_complete = True
+                state["backup_complete"] = True
+                state["phase"] = "swap"
+                write_journal(journal, state)
                 print('Current state backup: ' + backup, flush=True)
                 print('Archive SHA-256: ' + sha256_file(args.archive), flush=True)
-                state = {"target": str(target), "archive": str(args.archive),
-                         "archive_sha256": sha256_file(args.archive),
-                         "pre_restore_backup": backup,
-                         "moved": [], "installed": [], "removed": []}
-                write_journal(journal, state)
                 moved = []
                 installed = []
                 removed = []
@@ -839,6 +1028,7 @@ def run():
                         for name in moved:
                             os.replace(original / name, target / name)
                     except BaseException:
+                        rollback_incomplete = True
                         # Keep the journal: rollback itself was interrupted
                         # or incomplete and the next run must not proceed
                         # as if nothing happened.
@@ -847,9 +1037,14 @@ def run():
                         print('Rollback incomplete. Original files retained at: ' + str(recovery), file=sys.stderr)
                         print('Complete pre-restore archive: ' + backup, file=sys.stderr)
                         raise
+                    restore_prev_pin(pin, saved_pin)
                     journal.unlink(missing_ok=True)
                     fsync_dir(journal.parent)
                     raise
+                # Pin sync BEFORE the journal goes (round 16):
+                # a crash between swap and pin sync is still
+                # journaled, and rollback restores the old pin.
+                sync_prev_pin(pin, target)
                 journal.unlink(missing_ok=True)
                 fsync_dir(journal.parent)
                 mask_warning = restore_mask_state()
@@ -862,6 +1057,14 @@ def run():
                 # is restarted automatically instead of being left
                 # down. If rollback was incomplete the journal
                 # still exists and the service stays stopped.
+                # An incomplete pre-restore backup is removed so
+                # it is never mistaken for a complete copy
+                # (round 16).
+                if backup and not backup_complete:
+                    Path(backup).unlink(missing_ok=True)
+                if not rollback_incomplete and journal.exists():
+                    journal.unlink(missing_ok=True)
+                    fsync_dir(journal.parent)
                 if masked and not journal.exists():
                     if prev_mask and was_active:
                         # It was running despite the mask:

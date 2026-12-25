@@ -533,6 +533,21 @@ func (ws *WebServer) saveWalletWithTx(prev, next *database.ResellerWallet, amoun
 // outside the lock, so a concurrent bill/credit was lost (or the
 // mode change was). mutate runs under the lock on the stored row.
 func (ws *WebServer) setWalletBillingMode(resellerID, mode string, now, trialEndsAt int64, mutate func(*database.ResellerWallet)) error {
+	return ws.setWalletBillingModeErr(resellerID, mode, now, trialEndsAt, func(w *database.ResellerWallet) error {
+		if mutate != nil {
+			mutate(w)
+		}
+		return nil
+	})
+}
+
+// setWalletBillingModeErr is setWalletBillingMode with a mutate
+// that can refuse (round 16): a manual-renewal baseline that
+// cannot be read must abort the mode change, never save a wallet
+// whose seen map was silently emptied (the next sync would then
+// count every user's whole history against the new term, or the
+// carry maths would read a fabricated accumulator).
+func (ws *WebServer) setWalletBillingModeErr(resellerID, mode string, now, trialEndsAt int64, mutate func(*database.ResellerWallet) error) error {
 	paygMu.Lock()
 	defer paygMu.Unlock()
 	w, err := ws.ensureResellerWallet(resellerID, mode, now, trialEndsAt)
@@ -548,7 +563,9 @@ func (ws *WebServer) setWalletBillingMode(resellerID, mode string, now, trialEnd
 	w.LastBilledAt = now
 	w.UpdatedAt = now
 	if mutate != nil {
-		mutate(w)
+		if err := mutate(w); err != nil {
+			return err
+		}
 	}
 	return ws.db.SaveResellerWalletIfResellerExists(*w)
 }
@@ -664,58 +681,12 @@ func (ws *WebServer) syncManualWalletPre(wallet *database.ResellerWallet, resell
 			}
 		}
 	}
-	seen := wallet.ManualTrafficSeen
-	if seen == nil {
-		seen = map[string]int64{}
-	}
-	used := wallet.ManualTrafficUsedBytes
-	present := make(map[string]bool, len(clients))
-	dirty := wallet.ManualTrafficSeen == nil
+	totals := make(map[string]int64, len(clients))
 	for _, c := range clients {
-		present[c.ID] = true
-		total := int64(c.TrafficUsedBytes)
-		if c.TrafficUsedBytes > math.MaxInt64 {
-			total = math.MaxInt64
-		}
-		if ws.clients != nil {
-			if pending := ws.clients.PendingTraffic(c.ID); pending > 0 {
-				if int64(pending) > math.MaxInt64-total {
-					total = math.MaxInt64
-				} else {
-					total += int64(pending)
-				}
-			}
-		}
-		prev, known := seen[c.ID]
-		switch {
-		case !known:
-			// A user first seen in this term: everything they
-			// consumed counts (conversion/renewal baselines
-			// pre-existing users into the seen map).
-			used = saturatingAddInt64(used, total)
-		case total >= prev:
-			used = saturatingAddInt64(used, total-prev)
-		default:
-			// Per-client reset: the post-reset bytes are new
-			// consumption, the pre-reset bytes stay counted.
-			used = saturatingAddInt64(used, total)
-		}
-		if !known || seen[c.ID] != total {
-			seen[c.ID] = total
-			dirty = true
-		}
+		totals[c.ID] = ws.clientTrafficTotal(c)
 	}
-	for id := range seen {
-		if !present[id] {
-			delete(seen, id)
-			dirty = true
-		}
-	}
-	if used != wallet.ManualTrafficUsedBytes {
-		dirty = true
-	}
-	wallet.ManualTrafficUsedBytes = used
-	wallet.ManualTrafficSeen = seen
+	dirty := foldManualTraffic(wallet, totals)
+	used := wallet.ManualTrafficUsedBytes
 	if now > wallet.LastBilledAt {
 		wallet.LastBilledAt = now
 		dirty = true
@@ -740,34 +711,182 @@ func (ws *WebServer) syncManualWalletPre(wallet *database.ResellerWallet, resell
 	return ws.walletResultPre(wallet, pre)
 }
 
-// resetManualTrafficLocked starts a fresh manual volume:
-// accumulator to zero and every current user baselined at their
-// present usage, so only consumption from now on counts.
-// Caller holds paygMu; mutate runs on the stored wallet row.
-func (ws *WebServer) manualTrafficBaseline(resellerID string) map[string]int64 {
-	seen := map[string]int64{}
+// clientTrafficTotal is one user's consumed bytes: stored usage
+// plus the local engine's not-yet-flushed pending bytes.
+func (ws *WebServer) clientTrafficTotal(c *database.Client) int64 {
+	total := int64(c.TrafficUsedBytes)
+	if c.TrafficUsedBytes > math.MaxInt64 {
+		total = math.MaxInt64
+	}
+	if ws.clients != nil {
+		if pending := ws.clients.PendingTraffic(c.ID); pending > 0 {
+			if int64(pending) > math.MaxInt64-total {
+				total = math.MaxInt64
+			} else {
+				total += int64(pending)
+			}
+		}
+	}
+	return total
+}
+
+// foldManualTraffic folds current per-client totals into the
+// wallet accumulator and re-baselines the seen map to those
+// totals, in memory. It reports whether anything moved. A user
+// first seen in this term counts everything they consumed
+// (conversion/renewal baselines pre-existing users into the seen
+// map); a per-client reset counts its post-reset bytes again
+// while the pre-reset bytes stay counted; a deleted user's
+// already-counted bytes stay counted and their seen entry drops.
+// Round 16: this fold only sees totals that still exist — a
+// reset or delete that lands BEFORE any fold erases the delta
+// since the last fold, so every reset/delete path settles
+// (billResellerWallet) before mutating the client.
+func foldManualTraffic(wallet *database.ResellerWallet, totals map[string]int64) bool {
+	seen := wallet.ManualTrafficSeen
+	dirty := seen == nil
+	if seen == nil {
+		seen = map[string]int64{}
+	}
+	used := wallet.ManualTrafficUsedBytes
+	for id, total := range totals {
+		prev, known := seen[id]
+		switch {
+		case !known:
+			used = saturatingAddInt64(used, total)
+		case total >= prev:
+			used = saturatingAddInt64(used, total-prev)
+		default:
+			used = saturatingAddInt64(used, total)
+		}
+		if !known || seen[id] != total {
+			seen[id] = total
+			dirty = true
+		}
+	}
+	for id := range seen {
+		if _, present := totals[id]; !present {
+			delete(seen, id)
+			dirty = true
+		}
+	}
+	if used != wallet.ManualTrafficUsedBytes {
+		dirty = true
+	}
+	wallet.ManualTrafficUsedBytes = used
+	wallet.ManualTrafficSeen = seen
+	return dirty
+}
+
+// manualTrafficTotals reads every current user's total for one
+// panel. The error is surfaced (round 16): the old baseline
+// helper swallowed a list failure into an empty map, so a
+// renewal saved an empty seen map and the next sync counted
+// every user's whole history against the fresh term.
+func (ws *WebServer) manualTrafficTotals(resellerID string) (map[string]int64, error) {
 	heads, err := ws.db.ListClientBillingHeads()
 	if err != nil {
-		return seen
+		return nil, err
 	}
+	totals := map[string]int64{}
 	for i := range heads {
 		c := &heads[i]
 		if c.OwnerResellerID != resellerID {
 			continue
 		}
-		total := int64(c.TrafficUsedBytes)
-		if c.TrafficUsedBytes > math.MaxInt64 {
-			total = math.MaxInt64
-		}
-		if ws.clients != nil {
-			if pending := ws.clients.PendingTraffic(c.ID); pending > 0 &&
-				int64(pending) <= math.MaxInt64-total {
-				total += int64(pending)
+		totals[c.ID] = ws.clientTrafficTotal(c)
+	}
+	return totals, nil
+}
+
+// beginManualTerm starts a fresh manual volume for orderID (the
+// panel order renewing/converting the panel; "" for an admin
+// renewal, which is never idempotent-skipped): under paygMu it
+// folds the current totals into the old term's accumulator,
+// derives the unconsumed carry from oldCap, then resets the
+// accumulator and baselines every user at the SAME totals — so
+// consumption between an earlier sync and the baseline is
+// neither free nor double-counted (round 16; the old flow
+// synced, computed the carry, saved the cap, and only then
+// baselined, gifting whatever was consumed in between). The
+// carry persists on the wallet (ManualCarryBytes) beside
+// ManualOrderID, so a retry that finds the reset already landed
+// returns the exact carry for the cap save that follows.
+// Caller holds the tenant's cap lock (lock order cap -> paygMu).
+func (ws *WebServer) beginManualTerm(resellerID, orderID string, oldCap, now int64) (carry int64, err error) {
+	paygMu.Lock()
+	defer paygMu.Unlock()
+	wallet, err := ws.ensureResellerWallet(resellerID, database.BillingManual, now, 0)
+	if err != nil {
+		return 0, err
+	}
+	if orderID != "" && wallet.BillingMode == database.BillingManual &&
+		wallet.ManualOrderID == orderID {
+		return wallet.ManualCarryBytes, nil // reset already landed
+	}
+	totals, err := ws.manualTrafficTotals(resellerID)
+	if err != nil {
+		return 0, err
+	}
+	wasManual := wallet.BillingMode == database.BillingManual
+	if wasManual {
+		foldManualTraffic(wallet, totals)
+		if oldCap > 0 {
+			carry = oldCap - wallet.ManualTrafficUsedBytes
+			if carry < 0 {
+				carry = 0
 			}
 		}
-		seen[c.ID] = total
 	}
-	return seen
+	wallet.BillingMode = database.BillingManual
+	wallet.TrialEndsAt = 0
+	wallet.ManualTrafficUsedBytes = 0
+	wallet.ManualTrafficSeen = totals
+	wallet.ManualOrderID = orderID
+	wallet.ManualCarryBytes = carry
+	wallet.Suspended = false
+	wallet.LastBilledAt = now
+	wallet.UpdatedAt = now
+	if err := ws.db.SaveResellerWalletIfResellerExists(*wallet); err != nil {
+		return 0, err
+	}
+	return carry, nil
+}
+
+// baselineManualClient records a just-assigned user's current
+// total in a manual panel's seen map (round 16), so usage from
+// before the assignment is not counted against the manual cap
+// at the next sync (a first-seen user otherwise counts their
+// whole history). No-op for non-manual panels and for a user
+// already baselined.
+func (ws *WebServer) baselineManualClient(resellerID, clientID string, now int64) error {
+	wallet, err := ws.db.GetResellerWallet(resellerID)
+	if err != nil || wallet == nil || wallet.BillingMode != database.BillingManual {
+		return nil
+	}
+	if _, known := wallet.ManualTrafficSeen[clientID]; known {
+		return nil
+	}
+	totals, err := ws.manualTrafficTotals(resellerID)
+	if err != nil {
+		return err
+	}
+	total, present := totals[clientID]
+	if !present {
+		return nil
+	}
+	return ws.setWalletBillingModeErr(resellerID, "", now, 0, func(w *database.ResellerWallet) error {
+		if w.BillingMode != database.BillingManual {
+			return nil
+		}
+		if w.ManualTrafficSeen == nil {
+			w.ManualTrafficSeen = map[string]int64{}
+		}
+		if _, known := w.ManualTrafficSeen[clientID]; !known {
+			w.ManualTrafficSeen[clientID] = total
+		}
+		return nil
+	})
 }
 
 // billResellerWallet accrues fixed + per-user fees up to now.

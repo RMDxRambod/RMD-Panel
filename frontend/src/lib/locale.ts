@@ -8,6 +8,36 @@ export const localeOf = (fa: boolean) => (fa ? 'fa-IR' : 'en-US')
 export const fmtNum = (fa: boolean, n: number) =>
   Number(n || 0).toLocaleString(localeOf(fa))
 
+// Persian/Arabic digits typed into a numeric field are real input,
+// not a reason to bounce the field back to its old value: antd's
+// InputNumber parses with Number(), so "۱۲۳" became NaN and the
+// controlled value snapped back. Every cap/price InputNumber uses
+// this parser/formatter pair. Clearing the field parses to null
+// (an incomplete draft that blocks saving), never to 0 — a cleared
+// price must not preview as "free" and a cleared cap must not
+// become unlimited.
+export const parseLocaleNumber = (v: string | undefined): number | null => {
+  const cleaned = String(v ?? '')
+    .replace(/[۰-۹]/g, (c) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(c)))
+    .replace(/[٠-٩]/g, (c) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(c)))
+    .replace(/[٫،]/g, '.')
+    .replace(/[^0-9.-]/g, '')
+  if (!cleaned || cleaned === '-' || cleaned === '.') return null
+  const n = Number(cleaned)
+  return Number.isFinite(n) ? n : null
+}
+
+export const localeNumberProps = (fa: boolean) => ({
+  formatter: (v: number | string | undefined) => {
+    if (v === undefined || v === null || v === '') return ''
+    const text = fmtNum(fa, Number(v))
+    // Keep a just-typed decimal separator visible (1. -> ۱٫) so a
+    // fractional traffic cap can actually be typed.
+    return /[.\u066B]$/.test(String(v)) ? text + (fa ? '\u066B' : '.') : text
+  },
+  parser: (v: string | undefined) => parseLocaleNumber(v) as unknown as number,
+})
+
 // Unix seconds -> Jalali (fa) / Gregorian (en) date-time, Tehran for
 // fa so the day named matches the bot/mini-app/portal surfaces.
 export const fmtUnixDateTime = (fa: boolean, ts: number) => {

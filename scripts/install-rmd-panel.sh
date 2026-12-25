@@ -332,33 +332,51 @@ clear_operation_guard_if_unchanged() {
 acquire_shell_operation_guard() {
     [ "${OPERATION_GUARD_ACQUIRED}" = "1" ] && return 0
     [ -d "${INSTALL_DIR}" ] || return 0
-    OPERATION_GUARD_ACQUIRED=1
     # Snapshot-or-create under the shared guard flock so a
     # daemon acquire cannot interleave (round 13). The
     # snapshot travels back via a temp file because the
     # locked section runs in a subshell.
+    # Round 16: fail closed. A failed guard lock (flock timeout,
+    # unsafe lock file, no snapshot temp) used to be swallowed
+    # with `|| true` and the installer continued WITHOUT the
+    # guard -- the daemon could then start its own update
+    # mid-install. No guard, no install.
     local _snap_file
     _snap_file="$(mktemp "${TMPDIR:-/tmp}/rmd-guard-snap.XXXXXX" 2>/dev/null || true)"
-    if [ -n "${_snap_file}" ]; then
-        OPERATION_GUARD_SNAP_FILE="${_snap_file}"
-        with_operation_guard_lock _acquire_shell_operation_guard_locked || true
-        OPERATION_GUARD_SNAPSHOT="$(cat "${_snap_file}" 2>/dev/null || true)"
-        rm -f "${_snap_file}"
-        return 0
+    if [ -z "${_snap_file}" ]; then
+        return 1
     fi
-    _acquire_shell_operation_guard_locked
+    OPERATION_GUARD_SNAP_FILE="${_snap_file}"
+    if ! with_operation_guard_lock _acquire_shell_operation_guard_locked; then
+        rm -f "${_snap_file}"
+        OPERATION_GUARD_SNAP_FILE=""
+        return 1
+    fi
+    OPERATION_GUARD_SNAPSHOT="$(cat "${_snap_file}" 2>/dev/null || true)"
+    rm -f "${_snap_file}"
+    OPERATION_GUARD_SNAP_FILE=""
+    if [ -z "${OPERATION_GUARD_SNAPSHOT}" ]; then
+        return 1
+    fi
+    OPERATION_GUARD_ACQUIRED=1
+    return 0
 }
 _acquire_shell_operation_guard_locked() {
     local guard="${INSTALL_DIR}/.update-operation.json"
     if [ -L "${guard}" ]; then
         rm -f "${guard}" 2>/dev/null || true
     fi
-    if [ -f "${guard}" ]; then
+    if [ -f "${guard}" ] && [ -s "${guard}" ]; then
         OPERATION_GUARD_SNAPSHOT="$(cat "${guard}" 2>/dev/null || true)"
+        [ -n "${OPERATION_GUARD_SNAPSHOT}" ] || return 1
         [ -n "${OPERATION_GUARD_SNAP_FILE:-}" ] \
             && printf '%s' "${OPERATION_GUARD_SNAPSHOT}" > "${OPERATION_GUARD_SNAP_FILE}"
         return 0
     fi
+    # An empty guard is a torn write: replace it with ours under
+    # the lock instead of snapshotting emptiness (compare-delete
+    # of an empty snapshot would match a later empty/new guard).
+    rm -f "${guard}" 2>/dev/null || true
     local content
     content="$(printf '{"action":"installer","tag":"","started_at":%s,"pid":%s}' \
         "$(date +%s)" "$$")"
@@ -369,13 +387,15 @@ _acquire_shell_operation_guard_locked() {
     elif [ -f "${guard}" ] && [ ! -L "${guard}" ]; then
         OPERATION_GUARD_SNAPSHOT="$(cat "${guard}" 2>/dev/null || true)"
     fi
+    [ -n "${OPERATION_GUARD_SNAPSHOT}" ] || return 1
     [ -n "${OPERATION_GUARD_SNAP_FILE:-}" ] \
         && printf '%s' "${OPERATION_GUARD_SNAPSHOT}" > "${OPERATION_GUARD_SNAP_FILE}"
     return 0
 }
 arm_txn() {
+    acquire_shell_operation_guard \
+        || die "قفل عملیات آپدیت پنل گرفته نشد (operation guard)؛ نصب بدون guard ادامه پیدا نمی‌کند و چیزی تغییر نکرد. چند دقیقه صبر کنید و دوباره اجرا کنید."
     TXN_ARMED=1
-    acquire_shell_operation_guard
 }
 disarm_txn() {
     TXN_ARMED=0
@@ -388,6 +408,95 @@ disarm_txn() {
 # did not pre-exist) so a rerun starts clean instead of hitting
 # the "config missing but data exists" guard. Files recorded as
 # pre-existing in the fresh marker are kept.
+# sweep_stale_panel_temps (round 17): power loss / SIGKILL
+# orphans the installer's temp files, rescue snapshots and
+# pre-update backups; nothing ever collected them, so they
+# accumulated (and rescue sets hold copies of config/data).
+# Runs ONLY under the install lock this process acquired
+# itself (never when RMD_PANEL_LOCK_HELD=1: the helper may be
+# running this very script from its /tmp work dir), so no live
+# operation can own what is swept. Symlinks are unlinked,
+# never followed. Rescue snapshots are recovery data: the
+# newest is always kept and reported, older ones go after
+# 7 days. Pre-update backups: newest 3 plus the one the
+# update state references are kept.
+sweep_stale_panel_temps() {
+    local stale
+    for stale in "${INSTALL_DIR}"/.safe-write.* \
+            "${INSTALL_DIR}"/.safe-copy.* \
+            "${INSTALL_DIR}"/.rollback.* \
+            "${INSTALL_DIR}"/.restore.* \
+            "${INSTALL_DIR}/backups"/.copy.*; do
+        [ -e "${stale}" ] || [ -L "${stale}" ] || continue
+        if [ -L "${stale}" ] || [ -f "${stale}" ]; then
+            rm -f "${stale}" 2>/dev/null || true
+        elif [ -d "${stale}" ]; then
+            rm -rf "${stale}" 2>/dev/null || true
+        fi
+    done
+    # .update-state.XXXXXX temps only (the real state file is
+    # .update-state.json and never matches the 6-char glob).
+    for stale in "${INSTALL_DIR}"/.update-state.??????; do
+        [ -e "${stale}" ] || [ -L "${stale}" ] || continue
+        [ -L "${stale}" ] || [ -f "${stale}" ] \
+            && rm -f "${stale}" 2>/dev/null || true
+    done
+    # Rescue snapshots in ENV_DIR.
+    local rescue_newest=""
+    # shellcheck disable=SC2012
+    rescue_newest="$(ls -1dt "${ENV_DIR}"/.pre-rollback.* 2>/dev/null | head -n 1)"
+    for stale in "${ENV_DIR}"/.pre-rollback.*; do
+        [ -e "${stale}" ] || [ -L "${stale}" ] || continue
+        if [ "${stale}" = "${rescue_newest}" ]; then
+            warn "اسنپ‌شات نجات قبلی در ${stale} نگه داشته شد (جدیدترین ست بازیابی است)؛ اگر پنل سالم است می‌توانید دستی حذفش کنید."
+            continue
+        fi
+        if [ -n "$(find "${stale}" -maxdepth 0 -mmin +10080 2>/dev/null)" ]; then
+            if [ -L "${stale}" ]; then
+                rm -f "${stale}" 2>/dev/null || true
+            elif [ -d "${stale}" ]; then
+                rm -rf "${stale}" 2>/dev/null || true
+            fi
+        fi
+    done
+    # Pre-update backups beyond newest 3 + state-referenced.
+    if [ -d "${INSTALL_DIR}/backups" ] \
+        && [ ! -L "${INSTALL_DIR}/backups" ]; then
+        local referenced=""
+        referenced="$(sed -n 's/.*"backup_dir":[[:space:]]*"\([^"]*\)".*/\1/p' \
+            "${INSTALL_DIR}/.update-state.json" 2>/dev/null | head -n 1)"
+        # shellcheck disable=SC2012
+        ls -1dt "${INSTALL_DIR}/backups"/pre-update-* 2>/dev/null \
+            | tail -n +4 \
+            | while IFS= read -r stale; do
+                case "${stale}" in
+                    *"/../"*|*"/..") continue ;;
+                    "${INSTALL_DIR}/backups/pre-update-"*) : ;;
+                    *) continue ;;
+                esac
+                [ "${stale}" = "${referenced}" ] && continue
+                if [ -L "${stale}" ]; then
+                    rm -f "${stale}" 2>/dev/null || true
+                elif [ -d "${stale}" ]; then
+                    rm -rf "${stale}" 2>/dev/null || true
+                fi
+            done || true
+    fi
+    # Helper/installer /tmp work dirs older than an hour. This
+    # process holds the install lock itself, so no helper is
+    # running from one of them right now.
+    for stale in /tmp/rmd-panel-update.* /tmp/rmd-panel-bin.* \
+            /tmp/rmd-version.* /tmp/rmd-guard-snap.*; do
+        [ -e "${stale}" ] || [ -L "${stale}" ] || continue
+        [ -n "$(find "${stale}" -maxdepth 0 -mmin +60 2>/dev/null)" ] \
+            || continue
+        if [ -L "${stale}" ] || [ -f "${stale}" ]; then
+            rm -f "${stale}" 2>/dev/null || true
+        elif [ -d "${stale}" ]; then
+            rm -rf "${stale}" 2>/dev/null || true
+        fi
+    done
+}
 cleanup_fresh_install() {
     stop_verified "${SERVICE_NAME}" || true
     systemctl disable "${SERVICE_NAME}" >/dev/null 2>&1 || true
@@ -2430,8 +2539,13 @@ if [ "${DRY_RUN}" != "1" ] && [ "${RMD_PANEL_LOCK_HELD:-0}" != "1" ]; then
     done
     # Cover this install with the operation guard too (round
     # 11), snapshotting any guard already present so only
-    # that exact record is lifted at the end.
-    acquire_shell_operation_guard
+    # that exact record is lifted at the end. Fail closed
+    # (round 16): no guard, no install.
+    acquire_shell_operation_guard \
+        || die "قفل عملیات آپدیت پنل گرفته نشد (operation guard)؛ نصب بدون guard ادامه پیدا نمی‌کند و چیزی تغییر نکرد. چند دقیقه صبر کنید و دوباره اجرا کنید."
+    # Collect orphaned temps/rescue sets from a power cut
+    # (round 17) while this process holds the install lock.
+    sweep_stale_panel_temps
 fi
 
 if [ ! -r /etc/os-release ]; then
@@ -2531,14 +2645,43 @@ if [ -f "${FRESH_MARKER}" ]; then
         # the port must not preserve an incomplete install.
         _marker_ok=0
         if [ -n "${_marker_port}" ] \
-            && systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null \
-            && panel_identity_probe "${_marker_port}" \
-                "$(panel_admin_path)" "" \
-            && panel_listener_owner_ok "${_marker_port}"; then
-            _marker_ok=1
+            && systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+            # Bounded probe retry: a panel still warming up
+            # must not read as a dead install (round 16).
+            _marker_try=0
+            while [ "${_marker_try}" -lt 6 ]; do
+                if panel_identity_probe "${_marker_port}" \
+                        "$(panel_admin_path)" "" \
+                    && panel_listener_owner_ok "${_marker_port}"; then
+                    _marker_ok=1
+                    break
+                fi
+                _marker_try=$((_marker_try + 1))
+                [ "${_marker_try}" -lt 6 ] && sleep 1
+            done
+        fi
+        # Round 16: a complete data set (config + database +
+        # master key, all non-empty regular files) is an
+        # effectively successful install even when the service
+        # happens to be stopped or the probe fails right now
+        # (reboot before enable, admin stopped it, port moved).
+        # The old code deleted that data. Preserve it and let
+        # this run continue as a repair/update of the existing
+        # install; only a genuinely partial attempt is cleaned.
+        _marker_complete=0
+        if [ -s "${INSTALL_DIR}/config.json" ] \
+            && [ ! -L "${INSTALL_DIR}/config.json" ] \
+            && [ -s "${INSTALL_DIR}/data.db" ] \
+            && [ ! -L "${INSTALL_DIR}/data.db" ] \
+            && [ -s "${INSTALL_DIR}/master.key" ] \
+            && [ ! -L "${INSTALL_DIR}/master.key" ]; then
+            _marker_complete=1
         fi
         if [ "${_marker_ok}" = "1" ]; then
             warn "نصب تازهٔ قبلی کامل شده و پنل پاسخ می‌دهد؛ مارکر ناتمام پاک شد و نصب موجود حفظ می‌شود."
+            rm -f "${FRESH_MARKER}"
+        elif [ "${_marker_complete}" = "1" ]; then
+            warn "نصب تازهٔ قبلی دادهٔ کامل ساخته است (config و دیتابیس و کلید اصلی) ولی سرویس الان پاسخ نمی‌دهد؛ داده پاک نمی‌شود و این اجرا نصب موجود را تعمیر/به‌روز می‌کند."
             rm -f "${FRESH_MARKER}"
         else
             warn "نصب تازهٔ قبلی ناتمام مانده بود (قطع برق/کشتن پروسه)؛ فقط فایل‌های همان تلاش پاک می‌شود و نصب تازه از اول انجام می‌شود."

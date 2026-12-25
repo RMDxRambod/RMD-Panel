@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"log"
@@ -57,6 +58,107 @@ func (a *Agent) loadACMETransportCert() (*tls.Config, int64) {
 	return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, notAfter
 }
 
+// acmeState is the persisted ACME issuance record (round 16).
+// Seq/domain/backoff used to live only in memory: every restart
+// re-issued for the same seq (burning CA rate limit), and a
+// domain change that arrived without a seq bump never issued at
+// all because the old cert was not yet near expiry.
+type acmeState struct {
+	Seq       int64  `json:"seq"`
+	Domain    string `json:"domain"`
+	Failures  int    `json:"failures,omitempty"`
+	NextRetry int64  `json:"next_retry_unix,omitempty"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+func (a *Agent) acmeStatePath() string {
+	return filepath.Join(a.cfg.DataDir, "acme-state.json")
+}
+
+// loadACMEStateLocked restores seq/domain/backoff once. Caller
+// holds agent.mu. A corrupt state file is ignored (the cert on
+// disk still proves coverage below), never fatal.
+func (a *Agent) loadACMEStateLocked() {
+	if a.acmeStateReady {
+		return
+	}
+	a.acmeStateReady = true
+	raw, err := readStateFileBounded(a.acmeStatePath(), 64<<10)
+	if err != nil {
+		return
+	}
+	var st acmeState
+	if json.Unmarshal(raw, &st) != nil {
+		return
+	}
+	if st.Seq > a.acmeSeqApplied {
+		a.acmeSeqApplied = st.Seq
+	}
+	a.acmeDomain = strings.ToLower(strings.TrimSpace(st.Domain))
+	gate := acmeGateFor(a)
+	gate.mu.Lock()
+	if st.Failures > 0 && st.Failures <= 20 {
+		gate.failures = st.Failures
+	}
+	if st.NextRetry > 0 {
+		next := time.Unix(st.NextRetry, 0)
+		// Clamp a future/corrupt retry horizon to the backoff cap.
+		if next.After(time.Now().Add(6 * time.Hour)) {
+			next = time.Now().Add(6 * time.Hour)
+		}
+		gate.nextRetry = next
+	}
+	gate.mu.Unlock()
+}
+
+// saveACMEState persists the issuance record atomically.
+func (a *Agent) saveACMEState() {
+	a.mu.Lock()
+	st := acmeState{Seq: a.acmeSeqApplied, Domain: a.acmeDomain,
+		UpdatedAt: time.Now().Unix()}
+	a.mu.Unlock()
+	gate := acmeGateFor(a)
+	gate.mu.Lock()
+	st.Failures = gate.failures
+	if !gate.nextRetry.IsZero() {
+		st.NextRetry = gate.nextRetry.Unix()
+	}
+	gate.mu.Unlock()
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(a.cfg.DataDir, 0o700); err != nil {
+		return
+	}
+	if err := writeFileAtomic(a.acmeStatePath(), raw, 0o600); err != nil {
+		log.Printf("[Node] ACME state could not be persisted: %v", err)
+	}
+}
+
+// acmeCertCovers reports whether the stored ACME pair's leaf
+// covers domain (wildcard-aware). No pair = does not cover.
+func (a *Agent) acmeCertCovers(domain string) bool {
+	crt, key := a.acmeCertPaths()
+	cert, err := tls.LoadX509KeyPair(crt, key)
+	if err != nil {
+		genCrt := filepath.Join(a.cfg.DataDir, "acme.current", "cert.pem")
+		genKey := filepath.Join(a.cfg.DataDir, "acme.current", "key.pem")
+		cert, err = tls.LoadX509KeyPair(genCrt, genKey)
+		if err != nil {
+			return false
+		}
+	}
+	if len(cert.Certificate) == 0 {
+		return false
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return false
+	}
+	return leaf.VerifyHostname(domain) == nil
+}
+
 // applyTransportsLocked applies the panel's DoH/DoT desired state.
 // The TLS listeners are shared by every panel on this gateway, so a
 // multi-panel gateway refuses per-panel transport control instead
@@ -94,17 +196,37 @@ func (a *Agent) applyTransportsLocked(t *RemoteTransports) {
 	if domain == "" {
 		return
 	}
+	a.loadACMEStateLocked()
 	renewDue := a.certNotAfter > 0 && a.certNotAfter-time.Now().Unix() < 30*24*3600
 	explicit := t.ACMESeq > a.acmeSeqApplied
-	if !explicit && !renewDue {
+	// Domain change without a seq bump (round 16): the stored
+	// cert does not cover the new domain, so issuance is due
+	// even though nothing is near expiry. The persisted domain
+	// is the fast path; the leaf check covers a lost state file
+	// (adopt the covered domain instead of re-issuing).
+	domainMismatch := domain != a.acmeDomain
+	if domainMismatch && !explicit && a.acmeCertCovers(domain) && !renewDue {
+		a.acmeDomain = domain
+		if t.ACMESeq > a.acmeSeqApplied {
+			a.acmeSeqApplied = t.ACMESeq
+		}
+		domainMismatch = false
+		explicit = false
+		go a.saveACMEState()
+	}
+	if !explicit && !renewDue && !domainMismatch {
 		return
 	}
 	gate := acmeGateFor(a)
 	gate.mu.Lock()
 	if gate.running {
-		// One issuance at a time; the latest explicit request
-		// is remembered, renewals need no queue (still due).
-		if explicit {
+		// One issuance at a time; only a genuinely new request
+		// (different domain, or a newer explicit seq) is
+		// remembered. The same domain+seq re-applied by every
+		// heartbeat while issuance runs is the SAME request:
+		// queueing it re-issued immediately after a failure,
+		// bypassing the backoff (round 16).
+		if domain != gate.runningDomain || t.ACMESeq > gate.runningSeq {
 			gate.pendingDomain = domain
 			gate.pendingEmail = strings.TrimSpace(t.ACMEEmail)
 			gate.pendingSeq = t.ACMESeq
@@ -114,14 +236,16 @@ func (a *Agent) applyTransportsLocked(t *RemoteTransports) {
 	}
 	if !explicit && time.Now().Before(gate.nextRetry) {
 		gate.mu.Unlock()
-		return // backing off after a failed renewal
+		return // backing off after a failed issuance
 	}
 	gate.running = true
+	gate.runningDomain = domain
+	gate.runningSeq = t.ACMESeq
 	gate.mu.Unlock()
 	if explicit {
 		a.acmeSeqApplied = t.ACMESeq
 	}
-	go a.issueACME(domain, strings.TrimSpace(t.ACMEEmail))
+	go a.issueACME(domain, strings.TrimSpace(t.ACMEEmail), t.ACMESeq)
 }
 
 // acmeGate is the per-agent ACME single-flight/backoff state.
@@ -130,6 +254,8 @@ func (a *Agent) applyTransportsLocked(t *RemoteTransports) {
 type acmeGate struct {
 	mu            sync.Mutex
 	running       bool
+	runningDomain string
+	runningSeq    int64
 	failures      int
 	nextRetry     time.Time
 	pendingDomain string
@@ -160,7 +286,7 @@ func acmeBackoff(failures int) time.Duration {
 
 // finishACME records the issuance outcome in the gate and
 // launches a remembered explicit request, if any.
-func (a *Agent) finishACME(success bool) {
+func (a *Agent) finishACME(success bool, issuedDomain string, issuedSeq int64) {
 	gate := acmeGateFor(a)
 	gate.mu.Lock()
 	gate.running = false
@@ -175,23 +301,42 @@ func (a *Agent) finishACME(success bool) {
 	gate.pendingDomain, gate.pendingEmail, gate.pendingSeq = "", "", 0
 	if domain != "" {
 		gate.running = true
+		gate.runningDomain = domain
+		gate.runningSeq = seq
+	} else {
+		gate.runningDomain = ""
+		gate.runningSeq = 0
 	}
 	gate.mu.Unlock()
+	// Persist seq/domain/backoff either way (round 16): a restart
+	// must neither re-issue the same seq nor hammer the CA
+	// through a lost backoff. On success the domain is proven;
+	// on failure the attempted domain is recorded with the
+	// backoff so the mismatch retry waits its turn.
+	a.mu.Lock()
+	if issuedSeq > a.acmeSeqApplied {
+		a.acmeSeqApplied = issuedSeq
+	}
+	if success {
+		a.acmeDomain = issuedDomain
+	}
+	a.mu.Unlock()
+	a.saveACMEState()
 	if domain != "" {
 		a.mu.Lock()
 		if seq > a.acmeSeqApplied {
 			a.acmeSeqApplied = seq
 		}
 		a.mu.Unlock()
-		go a.issueACME(domain, email)
+		go a.issueACME(domain, email, seq)
 	}
 }
 
-func (a *Agent) issueACME(domain, email string) {
+func (a *Agent) issueACME(domain, email string, seq int64) {
 	a.acmeMu.Lock()
 	defer a.acmeMu.Unlock()
 	success := false
-	defer func() { a.finishACME(success) }()
+	defer func() { a.finishACME(success, domain, seq) }()
 	a.mu.Lock()
 	a.acmeStatus = "issuing:" + domain
 	a.mu.Unlock()
@@ -221,8 +366,17 @@ func (a *Agent) issueACME(domain, email string) {
 	}
 	a.mu.Lock()
 	a.certNotAfter = notAfter
-	a.acmeStatus = "issued:" + domain
+	a.acmeDomain = domain
+	if seq > a.acmeSeqApplied {
+		a.acmeSeqApplied = seq
+	}
 	dnsServer := a.dnsServer
+	a.mu.Unlock()
+	// Persist BEFORE reporting issued: a restart in between must
+	// not re-issue the same seq (round 16).
+	a.saveACMEState()
+	a.mu.Lock()
+	a.acmeStatus = "issued:" + domain
 	a.mu.Unlock()
 	if dnsServer != nil {
 		if err := dnsServer.SetTLSConfig(cfg, &dohHandler{gateway: a.gateway}); err != nil {

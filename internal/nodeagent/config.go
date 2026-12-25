@@ -30,6 +30,7 @@ package nodeagent
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -292,6 +293,95 @@ func (c *InstanceConfig) containedInInstance(field, path string) (string, error)
 	return real, nil
 }
 
+// Reserved instance infrastructure (round 16): containment alone
+// let data_dir/join_code_file sit ON the instance's own machinery
+// -- data_dir=certs (chmod/chown/scrub over node.key),
+// data_dir=backups or bin (connection delete rm -rf'd the backups
+// or the binary), join_code_file=certs/node.key (the join code
+// overwrote, then deleted, the node key; node.key was not even in
+// the sensitive-name list). A config path may live in a custom
+// directory inside the instance, never in/on a reserved one.
+var reservedInstanceDirs = []string{
+	"bin", "certs", "backups", "logs", "run", "nodes",
+}
+
+var reservedInstanceFiles = []string{
+	"node.json", "config.json",
+	".rmd-node-instance", ".rmd-node-keep-data",
+}
+
+// checkReservedDirPath rejects a directory-valued config path
+// (data_dir) that is, contains, or sits inside reserved
+// infrastructure. path must already be canonical/contained.
+func (c *InstanceConfig) checkReservedDirPath(field, path string) error {
+	if c.configDir == "" {
+		return nil // hand-built config (tests)
+	}
+	base := canonicalPath(c.configDir)
+	if path == base {
+		return fmt.Errorf("node config: %s %s is the instance root; it must be a dedicated directory inside %s", field, path, c.configDir)
+	}
+	for _, dir := range reservedInstanceDirs {
+		reserved := filepath.Join(base, dir)
+		if pathWithin(reserved, path) || pathWithin(path, reserved) {
+			return fmt.Errorf("node config: %s %s collides with the reserved instance directory %s; use a dedicated directory (for example %s)", field, path, reserved, filepath.Join(base, "data"))
+		}
+	}
+	for _, file := range reservedInstanceFiles {
+		if path == filepath.Join(base, file) {
+			return fmt.Errorf("node config: %s %s names a reserved instance file; use a dedicated directory", field, path)
+		}
+	}
+	// data/panels is the parent of every connection's canonical
+	// data dir: one connection (or the top level) owning it would
+	// own every other connection's identity on delete/scrub.
+	panelsParent := filepath.Join(base, "data", "panels")
+	if path == panelsParent {
+		return fmt.Errorf("node config: %s %s is the shared panels parent directory; each connection needs its own directory under it", field, path)
+	}
+	return nil
+}
+
+// checkReservedFilePath rejects a file-valued config path
+// (join_code_file/log_file/credential_file/tls cert/key) that
+// names reserved infrastructure. allowDirs names reserved
+// directories this file kind legitimately lives in (log_file in
+// logs/, the TLS pair in certs/).
+func (c *InstanceConfig) checkReservedFilePath(field, path string, allowDirs ...string) error {
+	if c.configDir == "" {
+		return nil
+	}
+	base := canonicalPath(c.configDir)
+	if path == base {
+		return fmt.Errorf("node config: %s %s is the instance root; it must be a dedicated file inside %s", field, path, c.configDir)
+	}
+	for _, file := range reservedInstanceFiles {
+		if path == filepath.Join(base, file) {
+			return fmt.Errorf("node config: %s %s names a reserved instance file; use a dedicated file", field, path)
+		}
+	}
+	for _, dir := range reservedInstanceDirs {
+		allowed := false
+		for _, allow := range allowDirs {
+			if dir == allow {
+				allowed = true
+			}
+		}
+		if allowed {
+			continue
+		}
+		reserved := filepath.Join(base, dir)
+		if pathWithin(reserved, path) {
+			return fmt.Errorf("node config: %s %s is inside the reserved instance directory %s; use a dedicated file outside it", field, path, reserved)
+		}
+	}
+	if path == filepath.Join(base, "data") ||
+		path == filepath.Join(base, "data", "panels") {
+		return fmt.Errorf("node config: %s %s must be a file, not a shared data directory", field, path)
+	}
+	return nil
+}
+
 // pathWithin reports whether child is parent or inside it
 // (both already cleaned absolute paths).
 func pathWithin(parent, child string) bool {
@@ -421,8 +511,33 @@ func (c *InstanceConfig) applyDefaultsAndValidate() error {
 		if c.TLS.CertFile == "" || c.TLS.KeyFile == "" {
 			return fmt.Errorf("node config: tls.cert_file and tls.key_file are both required when tls is set")
 		}
-		c.TLS.CertFile = c.resolve(c.TLS.CertFile)
-		c.TLS.KeyFile = c.resolve(c.TLS.KeyFile)
+		c.TLS.CertFile = filepath.Clean(c.resolve(strings.TrimSpace(c.TLS.CertFile)))
+		c.TLS.KeyFile = filepath.Clean(c.resolve(strings.TrimSpace(c.TLS.KeyFile)))
+		// Round 16: custom TLS paths had no containment at all --
+		// a copied/tampered config pointed DoT/DoH at any key on
+		// the host (another instance's, the panel's). The pair
+		// must live inside this instance (certs/ is its home),
+		// never in bin/backups/logs/run/nodes.
+		for _, tlsPath := range []struct{ field, path string }{
+			{"tls.cert_file", c.TLS.CertFile},
+			{"tls.key_file", c.TLS.KeyFile},
+		} {
+			canonical, err := c.containedInInstance(tlsPath.field, tlsPath.path)
+			if err != nil {
+				return err
+			}
+			if err := c.checkReservedFilePath(tlsPath.field, canonical, "certs"); err != nil {
+				return err
+			}
+			if tlsPath.field == "tls.cert_file" {
+				c.TLS.CertFile = canonical
+			} else {
+				c.TLS.KeyFile = canonical
+			}
+		}
+		if c.TLS.CertFile == c.TLS.KeyFile {
+			return fmt.Errorf("node config: tls.cert_file and tls.key_file must be different files")
+		}
 		// Load the pair now: a missing/mismatched/expired cert must
 		// fail config load loudly, not silently degrade DoT/DoH.
 		pair, err := tls.LoadX509KeyPair(c.TLS.CertFile, c.TLS.KeyFile)
@@ -431,6 +546,20 @@ func (c *InstanceConfig) applyDefaultsAndValidate() error {
 		}
 		if len(pair.Certificate) == 0 {
 			return fmt.Errorf("node config: tls cert_file contains no certificate")
+		}
+		// Round 16: expiry was never checked -- an expired custom
+		// pair loaded fine and DoT/DoH served a dead certificate
+		// forever. The leaf must be valid now (5m clock skew).
+		leaf, err := x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			return fmt.Errorf("node config: tls cert_file leaf is unparsable: %w", err)
+		}
+		now := time.Now()
+		if !leaf.NotAfter.After(now) {
+			return fmt.Errorf("node config: tls certificate expired at %s; renew it or re-run the node installer to regenerate the instance pair", leaf.NotAfter.UTC().Format(time.RFC3339))
+		}
+		if leaf.NotBefore.After(now.Add(5 * time.Minute)) {
+			return fmt.Errorf("node config: tls certificate is not valid before %s", leaf.NotBefore.UTC().Format(time.RFC3339))
 		}
 		if c.TLS.DoTPort == 0 {
 			c.TLS.DoTPort = StandardDoTPort
@@ -496,15 +625,84 @@ func (c *InstanceConfig) applyDefaultsAndValidate() error {
 		return err
 	}
 	c.DataDir = canonicalDataDir
+	if err := c.checkReservedDirPath("data_dir", c.DataDir); err != nil {
+		return err
+	}
+	if c.configDir != "" {
+		panelsParent := filepath.Join(canonicalPath(c.configDir), "data", "panels")
+		if pathWithin(panelsParent, c.DataDir) && c.DataDir != panelsParent {
+			return fmt.Errorf("node config: data_dir %s is inside the shared panels directory %s, which belongs to panel connections; use a dedicated directory", c.DataDir, panelsParent)
+		}
+	}
+	// Round 16: custom log_file/credential_file had no containment
+	// either -- the agent appended/rotated the log and wrote the
+	// join credential wherever a tampered config named, including
+	// another instance or the panel install. Both must stay
+	// inside this instance, off reserved infrastructure, and off
+	// each other's and the config's files. logs/ is the log's
+	// canonical home.
 	if c.LogFile == "" {
 		c.LogFile = filepath.Join(c.DataDir, "node.log")
 	} else {
-		c.LogFile = canonicalPath(c.resolve(c.LogFile))
+		canonical, err := c.containedInInstance("log_file",
+			filepath.Clean(c.resolve(strings.TrimSpace(c.LogFile))))
+		if err != nil {
+			return err
+		}
+		c.LogFile = canonical
+	}
+	if err := c.checkReservedFilePath("log_file", c.LogFile, "logs"); err != nil {
+		return err
 	}
 	if c.CredentialFile == "" {
 		c.CredentialFile = filepath.Join(c.DataDir, "node-credential.json")
 	} else {
-		c.CredentialFile = canonicalPath(c.resolve(c.CredentialFile))
+		canonical, err := c.containedInInstance("credential_file",
+			filepath.Clean(c.resolve(strings.TrimSpace(c.CredentialFile))))
+		if err != nil {
+			return err
+		}
+		c.CredentialFile = canonical
+	}
+	if err := c.checkReservedFilePath("credential_file", c.CredentialFile); err != nil {
+		return err
+	}
+	if c.LogFile == c.CredentialFile {
+		return fmt.Errorf("node config: log_file and credential_file must be different files")
+	}
+	for _, sensitive := range []struct{ field, path string }{
+		{"log_file", c.LogFile}, {"credential_file", c.CredentialFile},
+	} {
+		if c.configPath != "" &&
+			sensitive.path == canonicalPath(c.configPath) {
+			return fmt.Errorf("node config: %s must not be the config file itself", sensitive.field)
+		}
+		if c.TLS != nil && (sensitive.path == c.TLS.CertFile ||
+			sensitive.path == c.TLS.KeyFile) {
+			return fmt.Errorf("node config: %s must not be the TLS cert/key file", sensitive.field)
+		}
+	}
+	// A log or credential named like another state file would
+	// append to / overwrite that state (status, identity, the
+	// applied-config cache, a tenant database).
+	stateNames := map[string]bool{
+		"identity.json": true, "status.json": true,
+		"applied-config.json": true, "update-staged.json": true,
+		"update-applied.json": true, "update-failed.json": true,
+		"usage.json": true, "data.db": true, "data.db-wal": true,
+		"data.db-shm": true, "master.key": true,
+		"node-key.pem": true, "node-cert.pem": true,
+		"acme.crt": true, "acme.key": true, "acme-account.key": true,
+		"rmd-node.update": true, "join-code": true,
+	}
+	if stateNames[filepath.Base(c.LogFile)] ||
+		filepath.Base(c.LogFile) == "node-credential.json" ||
+		filepath.Base(c.LogFile) == "credential.json" {
+		return fmt.Errorf("node config: log_file %s names a node state file; use a dedicated log file", c.LogFile)
+	}
+	if stateNames[filepath.Base(c.CredentialFile)] ||
+		filepath.Base(c.CredentialFile) == "node.log" {
+		return fmt.Errorf("node config: credential_file %s names a node state file; use a dedicated credential file", c.CredentialFile)
 	}
 	return c.validatePanels()
 }
@@ -559,6 +757,21 @@ func (c *InstanceConfig) validatePanels() error {
 			return err
 		}
 		p.DataDir = canonicalDir
+		if err := c.checkReservedDirPath(
+			fmt.Sprintf("panels[%d].data_dir", i), p.DataDir); err != nil {
+			return err
+		}
+		// A connection dir owning the instance log/credential/TLS
+		// pair would take them with it on delete/scrub (round 16).
+		for _, owned := range []string{c.LogFile, c.CredentialFile} {
+			if owned != "" && pathWithin(p.DataDir, owned) {
+				return fmt.Errorf("node config: panel %q data_dir %s contains the instance file %s; each connection needs its own directory", p.Name, p.DataDir, owned)
+			}
+		}
+		if c.TLS != nil && (pathWithin(p.DataDir, c.TLS.CertFile) ||
+			pathWithin(p.DataDir, c.TLS.KeyFile)) {
+			return fmt.Errorf("node config: panel %q data_dir %s contains the instance TLS pair; each connection needs its own directory", p.Name, p.DataDir)
+		}
 		if p.DataDir == c.DataDir || pathWithin(p.DataDir, c.DataDir) {
 			return fmt.Errorf("node config: panel %q data_dir %s collides with the instance data_dir %s", p.Name, p.DataDir, c.DataDir)
 		}
@@ -585,6 +798,8 @@ func (c *InstanceConfig) validatePanels() error {
 		"update-staged.json": true, "update-applied.json": true,
 		"update-failed.json": true, "rmd-node.update": true,
 		"acme-account.key": true, "node-key.pem": true,
+		"node.key": true, "node.crt": true, "config.json": true,
+		"node.log": true, "acme.crt": true, "acme.key": true,
 		"key.pem": true, ".rmd-node-instance": true,
 		".rmd-node-keep-data": true, "usage.json": true,
 	}
@@ -601,12 +816,20 @@ func (c *InstanceConfig) validatePanels() error {
 			return err
 		}
 		p.JoinCodeFile = canonicalJoin
+		if err := c.checkReservedFilePath(
+			fmt.Sprintf("panels[%d].join_code_file", i),
+			p.JoinCodeFile); err != nil {
+			return err
+		}
 		if sensitiveNames[filepath.Base(p.JoinCodeFile)] {
 			return fmt.Errorf("node config: panel %q join_code_file %s names a sensitive instance file; the join file is deleted after use, so it must be a dedicated file", p.Name, p.JoinCodeFile)
 		}
-		for _, sensitive := range []string{
-			c.configPath, c.LogFile, c.CredentialFile,
-		} {
+		sensitivePaths := []string{c.configPath, c.LogFile, c.CredentialFile}
+		if c.TLS != nil {
+			sensitivePaths = append(sensitivePaths,
+				c.TLS.CertFile, c.TLS.KeyFile)
+		}
+		for _, sensitive := range sensitivePaths {
 			if sensitive != "" &&
 				p.JoinCodeFile == canonicalPath(sensitive) {
 				return fmt.Errorf("node config: panel %q join_code_file must not be %s", p.Name, sensitive)

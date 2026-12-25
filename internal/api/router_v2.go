@@ -448,6 +448,12 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 	}
 	switch action {
 	case "reset-traffic":
+		// Round 16: settle the owning panel before the counter
+		// is erased (manual accumulator fold).
+		if err := a.settleClientBilling(clientID); err != nil {
+			writeProblem(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
 		if err := a.clients.ResetClientTraffic(clientID); err != nil {
 			writeClientErr(w, err)
 			return

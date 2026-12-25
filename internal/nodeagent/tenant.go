@@ -1107,7 +1107,7 @@ func (a *Agent) gcDeletedTenants(now time.Time) TenantGCStatus {
 			}
 			marker := filepath.Join(dir, tenantDeletedMarker)
 			deletedAt := time.Time{}
-			if raw, err := os.ReadFile(marker); err == nil {
+			if raw, err := readStateFileBounded(marker, 64); err == nil {
 				if sec, err := strconv.ParseInt(
 					strings.TrimSpace(string(raw)), 10, 64); err == nil && sec > 0 {
 					deletedAt = time.Unix(sec, 0)

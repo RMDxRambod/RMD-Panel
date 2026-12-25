@@ -138,13 +138,31 @@ func (c *Checker) operationActiveRawLocked(now time.Time) (operationState, []byt
 	if err != nil {
 		return op, nil, false
 	}
-	if json.Unmarshal(raw, &op) != nil || op.StartedAt <= 0 {
-		// Corrupt guard: age it by mtime; a fresh corrupt file
-		// still blocks (something is mid-operation), an old one
-		// recovers.
-		if info, serr := os.Stat(c.operationPath()); serr == nil &&
-			now.Sub(info.ModTime()) < operationWindow {
-			return op, raw, true
+	// Round 16: a guard stamped far in the future (clock jump,
+	// planted/corrupt record) blocked updates until that future
+	// time PLUS the whole window -- potentially years. Skew
+	// beyond 5 minutes is corruption, not a live operation: it
+	// ages by mtime like any corrupt guard, and a future mtime
+	// beyond the same skew clears immediately instead of
+	// wedging every later update.
+	const guardClockSkew = 5 * time.Minute
+	corrupt := json.Unmarshal(raw, &op) != nil || op.StartedAt <= 0 ||
+		op.StartedAt > now.Add(guardClockSkew).Unix() ||
+		(op.Action != "update" && op.Action != "rollback" &&
+			op.Action != "installer" &&
+			op.Action != "snapshot")
+	if corrupt {
+		// Corrupt guard: age it by mtime, capped at claimWindow
+		// -- a torn write either completes within moments or its
+		// writer is dead; it must not block for the full 35m
+		// operation window, and never past a future mtime.
+		if info, serr := os.Stat(c.operationPath()); serr == nil {
+			mtime := info.ModTime()
+			if mtime.After(now.Add(guardClockSkew)) {
+				// fall through to clear below
+			} else if now.Sub(mtime) < claimWindow {
+				return op, raw, true
+			}
 		}
 		c.clearOperationMatchingLocked(func(got []byte) bool {
 			return bytes.Equal(got, raw)
@@ -153,7 +171,7 @@ func (c *Checker) operationActiveRawLocked(now time.Time) (operationState, []byt
 	}
 	age := now.Unix() - op.StartedAt
 	if age < 0 {
-		age = 0 // clock skew: treat as just started
+		age = 0 // small clock skew: treat as just started
 	}
 	if time.Duration(age)*time.Second >= operationWindow {
 		if c.clearOperationMatchingLocked(func(got []byte) bool {
