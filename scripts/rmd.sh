@@ -49,13 +49,13 @@ secure_lock_open() {
         return 2
     fi
     if [ "${_policy}" = "root" ] \
-        && [ "${_owner}" != "0" ] && [ "${_owner}" != "$(id -u)" ]; then
+        && [ "${_owner}" != "0" ] && [ "${_owner}" != "${EUID}" ]; then
         eval "exec ${_fd}>&-" || true
         return 3
     fi
     case "${_mode}" in ''|*[!0-9]*) _perm=0 ;; *) _perm=$((8#${_mode})) ;; esac
     if [ $((_perm & 022)) -ne 0 ]; then
-        if [ "${_owner}" = "$(id -u)" ] && [ ! -L "${_path}" ]; then
+        if [ "${_owner}" = "${EUID}" ] && [ ! -L "${_path}" ]; then
             chmod 0644 "${_path}" 2>/dev/null || {
                 eval "exec ${_fd}>&-" || true
                 return 3
