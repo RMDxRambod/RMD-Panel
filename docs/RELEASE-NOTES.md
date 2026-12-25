@@ -1,3 +1,14 @@
+# RMD PANEL v1.0.59
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.59
+
+- **اصلاح فوری restore**: در نسخه 1.0.58 متغیر وضعیت سرویس در اسکریپت بازیابی روی دیکشنری ژورنال بازنویسی می‌شد و restore تولیدی با خطای «'str' object does not support item assignment» می‌ایستاد (تست تولیدی CI پیداش کرد؛ Quality Gate ریلیز آن تست را نداشت). اصلاح شد و تست تولیدی restore در CI سبز است. اگر روی 1.0.58 هستید برای بازیابی بکاپ حتماً به این نسخه آپدیت کنید.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.59: urgent restore fix — in 1.0.58 the service-state variable in the restore script overwrote the journal dict and production restore failed; fixed, with the CI production-restore test green. Update before restoring a backup. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.58
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

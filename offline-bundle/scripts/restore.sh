@@ -949,8 +949,8 @@ def run():
                     subprocess.run(['systemctl', 'stop', service],
                                    check=True)
                     stopped = True
-                    state = subprocess.check_output(['systemctl', 'show', service, '--property=ActiveState', '--value'], text=True).strip()
-                    if state not in ('inactive', 'failed'):
+                    active_state = subprocess.check_output(['systemctl', 'show', service, '--property=ActiveState', '--value'], text=True).strip()
+                    if active_state not in ('inactive', 'failed'):
                         fail('Service did not stop; no data was replaced.')
                 state["phase"] = "backup"
                 write_journal(journal, state)
