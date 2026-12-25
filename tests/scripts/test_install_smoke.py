@@ -44,7 +44,7 @@ def _ref():
 
 
 REF = _ref()
-DOMAIN = 'installer-smoke.invalid'
+DOMAIN = 'smoke.rmd-panel.dev'
 ADMIN_PATH = '0123456789abcdef'
 
 

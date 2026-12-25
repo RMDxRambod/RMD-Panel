@@ -46,7 +46,7 @@ def _ref():
 
 
 REF = _ref()
-DOMAIN = 'installer-umask.invalid'
+DOMAIN = 'umask.rmd-panel.dev'
 ADMIN_PATH = '0123456789abcdef'
 
 DROPIN_DIR = Path('/etc/systemd/resolved.conf.d')
