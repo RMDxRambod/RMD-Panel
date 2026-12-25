@@ -194,7 +194,7 @@ var instanceIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 // applying defaults and resolving relative paths against the file's
 // directory so several instances can sit side by side.
 func LoadInstanceConfig(path string) (*InstanceConfig, error) {
-	data, err := os.ReadFile(path)
+	data, err := readStateFileBounded(path, 1<<20)
 	if err != nil {
 		return nil, fmt.Errorf("read node config: %w", err)
 	}

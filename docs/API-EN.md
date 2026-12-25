@@ -99,7 +99,26 @@ curl -X POST https://panel.example.com/ADMIN_PATH/api/v2/resellers/RESELLER_ID/w
   `POST|DELETE /clients/{id}/ips`. Create returns subscription URL, primary/secondary DNS
   and the IP-registration password for delivery to your buyer.
 - Nodes: `GET /nodes`, `GET /nodes/{id}` (online state, usage)
-- Resellers: `GET|POST /resellers`, `GET|PUT /resellers/{id}` (incl. assigned theme),
+- Resellers: `GET|POST /resellers`, `GET|PUT /resellers/{id}` (incl. assigned theme
+  and `max_users`, the per-panel user cap — a non-negative integer, **0 =
+  unlimited**, enforced for Pay-as-you-go panels too; reseller sale offers
+  carry their own `max_users` next to the offer duration, renewing updates
+  the cap to the new offer, and deleting a user frees a slot; the free
+  panel trial defaults to 1 day / 5 users). `billing_mode` is the panel
+  type: `payg` = **Pay as you go** (panel wallet, fixed fee + per
+  active user, minimum charge; active while balance remains) and
+  `manual` = **Manual** (fixed duration `manual_duration_days`, user
+  cap `max_users`, traffic cap `traffic_cap_gb` and fixed price
+  `manual_price`; caps use 0 = unlimited). Creating a reseller panel
+  in the panel and adding a panel product in the bot web panel both
+  start with these two options and neither is pre-selected — the
+  admin chooses, then sees that type's form. Bot panel products are
+  stored as `panel_products` in the panel-sale settings and buyers
+  see each product's type and caps before buying. On a Manual panel,
+  when the duration or volume ends the panel and its users pause
+  until renewal and no data is deleted. Existing resellers and
+  Pay as you go panels keep their behaviour, and Edit reseller shows
+  the model type and the user cap for both models,
   `GET /resellers/{id}/wallet`, charge via `POST /resellers/{id}/wallet/charge` `{"amount":100000}` (host) or `POST /resellers/{id}/wallet` `{"action":"credit","amount":100000}` (server)
 - Orders: `GET /orders`, `GET /orders/{id}`
 - Tickets: `GET /tickets`, `GET /tickets/{id}`, `POST /tickets/{id}/reply`, `POST /tickets/{id}/close`

@@ -296,8 +296,8 @@ func (a *Agent) writeACMEpair(certPEM, keyPEM []byte) error {
 		// Migrate a legacy regular-file pair into a generation
 		// first so canonical symlink installation never resolves
 		// to a torn pair.
-		if oldCert, cerr := os.ReadFile(crt); cerr == nil {
-			if oldKey, kerr := os.ReadFile(key); kerr == nil {
+		if oldCert, cerr := readStateFileBounded(crt, 1<<20); cerr == nil {
+			if oldKey, kerr := readStateFileBounded(key, 1<<20); kerr == nil {
 				if oldGen, gerr := writeGen(oldCert, oldKey); gerr == nil {
 					prevGen = oldGen
 					if err := swapLink(currentPath, oldGen); err != nil {
@@ -361,10 +361,21 @@ func ensureACMEAccountKey(accountPath string) ([]byte, error) {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("ACME account key %s is a symlink; refusing to follow it", accountPath)
 		}
-		if raw, err := os.ReadFile(accountPath); err == nil &&
-			len(strings.TrimSpace(string(raw))) > 0 {
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("ACME account key %s is not a regular file; refusing to read or replace it", accountPath)
+		}
+		raw, err := readStateFileBounded(accountPath, 64<<10)
+		if err != nil {
+			// Never generate a replacement over an existing
+			// but unreadable/oversized key: that orphans the
+			// registered ACME account.
+			return nil, fmt.Errorf("read ACME account key: %w", err)
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
 			return raw, nil
 		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("stat ACME account key: %w", err)
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

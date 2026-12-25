@@ -212,8 +212,66 @@ func (db *DB) ListResellers() ([]Reseller, error) {
 		list = append(list, r)
 		return nil
 	})
-	sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt < list[j].CreatedAt })
+	// Stable order for paging: same-second entries tie-break on id
+	// so page boundaries never shuffle between requests.
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].CreatedAt != list[j].CreatedAt {
+			return list[i].CreatedAt < list[j].CreatedAt
+		}
+		return list[i].ID < list[j].ID
+	})
 	return list, err
+}
+
+// WalletTxPageDefaultLimit / Max bound one ledger page (round 15):
+// the three wallet views used to return the reseller's ENTIRE
+// ledger on every read, growing without bound over the panel's
+// life.
+const (
+	WalletTxPageDefaultLimit = 200
+	WalletTxPageMaxLimit     = 500
+)
+
+// ListResellerWalletTxPage returns one page of the ledger in the
+// same ascending order as ListResellerWalletTx, plus the total
+// and the effective offset. offset < 0 means "the latest page"
+// (the default view: most recent entries, still ascending), so
+// existing consumers keep seeing recent transactions without
+// asking; an explicit offset pages from the oldest entry.
+// Note: the bucket has no per-reseller index, so the scan is
+// still O(ledger) server-side — the bound here is on the
+// response size and serialisation, which is what grew unbounded.
+func (db *DB) ListResellerWalletTxPage(resellerID string, limit, offset int) (page []ResellerWalletTx, total, effectiveOffset int, err error) {
+	if limit <= 0 {
+		limit = WalletTxPageDefaultLimit
+	}
+	if limit > WalletTxPageMaxLimit {
+		limit = WalletTxPageMaxLimit
+	}
+	all, err := db.ListResellerWalletTx(resellerID)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	total = len(all)
+	effectiveOffset = offset
+	if effectiveOffset < 0 {
+		effectiveOffset = total - limit
+	}
+	if effectiveOffset < 0 {
+		effectiveOffset = 0
+	}
+	if effectiveOffset > total {
+		effectiveOffset = total
+	}
+	end := effectiveOffset + limit
+	if end > total {
+		end = total
+	}
+	page = all[effectiveOffset:end]
+	if page == nil {
+		page = []ResellerWalletTx{}
+	}
+	return page, total, effectiveOffset, nil
 }
 
 func (db *DB) DeleteReseller(id string) error {
@@ -756,7 +814,7 @@ func (db *DB) ValidateResellerBuckets() error {
 			err := db.decodeSetting(d, &w)
 			if err == nil {
 				switch w.BillingMode {
-				case BillingLegacy, BillingTrial, BillingPayg, "":
+				case BillingLegacy, BillingTrial, BillingPayg, BillingManual, "":
 				default:
 					err = fmt.Errorf("wallet billing_mode %q invalid", w.BillingMode)
 				}

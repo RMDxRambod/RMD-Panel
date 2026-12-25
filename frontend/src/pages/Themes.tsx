@@ -141,17 +141,27 @@ export default function Themes() {
               <Upload
                 accept=".css,.json,.html,.htm,text/css,application/json,text/html"
                 showUploadList={false}
+                disabled={act.isPending || themes.isLoading}
                 beforeUpload={async (file) => {
+                  // While an import is in flight its success handler
+                  // clears name/content; loading a fresh file now
+                  // would have that file wiped by the old import.
+                  if (act.isPending) return false
                   if (file.size > 64 * 1024) {
                     void message.error(L('Theme file is too large (max 64 KiB)', 'فایل تم بیش از حد بزرگ است (حداکثر ۶۴ کیلوبایت)'))
                     return false
                   }
-                  setContent(await file.text())
+                  try {
+                    setContent(await file.text())
+                  } catch {
+                    void message.error(L('Theme file could not be read', 'فایل تم خوانده نشد'))
+                    return false
+                  }
                   if (!name) setName(file.name.replace(/\.[^.]+$/, ''))
                   return false
                 }}
               >
-                <Button>{L('Load from file', 'خواندن از فایل')}</Button>
+                <Button disabled={act.isPending || themes.isLoading}>{L('Load from file', 'خواندن از فایل')}</Button>
               </Upload>
               <Button
                 type="primary"

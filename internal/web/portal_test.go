@@ -579,7 +579,7 @@ func TestPortalDeviceGuideAccordion(t *testing.T) {
 		`data-guide="apple"`, `data-guide="android"`, `data-guide="router"`,
 		`data-guide="help"`,
 		"راهنمای تنظیم، قدم‌به‌قدم",
-		"اول IP خودت را در همین صفحه ثبت کن",
+		"اول رمز ثبت (Registration Secret) را در همین صفحه وارد کن",
 		"وصل نمی‌شود؟ این‌ها را چک کن",
 		"Primary DNS:",
 	} {
@@ -606,7 +606,7 @@ func TestPortalDeviceGuideAccordion(t *testing.T) {
 	en := page("?lang=en")
 	for _, want := range []string{
 		"Setup guide, step by step",
-		"Register your IP on this page first",
+		"Enter your registration secret on this page and press “Register my IP” first",
 		"Not connecting? Check these",
 		`<details class="guide-item" data-guide="ps5" open>`,
 	} {

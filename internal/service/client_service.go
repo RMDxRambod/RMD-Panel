@@ -2,6 +2,7 @@ package service
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
@@ -1239,14 +1240,9 @@ func (s *ClientService) RemoveClientIP(id string, ip string) error {
 	return nil
 }
 
-func (s *ClientService) RenewClient(id string, days int) error {
-	if err := checkValidityDays(days); err != nil {
-		return err
-	}
-	client, err := s.db.GetClient(id)
-	if err != nil {
-		return err
-	}
+// applyRenewal extends one client record in memory (shared by the
+// single and bulk renewal paths).
+func applyRenewal(client *database.Client, days int) error {
 	// A zero expiry is a lifetime plan: renewal re-enables it but
 	// must never stamp a finite expiry onto it (a +30d renew used
 	// to silently cap a lifetime subscription at 30 days).
@@ -1262,12 +1258,78 @@ func (s *ClientService) RenewClient(id string, days int) error {
 		client.ExpiresAt = expiry
 	}
 	client.Enabled = true
+	return nil
+}
+
+func (s *ClientService) RenewClient(id string, days int) error {
+	if err := checkValidityDays(days); err != nil {
+		return err
+	}
+	client, err := s.db.GetClient(id)
+	if err != nil {
+		return err
+	}
+	if err := applyRenewal(client, days); err != nil {
+		return err
+	}
 	if err := s.db.SaveClient(*client); err != nil {
 		return err
 	}
 	s.reloadCache()
 	emitClientEvent("client.renewed", client, days)
 	return nil
+}
+
+// RenewClientsBulkOnce renews many clients for one bulk batch,
+// idempotently per client (round 15). The old bulk loop called
+// RenewClient per subscription: a full cache reload (ListClients
+// + index rebuild) and a webhook-queue rewrite per client, under
+// salesBotMu — O(n^2) and a frozen bot. Here each client is saved
+// once with the batch marker stamped on its own record, the
+// cache reloads once at the end, and the renewed clients are
+// returned for the caller to announce in one batched webhook
+// emit. A client already carrying this batch's marker (crash
+// after its save, before the caller's journal batch) counts as
+// renewed and is NOT extended again. failed names the ids that
+// could not be renewed (missing/invalid); they are not retried
+// by the caller's journal, matching the old per-sub behaviour.
+func (s *ClientService) RenewClientsBulkOnce(ids []string, days int, bulkKey string) (renewed []*database.Client, failed map[string]bool) {
+	failed = map[string]bool{}
+	if err := checkValidityDays(days); err != nil {
+		for _, id := range ids {
+			failed[id] = true
+		}
+		return nil, failed
+	}
+	saved := false
+	for _, id := range ids {
+		sum := sha256.Sum256([]byte(bulkKey + ":" + id))
+		marker := hex.EncodeToString(sum[:])
+		client, err := s.db.GetClient(id)
+		if err != nil || client == nil {
+			failed[id] = true
+			continue
+		}
+		if client.LastBulkRenewKey == marker {
+			renewed = append(renewed, client)
+			continue
+		}
+		if err := applyRenewal(client, days); err != nil {
+			failed[id] = true
+			continue
+		}
+		client.LastBulkRenewKey = marker
+		if err := s.db.SaveClient(*client); err != nil {
+			failed[id] = true
+			continue
+		}
+		saved = true
+		renewed = append(renewed, client)
+	}
+	if saved {
+		s.reloadCache()
+	}
+	return renewed, failed
 }
 
 // GetClient returns a stored client with its live traffic total. The write paths

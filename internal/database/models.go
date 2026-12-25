@@ -92,6 +92,14 @@ type Client struct {
 	// later charge returns the user exactly as they were.
 	ServiceSuspended bool `json:"service_suspended,omitempty"`
 	StoredEnabled    bool `json:"-"`
+
+	// LastBulkRenewKey is the hash of the last bulk-renew batch
+	// (idempotency key + client id) already applied to this
+	// account (round 15). It makes bulk renewal crash-safe with
+	// batched journal saves: a resume after a crash finds the
+	// marker on the client record itself and never extends the
+	// same batch twice. Only the hash is stored, never the key.
+	LastBulkRenewKey string `json:"last_bulk_renew_key,omitempty"`
 }
 
 // Policy represents a rule toggle or custom domain list

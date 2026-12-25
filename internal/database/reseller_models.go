@@ -27,6 +27,11 @@ const (
 	BillingLegacy = "legacy"
 	BillingTrial  = "trial"
 	BillingPayg   = "payg"
+	// BillingManual is the fixed-term panel («دستی» / Manual):
+	// a fixed duration, a user cap and a traffic cap for a fixed
+	// price. No wallet accrual — the panel serves until its term
+	// or its traffic cap runs out, then pauses until renewed.
+	BillingManual = "manual"
 
 	NodeModeMaster = "master"
 	NodeModeOwn    = "own"
@@ -51,11 +56,33 @@ type Reseller struct {
 	NeonColor    string `json:"neon_color,omitempty"`
 	Enabled      bool   `json:"enabled"`
 
-	MaxUsers        int      `json:"max_users,omitempty"`
-	TrafficCapBytes int64    `json:"traffic_cap_bytes,omitempty"`
-	ExpiresAt       int64    `json:"expires_at,omitempty"` // unix; legacy cap
-	AllowedPlans    []string `json:"allowed_plans,omitempty"`
-	NodeMode        string   `json:"node_mode"`
+	MaxUsers        int   `json:"max_users,omitempty"`
+	TrafficCapBytes int64 `json:"traffic_cap_bytes,omitempty"`
+	ExpiresAt       int64 `json:"expires_at,omitempty"` // unix; legacy cap
+	// PanelOfferExpiresAt is the end of the duration the buyer
+	// purchased with the panel offer (0 = no fixed duration;
+	// balance-driven PAYG as before). It is deliberately separate
+	// from the legacy ExpiresAt: a PAYG panel's legacy expiry was
+	// historically ignored, and suddenly enforcing it would kill
+	// existing panels whose admin-set/trial-leftover expiry is in
+	// the past. Only a panel purchase/renewal under an offer with
+	// a duration sets this, and ResellerServiceActive enforces it
+	// in every billing mode.
+	PanelOfferExpiresAt int64 `json:"panel_offer_expires_at,omitempty"`
+	// UserCapEnforced marks MaxUsers as a cap that also binds a
+	// PAYG panel (set by a panel-offer purchase or an explicit
+	// admin max_users edit). Without it a PAYG panel keeps the
+	// historical behaviour — MaxUsers ignored — so existing PAYG
+	// panels (including trial leftovers) are not suddenly capped
+	// by the offer-cap feature. Legacy/trial panels always
+	// enforce MaxUsers, flag or not.
+	UserCapEnforced bool `json:"user_cap_enforced,omitempty"`
+	// PanelOfferOrderID is the last panel order whose offer caps
+	// were applied; it makes offer application idempotent across
+	// settle retries (a retry must not extend the duration twice).
+	PanelOfferOrderID string   `json:"panel_offer_order_id,omitempty"`
+	AllowedPlans      []string `json:"allowed_plans,omitempty"`
+	NodeMode          string   `json:"node_mode"`
 	// AllowedNodeIDs is the reseller_nodes assignment (master mode).
 	AllowedNodeIDs []string `json:"allowed_node_ids,omitempty"`
 
@@ -107,13 +134,25 @@ type Reseller struct {
 // micro-Toman so per-minute billing of an hourly price stays exact.
 type ResellerWallet struct {
 	ResellerID   string `json:"reseller_id"`
-	BillingMode  string `json:"billing_mode"` // legacy|trial|payg
+	BillingMode  string `json:"billing_mode"` // legacy|trial|payg|manual
 	BalanceMicro int64  `json:"balance_micro"`
 	TrialEndsAt  int64  `json:"trial_ends_at,omitempty"`
 	LastBilledAt int64  `json:"last_billed_at"`
 	Suspended    bool   `json:"suspended,omitempty"`
-	CreatedAt    int64  `json:"created_at"`
-	UpdatedAt    int64  `json:"updated_at"`
+	// Manual («دستی») traffic accounting: the accumulated bytes
+	// this panel's users consumed in the current manual term,
+	// plus the last-seen per-client usage the accumulator was
+	// built from. The seen map is what makes the total survive
+	// per-client traffic resets and deletions: a reset client
+	// counts its post-reset bytes again, a deleted client's
+	// already-counted bytes stay counted. ManualOrderID stamps
+	// the panel order whose renewal already reset the
+	// accumulator, so a settle retry never resets it twice.
+	ManualTrafficUsedBytes int64            `json:"manual_traffic_used_bytes,omitempty"`
+	ManualTrafficSeen      map[string]int64 `json:"manual_traffic_seen,omitempty"`
+	ManualOrderID          string           `json:"manual_order_id,omitempty"`
+	CreatedAt              int64            `json:"created_at"`
+	UpdatedAt              int64            `json:"updated_at"`
 }
 
 // ResellerWalletTx is one ledger row. A non-empty OrderID makes the
@@ -288,15 +327,35 @@ func NormalizeNodeMode(mode string) string {
 // settlement lives in the web layer and updates Suspended/balance
 // before this is consulted on config generation. Legacy resellers
 // are exempt from PAYG until converted; a trial serves until its
-// end; payg serves while balance remains and not suspended. A
-// disabled panel never serves; a legacy expiry still applies, a
-// PAYG/trial panel has no expiry cap.
+// end; payg serves while balance remains and not suspended; a
+// manual («دستی») panel serves while its fixed term runs and its
+// traffic cap is not spent (the web layer's sweep folds the
+// users' usage into ManualTrafficUsedBytes and flips Suspended
+// when the cap is reached; the cap check here reads that stored
+// accumulator so config generation needs no client scan). A
+// disabled panel never serves; a legacy expiry still applies to
+// legacy/manual panels, a PAYG/trial panel has no legacy expiry
+// cap. The purchased panel offer duration (PanelOfferExpiresAt)
+// applies in every mode: once it passes, the panel stops serving
+// until renewed, exactly like an exhausted PAYG balance.
 func ResellerServiceActive(r *Reseller, w *ResellerWallet, now int64) bool {
 	if r == nil || !r.Enabled {
 		return false
 	}
+	if r.PanelOfferExpiresAt > 0 && r.PanelOfferExpiresAt <= now {
+		return false
+	}
 	if w == nil || w.BillingMode == BillingLegacy || w.BillingMode == "" {
 		return r.ExpiresAt == 0 || r.ExpiresAt > now
+	}
+	if w.BillingMode == BillingManual {
+		if r.ExpiresAt > 0 && r.ExpiresAt <= now {
+			return false
+		}
+		if r.TrafficCapBytes > 0 && w.ManualTrafficUsedBytes >= r.TrafficCapBytes {
+			return false
+		}
+		return !w.Suspended
 	}
 	if w.BillingMode == BillingTrial && w.TrialEndsAt > now {
 		return true

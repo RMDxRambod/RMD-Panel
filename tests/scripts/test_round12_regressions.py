@@ -43,6 +43,7 @@ class PanelGuardEarlyFailureTests(unittest.TestCase):
     def test_guard_lifted_on_early_exit_newer_guard_survives(self):
         text = read("scripts/install-rmd-panel.sh")
         funcs = extract_funcs(text, (
+            "secure_lock_open",
             "cleanup", "with_operation_guard_lock",
             "_clear_operation_guard_locked",
             "clear_operation_guard_if_unchanged",

@@ -191,7 +191,13 @@ class RestoreTests(unittest.TestCase):
                  "--check", str(archive)],
                 capture_output=True, text=True, timeout=120)
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("2 GiB", proc.stdout + proc.stderr)
+            # Round 15: on a small tmpfs the pre-extraction
+            # scratch-space check refuses even earlier; either
+            # refusal proves the cap cannot be bypassed.
+            out = proc.stdout + proc.stderr
+            self.assertTrue("2 GiB" in out
+                            or "Not enough free space to stage" in out,
+                            out)
 
 
 class LegacyInstallerTests(unittest.TestCase):

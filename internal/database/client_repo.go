@@ -104,6 +104,9 @@ type encClient struct {
 	// the owner wallet on every effective read; the stored copy is
 	// never authoritative.
 	ServiceSuspended bool `json:"service_suspended,omitempty"`
+	// LastBulkRenewKey is a batch hash, not identity data; stored
+	// in the clear like the traffic-cycle fields (round 15).
+	LastBulkRenewKey string `json:"last_bulk_renew_key,omitempty"`
 }
 
 // plainToken returns the plaintext subscription token of a stored record,
@@ -232,6 +235,7 @@ func (db *DB) packClient(c Client) ([]byte, error) {
 		OwnerResellerID:       c.OwnerResellerID,
 		ServiceSuspended:      c.ServiceSuspended,
 		NodeID:                c.NodeID,
+		LastBulkRenewKey:      c.LastBulkRenewKey,
 	}
 
 	return json.Marshal(enc)
@@ -312,6 +316,7 @@ func (db *DB) unpackClient(data []byte) (*Client, error) {
 		OwnerResellerID:       enc.OwnerResellerID,
 		ServiceSuspended:      enc.ServiceSuspended,
 		NodeID:                enc.NodeID,
+		LastBulkRenewKey:      enc.LastBulkRenewKey,
 		StoredEnabled:         enc.Enabled,
 	}, nil
 }
@@ -715,7 +720,8 @@ func (db *DB) ListClientBillingHeads() ([]Client, error) {
 				NodeID: enc.NodeID, Enabled: enc.Enabled,
 				StoredEnabled: enc.Enabled,
 				ExpiresAt:     enc.ExpiresAt, CreatedAt: enc.CreatedAt,
-				TrafficLimitGB: enc.TrafficLimitGB,
+				TrafficLimitGB:   enc.TrafficLimitGB,
+				TrafficUsedBytes: enc.TrafficUsedBytes,
 			})
 			return nil
 		})

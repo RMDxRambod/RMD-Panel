@@ -184,8 +184,10 @@ class SalesSectionTest(Round11Base):
             "پاسخ داده شد")
         # Miniapp label follows the same mapping.
         self.assertIn("ticket_status_text", source("miniapp.py"))
-        self.assertIn('t.status==="closed"?"بسته شد"',
+        self.assertIn('tk.status==="closed"?t("closed")',
                       source("miniapp.py"))
+        self.assertIn('closed:"بسته شد"', source("miniapp.py"))
+        self.assertIn('closed:"Closed"', source("miniapp.py"))
 
 
 class BrandOverflowTest(unittest.TestCase):
@@ -207,7 +209,10 @@ class MiniappReceiptTest(unittest.TestCase):
         self.assertLess(block.index("receipt.length<4"),
                         block.index("closeSheet()"))
         self.assertIn("if(ok)closeSheet()", block)
-        self.assertIn("رسید واریزی را وارد کنید", block)
+        self.assertIn('t("enterReceipt")', block)
+        self.assertIn(
+            'enterReceipt:"رسید واریزی را وارد کنید',
+            src)
         # simple() reports success/failure to its caller; a
         # refresh failure after success still returns true
         # (round 13), an operation failure returns false.

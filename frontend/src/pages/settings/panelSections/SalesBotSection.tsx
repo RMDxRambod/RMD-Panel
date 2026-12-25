@@ -7,6 +7,7 @@ import { friendlyApiError, post } from '../../../api/client'
 import type { SalesPlan } from '../../../api/types'
 import { errText, gamingOnlyPlans, profileLabel, useSalesBot } from '../../../lib/panel'
 import { LoadError } from '../../../components/ui'
+import CapInput from '../../../components/CapInput'
 import { fmtNum, fmtUnixDateTime, statusLabel } from '../../../lib/locale'
 
 // Sales bot (Settings > Sales bot, also the "Orders / Sales bot" nav entry):
@@ -29,13 +30,14 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
   const qc = useQueryClient()
   const bot = useSalesBot()
 
-  const [plans, setPlans] = useState<SalesPlan[]>([])
+  type PlanDraft = Omit<SalesPlan, 'days' | 'traffic_gb' | 'price'> & { days: number | null; traffic_gb: number | null; price: number | null }
+  const [plans, setPlans] = useState<PlanDraft[]>([])
   const [botToken, setBotToken] = useState('')
   const [botChannel, setBotChannel] = useState('')
   const [textLang, setTextLang] = useState<'fa' | 'en'>(fa ? 'fa' : 'en')
   const [connectInfo, setConnectInfo] = useState<{ command: string; bot_username?: string } | null>(null)
   const [previewKey, setPreviewKey] = useState('')
-  const [cfgForm, setCfgForm] = useState<Record<string, string | number | boolean>>({})
+  const [cfgForm, setCfgForm] = useState<Record<string, string | number | boolean | null>>({})
   const initialized = useRef(false)
   const dirty = useRef(false)
   useEffect(() => {
@@ -47,10 +49,10 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
       // Gaming-only: legacy social/combined packages and trial edit as gaming.
       setPlans((bot.data.plans ?? []).map((p) => ({ ...p, profile_plan: 'gaming' })))
       setBotChannel(bot.data.channel_id ?? '')
-      setCfgForm({ ...((bot.data.config ?? {}) as Record<string, string | number | boolean>), trial_profile: 'gaming' })
+      setCfgForm({ ...((bot.data.config ?? {}) as Record<string, string | number | boolean | null>), trial_profile: 'gaming' })
     }
   }, [bot.data])
-  const cfgSet = (key: string, value: string | number | boolean) => { dirty.current = true; setCfgForm((c) => ({ ...c, [key]: value })) }
+  const cfgSet = (key: string, value: string | number | boolean | null) => { dirty.current = true; setCfgForm((c) => ({ ...c, [key]: value })) }
   const field = (label: string, node: React.ReactNode) => (
     <div>
       <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{label}</Typography.Text>
@@ -185,6 +187,10 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
 
   const saveConfig = () => {
     if (!bot.data) return
+    if (cfgForm.trial_days === null || cfgForm.trial_quota_gb === null) {
+      void message.error(L('Enter the trial duration and volume (0 GB = unlimited).', 'مدت و حجم تست را وارد کنید (۰ گیگ = نامحدود).'))
+      return
+    }
     const config = buildConfig()
     if (!config) return
     saveBot.mutate({
@@ -330,30 +336,32 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
             <Typography.Text type="secondary">{L('No sale package yet.', 'هنوز بستهٔ فروشی نیست.')}</Typography.Text>
           )}
           {plans.map((p, i) => {
-            const upd = (patch: Partial<SalesPlan>) => setPlans(plans.map((x, j) => (j === i ? { ...x, ...patch } : x)))
+            const upd = (patch: Partial<PlanDraft>) => setPlans(plans.map((x, j) => (j === i ? { ...x, ...patch } : x)))
             const profileOptions = gamingOnlyPlans(allowed)
-            const months = Math.floor(p.days / 30)
-            const remDays = p.days % 30
-            const durationTitle = p.days <= 0
-              ? L('Lifetime', 'مادام‌العمر')
-              : remDays === 0
-                ? `${months} ${L(months === 1 ? 'month' : 'months', 'ماه')}`
-                : `${p.days} ${L('days', 'روز')}`
-            const volumeTitle = p.traffic_gb > 0 ? `${p.traffic_gb} GB` : L('unlimited volume', 'حجم نامحدود')
-            const priceTitle = p.price > 0 ? `${fmtNum(fa, p.price)} ${L('Toman', 'تومان')}` : L('no price', 'بدون قیمت')
+            const durationTitle = p.days === null
+              ? '—'
+              : p.days <= 0
+                ? L('Lifetime', 'مادام‌العمر')
+                : p.days % 30 === 0
+                  ? `${p.days / 30} ${L(p.days === 30 ? 'month' : 'months', 'ماه')}`
+                  : `${p.days} ${L('days', 'روز')}`
+            const volumeTitle = p.traffic_gb === null ? '—' : p.traffic_gb > 0 ? `${p.traffic_gb} GB` : L('unlimited volume', 'حجم نامحدود')
+            const priceTitle = p.price !== null && p.price > 0 ? `${fmtNum(fa, p.price)} ${L('Toman', 'تومان')}` : L('no price', 'بدون قیمت')
             const title = `${profileLabel(p.profile_plan, fa)} • ${durationTitle} • ${volumeTitle} • ${priceTitle}`
             // Exact buyer wording from the bot (sbPlanButton/sbPlanLine).
-            const botDays = p.days <= 0 ? L('lifetime', 'مادام‌العمر') : `${p.days} ${L('days', 'روز')}`
-            const botVolume = p.traffic_gb > 0 ? `${p.traffic_gb} GB` : L('unlimited', 'نامحدود')
-            const botPrice = p.price > 0 ? `${p.price.toLocaleString('en-US')} ${L('Toman', 'تومان')}` : L('free', 'رایگان')
+            const botDays = p.days === null ? '—' : p.days <= 0 ? L('lifetime', 'مادام‌العمر') : `${p.days} ${L('days', 'روز')}`
+            const botVolume = p.traffic_gb === null ? '—' : p.traffic_gb > 0 ? `${p.traffic_gb} GB` : L('unlimited', 'نامحدود')
+            const botPrice = p.price !== null && p.price > 0 ? `${p.price.toLocaleString('en-US')} ${L('Toman', 'تومان')}` : L('free', 'رایگان')
             const botButton = `${botDays} · ${botVolume} · ${botPrice}`
             const displayName = (fa ? p.label_fa : p.label_en) || p.name
             const botLine = displayName && displayName !== profileLabel(p.profile_plan, fa) ? `${displayName} — ${botButton}` : botButton
-            const dupKey = (x: SalesPlan) => [x.profile_plan, x.days, x.traffic_gb, x.price].join('|')
+            const dupKey = (x: PlanDraft) => [x.profile_plan, x.days, x.traffic_gb, x.price].join('|')
             const errors: string[] = []
             if (!p.profile_plan) errors.push(L('Pick a plan.', 'یک پلن انتخاب کنید.'))
             else if (allowed.length && !allowed.includes(p.profile_plan)) errors.push(L('This plan is not allowed by your subscription.', 'این پلن در اشتراک شما مجاز نیست.'))
-            if (p.enabled && p.price <= 0) errors.push(L('An enabled package needs a price.', 'بستهٔ فعال باید قیمت داشته باشد.'))
+            if (p.days === null) errors.push(L('Enter the duration, or turn on Lifetime.', 'مدت را وارد کنید یا «مادام‌العمر» را روشن کنید.'))
+            if (p.traffic_gb === null) errors.push(L('Enter the volume cap, or turn on Unlimited.', 'سقف حجم را وارد کنید یا «نامحدود» را روشن کنید.'))
+            if (p.enabled && (p.price === null || p.price <= 0)) errors.push(L('An enabled package needs a price.', 'بستهٔ فعال باید قیمت داشته باشد.'))
             if (plans.some((x, j) => j < i && dupKey(x) === dupKey(p))) errors.push(L('Duplicate package — change or delete one.', 'این بسته تکراری است؛ یکی را تغییر دهید یا حذف کنید.'))
             const chip = (active: boolean): React.CSSProperties => ({
               padding: '9px 18px',
@@ -416,32 +424,20 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                             {m} {L('mo', 'ماه')}
                           </Button>
                         ))}
-                        <Button size="small" type={p.days <= 0 ? 'primary' : 'default'} onClick={() => upd({ days: 0 })}>
+                        <Button size="small" type={p.days !== null && p.days <= 0 ? 'primary' : 'default'} onClick={() => upd({ days: 0 })}>
                           {L('Lifetime', 'مادام‌العمر')}
                         </Button>
                       </div>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                        <InputNumber
-                          value={months}
-                          min={0}
-                          max={120}
-                          disabled={p.days <= 0}
-                          addonAfter={L('months', 'ماه')}
-                          style={{ width: '100%' }}
-                          onChange={(v) => upd({ days: Math.max(0, (v ?? 0) * 30 + remDays) })}
-                          aria-label={L('Months', 'ماه')}
-                        />
-                        <InputNumber
-                          value={remDays}
-                          min={0}
-                          max={3650}
-                          disabled={p.days <= 0}
-                          addonAfter={L('days', 'روز')}
-                          style={{ width: '100%' }}
-                          onChange={(v) => upd({ days: Math.max(0, months * 30 + (v ?? 0)) })}
-                          aria-label={L('Days', 'روز')}
-                        />
-                      </div>
+                      <CapInput
+                        value={p.days}
+                        onChange={(v) => upd({ days: v })}
+                        fa={fa}
+                        integer
+                        max={36500}
+                        unit={L('days', 'روز')}
+                        ariaLabel={L('Duration (days)', 'مدت (روز)')}
+                        unlimitedLabel={L('Lifetime', 'مادام‌العمر')}
+                      />
                     </>,
                   )}
                 </div>
@@ -449,36 +445,24 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 16, marginTop: 14 }}>
                   {field(
                     L('Volume cap', 'سقف حجم'),
-                    <>
-                      <Space size={8} style={{ marginBottom: 8 }}>
-                        <Switch
-                          checked={p.traffic_gb <= 0}
-                          onChange={(v) => upd({ traffic_gb: v ? 0 : 100 })}
-                          aria-label={L('Unlimited volume', 'حجم نامحدود')}
-                        />
-                        <Typography.Text>{L('Unlimited', 'نامحدود')}</Typography.Text>
-                      </Space>
-                      <InputNumber
-                        value={p.traffic_gb}
-                        min={0}
-                        disabled={p.traffic_gb <= 0}
-                        addonAfter="GB"
-                        style={{ width: '100%' }}
-                        onChange={(v) => upd({ traffic_gb: v ?? 0 })}
-                        aria-label={L('Volume (GB)', 'حجم (گیگ)')}
-                      />
-                    </>,
+                    <CapInput
+                      value={p.traffic_gb}
+                      onChange={(v) => upd({ traffic_gb: v })}
+                      fa={fa}
+                      unit="GB"
+                      ariaLabel={L('Volume (GB)', 'حجم (گیگ)')}
+                    />,
                   )}
                   {field(
                     L('Price (Toman)', 'قیمت (تومان)'),
                     <InputNumber
-                      value={p.price || null}
+                      value={p.price}
                       min={0}
                       placeholder={fa ? '۱۵۰٬۰۰۰' : '150,000'}
                       formatter={(v) => (v === undefined || v === null ? '' : fmtNum(fa, Number(v)))}
                       parser={(v) => Number(String(v ?? '').replace(/[۰-۹]/g, (c) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(c))).replace(/[^0-9]/g, '')) as 0}
                       style={{ width: '100%' }}
-                      onChange={(v) => upd({ price: v ?? 0 })}
+                      onChange={(v) => upd({ price: typeof v === 'number' ? v : null })}
                       aria-label={L('Price (Toman)', 'قیمت (تومان)')}
                     />,
                   )}
@@ -547,7 +531,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                 const seen = new Set<string>()
                 for (const x of plans) {
                   const key = [x.profile_plan, x.days, x.traffic_gb, x.price].join('|')
-                  if (!x.profile_plan || (allowed.length && !allowed.includes(x.profile_plan)) || (x.enabled && x.price <= 0) || seen.has(key)) {
+                  if (!x.profile_plan || (allowed.length && !allowed.includes(x.profile_plan)) || x.days === null || x.traffic_gb === null || (x.enabled && (x.price === null || x.price <= 0)) || seen.has(key)) {
                     void message.error(L('Fix the highlighted package first.', 'اول بستهٔ مشخص‌شده را درست کنید.'))
                     return
                   }
@@ -564,7 +548,9 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
                   enabled,
                   plans: plans.map((x) => {
                     const name = ((fa ? x.label_fa : x.label_en) || x.name).trim() || profileLabel('gaming', fa)
-                    return { ...x, profile_plan: 'gaming', name, label_fa: name, label_en: name }
+                    // Null drafts were rejected above; a cleared
+                    // price on a disabled package saves as 0.
+                    return { ...x, days: x.days ?? 0, traffic_gb: x.traffic_gb ?? 0, price: x.price ?? 0, profile_plan: 'gaming', name, label_fa: name, label_en: name }
                   }),
                 })
               }}
@@ -642,8 +628,8 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
           <Space wrap align="center">
             <Switch checked={Boolean(cfgForm.trial_enabled)} onChange={(v) => cfgSet('trial_enabled', v)} aria-label={L('Trial', 'تست رایگان')} />
             <Typography.Text>{L('Trial', 'تست رایگان')}</Typography.Text>
-            <InputNumber value={Number(cfgForm.trial_days ?? 1)} min={0} addonAfter={L('days', 'روز')} onChange={(v) => cfgSet('trial_days', v ?? 0)} />
-            <InputNumber value={Number(cfgForm.trial_quota_gb ?? 0)} min={0} addonAfter="GB" onChange={(v) => cfgSet('trial_quota_gb', v ?? 0)} />
+            <InputNumber value={cfgForm.trial_days === null ? null : Number(cfgForm.trial_days ?? 1)} min={0} addonAfter={L('days', 'روز')} onChange={(v) => cfgSet('trial_days', typeof v === 'number' ? v : null)} aria-label={L('Trial duration (days)', 'مدت تست (روز)')} />
+            <InputNumber value={cfgForm.trial_quota_gb === null ? null : Number(cfgForm.trial_quota_gb ?? 0)} min={0} addonAfter="GB" onChange={(v) => cfgSet('trial_quota_gb', typeof v === 'number' ? v : null)} aria-label={L('Trial volume (GB, 0 = unlimited)', 'حجم تست (گیگ، ۰ = نامحدود)')} />
             <Select
               value="gaming"
               style={{ width: 150, maxWidth: '100%' }}

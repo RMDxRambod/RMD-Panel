@@ -119,7 +119,7 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 		return err
 	}
 	defer release()
-	metaRaw, err := os.ReadFile(a.cfg.stagedUpdateMeta())
+	metaRaw, err := readStateFileBounded(a.cfg.stagedUpdateMeta(), 64<<10)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil // path unit fired with nothing staged
@@ -210,13 +210,22 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 	// update may have moved the binary past a staged directive
 	// whose version still looks newer than a stale running
 	// version string.
-	if raw, err := os.ReadFile(a.cfg.appliedUpdateMeta()); err == nil && !pendingSwap {
-		var applied stagedUpdate
-		if err := json.Unmarshal(raw, &applied); err == nil &&
-			applied.Version != "" &&
-			updateVersionNewer(applied.Version, meta.Version) {
-			expireStaged()
-			return fmt.Errorf("staged update %s is not newer than applied %s; downgrade refused and staged update expired", meta.Version, applied.Version)
+	if !pendingSwap {
+		raw, err := readStateFileBounded(a.cfg.appliedUpdateMeta(), 64<<10)
+		if err != nil && !os.IsNotExist(err) {
+			// An unreadable/oversized/non-regular applied
+			// record may hide the anti-downgrade floor;
+			// refuse instead of silently skipping it.
+			return fmt.Errorf("read applied update state: %w; nothing changed", err)
+		}
+		if err == nil {
+			var applied stagedUpdate
+			if err := json.Unmarshal(raw, &applied); err == nil &&
+				applied.Version != "" &&
+				updateVersionNewer(applied.Version, meta.Version) {
+				expireStaged()
+				return fmt.Errorf("staged update %s is not newer than applied %s; downgrade refused and staged update expired", meta.Version, applied.Version)
+			}
 		}
 	}
 	if current == want {
@@ -565,7 +574,7 @@ func acquireApplyLock(dataDir string, now time.Time) (func(), error) {
 				// stale and another applier holds it now,
 				// deleting it would admit a third applier
 				// concurrently with the second.
-				if raw, err := os.ReadFile(lockPath); err == nil &&
+				if raw, err := readStateFileBounded(lockPath, 4096); err == nil &&
 					string(raw) == token {
 					_ = os.Remove(lockPath)
 				}
@@ -599,7 +608,7 @@ func acquireApplyLock(dataDir string, now time.Time) (func(), error) {
 
 // bootTime reads btime from /proc/stat (Linux); zero elsewhere.
 func bootTime() time.Time {
-	raw, err := os.ReadFile("/proc/stat")
+	raw, err := readStateFileBounded("/proc/stat", 1<<20)
 	if err != nil {
 		return time.Time{}
 	}
@@ -624,7 +633,7 @@ func (a *stagedUpdateApplier) readBinarySHARecord() (string, string) {
 	if a.shaRecord == "" {
 		return "", ""
 	}
-	raw, err := os.ReadFile(a.shaRecord)
+	raw, err := readStateFileBounded(a.shaRecord, 4096)
 	if err != nil {
 		return "", ""
 	}
@@ -745,9 +754,13 @@ func acquireInstanceLock(unit string) (func(), error) {
 		return nil, fmt.Errorf("instance lock dir: %w", err)
 	}
 	path := filepath.Join(dir, "rmd-node-"+name+".lock")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := openInstanceLockFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("instance lock %s: %w", path, err)
+	}
+	if err := verifyInstanceLockFile(f, path); err != nil {
+		_ = f.Close()
+		return nil, err
 	}
 	if err := tryLockFile(f); err != nil {
 		_ = f.Close()

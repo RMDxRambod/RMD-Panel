@@ -19,7 +19,7 @@ test('miniapp: panel charge is guarded like the wallet top-up', () => {
   assert.ok(mini.includes('panelBad:"مبلغ شارژ پنل باید حداقل {min} باشد."'))
   // Card box and doPay refuse too, not just the buttons.
   assert.match(mini, /if \(!validatePanel\(\)\)\{ msg\(t\("panelBad"/)
-  assert.match(mini, /if \(P\.has_panel && P\.min_charge && amount < P\.min_charge\)\{/)
+  assert.match(mini, /if \(P\.has_panel && !panelRenewMode && P\.min_charge && amount < P\.min_charge\)\{/)
 })
 
 test('miniapp: panel-only shop hides the DNS guide and servers card', () => {

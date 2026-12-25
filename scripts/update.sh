@@ -22,6 +22,53 @@ atomic_replace() { # atomic_replace <tmp> <dest>
 }
 info() { printf '%s\n' "$*"; }
 
+# secure_lock_open <fd> <path> [root|any]: open the lock file
+# on <fd> without following a symlink and without truncating
+# anything (round 15). The lock path is predictable in a
+# world-writable /run/lock: a planted symlink used to redirect
+# a root `exec 9>...` onto another file, and a swapped inode
+# split the lock so two operations both believed they held it.
+# `<>` never truncates; after opening, the fd must be the same
+# regular-file inode the path names (not a link), owned by
+# root/this user (policy root) and not group/other-writable.
+# Returns non-zero on any doubt; callers must not continue
+# without the lock.
+secure_lock_open() {
+    local _fd="$1" _path="$2" _policy="${3:-root}"
+    case "${_fd}" in ''|*[!0-9]*) return 1 ;; esac
+    mkdir -p "$(dirname "${_path}")" 2>/dev/null || return 1
+    [ -L "${_path}" ] && return 2
+    eval "exec ${_fd}<>\"\$2\"" || return 1
+    local _fd_inode _path_inode _owner _mode _perm
+    _fd_inode="$(stat -L -c %i "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _path_inode="$(stat -c %i "${_path}" 2>/dev/null || true)"
+    _owner="$(stat -L -c %u "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _mode="$(stat -L -c %a "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    if [ -L "${_path}" ] || [ ! -f "/proc/self/fd/${_fd}" ] \
+        || [ -z "${_fd_inode}" ] || [ "${_fd_inode}" != "${_path_inode}" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 2
+    fi
+    if [ "${_policy}" = "root" ] \
+        && [ "${_owner}" != "0" ] && [ "${_owner}" != "$(id -u)" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 3
+    fi
+    case "${_mode}" in ''|*[!0-9]*) _perm=0 ;; *) _perm=$((8#${_mode})) ;; esac
+    if [ $((_perm & 022)) -ne 0 ]; then
+        if [ "${_owner}" = "$(id -u)" ] && [ ! -L "${_path}" ]; then
+            chmod 0644 "${_path}" 2>/dev/null || {
+                eval "exec ${_fd}>&-" || true
+                return 3
+            }
+        elif [ "${_policy}" = "root" ]; then
+            eval "exec ${_fd}>&-" || true
+            return 3
+        fi
+    fi
+    return 0
+}
+
 TEST_MODE="${WHITEPRIVATEDNS_TEST_MODE:-0}"
 if [[ "$TEST_MODE" != '1' ]]; then
     [[ "${EUID}" -eq 0 ]] || die 'Run as root (or use sudo).'
@@ -70,19 +117,18 @@ done
 [[ "$(systemctl show "$SERVICE" --property=LoadState --value 2>/dev/null)" == 'loaded' ]] || die 'whiteprivatedns.service is not loaded by systemd.'
 # One updater at a time: concurrent runs must not interleave
 # stop/backup/replace/rollback on the same install.
-if command -v flock >/dev/null 2>&1; then
-    if [[ "$TEST_MODE" == '1' ]]; then
-        exec 9>"$TEST_ROOT/install.lock"
-    else
-        # Shared per-install lock with install.sh/uninstall/
-        # restore/migrate on this legacy layout.
-        mkdir -p /run/lock 2>/dev/null || true
-        exec 9>/run/lock/whiteprivatedns-install.lock
-    fi
-    flock -n 9 || die 'Another update is already running; nothing was changed.'
+command -v flock >/dev/null 2>&1 \
+    || die 'flock is unavailable and the update lock cannot be taken; nothing was changed. Install util-linux and re-run.'
+if [[ "$TEST_MODE" == '1' ]]; then
+    secure_lock_open 9 "$TEST_ROOT/install.lock" root \
+        || die 'The update lock file is unsafe (symlink, wrong owner/permissions or unwritable); refusing to continue without a lock. Nothing was changed.'
 else
-    info 'Warning: flock is unavailable; concurrent updates are not locked.' >&2
+    # Shared per-install lock with install.sh/uninstall/
+    # restore/migrate on this legacy layout.
+    secure_lock_open 9 /run/lock/whiteprivatedns-install.lock root \
+        || die 'The update lock file is unsafe (symlink, wrong owner/permissions or unwritable); refusing to continue without a lock. Nothing was changed.'
 fi
+flock -n 9 || die 'Another update is already running; nothing was changed.'
 
 case "$(uname -m)" in
     x86_64|amd64) ARCH='amd64' ;;
@@ -122,7 +168,7 @@ BACKUP_ARCHIVE=''
 ROLLBACK_JOURNAL=''
 STATE_NAMES=(data.db-wal data.db-shm version.json admin-path.txt \
     .update-state.json .update-operation.json .update-request.json \
-    default-node.desired tls-mode.desired \
+    default-node.desired tls-mode.desired tls-mode.current \
     rmd-panel.prev whiteprivatedns.prev)
 BACKUP_READY=0
 WAS_ACTIVE=0
@@ -364,7 +410,7 @@ CHANGED=1
 atomic_replace "$STAGE_DIR/next-binary" "$INSTALL_DIR/whiteprivatedns" \
     || die 'Installing the new binary failed; rolling back.'
 atomic_replace "$STAGE_DIR/next-version.json" "$INSTALL_DIR/version.json" \
-    || die 'Installing version metadata failed; rolling back.' 
+    || die 'Installing version metadata failed; rolling back.'
 
 # Re-read before start too (round 9): if the service was
 # started during backup/replace, the old process is still

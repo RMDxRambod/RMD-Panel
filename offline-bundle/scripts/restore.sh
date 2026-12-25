@@ -41,11 +41,12 @@ NAMES = ('config.json', 'data.db', 'master.key', 'certs')
 EXTRA_NAMES = ('data.db-wal', 'data.db-shm', 'version.json',
                'admin-path.txt', '.update-state.json',
                'default-node.desired', 'tls-mode.desired',
+               'tls-mode.current',
                'rmd-panel.prev', 'whiteprivatedns.prev')
 ALL_NAMES = NAMES + EXTRA_NAMES
 REMOVE_IF_ABSENT = ('data.db-wal', 'data.db-shm', 'admin-path.txt',
                     '.update-state.json', 'default-node.desired',
-                    'tls-mode.desired',
+                    'tls-mode.desired', 'tls-mode.current',
                     'rmd-panel.prev', 'whiteprivatedns.prev')
 PREV_NAMES = ('rmd-panel.prev', 'whiteprivatedns.prev')
 # Round 13: 2 GiB was below a legitimate uninstall backup
@@ -340,24 +341,27 @@ def stage_archive(archive, stage):
                 encoding='utf-8', errors='strict').strip()
             if not re.fullmatch(r'[0-9a-f]{16}', admin):
                 fail('admin-path.txt must contain one 16-hex admin path.')
-        if (stage / 'tls-mode.desired').exists():
-            # Round 14: the pending domain/IP instruction is
-            # part of the restored set. A malformed marker
-            # fails --check; a valid one is installed with
-            # the set, and its ABSENCE removes a stale marker
-            # from the current install (REMOVE_IF_ABSENT) so
-            # it cannot change the restored panel's domain
-            # out of nowhere on first boot.
-            marker = (stage / 'tls-mode.desired').read_text(
-                encoding='utf-8', errors='strict').strip()
-            if marker != 'ip' and not re.fullmatch(
-                    r'domain:[a-z0-9]([a-z0-9.-]*[a-z0-9])?',
-                    marker):
-                fail('tls-mode.desired must contain ip or '
-                     'domain:<domain>.')
-            if marker.startswith('domain:') and \
-                    '.' not in marker[len('domain:'):]:
-                fail('tls-mode.desired domain must contain a dot.')
+        for marker_name in ('tls-mode.desired', 'tls-mode.current'):
+            if (stage / marker_name).exists():
+                # Round 14/15: the pending domain/IP/none
+                # instruction and the database-state mirror
+                # are part of the restored set. A malformed
+                # marker fails --check; a valid one is
+                # installed with the set, and its ABSENCE
+                # removes a stale marker/mirror from the
+                # current install (REMOVE_IF_ABSENT) so it
+                # cannot change or misdescribe the restored
+                # panel's domain out of nowhere.
+                marker = (stage / marker_name).read_text(
+                    encoding='utf-8', errors='strict').strip()
+                if marker not in ('ip', 'none') and not re.fullmatch(
+                        r'domain:[a-z0-9]([a-z0-9.-]*[a-z0-9])?',
+                        marker):
+                    fail(marker_name + ' must contain ip, none or '
+                         'domain:<domain>.')
+                if marker.startswith('domain:') and \
+                        '.' not in marker[len('domain:'):]:
+                    fail(marker_name + ' domain must contain a dot.')
         if (stage / 'default-node.desired').exists():
             desired = (stage / 'default-node.desired').read_text(
                 encoding='utf-8', errors='strict').strip()
@@ -395,9 +399,73 @@ def stage_archive(archive, stage):
     private_tree(stage)
 
 
+def archive_header_bytes(archive):
+    """Uncompressed size from tar headers only (round 15):
+    the scratch-space check must happen BEFORE extraction,
+    not after /tmp (often a small tmpfs) is already full."""
+    if not archive.is_file():
+        fail('Backup archive does not exist or is not a file.')
+    total = 0
+    count = 0
+    try:
+        with tarfile.open(archive, 'r:gz') as source:
+            for member in source:
+                count += 1
+                if count > MAX_MEMBERS:
+                    fail('Archive has too many members.')
+                if member.isfile():
+                    if member.size < 0:
+                        fail('Archive member has a negative size.')
+                    total += member.size
+                    if total > MAX_BYTES:
+                        fail('Archive exceeds the 16 GiB restore limit.')
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        fail('Backup archive cannot be read: ' + str(exc))
+    return total
+
+
+def choose_scratch_parent(total_bytes):
+    """Where the archive is staged. A real restore stages
+    beside the destination (the /opt filesystem, or the
+    data-only target's parent) instead of /tmp, so a small
+    tmpfs cannot fill mid-extraction; --check stages in the
+    system temp dir. Either way free space is proven BEFORE
+    extracting a single byte."""
+    margin = 16 * 1024 * 1024
+    need = total_bytes + margin
+    candidates = []
+    if not args.check:
+        if args.data_dir is not None:
+            candidates.append(Path(os.path.abspath(args.data_dir)).parent)
+        else:
+            candidates.append(Path('/opt'))
+    for candidate in candidates:
+        if candidate.is_dir() and os.access(candidate, os.W_OK | os.X_OK):
+            free = shutil.disk_usage(candidate).free
+            if free < need:
+                fail('Not enough free space to stage the restore on '
+                     + str(candidate) + ': need about ' + str(need)
+                     + ' bytes, have ' + str(free)
+                     + '; nothing was extracted, stopped or changed.')
+            return candidate
+    temp_root = Path(tempfile.gettempdir())
+    free = shutil.disk_usage(temp_root).free
+    if free < need:
+        fail('Not enough free space to stage the restore in '
+             + str(temp_root) + ': need about ' + str(need)
+             + ' bytes, have ' + str(free)
+             + '; nothing was extracted, stopped or changed. '
+             'Free space there or set TMPDIR to a larger filesystem.')
+    return None
+
+
 def run():
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(prefix='whiteprivatedns-restore-check-') as scratch:
+    scratch_parent = choose_scratch_parent(
+        archive_header_bytes(args.archive))
+    with tempfile.TemporaryDirectory(
+            prefix='.whiteprivatedns-restore-stage-',
+            dir=scratch_parent) as scratch:
         staged = Path(scratch)
         stage_archive(args.archive, staged)
         print('Archive layout validated. This does not verify database integrity or that its key decrypts it.', flush=True)
@@ -472,7 +540,31 @@ def run():
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         if lock_path.is_symlink():
             fail('Install lock path is a symlink; refusing to use it.')
-        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        # O_NOFOLLOW + fstat (round 15): the predictable lock
+        # path in /run/lock must not be a planted symlink, FIFO
+        # or foreign-owned file; check-then-open alone raced a
+        # swap between the two.
+        try:
+            lock_fd = os.open(lock_path,
+                              os.O_CREAT | os.O_RDWR
+                              | getattr(os, 'O_NOFOLLOW', 0), 0o644)
+        except OSError as exc:
+            fail('Install lock cannot be opened safely: ' + str(exc))
+        lock_stat = os.fstat(lock_fd)
+        if not stat.S_ISREG(lock_stat.st_mode):
+            os.close(lock_fd)
+            fail('Install lock is not a regular file; refusing to use it.')
+        if lock_stat.st_uid not in (0, os.geteuid()):
+            os.close(lock_fd)
+            fail('Install lock is owned by uid %d; refusing to use it.'
+                 % lock_stat.st_uid)
+        if lock_stat.st_mode & 0o022:
+            if lock_stat.st_uid == os.geteuid():
+                os.fchmod(lock_fd, 0o644)
+            else:
+                os.close(lock_fd)
+                fail('Install lock is group/other-writable; '
+                     'refusing to use it.')
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -483,7 +575,8 @@ def run():
         for name in ALL_NAMES:
             path = target / name
             if path.exists() or path.is_symlink():
-                if name == 'tls-mode.desired' and path.is_symlink():
+                if name in ('tls-mode.desired', 'tls-mode.current') \
+                        and path.is_symlink():
                     # A planted marker link is journaled away
                     # as a link by the swap below, never
                     # followed or backed up through.
@@ -600,6 +693,40 @@ def run():
             was_active = False
             stopped = False
             masked = False
+            prev_mask = ''
+            mask_warning = ''
+
+            def restore_mask_state():
+                """Return the service to its pre-restore mask
+                state (round 15). Returns '' on success or an
+                honest warning with the exact manual command;
+                the old code unmasked unconditionally and hid
+                failures, silently dropping an operator's
+                pre-existing mask."""
+                nonlocal masked
+                if not masked:
+                    return ''
+                if prev_mask == 'masked':
+                    masked = False
+                    return ''
+                result = subprocess.run(
+                    ['systemctl', 'unmask', service],
+                    capture_output=True, text=True)
+                if result.returncode != 0:
+                    return (service + ' could not be unmasked; it '
+                            'remains masked and will not start. '
+                            'Run: systemctl unmask ' + service)
+                masked = False
+                if prev_mask == 'masked-runtime':
+                    result = subprocess.run(
+                        ['systemctl', 'mask', '--runtime', service],
+                        capture_output=True, text=True)
+                    if result.returncode != 0:
+                        return (service + ' was unmasked but its '
+                                'previous runtime mask could not '
+                                'be restored. Run: systemctl mask '
+                                '--runtime ' + service)
+                return ''
             if not data_only:
                 was_active = subprocess.run(
                     ['systemctl', 'is-active', '--quiet', service]
@@ -614,6 +741,22 @@ def run():
                     # gone (success or completed rollback).
                     # The enable symlink is untouched by mask,
                     # so unmask restores the boot behaviour.
+                    # Record any PRE-EXISTING mask first
+                    # (round 15) so the end of the restore
+                    # returns to it instead of dropping it.
+                    query = subprocess.run(
+                        ['systemctl', 'show', service,
+                         '--property=UnitFileState', '--value'],
+                        capture_output=True, text=True)
+                    if query.returncode == 0:
+                        state_value = query.stdout.strip()
+                        if state_value in ('masked', 'masked-runtime'):
+                            prev_mask = state_value
+                    else:
+                        print('WARNING: could not read the current '
+                              'mask state of ' + service
+                              + '; it will be unmasked after the '
+                              'restore.', file=sys.stderr)
                     subprocess.run(['systemctl', 'mask', service],
                                    check=True)
                     masked = True
@@ -709,10 +852,9 @@ def run():
                     raise
                 journal.unlink(missing_ok=True)
                 fsync_dir(journal.parent)
-                if masked:
-                    subprocess.run(['systemctl', 'unmask', service],
-                                   check=False)
-                    masked = False
+                mask_warning = restore_mask_state()
+                if mask_warning:
+                    print('WARNING: ' + mask_warning, file=sys.stderr)
             except BaseException:
                 # Pre-swap failure (stop/backup/journal) or a swap
                 # failure whose rollback completed: the previous
@@ -721,9 +863,18 @@ def run():
                 # down. If rollback was incomplete the journal
                 # still exists and the service stays stopped.
                 if masked and not journal.exists():
-                    subprocess.run(['systemctl', 'unmask', service],
-                                   check=False)
-                    masked = False
+                    if prev_mask and was_active:
+                        # It was running despite the mask:
+                        # unmask, restart below, then the
+                        # operator's mask goes back on.
+                        subprocess.run(['systemctl', 'unmask', service],
+                                       check=False)
+                        masked = False
+                    else:
+                        mask_warning = restore_mask_state()
+                        if mask_warning:
+                            print('WARNING: ' + mask_warning,
+                                  file=sys.stderr)
                 if stopped and was_active and not journal.exists():
                     if subprocess.run(['systemctl', 'start', service]).returncode == 0:
                         print(service + ' was restarted; the previous '
@@ -733,10 +884,28 @@ def run():
                               'restarted automatically; check: '
                               'systemctl status ' + service,
                               file=sys.stderr)
+                    if prev_mask:
+                        remask = ['systemctl', 'mask']
+                        if prev_mask == 'masked-runtime':
+                            remask.append('--runtime')
+                        remask.append(service)
+                        if subprocess.run(remask).returncode != 0:
+                            print('WARNING: the previous mask of '
+                                  + service + ' could not be '
+                                  'restored. Run: '
+                                  + ' '.join(remask),
+                                  file=sys.stderr)
                 raise
 
         print('Restore complete. Database and key were both restored; retain backups until the application has been checked.')
-        if not data_only:
+        if mask_warning:
+            print('WARNING: the data was restored, but ' + mask_warning)
+        if not data_only and prev_mask and not mask_warning:
+            print(service + ' is STOPPED and remains masked, as it '
+                  'was before the restore. Check restored domains, '
+                  'ports and firewall rules, then run: systemctl '
+                  'unmask ' + service + ' && systemctl start ' + service)
+        elif not data_only:
             print(service + ' is STOPPED. Check restored domains, ports and firewall rules, then run: systemctl start ' + service)
             print('Restored credentials and panel path replace those from the fresh installation.')
         print('Keep the original archive and the pre-restore backup private.')

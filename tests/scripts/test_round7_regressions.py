@@ -28,7 +28,10 @@ class SharedLockTests(unittest.TestCase):
             self.assertIn("/run/lock/rmd-panel-install.lock", text)
         # Helper template inside the installer takes the same lock
         # and passes it held to the installer it runs.
-        self.assertIn("exec 9>/run/lock/rmd-panel-install.lock", installer)
+        # Round 15: the helper opens the same lock safely
+        # (no symlink-following exec 9> truncation).
+        self.assertIn("secure_lock_open 9 /run/lock/rmd-panel-install.lock",
+                      installer)
         self.assertIn("RMD_PANEL_LOCK_HELD=1", installer)
         self.assertIn("RMD_PANEL_LOCK_HELD=1", rmd)
 
@@ -45,7 +48,8 @@ class SharedLockTests(unittest.TestCase):
         self.assertIn('rmd-node-${lock_name}.lock', node)
         self.assertNotIn("rmd-node-installer.lock", node)
         self.assertNotIn("__UNIT__.update.lock", node)
-        self.assertIn('exec 9>"/run/lock/rmd-node-__NAME__.lock"', node)
+        self.assertIn('secure_lock_open 9 "/run/lock/rmd-node-__NAME__.lock"',
+                      node)
         self.assertIn("RMD_NODE_LOCK_HELD=1", node)
         # Lorena's install entry point is unchanged.
         self.assertIn("install-rmd-node.sh", node)

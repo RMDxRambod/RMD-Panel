@@ -135,13 +135,17 @@ class ResellerDomainTest(unittest.TestCase):
         resp = anon.request("GET", "/reseller/login", headers=RESELLER)
         self.assertEqual(resp["status"], 200, resp["body"][:300])
         self.assertIn("ورود نماینده", resp["body"])
-        # Admin surface is closed, with a signpost to the admin domain.
+        # Admin surface is closed with a NEUTRAL signpost: the
+        # reseller domain must not leak the admin address or
+        # the master brand (round 15).
         for path in ("/login", "/setup", "/admin/dashboard",
                      "/admin/settings"):
             resp = anon.request("GET", path, headers=RESELLER)
             self.assertEqual(resp["status"], 403, path)
-            self.assertIn("https://panel.example.com/login",
-                          resp["body"], path)
+            self.assertNotIn("panel.example.com", resp["body"],
+                             path)
+            self.assertNotIn("RMD PANEL", resp["body"], path)
+            self.assertIn("/reseller/login", resp["body"], path)
         # Even valid admin credentials cannot sign in here.
         anon.request("GET", "/reseller/login", headers=RESELLER)
         resp = anon.request(

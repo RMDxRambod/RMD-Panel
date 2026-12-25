@@ -222,7 +222,8 @@ func (db *DB) validateCrossRefs() error {
 			return fmt.Errorf("duplicate reseller username %q (records %q and %q); refusing to start with ambiguous login identity", r.Username, prev, r.ID)
 		}
 		usernames[r.Username] = r.ID
-		if r.MaxUsers < 0 || r.TrafficCapBytes < 0 || r.BotTrialDays < 0 ||
+		if r.MaxUsers < 0 || r.MaxUsers > 1000000 || r.PanelOfferExpiresAt < 0 ||
+			r.TrafficCapBytes < 0 || r.BotTrialDays < 0 ||
 			r.BotReferralPercent < 0 || r.BotReferralPercent > 100 {
 			return fmt.Errorf("reseller %q has negative or out-of-range caps", r.ID)
 		}

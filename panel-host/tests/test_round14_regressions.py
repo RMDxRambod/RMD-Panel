@@ -509,7 +509,8 @@ class ContinuePaymentTest(unittest.TestCase):
         self.assertTrue(mine["can_continue_payment"])
         resp = self.client.post_json(
             "/miniapp/api/orders/continue-payment?scope=main",
-            {"order_id": order["id"]}, headers=headers)
+            {"order_id": order["id"],
+             "idempotency_key": "cont-1"}, headers=headers)
         self.assertEqual(resp["status"], 200, resp["body"])
         body = json.loads(resp["body"])
         self.assertIn("A123", body["payment_url"])
@@ -521,7 +522,8 @@ class ContinuePaymentTest(unittest.TestCase):
         other = self.mini_session(222)
         resp = self.client.post_json(
             "/miniapp/api/orders/continue-payment?scope=main",
-            {"order_id": order["id"]}, headers=other)
+            {"order_id": order["id"],
+             "idempotency_key": "cont-2"}, headers=other)
         self.assertEqual(resp["status"], 404, resp["body"])
 
 

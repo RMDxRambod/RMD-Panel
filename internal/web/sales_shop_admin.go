@@ -74,8 +74,25 @@ func (rt *salesBotRuntime) admShowShop(chatID int64, lang string) {
 		},
 		[]map[string]any{
 			kbButton(admText(lang, "🔀 روشن/خاموش کیف پول", "🔀 Toggle wallet"), "adm:wallettoggle"),
-		},
-		rt.admBackRow(lang, "adm:home"))
+		})
+	if rt.ws.salesScope == "" {
+		// Panel products (master bot only; a reseller bot never
+		// sells panels). Same catalogue the web panels edit.
+		payg := rt.ws.loadPaygSettings()
+		lines = append(lines, "", admText(lang,
+			"🖥 <b>محصول‌های پنل:</b>", "🖥 <b>Panel products:</b>"))
+		for _, product := range panelProductsOf(payg) {
+			state := "🟢"
+			if !product.Enabled {
+				state = "⚪"
+			}
+			lines = append(lines, state+" "+sbEsc(panelProductLabel(lang, product, payg)))
+		}
+		rows = append(rows, []map[string]any{
+			kbButton(admText(lang, "🖥 محصول‌های پنل", "🖥 Panel products"), "adm:paneloffer"),
+		})
+	}
+	rows = append(rows, rt.admBackRow(lang, "adm:home"))
 	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
 }
 
@@ -227,6 +244,37 @@ func (rt *salesBotRuntime) admShowTicket(chatID int64, lang string, id int64) {
 	rt.presentHTML(chatID, rt.ticketCard(lang, t, true), inlineKeyboard(rows...))
 }
 
+// admShowPanelProducts lists the panel-product catalogue and
+// the add flow. Adding a product FIRST asks the model — Pay as
+// you go or دستی (Manual) — with neither preselected; the form
+// that follows is that model's form.
+func (rt *salesBotRuntime) admShowPanelProducts(chatID int64, lang string) {
+	payg := rt.ws.loadPaygSettings()
+	lines := []string{
+		admText(lang, "🖥 <b>محصول‌های پنل</b>", "🖥 <b>Panel products</b>"), "",
+	}
+	rows := [][]map[string]any{}
+	for _, product := range panelProductsOf(payg) {
+		state := "🟢"
+		if !product.Enabled {
+			state = "⚪"
+		}
+		lines = append(lines, state+" "+sbEsc(panelProductLabel(lang, product, payg)))
+		rows = append(rows, []map[string]any{
+			kbButton(admText(lang, "🔀 روشن/خاموش", "🔀 Toggle"), "adm:panelproduct:toggle:"+product.ID),
+			kbButton(admText(lang, "🗑 حذف", "🗑 Delete"), "adm:panelproduct:delete:"+product.ID),
+		})
+	}
+	lines = append(lines, "", admText(lang,
+		"➕ <b>افزودن محصول پنل</b> — اول نوع محصول را انتخاب کنید:",
+		"➕ <b>Add a panel product</b> — first pick the product type:"))
+	rows = append(rows,
+		[]map[string]any{kbButton("Pay as you go", "adm:panelproduct:payg")},
+		[]map[string]any{kbButton(admText(lang, "دستی", "Manual"), "adm:panelproduct:manual")},
+		rt.admBackRow(lang, "adm:shop"))
+	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
+}
+
 // shopAdminAction routes adm: shop callbacks; false = not ours.
 func (rt *salesBotRuntime) shopAdminAction(chatID int64, lang string, u *salesBotUser, data string) bool {
 	switch {
@@ -339,6 +387,61 @@ func (rt *salesBotRuntime) shopAdminAction(chatID int64, lang string, u *salesBo
 				fmt.Sprintf("Current: %d%%\nSend the new percent (0–100). Zero turns commission off.",
 					rt.shop().ReferralPercent)),
 			"adm:shop")
+	case data == "adm:paneloffer":
+		if u == nil || rt.ws.salesScope != "" {
+			rt.admShowShop(chatID, lang)
+			return true
+		}
+		rt.admShowPanelProducts(chatID, lang)
+	case data == "adm:panelproduct:payg" || data == "adm:panelproduct:manual":
+		if u == nil || rt.ws.salesScope != "" {
+			rt.admShowShop(chatID, lang)
+			return true
+		}
+		mode := strings.TrimPrefix(data, "adm:panelproduct:")
+		guideFA := "مرحلهٔ ۱ از ۲ — مدت محصول Pay as you go را به روز بفرستید (۰ یعنی بدون محدودیت زمان، تا وقتی موجودی هست)."
+		guideEN := "Step 1 of 2 — send the Pay as you go product duration in days (0 = no fixed duration, while balance remains)."
+		if mode == "manual" {
+			guideFA = "مرحلهٔ ۱ از ۴ — مدت محصول دستی را به روز بفرستید (بیشتر از صفر)."
+			guideEN = "Step 1 of 4 — send the Manual product duration in days (more than zero)."
+		}
+		rt.admStartInput(chatID, lang, u, "panel_offer_days", mode,
+			admText(lang, "🖥 افزودن محصول پنل: "+panelModeLabel(lang, mode),
+				"🖥 Add panel product: "+panelModeLabel(lang, mode)),
+			admText(lang, guideFA, guideEN),
+			"adm:paneloffer")
+	case strings.HasPrefix(data, "adm:panelproduct:toggle:") ||
+		strings.HasPrefix(data, "adm:panelproduct:delete:"):
+		if u == nil || rt.ws.salesScope != "" {
+			rt.admShowShop(chatID, lang)
+			return true
+		}
+		payg := rt.ws.loadPaygSettings()
+		products := panelProductsOf(payg)
+		if strings.HasPrefix(data, "adm:panelproduct:toggle:") {
+			id := strings.TrimPrefix(data, "adm:panelproduct:toggle:")
+			for i := range products {
+				if products[i].ID == id {
+					products[i].Enabled = !products[i].Enabled
+				}
+			}
+		} else {
+			id := strings.TrimPrefix(data, "adm:panelproduct:delete:")
+			kept := products[:0]
+			for _, product := range products {
+				if product.ID != id {
+					kept = append(kept, product)
+				}
+			}
+			products = kept
+		}
+		payg.PanelProducts = products
+		payg.PanelProductsSet = true
+		if err := rt.ws.savePaygSettings(payg); err != nil {
+			rt.admResult(chatID, lang, "⚠️ "+err.Error(), "adm:paneloffer")
+			return true
+		}
+		rt.admShowPanelProducts(chatID, lang)
 	case data == "adm:wallettoggle":
 		rt.shop().WalletDisabled = !rt.shop().WalletDisabled
 		rt.saveState()
@@ -366,6 +469,39 @@ func parseAmountOrZero(body string) (int64, bool) {
 		return 0, true
 	}
 	return sbParseAmount(body)
+}
+
+// parseGBOrZero parses a GB figure (Persian digits and decimal
+// separator included); zero means unlimited.
+func parseGBOrZero(body string) (float64, bool) {
+	t := sbNormalizeDigits(strings.TrimSpace(body))
+	t = strings.ReplaceAll(t, "٫", ".")
+	if t == "0" {
+		return 0, true
+	}
+	v, err := strconv.ParseFloat(t, 64)
+	if err != nil || !validTrafficGB(v) {
+		return 0, false
+	}
+	return v, true
+}
+
+// admSavePanelProduct appends one product to the catalogue
+// (materialising the legacy PAYG offer into the list first, so
+// adding a product never silently drops the product already on
+// sale) and reports the saved product.
+func (rt *salesBotRuntime) admSavePanelProduct(chatID int64, lang string, product panelProduct) {
+	payg := rt.ws.loadPaygSettings()
+	payg.PanelProducts = append(panelProductsOf(payg), product)
+	payg.PanelProductsSet = true
+	if err := rt.ws.savePaygSettings(payg); err != nil {
+		rt.admResult(chatID, lang, "⚠️ "+err.Error(), "adm:paneloffer")
+		return
+	}
+	saved := rt.ws.loadPaygSettings()
+	rt.admResult(chatID, lang, admText(lang,
+		"✅ محصول پنل اضافه شد: "+panelProductLabel(lang, product, saved),
+		"✅ Panel product added: "+panelProductLabel(lang, product, saved)), "adm:paneloffer")
 }
 
 // shopAdminInput handles typed steps of shop admin flows. retry
@@ -496,6 +632,78 @@ func (rt *salesBotRuntime) shopAdminInput(chatID int64, lang string, u *salesBot
 		rt.saveState()
 		u.clearSession()
 		rt.admShowCoupons(chatID, lang)
+	case "panel_offer_days":
+		mode := target
+		days, ok := parseAmountOrZero(body)
+		if rt.ws.salesScope != "" || !ok || days < 0 || days > maxPanelDurationDays ||
+			(mode != "payg" && mode != "manual") ||
+			(mode == "manual" && days <= 0) {
+			retry(admText(lang, "🖥 افزودن محصول پنل", "🖥 Add panel product"),
+				admText(lang, fmt.Sprintf("⚠️ عددی بین ۰ تا %d بفرستید (۰ یعنی بدون محدودیت زمان؛ برای دستی بیشتر از صفر).", maxPanelDurationDays),
+					fmt.Sprintf("⚠️ Send a number between 0 and %d (0 = no fixed duration; Manual needs more than zero).", maxPanelDurationDays)))
+			return true
+		}
+		stepFA, stepEN := "مرحلهٔ ۲ از ۲", "Step 2 of 2"
+		if mode == "manual" {
+			stepFA, stepEN = "مرحلهٔ ۲ از ۴", "Step 2 of 4"
+		}
+		next("panel_offer_users", mode, admText(lang, "🖥 افزودن محصول پنل: "+panelModeLabel(lang, mode),
+			"🖥 Add panel product: "+panelModeLabel(lang, mode)),
+			admText(lang, stepFA+" — حداکثر تعداد کاربر پنل را بفرستید (۰ یعنی نامحدود).",
+				stepEN+" — send the panel user cap (0 = unlimited)."),
+			"adm:paneloffer", strconv.FormatInt(days, 10))
+	case "panel_offer_users":
+		mode := target
+		users, ok := parseAmountOrZero(body)
+		days, derr := strconv.ParseInt(u.Session.AdminText, 10, 64)
+		if rt.ws.salesScope != "" || !ok || derr != nil || users < 0 || users > maxPanelMaxUsers ||
+			(mode != "payg" && mode != "manual") {
+			retry(admText(lang, "🖥 افزودن محصول پنل", "🖥 Add panel product"),
+				admText(lang, fmt.Sprintf("⚠️ عددی بین ۰ تا %d بفرستید (۰ یعنی نامحدود).", maxPanelMaxUsers),
+					fmt.Sprintf("⚠️ Send a number between 0 and %d (0 = unlimited).", maxPanelMaxUsers)))
+			return true
+		}
+		if mode == "manual" {
+			next("panel_offer_traffic", mode, admText(lang, "🖥 افزودن محصول دستی", "🖥 Add Manual product"),
+				admText(lang, "مرحلهٔ ۳ از ۴ — سقف حجم پنل را به گیگ بفرستید (۰ یعنی نامحدود).",
+					"Step 3 of 4 — send the panel traffic cap in GB (0 = unlimited)."),
+				"adm:paneloffer", u.Session.AdminText+"|"+strconv.FormatInt(users, 10))
+			return true
+		}
+		product := panelProduct{BillingMode: mode, Enabled: true,
+			DurationDays: int(days), MaxUsers: int(users)}
+		u.clearSession()
+		rt.admSavePanelProduct(chatID, lang, product)
+	case "panel_offer_traffic":
+		gb, ok := parseGBOrZero(body)
+		parts := strings.Split(u.Session.AdminText, "|")
+		if rt.ws.salesScope != "" || target != "manual" || !ok || len(parts) != 2 {
+			retry(admText(lang, "🖥 افزودن محصول دستی", "🖥 Add Manual product"),
+				admText(lang, "⚠️ سقف حجم را به گیگ بفرستید (۰ یعنی نامحدود).",
+					"⚠️ Send the traffic cap in GB (0 = unlimited)."))
+			return true
+		}
+		next("panel_offer_price", "manual", admText(lang, "🖥 افزودن محصول دستی", "🖥 Add Manual product"),
+			admText(lang, "مرحلهٔ ۴ از ۴ — قیمت ثابت محصول دستی را به تومان بفرستید.",
+				"Step 4 of 4 — send the Manual product fixed price in Toman."),
+			"adm:paneloffer", u.Session.AdminText+"|"+strconv.FormatFloat(gb, 'f', -1, 64))
+	case "panel_offer_price":
+		price, ok := sbParseAmount(body)
+		parts := strings.Split(u.Session.AdminText, "|")
+		if rt.ws.salesScope != "" || target != "manual" || !ok || price <= 0 || len(parts) != 3 {
+			retry(admText(lang, "🖥 افزودن محصول دستی", "🖥 Add Manual product"),
+				admText(lang, "⚠️ قیمت ثابت را به تومان بفرستید (بیشتر از صفر).",
+					"⚠️ Send the fixed price in Toman (more than zero)."))
+			return true
+		}
+		days, _ := strconv.ParseInt(parts[0], 10, 64)
+		users, _ := strconv.ParseInt(parts[1], 10, 64)
+		gb, _ := strconv.ParseFloat(parts[2], 64)
+		product := panelProduct{BillingMode: "manual", Enabled: true,
+			DurationDays: int(days), MaxUsers: int(users),
+			TrafficCapGB: gb, Price: price}
+		u.clearSession()
+		rt.admSavePanelProduct(chatID, lang, product)
 	case "commission":
 		percent, ok := parseAmountOrZero(body)
 		if !ok || percent < 0 || percent > 100 {

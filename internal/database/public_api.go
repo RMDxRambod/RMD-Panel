@@ -2,6 +2,8 @@ package database
 
 import (
 	"errors"
+	"log"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,6 +32,11 @@ const publicAPIQueueKey = "public_api_outbox"
 type publicWebhookQueue struct {
 	Outbox     []PublicWebhookOutbox   `json:"outbox,omitempty"`
 	Deliveries []PublicWebhookDelivery `json:"deliveries,omitempty"`
+	// MoneyOverflowTotal is the cumulative count of money events
+	// dropped undelivered past maxMoneyOutbox (round 15). It
+	// survives delivery-log trimming, so the honest total is
+	// always readable even after individual records age out.
+	MoneyOverflowTotal int64 `json:"money_overflow_total,omitempty"`
 }
 
 // PublicAPIKey is one scoped key. Hash is hex SHA-256 of the raw key;
@@ -106,6 +113,9 @@ type PublicAPIState struct {
 	// restart (or a receiver outage longer than the old in-memory
 	// retry chain) no longer loses them.
 	Outbox []PublicWebhookOutbox `json:"outbox,omitempty"`
+	// MoneyOverflowTotal mirrors the queue record's cumulative
+	// overflow counter (see publicWebhookQueue).
+	MoneyOverflowTotal int64 `json:"money_overflow_total,omitempty"`
 }
 
 // PublicWebhookOutbox is one queued webhook delivery.
@@ -120,48 +130,109 @@ type PublicWebhookOutbox struct {
 }
 
 // maxPublicOutbox bounds queued non-money webhook deliveries.
-// Money events (wallet.charged / order.paid) are NEVER trimmed
-// (round 14): the old flat 1000-entry cut silently deleted the
-// oldest unsent entries, money events included, whenever a
-// receiver outage let the queue grow past the cap.
+// Money events (wallet.charged / order.paid) are never trimmed to
+// make room for noise (round 14: the old flat 1000-entry cut
+// silently deleted the oldest unsent entries, money included,
+// whenever a receiver outage let the queue grow past the cap).
 const maxPublicOutbox = 1000
+
+// maxMoneyOutbox is the honest hard cap on queued money events
+// (round 15). Round 14 kept money entries without any bound, so a
+// dead receiver plus steady sales grew the single queue record —
+// rewritten whole on every emit/claim/finish — without limit.
+// Past this cap the oldest undelivered money entries leave the
+// queue ONLY as explicit failed-delivery records (see
+// trimPublicOutbox): visible in the deliveries API and logged,
+// never silently deleted. The ledger remains the source of truth
+// for the money itself; the record names the event that could not
+// be delivered so the operator can reconcile.
+const maxMoneyOutbox = 5000
+
+// moneyOutboxWarnAt logs a warning as the money queue approaches
+// the cap, while there is still time to fix the receiver.
+const moneyOutboxWarnAt = 4000
+
+var moneyOutboxWarnedAt atomic.Int64
 
 func isMoneyWebhookEvent(event string) bool {
 	return event == "wallet.charged" || event == "order.paid"
 }
 
-// trimPublicOutbox drops the oldest NON-money entries until the
-// queue fits maxPublicOutbox; money entries are kept however many
-// there are (they leave only by delivery or final failure, both
-// recorded in the delivery log).
-func trimPublicOutbox(outbox []PublicWebhookOutbox) []PublicWebhookOutbox {
-	if len(outbox) <= maxPublicOutbox {
-		return outbox
-	}
+// trimPublicOutbox enforces the queue bounds and reports what it
+// removed: overflow holds one failed-delivery record per money
+// entry pushed past maxMoneyOutbox (oldest first), droppedNoise
+// counts trimmed non-money entries. Callers append overflow to
+// the delivery log in the same write, so a money event is never
+// dropped silently.
+func trimPublicOutbox(outbox []PublicWebhookOutbox) (kept []PublicWebhookOutbox, overflow []PublicWebhookDelivery, droppedNoise int) {
 	money := 0
 	for _, e := range outbox {
 		if isMoneyWebhookEvent(e.Event) {
 			money++
 		}
 	}
-	keepNonMoney := maxPublicOutbox - money
+	if money >= moneyOutboxWarnAt {
+		// Warn at most hourly: every emit/claim passes through
+		// here during the outage that caused the backlog.
+		now := time.Now().Unix()
+		if last := moneyOutboxWarnedAt.Load(); now-last >= 3600 &&
+			moneyOutboxWarnedAt.CompareAndSwap(last, now) {
+			log.Printf("[WEBHOOK] money outbox at %d queued events (cap %d): receiver outage? deliveries are backing up", money, maxMoneyOutbox)
+		}
+	}
+	dropMoney := money - maxMoneyOutbox
+	if dropMoney < 0 {
+		dropMoney = 0
+	}
+	keepNonMoney := maxPublicOutbox - (money - dropMoney)
 	if keepNonMoney < 0 {
 		keepNonMoney = 0
 	}
-	nonMoney := len(outbox) - money
-	drop := nonMoney - keepNonMoney
-	if drop <= 0 {
-		return outbox
+	dropNoise := (len(outbox) - money) - keepNonMoney
+	if dropNoise < 0 {
+		dropNoise = 0
 	}
-	kept := outbox[:0]
+	if dropMoney == 0 && dropNoise == 0 {
+		return outbox, nil, 0
+	}
+	kept = outbox[:0]
 	for _, e := range outbox {
-		if drop > 0 && !isMoneyWebhookEvent(e.Event) {
-			drop--
+		if isMoneyWebhookEvent(e.Event) {
+			if dropMoney > 0 {
+				dropMoney--
+				overflow = append(overflow, PublicWebhookDelivery{
+					ID: e.ID, WebhookID: e.WebhookID, Event: e.Event,
+					CreatedAt: e.CreatedAt, Attempts: e.Attempts,
+					Error: "outbox_overflow: money event dropped undelivered after the queue cap; reconcile from the wallet/order ledger",
+				})
+				continue
+			}
+		} else if dropNoise > 0 {
+			dropNoise--
+			droppedNoise++
 			continue
 		}
 		kept = append(kept, e)
 	}
-	return kept
+	if len(overflow) > 0 {
+		log.Printf("[WEBHOOK] money outbox overflow: %d undelivered money event(s) recorded as failed deliveries (cap %d)", len(overflow), maxMoneyOutbox)
+	}
+	if droppedNoise > 0 {
+		log.Printf("[WEBHOOK] outbox trimmed %d oldest non-money event(s) past the %d cap", droppedNoise, maxPublicOutbox)
+	}
+	return kept, overflow, droppedNoise
+}
+
+// applyOutboxTrim trims st.Outbox and folds any money overflow
+// into the delivery log (same record write, so the failure record
+// cannot be lost between the drop and its log entry).
+func applyOutboxTrim(st *PublicAPIState) {
+	kept, overflow, _ := trimPublicOutbox(st.Outbox)
+	st.Outbox = kept
+	if len(overflow) > 0 {
+		st.Deliveries = append(st.Deliveries, overflow...)
+		st.MoneyOverflowTotal += int64(len(overflow))
+	}
 }
 
 const (
@@ -197,6 +268,7 @@ func (db *DB) LoadPublicAPIStateErr() (PublicAPIState, error) {
 			return PublicAPIState{}, err
 		}
 		st.Outbox, st.Deliveries = q.Outbox, q.Deliveries
+		st.MoneyOverflowTotal = q.MoneyOverflowTotal
 	}
 	db.overlayPublicAPILastUsed(&st)
 	return st, nil
@@ -290,7 +362,7 @@ func (db *DB) MutatePublicAPIState(fn func(*PublicAPIState) error) error {
 	if err := fn(&st); err != nil {
 		return err
 	}
-	st.Outbox = trimPublicOutbox(st.Outbox)
+	applyOutboxTrim(&st)
 	if len(st.Deliveries) > maxPublicDeliveries {
 		st.Deliveries = st.Deliveries[len(st.Deliveries)-maxPublicDeliveries:]
 	}
@@ -309,10 +381,11 @@ func (db *DB) MutatePublicAPIState(fn func(*PublicAPIState) error) error {
 	// and the legacy inline copy stale-but-ignored.
 	if err := db.SetSetting(publicAPIQueueKey, publicWebhookQueue{
 		Outbox: st.Outbox, Deliveries: st.Deliveries,
+		MoneyOverflowTotal: st.MoneyOverflowTotal,
 	}); err != nil {
 		return err
 	}
-	st.Outbox, st.Deliveries = nil, nil
+	st.Outbox, st.Deliveries, st.MoneyOverflowTotal = nil, nil, 0
 	if err := db.SetSetting(publicAPISettingKey, st); err != nil {
 		return err
 	}
@@ -373,6 +446,7 @@ func (db *DB) MutatePublicWebhookQueue(fn func(*PublicAPIState) error) error {
 			return err
 		}
 		st.Outbox, st.Deliveries = q.Outbox, q.Deliveries
+		st.MoneyOverflowTotal = q.MoneyOverflowTotal
 	} else {
 		// Legacy inline queue: adopt it (the write below creates
 		// the separate record; the next full mutation strips the
@@ -382,16 +456,49 @@ func (db *DB) MutatePublicWebhookQueue(fn func(*PublicAPIState) error) error {
 			return err
 		}
 		st.Outbox, st.Deliveries = full.Outbox, full.Deliveries
+		st.MoneyOverflowTotal = full.MoneyOverflowTotal
 	}
 	if err := fn(&st); err != nil {
 		return err
 	}
-	st.Outbox = trimPublicOutbox(st.Outbox)
+	applyOutboxTrim(&st)
 	if len(st.Deliveries) > maxPublicDeliveries {
 		st.Deliveries = st.Deliveries[len(st.Deliveries)-maxPublicDeliveries:]
 	}
 	return db.SetSetting(publicAPIQueueKey, publicWebhookQueue{
 		Outbox: st.Outbox, Deliveries: st.Deliveries,
+		MoneyOverflowTotal: st.MoneyOverflowTotal,
+	})
+}
+
+// LoadPublicWebhooks reads only the webhook subscriptions (round
+// 15): emit used to load the whole state — keys, idempotency,
+// outbox, deliveries, last-used — just to find subscribers, then
+// load the queue again to append. The main blob still decrypts
+// whole (one sealed record), but the queue record is untouched.
+func (db *DB) LoadPublicWebhooks() ([]PublicWebhook, error) {
+	if db == nil {
+		return nil, nil
+	}
+	var st PublicAPIState
+	if err := db.GetSetting(publicAPISettingKey, &st); err != nil {
+		return nil, err
+	}
+	return st.Webhooks, nil
+}
+
+// AppendPublicWebhookOutbox appends entries in ONE queue-record
+// write (round 15): a burst of money events (bulk charge flush)
+// used to rewrite the whole queue once per event — O(n^2) bytes
+// under publicAPIMu. Trim/overflow rules apply as in every queue
+// mutation.
+func (db *DB) AppendPublicWebhookOutbox(entries []PublicWebhookOutbox) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	return db.MutatePublicWebhookQueue(func(st *PublicAPIState) error {
+		st.Outbox = append(st.Outbox, entries...)
+		return nil
 	})
 }
 

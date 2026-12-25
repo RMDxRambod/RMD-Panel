@@ -79,6 +79,174 @@ type paygSettings struct {
 	PanelDefaultNodeMode string `json:"panel_default_node_mode"`
 	SellMode             string `json:"sell_mode"` // both|dns|panel (master bot)
 	PanelSalesCap        int    `json:"panel_sales_cap"`
+	// The panel offer's two caps, shown to the buyer before
+	// purchase and applied on purchase/renewal:
+	// PanelDurationDays 0 = no fixed duration (balance-driven
+	// PAYG only); >0 = each panel purchase grants that many days
+	// (reseller.PanelOfferExpiresAt).
+	// PanelMaxUsers 0 = unlimited users; >0 = hard user cap
+	// (reseller.MaxUsers, enforced even for PAYG).
+	PanelDurationDays int `json:"panel_duration_days"`
+	PanelMaxUsers     int `json:"panel_max_users"`
+	// PanelProducts is the panel-product catalogue the master
+	// bot sells. Each product is explicitly one of the two
+	// models — "payg" (Pay as you go, the wallet model above) or
+	// "manual" («دستی»: fixed duration / user cap / traffic cap
+	// for a fixed price) — chosen by the admin when the product
+	// is added; there is no default type on the add form. Until
+	// the admin saves a product list (PanelProductsSet), the
+	// catalogue is the single legacy PAYG offer above, so panels
+	// already on sale keep selling unchanged; that product
+	// appears in the list (id "legacy-payg") and can be edited,
+	// disabled or deleted like any other once the list is saved.
+	PanelProducts    []panelProduct `json:"panel_products,omitempty"`
+	PanelProductsSet bool           `json:"panel_products_set,omitempty"`
+}
+
+// panelProduct is one sellable panel product. PAYG products use
+// the global hourly prices + PanelMinBalance (DurationDays 0 =
+// no fixed duration, MaxUsers 0 = unlimited) exactly like the
+// legacy offer; manual products carry their own fixed Price and
+// a required DurationDays, with MaxUsers/TrafficCapGB 0 =
+// unlimited.
+type panelProduct struct {
+	ID           string  `json:"id"`
+	Name         string  `json:"name,omitempty"`
+	BillingMode  string  `json:"billing_mode"` // payg|manual (required, no default)
+	Enabled      bool    `json:"enabled"`
+	DurationDays int     `json:"duration_days"`
+	MaxUsers     int     `json:"max_users"`
+	TrafficCapGB float64 `json:"traffic_cap_gb,omitempty"`
+	Price        int64   `json:"price,omitempty"`
+}
+
+const legacyPanelProductID = "legacy-payg"
+const maxPanelProducts = 50
+
+// Panel offer cap bounds, shared by every save surface (master
+// panel route, bot web panel save_payg, in-bot admin).
+const (
+	maxPanelDurationDays = 36500 // service.MaxValidityDays
+	maxPanelMaxUsers     = 1000000
+)
+
+// validatePanelOfferCaps is the strict numeric gate for the two
+// offer caps: integers in range, nothing silently clamped on save.
+func validatePanelOfferCaps(s paygSettings) error {
+	if s.PanelDurationDays < 0 || s.PanelDurationDays > maxPanelDurationDays {
+		return fmt.Errorf("مدت پنل باید بین ۰ تا %d روز باشد (۰ یعنی بدون محدودیت زمان)", maxPanelDurationDays)
+	}
+	if s.PanelMaxUsers < 0 || s.PanelMaxUsers > maxPanelMaxUsers {
+		return fmt.Errorf("سقف کاربر پنل باید بین ۰ تا %d باشد (۰ یعنی نامحدود)", maxPanelMaxUsers)
+	}
+	if s.PanelSalesCap < 0 || s.PanelSalesCap > maxPanelMaxUsers {
+		return fmt.Errorf("ظرفیت فروش پنل نامعتبر است")
+	}
+	return validatePanelProducts(s.PanelProducts)
+}
+
+// validatePanelProducts is the strict gate for the product
+// catalogue: every product names its model explicitly (payg or
+// manual — a missing type is an error, never a silent PAYG
+// default), manual products carry a fixed duration and price,
+// and caps are in range (0 = unlimited where the model allows).
+func validatePanelProducts(products []panelProduct) error {
+	if len(products) > maxPanelProducts {
+		return fmt.Errorf("تعداد محصول پنل بیش از حد مجاز است (حداکثر %d)", maxPanelProducts)
+	}
+	seen := map[string]bool{}
+	for _, p := range products {
+		if p.ID != "" {
+			if seen[p.ID] {
+				return fmt.Errorf("شناسهٔ محصول پنل تکراری است")
+			}
+			seen[p.ID] = true
+		}
+		if len([]rune(p.Name)) > 80 {
+			return fmt.Errorf("نام محصول پنل بیش از حد طولانی است")
+		}
+		if p.DurationDays < 0 || p.DurationDays > maxPanelDurationDays {
+			return fmt.Errorf("مدت محصول پنل باید بین ۰ تا %d روز باشد", maxPanelDurationDays)
+		}
+		if p.MaxUsers < 0 || p.MaxUsers > maxPanelMaxUsers {
+			return fmt.Errorf("سقف کاربر محصول پنل باید بین ۰ تا %d باشد (۰ یعنی نامحدود)", maxPanelMaxUsers)
+		}
+		if !validTrafficGB(p.TrafficCapGB) {
+			return fmt.Errorf("سقف حجم محصول پنل نامعتبر است (۰ یعنی نامحدود)")
+		}
+		switch p.BillingMode {
+		case database.BillingPayg:
+			if p.Price != 0 || p.TrafficCapGB != 0 {
+				return fmt.Errorf("محصول Pay as you go قیمت ثابت و سقف حجم ندارد؛ مبلغ آن حداقل موجودی شروع است")
+			}
+		case database.BillingManual:
+			if p.DurationDays <= 0 {
+				return fmt.Errorf("مدت محصول دستی باید بیشتر از صفر روز باشد")
+			}
+			if p.Price <= 0 || p.Price > paygMaxAmountToman {
+				return fmt.Errorf("قیمت ثابت محصول دستی باید بیشتر از صفر باشد")
+			}
+		default:
+			return fmt.Errorf("نوع محصول پنل را انتخاب کنید: Pay as you go یا دستی")
+		}
+	}
+	return nil
+}
+
+// legacyPanelProduct is the pre-catalogue PAYG offer as a
+// product, so existing sales keep working until the admin saves
+// an explicit product list.
+func legacyPanelProduct(s paygSettings) panelProduct {
+	return panelProduct{
+		ID: legacyPanelProductID, BillingMode: database.BillingPayg,
+		Enabled: true, DurationDays: s.PanelDurationDays,
+		MaxUsers: s.PanelMaxUsers,
+	}
+}
+
+// panelProductsOf is the effective catalogue (all products,
+// enabled or not) of a settings value: the saved list once the
+// admin has saved one, otherwise the single legacy PAYG offer.
+func panelProductsOf(s paygSettings) []panelProduct {
+	if s.PanelProductsSet {
+		return s.PanelProducts
+	}
+	if len(s.PanelProducts) > 0 {
+		return s.PanelProducts
+	}
+	return []panelProduct{legacyPanelProduct(s)}
+}
+
+// enabledPanelProducts is what a buyer may buy right now.
+func (ws *WebServer) enabledPanelProducts() []panelProduct {
+	var out []panelProduct
+	for _, p := range panelProductsOf(ws.loadPaygSettings()) {
+		if p.Enabled {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// panelProductByID resolves a buyer's product choice. An empty
+// id is accepted only when exactly one product is on sale (the
+// pre-catalogue flow); with several products the buyer must
+// choose, and an unknown/disabled id never falls back to
+// another product.
+func (ws *WebServer) panelProductByID(id string) (panelProduct, bool) {
+	products := ws.enabledPanelProducts()
+	if id == "" {
+		if len(products) == 1 {
+			return products[0], true
+		}
+		return panelProduct{}, false
+	}
+	for _, p := range products {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return panelProduct{}, false
 }
 
 func defaultPaygSettings() paygSettings {
@@ -134,6 +302,50 @@ func (ws *WebServer) loadPaygSettings() paygSettings {
 	if s.PanelSalesCap < 0 {
 		s.PanelSalesCap = 0
 	}
+	// Stored legacy/corrupt offer caps clamp to the safe side on
+	// load (unlimited / no duration); saves validate strictly.
+	if s.PanelDurationDays < 0 || s.PanelDurationDays > maxPanelDurationDays {
+		s.PanelDurationDays = 0
+	}
+	if s.PanelMaxUsers < 0 || s.PanelMaxUsers > maxPanelMaxUsers {
+		s.PanelMaxUsers = 0
+	}
+	// Stored products sanitize to the safe side on load: an
+	// invalid/duplicate product is dropped (never sold), caps
+	// clamp; saves validate strictly instead.
+	if len(s.PanelProducts) > 0 {
+		seen := map[string]bool{}
+		kept := s.PanelProducts[:0]
+		for _, p := range s.PanelProducts {
+			if p.ID == "" || seen[p.ID] ||
+				validatePanelProducts([]panelProduct{p}) != nil {
+				continue
+			}
+			seen[p.ID] = true
+			kept = append(kept, p)
+			if len(kept) >= maxPanelProducts {
+				break
+			}
+		}
+		s.PanelProducts = kept
+	}
+	if !s.PanelProductsSet && len(s.PanelProducts) == 0 {
+		// No catalogue saved yet: the legacy PAYG offer is the
+		// one product on sale, shown in the list so the admin
+		// can edit/disable/delete it when saving a real list.
+		s.PanelProducts = []panelProduct{legacyPanelProduct(s)}
+	}
+	if s.PanelProductsSet {
+		// Legacy offer fields mirror the first PAYG product on
+		// sale for older readers (wallet view, old forms).
+		s.PanelDurationDays, s.PanelMaxUsers = 0, 0
+		for _, p := range s.PanelProducts {
+			if p.BillingMode == database.BillingPayg && p.Enabled {
+				s.PanelDurationDays, s.PanelMaxUsers = p.DurationDays, p.MaxUsers
+				break
+			}
+		}
+	}
 	return s
 }
 
@@ -144,6 +356,9 @@ func (ws *WebServer) loadPaygSettings() paygSettings {
 var paygSettingsMu sync.Mutex
 
 func (ws *WebServer) savePaygSettings(s paygSettings) error {
+	if err := validatePanelOfferCaps(s); err != nil {
+		return err
+	}
 	paygSettingsMu.Lock()
 	defer paygSettingsMu.Unlock()
 	s.PanelDefaultNodeMode = database.NormalizeNodeMode(s.PanelDefaultNodeMode)
@@ -157,6 +372,43 @@ func (ws *WebServer) savePaygSettings(s paygSettings) error {
 	// in savePaygSettings itself so both save surfaces (admin
 	// route and sales-panel save_payg) inherit it.
 	old := ws.loadPaygSettings()
+	// Product catalogue resolution. A save that does not carry
+	// panel_products at all preserves the stored catalogue; a
+	// load-modify-save of the materialised legacy offer (single
+	// legacy-payg product, list never saved) keeps the legacy
+	// duration/cap fields authoritative for older forms; any
+	// other list is an explicit catalogue save (the web panels
+	// send panel_products_set:true with it) and the legacy
+	// fields mirror its first PAYG product on sale.
+	switch {
+	case s.PanelProducts == nil:
+		s.PanelProducts, s.PanelProductsSet = old.PanelProducts, old.PanelProductsSet
+		if !s.PanelProductsSet {
+			s.PanelProducts = []panelProduct{legacyPanelProduct(s)}
+		}
+	case !s.PanelProductsSet && len(s.PanelProducts) == 1 &&
+		s.PanelProducts[0].ID == legacyPanelProductID:
+		s.PanelProducts[0].DurationDays = s.PanelDurationDays
+		s.PanelProducts[0].MaxUsers = s.PanelMaxUsers
+	default:
+		s.PanelProductsSet = true
+		for i := range s.PanelProducts {
+			if s.PanelProducts[i].ID == "" {
+				s.PanelProducts[i].ID = "pp-" + sbRandomHex(6)
+			}
+			s.PanelProducts[i].Name = strings.TrimSpace(s.PanelProducts[i].Name)
+		}
+		if err := validatePanelProducts(s.PanelProducts); err != nil {
+			return err
+		}
+		s.PanelDurationDays, s.PanelMaxUsers = 0, 0
+		for _, p := range s.PanelProducts {
+			if p.BillingMode == database.BillingPayg && p.Enabled {
+				s.PanelDurationDays, s.PanelMaxUsers = p.DurationDays, p.MaxUsers
+				break
+			}
+		}
+	}
 	if s.FixedHourly != old.FixedHourly || s.UserHourly != old.UserHourly {
 		if _, err := ws.billAllResellerWalletsErr(time.Now().Unix()); err != nil {
 			return fmt.Errorf("settling PAYG billing at the current price before saving the new price failed: %w", err)
@@ -378,6 +630,146 @@ func (ws *WebServer) walletResultPre(w *database.ResellerWallet, pre *paygPreloa
 	return ws.db.GetResellerWallet(w.ResellerID)
 }
 
+// manualPanelExpired reports whether a manual panel's fixed
+// term has run out (purchased offer end, or an admin-set legacy
+// expiry on a manual panel).
+func manualPanelExpired(r *database.Reseller, now int64) bool {
+	return (r.PanelOfferExpiresAt > 0 && r.PanelOfferExpiresAt <= now) ||
+		(r.ExpiresAt > 0 && r.ExpiresAt <= now)
+}
+
+// syncManualWalletPre folds the manual panel's users' traffic
+// into the wallet accumulator and flips Suspended when the
+// term or the traffic cap runs out (and back on renewal, when
+// the caps move). Caller holds paygMu (via billResellerWallet /
+// the sweep). Usage is the sum over the panel's users of their
+// consumed bytes: stored usage plus the local engine's pending
+// bytes; per-client last-seen values make the total survive
+// per-client resets (post-reset bytes count again) and
+// deletions (already-counted bytes stay counted), so neither
+// trick refunds volume. Data is never deleted on exhaustion —
+// the panel and its users pause until renewed.
+func (ws *WebServer) syncManualWalletPre(wallet *database.ResellerWallet, reseller *database.Reseller, now int64, pre *paygPreload) (*database.ResellerWallet, error) {
+	var clients []*database.Client
+	if pre != nil {
+		clients = pre.clientsByReseller[reseller.ID]
+	} else {
+		heads, err := ws.db.ListClientBillingHeads()
+		if err != nil {
+			return nil, err
+		}
+		for i := range heads {
+			if heads[i].OwnerResellerID == reseller.ID {
+				clients = append(clients, &heads[i])
+			}
+		}
+	}
+	seen := wallet.ManualTrafficSeen
+	if seen == nil {
+		seen = map[string]int64{}
+	}
+	used := wallet.ManualTrafficUsedBytes
+	present := make(map[string]bool, len(clients))
+	dirty := wallet.ManualTrafficSeen == nil
+	for _, c := range clients {
+		present[c.ID] = true
+		total := int64(c.TrafficUsedBytes)
+		if c.TrafficUsedBytes > math.MaxInt64 {
+			total = math.MaxInt64
+		}
+		if ws.clients != nil {
+			if pending := ws.clients.PendingTraffic(c.ID); pending > 0 {
+				if int64(pending) > math.MaxInt64-total {
+					total = math.MaxInt64
+				} else {
+					total += int64(pending)
+				}
+			}
+		}
+		prev, known := seen[c.ID]
+		switch {
+		case !known:
+			// A user first seen in this term: everything they
+			// consumed counts (conversion/renewal baselines
+			// pre-existing users into the seen map).
+			used = saturatingAddInt64(used, total)
+		case total >= prev:
+			used = saturatingAddInt64(used, total-prev)
+		default:
+			// Per-client reset: the post-reset bytes are new
+			// consumption, the pre-reset bytes stay counted.
+			used = saturatingAddInt64(used, total)
+		}
+		if !known || seen[c.ID] != total {
+			seen[c.ID] = total
+			dirty = true
+		}
+	}
+	for id := range seen {
+		if !present[id] {
+			delete(seen, id)
+			dirty = true
+		}
+	}
+	if used != wallet.ManualTrafficUsedBytes {
+		dirty = true
+	}
+	wallet.ManualTrafficUsedBytes = used
+	wallet.ManualTrafficSeen = seen
+	if now > wallet.LastBilledAt {
+		wallet.LastBilledAt = now
+		dirty = true
+	}
+	suspended := manualPanelExpired(reseller, now) ||
+		(reseller.TrafficCapBytes > 0 && used >= reseller.TrafficCapBytes)
+	if suspended != wallet.Suspended {
+		wallet.UpdatedAt = now
+		// The flip saves the whole wallet (accumulator included)
+		// and bumps gateway configs so users drop/return at once.
+		if err := ws.setWalletSuspendedPre(wallet, suspended, now, pre); err != nil {
+			return nil, err
+		}
+		return ws.walletResultPre(wallet, pre)
+	}
+	if dirty {
+		wallet.UpdatedAt = now
+		if err := ws.saveWalletPre(wallet, pre); err != nil {
+			return nil, err
+		}
+	}
+	return ws.walletResultPre(wallet, pre)
+}
+
+// resetManualTrafficLocked starts a fresh manual volume:
+// accumulator to zero and every current user baselined at their
+// present usage, so only consumption from now on counts.
+// Caller holds paygMu; mutate runs on the stored wallet row.
+func (ws *WebServer) manualTrafficBaseline(resellerID string) map[string]int64 {
+	seen := map[string]int64{}
+	heads, err := ws.db.ListClientBillingHeads()
+	if err != nil {
+		return seen
+	}
+	for i := range heads {
+		c := &heads[i]
+		if c.OwnerResellerID != resellerID {
+			continue
+		}
+		total := int64(c.TrafficUsedBytes)
+		if c.TrafficUsedBytes > math.MaxInt64 {
+			total = math.MaxInt64
+		}
+		if ws.clients != nil {
+			if pending := ws.clients.PendingTraffic(c.ID); pending > 0 &&
+				int64(pending) <= math.MaxInt64-total {
+				total += int64(pending)
+			}
+		}
+		seen[c.ID] = total
+	}
+	return seen
+}
+
 // billResellerWallet accrues fixed + per-user fees up to now.
 // Idempotent: LastBilledAt advances with the ledger row, so a repeat
 // call for the same instant charges nothing.
@@ -400,6 +792,12 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 		return wallet, nil
 	}
 	reseller, rerr := ws.db.GetReseller(resellerID)
+	if wallet.BillingMode == database.BillingManual {
+		if rerr != nil {
+			return nil, rerr
+		}
+		return ws.syncManualWalletPre(wallet, reseller, now, pre)
+	}
 	if rerr == nil && !reseller.Enabled {
 		// Disabled panel: neither fee accrues; advance the clock so
 		// re-enabling resumes from then.
@@ -439,6 +837,28 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 			return nil, err
 		}
 	}
+	// Purchased offer duration: accrual stops at the offer end,
+	// exactly like suspension — the expired gap is never
+	// back-billed after a renewal (renewal extends from now).
+	billUntil := now
+	if rerr == nil && reseller.PanelOfferExpiresAt > 0 && reseller.PanelOfferExpiresAt < billUntil {
+		billUntil = reseller.PanelOfferExpiresAt
+	}
+	if billUntil <= start {
+		if now > wallet.LastBilledAt {
+			wallet.LastBilledAt = now
+			wallet.UpdatedAt = now
+			if err := ws.saveWalletPre(wallet, pre); err != nil {
+				return nil, err
+			}
+		}
+		if wallet.BalanceMicro <= 0 {
+			if err := ws.setWalletSuspendedPre(wallet, true, now, pre); err != nil {
+				return nil, err
+			}
+		}
+		return ws.walletResultPre(wallet, pre)
+	}
 	if now <= start {
 		if wallet.BalanceMicro <= 0 {
 			if err := ws.setWalletSuspendedPre(wallet, true, now, pre); err != nil {
@@ -460,7 +880,7 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 		return ws.walletResultPre(wallet, pre)
 	}
 	prices := ws.loadPaygSettings()
-	segments, err := ws.activeUserSegmentsPre(resellerID, start, now, pre)
+	segments, err := ws.activeUserSegmentsPre(resellerID, start, billUntil, pre)
 	if err != nil {
 		return nil, err
 	}
@@ -471,14 +891,14 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 		delta int64
 	}
 	bounds := make([]boundary, 0, 2*len(segments)+2)
-	bounds = append(bounds, boundary{start, 0}, boundary{now, 0})
+	bounds = append(bounds, boundary{start, 0}, boundary{billUntil, 0})
 	for _, seg := range segments {
 		segStart, segEnd := seg[0], seg[1]
 		if segStart < start {
 			segStart = start
 		}
-		if segEnd == 0 || segEnd > now {
-			segEnd = now
+		if segEnd == 0 || segEnd > billUntil {
+			segEnd = billUntil
 		}
 		if segEnd <= segStart {
 			continue
@@ -547,9 +967,9 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 			return nil, err
 		}
 		if pre != nil && pre.deferWrites {
-			row := walletLedgerRow(wallet.ResellerID, amount, wallet.BalanceMicro, "usage", orderID, periodStart, now, now, detail)
+			row := walletLedgerRow(wallet.ResellerID, amount, wallet.BalanceMicro, "usage", orderID, periodStart, billUntil, now, detail)
 			pre.queueWallet(wallet, &row)
-		} else if err := ws.saveWalletWithTx(nil, wallet, amount, "usage", orderID, periodStart, now, now, detail); err != nil {
+		} else if err := ws.saveWalletWithTx(nil, wallet, amount, "usage", orderID, periodStart, billUntil, now, detail); err != nil {
 			return nil, err
 		}
 	} else if err := ws.saveWalletPre(wallet, pre); err != nil {
@@ -968,50 +1388,74 @@ func (ws *WebServer) settleBillingForGateway(gatewayID string, now int64) error 
 }
 
 // creditResellerWallet credits a panel wallet; with an orderID the
-// credit is idempotent. Returns (wallet, credited).
+// credit is idempotent. Returns (wallet, credited). The
+// wallet.charged webhook is emitted AFTER paygMu is released and
+// the credit has committed (round 15): emit rewrites the durable
+// outbox record, and doing that O(queue) write under the money
+// lock stalled every bill/credit/debit behind the webhook queue.
 func (ws *WebServer) creditResellerWallet(resellerID string, amountToman int64, kind, orderID string, now int64, detail string) (*database.ResellerWallet, bool, error) {
-	paygMu.Lock()
-	defer paygMu.Unlock()
-	return ws.creditResellerWalletLocked(resellerID, amountToman, kind, orderID, now, detail)
+	wallet, credited, event, err := ws.creditResellerWalletPending(resellerID, amountToman, kind, orderID, now, detail)
+	if event != nil {
+		ws.emitPublicEvent(event.event, event.data)
+	}
+	return wallet, credited, err
 }
 
-func (ws *WebServer) creditResellerWalletLocked(resellerID string, amountToman int64, kind, orderID string, now int64, detail string) (*database.ResellerWallet, bool, error) {
+// creditResellerWalletPending is creditResellerWallet with the
+// webhook event handed back instead of emitted, for callers that
+// hold another lock (the reseller cap lock in panel settle, the
+// bulk journal) and must emit only after releasing it / in one
+// batched outbox write.
+func (ws *WebServer) creditResellerWalletPending(resellerID string, amountToman int64, kind, orderID string, now int64, detail string) (*database.ResellerWallet, bool, *pendingPublicEvent, error) {
+	paygMu.Lock()
+	wallet, credited, event, err := ws.creditResellerWalletLocked(resellerID, amountToman, kind, orderID, now, detail)
+	paygMu.Unlock()
+	return wallet, credited, event, err
+}
+
+func (ws *WebServer) creditResellerWalletLocked(resellerID string, amountToman int64, kind, orderID string, now int64, detail string) (*database.ResellerWallet, bool, *pendingPublicEvent, error) {
 	if kind == "" {
 		kind = "charge"
 	}
 	amount, err := paygAmountMicro(amountToman)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	if amount <= 0 {
 		w, err := ws.ensureResellerWallet(resellerID, database.BillingLegacy, now, 0)
-		return w, false, err
+		return w, false, nil, err
 	}
 	if _, err := ws.ensureResellerWallet(resellerID, database.BillingLegacy, now, 0); err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	// Settle usage first so a charge after suspension is not eaten
 	// by the suspended period, then credit.
 	wallet, err := ws.billResellerWalletLocked(resellerID, now)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	if orderID != "" {
 		if seen, err := ws.walletTxSeen(resellerID, orderID, kind); err != nil {
-			return nil, false, err
+			return nil, false, nil, err
 		} else if seen {
 			// Already credited; still repair a suspension flip
 			// that failed on the first attempt.
-			if wallet.BalanceMicro > 0 && !(wallet.BillingMode == database.BillingTrial && wallet.TrialEndsAt > now) {
+			if wallet.BalanceMicro > 0 && wallet.BillingMode != database.BillingManual &&
+				!(wallet.BillingMode == database.BillingTrial && wallet.TrialEndsAt > now) {
 				if err := ws.setWalletSuspended(wallet, false, now); err != nil {
-					return nil, false, err
+					return nil, false, nil, err
 				}
 			}
-			return wallet, false, nil
+			return wallet, false, nil, nil
 		}
 	}
+	if wallet.BillingMode == database.BillingManual {
+		// A manual («دستی») panel has no wallet to charge: it is
+		// renewed with a manual product, never topped up.
+		return wallet, false, nil, fmt.Errorf("پنل دستی کیف پول ندارد؛ برای ادامهٔ سرویس پنل را تمدید کنید")
+	}
 	if wallet.BalanceMicro > math.MaxInt64-amount {
-		return nil, false, fmt.Errorf("مبلغ نامعتبر است")
+		return nil, false, nil, fmt.Errorf("مبلغ نامعتبر است")
 	}
 	balance := wallet.BalanceMicro + amount
 	mode := wallet.BillingMode
@@ -1024,23 +1468,29 @@ func (ws *WebServer) creditResellerWalletLocked(resellerID string, amountToman i
 	wallet.LastBilledAt = now
 	wallet.UpdatedAt = now
 	if err := ws.saveWalletWithTx(&prev, wallet, amount, kind, orderID, 0, 0, now, detail); err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	if !(mode == database.BillingTrial && wallet.TrialEndsAt > now) {
 		if err := ws.setWalletSuspended(wallet, false, now); err != nil {
-			return nil, false, err
+			return nil, false, nil, err
 		}
 	}
 	w, err := ws.db.GetResellerWallet(resellerID)
 	if err != nil {
-		return nil, false, err
+		// The credit already committed; hand the event back with
+		// the error so the caller still emits it (a retry would
+		// find the order seen and emit nothing).
+		return wallet, true, &pendingPublicEvent{event: "wallet.charged", data: map[string]any{
+			"reseller_id": resellerID, "amount_toman": amountToman,
+			"balance_micro": wallet.BalanceMicro, "kind": kind, "order_id": orderID,
+		}}, err
 	}
-	// Wallet charge webhook for the main money movements.
-	ws.emitPublicEvent("wallet.charged", map[string]any{
+	// Wallet charge webhook for the main money movements, handed
+	// back for emission after paygMu is released (round 15).
+	return w, true, &pendingPublicEvent{event: "wallet.charged", data: map[string]any{
 		"reseller_id": resellerID, "amount_toman": amountToman,
 		"balance_micro": w.BalanceMicro, "kind": kind, "order_id": orderID,
-	})
-	return w, true, nil
+	}}, nil
 }
 
 // debitResellerWallet debits a panel wallet; never goes negative.
@@ -1073,6 +1523,9 @@ func (ws *WebServer) debitResellerWallet(resellerID string, amountToman int64, k
 			}
 			return wallet, false, nil
 		}
+	}
+	if wallet.BillingMode == database.BillingManual {
+		return wallet, false, fmt.Errorf("پنل دستی کیف پول ندارد؛ برای ادامهٔ سرویس پنل را تمدید کنید")
 	}
 	balance := wallet.BalanceMicro - amount
 	if balance < 0 {
@@ -1203,6 +1656,10 @@ func (ws *WebServer) handlePaygSettings(w http.ResponseWriter, r *http.Request) 
 		}
 		if in.SellMode != "" && normalizeSellMode(in.SellMode) != strings.ToLower(strings.TrimSpace(in.SellMode)) {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "حالت فروش نامعتبر است")
+			return
+		}
+		if err := validatePanelOfferCaps(in); err != nil {
+			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if err := ws.savePaygSettings(in); err != nil {

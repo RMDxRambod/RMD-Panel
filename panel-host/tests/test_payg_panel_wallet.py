@@ -189,7 +189,9 @@ class PaygTest(unittest.TestCase):
                  "max_clients": clients, "expires_at": None})
             self.assertEqual(err is None, ok, (clients, err))
         conn.close()
-        # No user cap on PAYG: many users allowed.
+        # Unlimited cap (max_users=0) on PAYG: many users
+        # allowed. A configured cap binds PAYG too; see
+        # test_panel_user_cap.
         for i in range(12):
             self.add_user(rid, "u%d" % i)
         conn = self.conn()

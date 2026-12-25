@@ -40,6 +40,53 @@ ok()   { printf "  ${GREEN}✓${NC} %b\n" "$1"; }
 warn() { printf "  ${YELLOW}!${NC} %b\n" "$1"; }
 step() { printf "\n${CYAN}${BOLD}[%s] %s${NC}\n" "$1" "$2"; }
 
+# secure_lock_open <fd> <path> [root|any]: open the lock file
+# on <fd> without following a symlink and without truncating
+# anything (round 15). The lock path is predictable in a
+# world-writable /run/lock: a planted symlink used to redirect
+# a root `exec 9>...` onto another file, and a swapped inode
+# split the lock so two operations both believed they held it.
+# `<>` never truncates; after opening, the fd must be the same
+# regular-file inode the path names (not a link), owned by
+# root/this user (policy root) and not group/other-writable.
+# Returns non-zero on any doubt; callers must not continue
+# without the lock.
+secure_lock_open() {
+    local _fd="$1" _path="$2" _policy="${3:-root}"
+    case "${_fd}" in ''|*[!0-9]*) return 1 ;; esac
+    mkdir -p "$(dirname "${_path}")" 2>/dev/null || return 1
+    [ -L "${_path}" ] && return 2
+    eval "exec ${_fd}<>\"\$2\"" || return 1
+    local _fd_inode _path_inode _owner _mode _perm
+    _fd_inode="$(stat -L -c %i "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _path_inode="$(stat -c %i "${_path}" 2>/dev/null || true)"
+    _owner="$(stat -L -c %u "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _mode="$(stat -L -c %a "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    if [ -L "${_path}" ] || [ ! -f "/proc/self/fd/${_fd}" ] \
+        || [ -z "${_fd_inode}" ] || [ "${_fd_inode}" != "${_path_inode}" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 2
+    fi
+    if [ "${_policy}" = "root" ] \
+        && [ "${_owner}" != "0" ] && [ "${_owner}" != "$(id -u)" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 3
+    fi
+    case "${_mode}" in ''|*[!0-9]*) _perm=0 ;; *) _perm=$((8#${_mode})) ;; esac
+    if [ $((_perm & 022)) -ne 0 ]; then
+        if [ "${_owner}" = "$(id -u)" ] && [ ! -L "${_path}" ]; then
+            chmod 0644 "${_path}" 2>/dev/null || {
+                eval "exec ${_fd}>&-" || true
+                return 3
+            }
+        elif [ "${_policy}" = "root" ]; then
+            eval "exec ${_fd}>&-" || true
+            return 3
+        fi
+    fi
+    return 0
+}
+
 ASSUME_YES=0
 NO_BACKUP=0
 for arg in "$@"; do
@@ -57,16 +104,107 @@ fi
 
 # One migration at a time: concurrent runs must not interleave
 # archive/delete/install.
-if command -v flock >/dev/null 2>&1; then
-    mkdir -p /run/lock 2>/dev/null || true
-    exec 9>/run/lock/whiteprivatedns-install.lock
-    if ! flock -n 9; then
-        say "${RED}Error: another migration/install is already running; nothing was touched.${NC}"
-        exit 1
-    fi
-else
-    warn "flock is unavailable; concurrent migrations are not locked."
+if ! command -v flock >/dev/null 2>&1; then
+    say "${RED}Error: flock is unavailable and the migration lock cannot be taken; nothing was touched. Install util-linux and re-run.${NC}"
+    exit 1
 fi
+if ! secure_lock_open 9 /run/lock/whiteprivatedns-install.lock root; then
+    say "${RED}Error: the install lock file is unsafe (symlink, wrong owner/permissions or unwritable); refusing to continue without a lock. Nothing was touched.${NC}"
+    exit 1
+fi
+if ! flock -n 9; then
+    say "${RED}Error: another migration/install is already running; nothing was touched.${NC}"
+    exit 1
+fi
+
+
+# --- Legacy process / cron / wants sweep helpers (round 15) ---
+# Kill ONLY the legacy service's processes: `pkill -x hyperdns`
+# killed every same-named process on the box, including an
+# unrelated user's. A process counts as legacy only when its
+# executable is one of the known v1 paths.
+legacy_exe_path() {
+    case "$1" in
+        /opt/hyperdns/hyperdns|/usr/local/bin/hyperdns|\
+        /usr/bin/hyperdns|/usr/local/bin/hdns|/usr/bin/hdns|\
+        "/opt/hyperdns/hyperdns (deleted)"|\
+        "/usr/local/bin/hyperdns (deleted)"|\
+        "/usr/bin/hyperdns (deleted)"|\
+        "/usr/local/bin/hdns (deleted)"|\
+        "/usr/bin/hdns (deleted)")
+            return 0 ;;
+    esac
+    return 1
+}
+# legacy_pids: PIDs whose /proc/<pid>/exe is a v1 path.
+legacy_pids() {
+    local pid exe
+    for pid in $(pgrep -x hyperdns 2>/dev/null) $(pgrep -x hdns 2>/dev/null); do
+        exe="$(readlink "/proc/${pid}/exe" 2>/dev/null || true)"
+        if legacy_exe_path "${exe}"; then
+            printf '%s\n' "${pid}"
+        fi
+    done
+}
+# foreign_hyperdns_pids: same-named processes that are NOT the
+# legacy install; never signalled, only reported.
+foreign_hyperdns_pids() {
+    local pid exe
+    for pid in $(pgrep -x hyperdns 2>/dev/null); do
+        exe="$(readlink "/proc/${pid}/exe" 2>/dev/null || true)"
+        if ! legacy_exe_path "${exe}"; then
+            printf '%s\n' "${pid}"
+        fi
+    done
+}
+# kill_legacy_processes <signal>: cgroup kill for the unit,
+# then signal only verified legacy PIDs. Returns 0 when at
+# least one legacy process was signalled.
+kill_legacy_processes() {
+    local sig="${1:-TERM}" pid killed=1
+    systemctl kill --kill-who=all --signal="${sig}" hyperdns \
+        >/dev/null 2>&1 || true
+    for pid in $(legacy_pids); do
+        if kill -s "${sig}" "${pid}" 2>/dev/null; then
+            killed=0
+        fi
+    done
+    return "${killed}"
+}
+# collect_cron_files: every cron file mentioning hyperdns --
+# /etc/crontab, /etc/cron.d/*, /var/spool/cron/* and
+# /var/spool/cron/crontabs/* -- into CRON_FILES (the old fixed
+# three-file list left other users' crontabs behind while
+# claiming no trace was left).
+CRON_FILES=()
+collect_cron_files() {
+    CRON_FILES=()
+    local f
+    for f in /etc/crontab /etc/cron.d/* /var/spool/cron/* \
+             /var/spool/cron/crontabs/*; do
+        [ -f "$f" ] || [ -L "$f" ] || continue
+        [ -d "$f" ] && continue
+        if grep -qs hyperdns "$f" 2>/dev/null; then
+            CRON_FILES+=("$f")
+        fi
+    done
+}
+# collect_wants_links: enable links for the legacy unit in
+# *.wants/*.requires (systemctl disable removes only the
+# links it knows; hand-made ones resurrected the unit).
+WANTS_LINKS=()
+collect_wants_links() {
+    WANTS_LINKS=()
+    local link
+    while IFS= read -r link; do
+        [ -n "${link}" ] && WANTS_LINKS+=("${link}")
+    done <<EOF_WANTS
+$(find /etc/systemd/system /usr/lib/systemd/system -maxdepth 2 \
+    \( -path '*.wants/hyperdns.service' \
+       -o -path '*.requires/hyperdns.service' \) \
+    \( -type l -o -type f \) 2>/dev/null)
+EOF_WANTS
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Round 8: prove the replacement BEFORE anything legacy is
@@ -188,8 +326,13 @@ for cli in /usr/local/bin/hdns /usr/bin/hdns /usr/local/bin/hyperdns /usr/bin/hy
 done
 [ -d /etc/hyperdns ] && FOOTPRINT+=("/etc/hyperdns")
 [ -d /var/log/hyperdns ] && FOOTPRINT+=("/var/log/hyperdns")
-for f in $(grep -rls hyperdns /etc/cron.d /var/spool/cron/crontabs /var/spool/cron/root 2>/dev/null); do
+collect_cron_files
+for f in "${CRON_FILES[@]}"; do
     FOOTPRINT+=("cron: $f")
+done
+collect_wants_links
+for f in "${WANTS_LINKS[@]}"; do
+    FOOTPRINT+=("systemd enable link: $f")
 done
 OLD_VERSION="unknown"
 [ -x /opt/hyperdns/hyperdns ] && OLD_VERSION="$(/opt/hyperdns/hyperdns -version 2>/dev/null || echo 'unknown')"
@@ -202,9 +345,14 @@ else
     for item in "${FOOTPRINT[@]}"; do say "  - $item"; done
 fi
 
-if pgrep -x hyperdns >/dev/null 2>&1; then
-    warn "a hyperdns process is RUNNING right now:"
-    pgrep -ax hyperdns | sed 's/^/    /'
+if [ -n "$(legacy_pids)" ]; then
+    warn "a legacy hyperdns process is RUNNING right now:"
+    for pid in $(legacy_pids); do
+        ps -o pid=,args= -p "${pid}" 2>/dev/null | sed 's/^/    /'
+    done
+fi
+if [ -n "$(foreign_hyperdns_pids)" ]; then
+    warn "same-named hyperdns processes that are NOT the legacy install are running (PIDs: $(foreign_hyperdns_pids | tr '\n' ' ')); they will not be touched."
 fi
 
 # ── Confirmation + archive ───────────────────────────────────────────────────
@@ -257,10 +405,11 @@ if [ "$NO_BACKUP" -ne 1 ]; then
         [ -e "/${member}" ] || [ -L "/${member}" ] \
             && ARCHIVE_MEMBERS="${ARCHIVE_MEMBERS} ${member}"
     done
-    # Cron files elsewhere that mention hyperdns are rewritten
-    # below only in the fixed list; archive any other file the
-    # footprint scan found mentioning it, too.
-    for f in $(grep -rls hyperdns /etc/cron.d /var/spool/cron/crontabs /var/spool/cron/root 2>/dev/null); do
+    # Every cron file mentioning hyperdns and every enable
+    # link is archived too: both are deleted/rewritten below.
+    collect_cron_files
+    collect_wants_links
+    for f in "${CRON_FILES[@]}" "${WANTS_LINKS[@]}"; do
         case " ${ARCHIVE_MEMBERS} " in
             *" ${f#/} "*) : ;;
             *) ARCHIVE_MEMBERS="${ARCHIVE_MEMBERS} ${f#/}" ;;
@@ -297,7 +446,7 @@ if [ "$NO_BACKUP" -ne 1 ]; then
         # running service writes continuously, and a tar taken
         # mid-commit is not a consistent copy.
         systemctl stop hyperdns 2>/dev/null && ok "hyperdns service stopped for a consistent archive"
-        pkill -x hyperdns 2>/dev/null && warn "leftover hyperdns processes killed" || true
+        kill_legacy_processes TERM && warn "leftover legacy hyperdns processes killed" || true
         sleep 1
     fi
     if [ -z "${ARCHIVE_MEMBERS}" ]; then
@@ -312,24 +461,36 @@ if [ "$NO_BACKUP" -ne 1 ]; then
     fi
 else
     systemctl stop hyperdns 2>/dev/null || true
-    pkill -x hyperdns 2>/dev/null || true
+    kill_legacy_processes TERM || true
 fi
 
 # ── Stop everything ──────────────────────────────────────────────────────────
 step "3/8" "Stopping services and processes"
 systemctl stop hyperdns 2>/dev/null    && ok "hyperdns service stopped"
 systemctl disable hyperdns 2>/dev/null && ok "hyperdns service disabled"
-pkill -x hyperdns 2>/dev/null && ok "leftover hyperdns processes killed" || true
+kill_legacy_processes TERM && ok "leftover legacy hyperdns processes killed" || true
 sleep 1
-pgrep -x hyperdns >/dev/null 2>&1 && { pkill -9 -x hyperdns 2>/dev/null || true; warn "had to force-kill"; } || ok "no hyperdns process left"
+if [ -n "$(legacy_pids)" ]; then
+    kill_legacy_processes KILL || true
+    warn "had to force-kill legacy hyperdns processes"
+else
+    ok "no legacy hyperdns process left"
+fi
 sleep 1
-if pgrep -x hyperdns >/dev/null 2>&1; then
-    say "${RED}Error: a hyperdns process is still running; refusing to delete files under it. Nothing was deleted.${NC}"
+if [ -n "$(legacy_pids)" ]; then
+    say "${RED}Error: a legacy hyperdns process is still running; refusing to delete files under it. Nothing was deleted.${NC}"
     exit 1
+fi
+if [ -n "$(foreign_hyperdns_pids)" ]; then
+    warn "same-named foreign hyperdns processes (PIDs: $(foreign_hyperdns_pids | tr '\n' ' ')) were left running; they are not the legacy install."
 fi
 
 # ── Units ────────────────────────────────────────────────────────────────────
 step "4/8" "Removing systemd units"
+collect_wants_links
+for link in "${WANTS_LINKS[@]}"; do
+    rm -f "${link}" && ok "enable link removed: ${link}"
+done
 rm -f /etc/systemd/system/hyperdns.service
 rm -f /usr/lib/systemd/system/hyperdns.service
 systemctl daemon-reload 2>/dev/null || true
@@ -356,11 +517,16 @@ for cli in /usr/local/bin/hdns /usr/bin/hdns /usr/local/bin/hyperdns /usr/bin/hy
 done
 ok "hdns / hyperdns CLI links removed"
 
-# cron lines that reference hyperdns (v1 never installed any, but a hand-run may have)
-for f in /etc/cron.d/hyperdns /var/spool/cron/root /var/spool/cron/crontabs/root; do
+# cron lines that reference hyperdns, in EVERY cron file that
+# mentions it (v1 never installed any, but a hand-run may have)
+collect_cron_files
+for f in "${CRON_FILES[@]}"; do
     # Never edit through a symlink, and replace atomically: a
-    # crash mid-edit must not leave a truncated crontab.
-    if [ -f "$f" ] && [ ! -L "$f" ] && grep -q hyperdns "$f" 2>/dev/null; then
+    # crash mid-edit must not leave a truncated crontab. A
+    # symlinked cron file is reported by verification below.
+    if [ -L "$f" ]; then
+        warn "$f is a symlink mentioning hyperdns; not edited through the link -- remove its hyperdns lines manually"
+    elif [ -f "$f" ] && grep -q hyperdns "$f" 2>/dev/null; then
         cron_tmp="$(mktemp "$(dirname "$f")/.hyperdns-cron.XXXXXX" 2>/dev/null || true)"
         if [ -n "${cron_tmp}" ] \
             && { grep -v hyperdns "$f" > "${cron_tmp}" || [ "$?" -eq 1 ]; }; then
@@ -388,7 +554,20 @@ systemctl is-active --quiet hyperdns 2>/dev/null && { warn "hyperdns service STI
 for cli in /usr/local/bin/hdns /usr/bin/hdns /usr/local/bin/hyperdns /usr/bin/hyperdns; do
     [ -e "$cli" ] && { warn "$cli still present"; LEFT=1; }
 done
-pgrep -x hyperdns >/dev/null 2>&1 && { warn "a hyperdns process is still alive"; LEFT=1; }
+[ -n "$(legacy_pids)" ] && { warn "a legacy hyperdns process is still alive"; LEFT=1; }
+collect_cron_files
+for f in "${CRON_FILES[@]}"; do
+    warn "cron file still mentions hyperdns: $f"
+    LEFT=1
+done
+collect_wants_links
+for link in "${WANTS_LINKS[@]}"; do
+    warn "systemd enable link still present: $link"
+    LEFT=1
+done
+if [ -n "$(foreign_hyperdns_pids)" ]; then
+    warn "same-named foreign hyperdns processes remain (PIDs: $(foreign_hyperdns_pids | tr '\n' ' ')); not legacy traces and not touched."
+fi
 if [ "$LEFT" -eq 0 ]; then
     ok "no hyperdns trace left on the system"
 else

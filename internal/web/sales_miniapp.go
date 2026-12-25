@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/netutil"
 	"whiteprivatedns/internal/service"
 )
@@ -366,6 +367,7 @@ type miniAppRequest struct {
 	ExpectedPrice  *int64 `json:"expected_price"`
 	Action         string `json:"action"`
 	PlanID         string `json:"plan_id"`
+	ProductID      string `json:"product_id"` // panel product choice (panel_buy)
 	ClientID       string `json:"client_id"`
 	CouponCode     string `json:"coupon_code"`
 	PayMethod      string `json:"pay_method"` // wallet|online|card|wallet_online|wallet_card (split, buy/renew/panel_buy only)
@@ -780,7 +782,24 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		}[req.Action]
 		amount := req.Amount
 		if kind == "panel" {
-			if min := ws.loadPaygSettings().PanelMinBalance; amount == 0 {
+			product, ok := ws.panelProductByID(req.ProductID)
+			if !ok {
+				fail("plan_unavailable")
+				return
+			}
+			if product.BillingMode == database.BillingManual {
+				// Fixed price; a stale page quoting another
+				// amount refreshes instead of charging wrong.
+				if amount != 0 && amount != product.Price {
+					writeJSON(http.StatusOK, map[string]any{
+						"ok": false, "error": "price_changed",
+						"message": checkoutErrText(lang, "price_changed"),
+						"due":     product.Price, "state": rt.miniAppState(u),
+					})
+					return
+				}
+				amount = product.Price
+			} else if min := ws.loadPaygSettings().PanelMinBalance; amount == 0 {
 				amount = min // unspecified: the displayed minimum
 			} else if amount < min {
 				writeJSON(http.StatusOK, map[string]any{
@@ -807,7 +826,7 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			fail("balance_changed")
 			return
 		}
-		order, payURL, note, err := rt.createPanelOrder(u, kind, amount,
+		order, payURL, note, err := rt.createPanelOrderProduct(u, kind, req.ProductID, amount,
 			req.PayMethod, req.GatewayID, req.Receipt)
 		rt.miniAppOrderResult(writeJSON, lang, order, payURL, note, err)
 	case "topup":
@@ -1093,21 +1112,66 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		panel["min_charge"] = settings.MinCharge
 		panel["fixed_hourly"] = settings.FixedHourly
 		panel["user_hourly"] = settings.UserHourly
-		// The trial button label reads this; resolve exactly like
-		// provisionPanel does (shop setting, floor of 1 day).
-		trialDays := rt.shop().PanelTrialDays
-		if trialDays < 1 {
-			trialDays = 1
+		// The legacy offer's two caps (first PAYG product),
+		// kept for older page builds.
+		panel["duration_days"] = settings.PanelDurationDays
+		panel["max_users"] = settings.PanelMaxUsers
+		// The product catalogue on sale: each product names its
+		// model (payg = Pay as you go, manual = دستی/Manual)
+		// with duration/user/traffic caps and, for manual, the
+		// fixed price — all shown before purchase.
+		products := []map[string]any{}
+		for _, product := range rt.ws.enabledPanelProducts() {
+			products = append(products, map[string]any{
+				"id": product.ID, "name": product.Name,
+				"billing_mode":   product.BillingMode,
+				"duration_days":  product.DurationDays,
+				"max_users":      product.MaxUsers,
+				"traffic_cap_gb": product.TrafficCapGB,
+				"price":          product.Price,
+			})
 		}
-		panel["trial_days"] = trialDays
+		panel["products"] = products
+		// The trial button label reads this; resolve exactly like
+		// provisionPanel does (shop setting, floor of 1 day / 5 users).
+		panel["trial_days"] = rt.panelTrialDays()
+		panel["trial_max_users"] = rt.panelTrialCap()
 		if existing := rt.ws.resellerByTelegramID(u.ID); existing != nil {
+			// Sync first so manual usage/suspension is fresh.
+			_, _ = rt.ws.billResellerWallet(existing.ID, rt.now)
 			balance := int64(0)
+			mode := database.BillingLegacy
+			var trialEnds int64
+			var trafficUsed int64
 			if wallet, _ := rt.ws.db.GetResellerWallet(existing.ID); wallet != nil {
 				balance = wallet.BalanceMicro / paygMicro
+				mode = wallet.BillingMode
+				trialEnds = wallet.TrialEndsAt
+				trafficUsed = wallet.ManualTrafficUsedBytes
 			}
 			panel["has_panel"] = true
 			panel["username"] = existing.Username
 			panel["balance"] = balance
+			// The owner's current caps (remaining duration + user
+			// cap; 0 cap = unlimited or not enforced for PAYG).
+			capUsers := 0
+			if existing.UserCapEnforced || mode != database.BillingPayg {
+				capUsers = existing.MaxUsers
+			}
+			remainDays := 0
+			if mode == database.BillingTrial && trialEnds > rt.now {
+				remainDays = int((trialEnds - rt.now + 86399) / 86400)
+			} else if existing.PanelOfferExpiresAt > rt.now {
+				remainDays = int((existing.PanelOfferExpiresAt - rt.now + 86399) / 86400)
+			}
+			panel["current_duration_days"] = remainDays
+			panel["current_max_users"] = capUsers
+			panel["offer_expires_at"] = existing.PanelOfferExpiresAt
+			panel["billing_mode"] = mode
+			panel["traffic_cap_bytes"] = existing.TrafficCapBytes
+			panel["traffic_cap_gb"] = float64(existing.TrafficCapBytes) / (1024 * 1024 * 1024)
+			panel["traffic_used_bytes"] = trafficUsed
+			panel["traffic_used_gb"] = float64(trafficUsed) / (1024 * 1024 * 1024)
 		} else {
 			panel["has_panel"] = false
 		}

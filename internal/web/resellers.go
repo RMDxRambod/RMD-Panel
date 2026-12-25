@@ -130,6 +130,13 @@ type resellerView struct {
 	Wallet           any    `json:"wallet,omitempty"`
 	Users            int    `json:"users"`
 	ServiceActive    bool   `json:"service_active"`
+	// BillingMode mirrors wallet.billing_mode at the top level
+	// (payg|manual|trial|legacy) so list/form code reads the
+	// panel's model without digging into the wallet object.
+	BillingMode string `json:"billing_mode"`
+	// ManualTrafficUsedBytes is the manual term's consumed
+	// volume (cap: traffic_cap_bytes, 0 = unlimited).
+	ManualTrafficUsedBytes int64 `json:"manual_traffic_used_bytes"`
 }
 
 func (ws *WebServer) viewReseller(r *database.Reseller, now int64) resellerView {
@@ -151,6 +158,8 @@ func (ws *WebServer) viewReseller(r *database.Reseller, now int64) resellerView 
 	v.ServiceActive = active
 	if wallet != nil {
 		v.Wallet = walletView(wallet, ws.loadPaygSettings())
+		v.BillingMode = wallet.BillingMode
+		v.ManualTrafficUsedBytes = wallet.ManualTrafficUsedBytes
 	}
 	if clients, err := ws.db.ListClientsRaw(); err == nil {
 		for _, c := range clients {
@@ -171,10 +180,16 @@ func walletView(w *database.ResellerWallet, prices paygSettings) map[string]any 
 		"balance_micro": w.BalanceMicro, "balance_toman": fmtMicro(w.BalanceMicro),
 		"trial_ends_at": w.TrialEndsAt, "last_billed_at": w.LastBilledAt,
 		"suspended": w.Suspended,
+		// Manual («دستی») volume: bytes consumed in the current
+		// term. The cap itself is the reseller's
+		// traffic_cap_bytes (0 = unlimited).
+		"manual_traffic_used_bytes": w.ManualTrafficUsedBytes,
 		"prices": map[string]any{
 			"display_dns_price": prices.DisplayDNSPrice,
 			"fixed_hourly":      prices.FixedHourly, "user_hourly": prices.UserHourly,
 			"min_charge": prices.MinCharge, "panel_min_balance": prices.PanelMinBalance,
+			"panel_duration_days": prices.PanelDurationDays, "panel_max_users": prices.PanelMaxUsers,
+			"panel_products": panelProductsOf(prices),
 		},
 	}
 }
@@ -241,21 +256,29 @@ func checkDaysCap(days int) error {
 }
 
 type resellerInput struct {
-	Username       string   `json:"username"`
-	Password       string   `json:"password"`
-	Name           string   `json:"name"`
-	BrandName      string   `json:"brand_name"`
-	NeonColor      string   `json:"neon_color"`
-	Enabled        *bool    `json:"enabled"`
-	MaxUsers       int      `json:"max_users"`
-	TrafficCapGB   float64  `json:"traffic_cap_gb"`
-	ExpiresAt      int64    `json:"expires_at"`
-	AllowedPlans   []string `json:"allowed_plans"`
-	NodeMode       string   `json:"node_mode"`
-	AllowedNodeIDs []string `json:"allowed_node_ids"`
-	BillingMode    string   `json:"billing_mode"`
-	TrialDays      int      `json:"trial_days"`
-	TelegramUserID string   `json:"telegram_user_id"`
+	Username     string  `json:"username"`
+	Password     string  `json:"password"`
+	Name         string  `json:"name"`
+	BrandName    string  `json:"brand_name"`
+	NeonColor    string  `json:"neon_color"`
+	Enabled      *bool   `json:"enabled"`
+	MaxUsers     int     `json:"max_users"`
+	TrafficCapGB float64 `json:"traffic_cap_gb"`
+	ExpiresAt    int64   `json:"expires_at"`
+	// PanelOfferExpiresAt: purchased panel duration end (unix,
+	// 0 = none). Present-gated on update like expires_at.
+	PanelOfferExpiresAt int64    `json:"panel_offer_expires_at"`
+	AllowedPlans        []string `json:"allowed_plans"`
+	NodeMode            string   `json:"node_mode"`
+	AllowedNodeIDs      []string `json:"allowed_node_ids"`
+	BillingMode         string   `json:"billing_mode"`
+	TrialDays           int      `json:"trial_days"`
+	// DurationDays is the manual («دستی») fixed term in days:
+	// required on manual creation (or an explicit future
+	// panel_offer_expires_at), and on update it extends the
+	// term from max(now, current end) like a renewal.
+	DurationDays   int    `json:"duration_days"`
+	TelegramUserID string `json:"telegram_user_id"`
 	// SubThemeID assigns a subscription theme to this reseller
 	// ("" clears back to the panel theme). Pointer: absent = keep.
 	SubThemeID *string `json:"sub_theme_id"`
@@ -331,10 +354,14 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 			return nil, fmt.Errorf("تم پیدا نشد")
 		}
 	}
-	if in.MaxUsers < 0 || in.ExpiresAt < 0 || !validTrafficGB(in.TrafficCapGB) {
+	if in.MaxUsers < 0 || in.MaxUsers > maxPanelMaxUsers || in.ExpiresAt < 0 ||
+		in.PanelOfferExpiresAt < 0 || !validTrafficGB(in.TrafficCapGB) {
 		return nil, fmt.Errorf("سقف نماینده نامعتبر است")
 	}
 	if err := checkDaysCap(in.TrialDays); err != nil {
+		return nil, err
+	}
+	if err := checkDaysCap(in.DurationDays); err != nil {
 		return nil, err
 	}
 	enabled := true
@@ -345,14 +372,36 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 	if len(plans) == 0 {
 		plans = []string{"gaming"}
 	}
-	mode := in.BillingMode
+	// The panel model is chosen explicitly at creation — Pay as
+	// you go or دستی (manual); there is no default. A missing or
+	// unknown billing_mode is a clear error, never a silent
+	// PAYG/legacy panel. (Explicit legacy/trial remain accepted
+	// for API compatibility; the panel form offers the two
+	// models.)
+	mode := strings.TrimSpace(in.BillingMode)
 	switch mode {
-	case database.BillingPayg, database.BillingTrial, database.BillingLegacy:
+	case database.BillingPayg, database.BillingManual,
+		database.BillingTrial, database.BillingLegacy:
 	default:
-		mode = database.BillingLegacy
+		return nil, fmt.Errorf("نوع پنل را انتخاب کنید: Pay as you go یا دستی (billing_mode باید payg یا manual باشد)")
 	}
 	var trialEnds int64
 	maxUsers, expiresAt := in.MaxUsers, in.ExpiresAt
+	panelOfferExpiresAt := in.PanelOfferExpiresAt
+	if in.DurationDays > 0 {
+		panelOfferExpiresAt = now + int64(in.DurationDays)*86400
+	}
+	if mode == database.BillingManual {
+		// Fixed term is the model: duration_days, or an explicit
+		// future panel_offer_expires_at / expires_at.
+		if panelOfferExpiresAt <= now && expiresAt > now {
+			panelOfferExpiresAt = expiresAt
+		}
+		if panelOfferExpiresAt <= now {
+			return nil, fmt.Errorf("برای پنل دستی مدت ثابت لازم است؛ duration_days را بیشتر از صفر بفرستید")
+		}
+		expiresAt = 0 // the term lives in PanelOfferExpiresAt
+	}
 	if mode == database.BillingTrial {
 		days := in.TrialDays
 		if days <= 0 {
@@ -369,7 +418,11 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 		Name: strings.TrimSpace(in.Name), BrandName: strings.TrimSpace(in.BrandName),
 		NeonColor: strings.TrimSpace(in.NeonColor), Enabled: enabled,
 		MaxUsers: maxUsers, ExpiresAt: expiresAt, AllowedPlans: plans,
-		NodeMode: nodeMode, AllowedNodeIDs: in.AllowedNodeIDs,
+		PanelOfferExpiresAt: panelOfferExpiresAt,
+		// An explicit admin cap binds PAYG too; a manual panel's
+		// cap (0 = explicitly unlimited) always binds.
+		UserCapEnforced: in.MaxUsers > 0 || mode == database.BillingManual,
+		NodeMode:        nodeMode, AllowedNodeIDs: in.AllowedNodeIDs,
 		TelegramUserID: strings.TrimSpace(in.TelegramUserID),
 		SubThemeMode:   "dark", CreatedAt: now, UpdatedAt: now,
 		SubThemeID: themeID,
@@ -550,11 +603,13 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	if in.NodeMode != "" && in.NodeMode != database.NodeModeMaster && in.NodeMode != database.NodeModeOwn {
 		return fmt.Errorf("حالت سرور نامعتبر است")
 	}
+	in.BillingMode = strings.TrimSpace(in.BillingMode)
 	if in.BillingMode != "" {
 		switch in.BillingMode {
-		case database.BillingLegacy, database.BillingPayg, database.BillingTrial:
+		case database.BillingLegacy, database.BillingPayg,
+			database.BillingTrial, database.BillingManual:
 		default:
-			return fmt.Errorf("حالت صورتحساب نامعتبر است")
+			return fmt.Errorf("حالت صورتحساب نامعتبر است؛ نوع پنل Pay as you go یا دستی است")
 		}
 	}
 	if in.SubThemeID != nil {
@@ -562,11 +617,16 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 			return fmt.Errorf("تم پیدا نشد")
 		}
 	}
-	if (has("max_users") && in.MaxUsers < 0) || (has("expires_at") && in.ExpiresAt < 0) ||
+	if (has("max_users") && (in.MaxUsers < 0 || in.MaxUsers > maxPanelMaxUsers)) ||
+		(has("expires_at") && in.ExpiresAt < 0) ||
+		(has("panel_offer_expires_at") && in.PanelOfferExpiresAt < 0) ||
 		(has("traffic_cap_gb") && !validTrafficGB(in.TrafficCapGB)) {
 		return fmt.Errorf("سقف نماینده نامعتبر است")
 	}
 	if err := checkDaysCap(in.TrialDays); err != nil {
+		return err
+	}
+	if err := checkDaysCap(in.DurationDays); err != nil {
 		return err
 	}
 	// Round 14: the edit runs under the tenant's cap lock (the
@@ -584,6 +644,15 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	if err := ws.settleResellerBilling(reseller.ID, now); err != nil {
 		return internalOpErr(err)
 	}
+	// Current model + manual volume before the edit, for
+	// conversion/renewal accounting below.
+	currentMode := database.BillingLegacy
+	var manualUsedBefore int64
+	if wallet, err := ws.db.GetResellerWallet(reseller.ID); err == nil && wallet != nil {
+		currentMode = wallet.BillingMode
+		manualUsedBefore = wallet.ManualTrafficUsedBytes
+	}
+	oldTrafficCap := reseller.TrafficCapBytes
 	if in.Username != "" && in.Username != reseller.Username {
 		if !resellerUsernameRe.MatchString(in.Username) {
 			return fmt.Errorf("نام کاربری نماینده نامعتبر است")
@@ -617,9 +686,15 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	}
 	if has("max_users") {
 		reseller.MaxUsers = in.MaxUsers
+		// Explicit admin edit: the cap now binds PAYG as well
+		// (0 = explicitly unlimited).
+		reseller.UserCapEnforced = true
 	}
 	if has("expires_at") {
 		reseller.ExpiresAt = in.ExpiresAt
+	}
+	if has("panel_offer_expires_at") {
+		reseller.PanelOfferExpiresAt = in.PanelOfferExpiresAt
 	}
 	if has("traffic_cap_gb") {
 		if in.TrafficCapGB > 0 {
@@ -646,6 +721,42 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	if in.SubLocked != nil {
 		reseller.SubLocked = *in.SubLocked
 	}
+	// Manual term extension: duration_days extends from the
+	// current future end (renewal never loses paid time), or
+	// from now when the term already ran out.
+	if has("duration_days") && in.DurationDays > 0 {
+		base := now
+		if reseller.PanelOfferExpiresAt > base {
+			base = reseller.PanelOfferExpiresAt
+		}
+		reseller.PanelOfferExpiresAt = base + int64(in.DurationDays)*86400
+	}
+	// Converting to manual, or an explicit manual renewal
+	// (billing_mode=manual + duration_days), starts a fresh
+	// volume: the accumulator resets after the save and any
+	// unconsumed volume carries over on top of a newly set cap.
+	manualRenewal := in.BillingMode == database.BillingManual &&
+		(currentMode != database.BillingManual ||
+			(has("duration_days") && in.DurationDays > 0))
+	if in.BillingMode == database.BillingManual {
+		if reseller.PanelOfferExpiresAt <= now && reseller.ExpiresAt > now {
+			reseller.PanelOfferExpiresAt = reseller.ExpiresAt
+		}
+		if reseller.PanelOfferExpiresAt <= now {
+			return fmt.Errorf("برای پنل دستی مدت ثابت لازم است؛ duration_days را بیشتر از صفر بفرستید")
+		}
+		reseller.ExpiresAt = 0
+		reseller.UserCapEnforced = true
+		if manualRenewal && has("traffic_cap_gb") &&
+			currentMode == database.BillingManual &&
+			oldTrafficCap > 0 && reseller.TrafficCapBytes > 0 {
+			remaining := oldTrafficCap - manualUsedBefore
+			if remaining < 0 {
+				remaining = 0
+			}
+			reseller.TrafficCapBytes = saturatingAddInt64(remaining, reseller.TrafficCapBytes)
+		}
+	}
 	reseller.UpdatedAt = now
 	if err := ws.db.UpdateResellerIfExists(*reseller); err != nil {
 		return internalOpErr(err)
@@ -654,21 +765,43 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 		ws.sessions.DeleteForUser("reseller:" + reseller.ID)
 	}
 	if in.BillingMode != "" {
+		var baseline map[string]int64
+		if manualRenewal {
+			baseline = ws.manualTrafficBaseline(reseller.ID)
+		}
 		// Under paygMu on the freshest row: the old unlocked
 		// read-modify-write lost concurrent bill/credit updates.
 		err := ws.setWalletBillingMode(reseller.ID, in.BillingMode, now, 0, func(wallet *database.ResellerWallet) {
-			if in.BillingMode == database.BillingTrial {
+			switch in.BillingMode {
+			case database.BillingTrial:
 				days := in.TrialDays
 				if days <= 0 {
 					days = 1
 				}
 				wallet.TrialEndsAt = now + int64(days)*86400
 				wallet.Suspended = false
+			case database.BillingManual:
+				wallet.TrialEndsAt = 0
+				if manualRenewal {
+					wallet.ManualTrafficUsedBytes = 0
+					wallet.ManualTrafficSeen = baseline
+					wallet.ManualOrderID = ""
+				}
+				wallet.Suspended = false
+			case database.BillingPayg:
+				wallet.TrialEndsAt = 0
+				wallet.Suspended = wallet.BalanceMicro <= 0
 			}
 		})
 		if err != nil {
 			return internalOpErr(err)
 		}
+	}
+	// Re-sync under the new caps/term so a manual panel whose
+	// cap or expiry just moved flips suspension immediately
+	// (and a PAYG edit settles at the current price).
+	if err := ws.settleResellerBilling(reseller.ID, now); err != nil {
+		return internalOpErr(err)
 	}
 	if err := ws.bumpAllGatewayConfigsErr(now); err != nil {
 		return internalOpErr(err)
@@ -679,6 +812,34 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	return nil
 }
 
+// walletTxPage reads one bounded page of a reseller's wallet
+// ledger for a wallet view (round 15). ?limit= (default 200, max
+// 500) and ?offset= page from the oldest entry; without offset
+// the latest page is returned, so existing consumers keep seeing
+// the most recent transactions in the same ascending order, now
+// with tx_total/tx_offset/tx_has_more/tx_has_older alongside.
+func (ws *WebServer) walletTxPage(r *http.Request, resellerID string) (map[string]any, error) {
+	limit, offset := database.WalletTxPageDefaultLimit, -1
+	if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 {
+		limit = min(v, database.WalletTxPageMaxLimit)
+	}
+	if raw := r.URL.Query().Get("offset"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
+			offset = v
+		}
+	}
+	txs, total, effectiveOffset, err := ws.db.ListResellerWalletTxPage(resellerID, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"tx": txs, "tx_total": total, "tx_limit": limit,
+		"tx_offset":    effectiveOffset,
+		"tx_has_more":  effectiveOffset+len(txs) < total,
+		"tx_has_older": effectiveOffset > 0,
+	}, nil
+}
+
 func (ws *WebServer) handleAdminResellerWallet(w http.ResponseWriter, r *http.Request, reseller *database.Reseller, now int64) {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
@@ -687,11 +848,14 @@ func (ws *WebServer) handleAdminResellerWallet(w http.ResponseWriter, r *http.Re
 			httpx.WriteJSONError(w, http.StatusInternalServerError, "wallet unavailable")
 			return
 		}
-		txs, _ := ws.db.ListResellerWalletTx(reseller.ID)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"wallet":         walletView(wallet, ws.loadPaygSettings()),
-			"service_active": active, "tx": txs,
-		})
+		page, err := ws.walletTxPage(r, reseller.ID)
+		if err != nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "wallet transactions unavailable")
+			return
+		}
+		page["wallet"] = walletView(wallet, ws.loadPaygSettings())
+		page["service_active"] = active
+		writeJSON(w, http.StatusOK, page)
 	case http.MethodPost:
 		var in struct {
 			Action  string `json:"action"` // credit|debit
@@ -795,9 +959,28 @@ func lockResellerCaps(resellerID string) func() {
 	return m.Unlock
 }
 
+// resellerClientExpiryCap is the latest expiry a reseller's user
+// may carry (0 = uncapped): the legacy reseller expiry for legacy
+// panels, and the purchased panel-offer end in every mode — a user
+// must not outlive the panel duration the buyer paid for.
+func (ws *WebServer) resellerClientExpiryCap(reseller *database.Reseller, now int64) int64 {
+	capAt := int64(0)
+	wallet, _ := ws.resellerWalletState(reseller, now, false)
+	if reseller.ExpiresAt > 0 && (wallet == nil ||
+		wallet.BillingMode == database.BillingLegacy ||
+		wallet.BillingMode == database.BillingManual) {
+		capAt = reseller.ExpiresAt
+	}
+	if reseller.PanelOfferExpiresAt > 0 && (capAt == 0 || reseller.PanelOfferExpiresAt < capAt) {
+		capAt = reseller.PanelOfferExpiresAt
+	}
+	return capAt
+}
+
 // checkResellerClientCaps enforces the host rules: allowed node,
-// allowed plan, service active for new users, user cap (non-PAYG),
-// allocated-traffic cap and expiry cap (legacy).
+// allowed plan, service active for new users, user cap (legacy/
+// trial always, PAYG when the offer/admin set it), allocated-
+// traffic cap and expiry cap.
 func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in resellerClientInput, existing *database.Client, now int64) error {
 	if in.NodeID != "" {
 		allowed := false
@@ -839,6 +1022,13 @@ func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in res
 		mode = wallet.BillingMode
 	}
 	if existing == nil && !active {
+		if manualPanelExpired(reseller, now) ||
+			(reseller.PanelOfferExpiresAt > 0 && reseller.PanelOfferExpiresAt <= now) {
+			return fmt.Errorf("مدت پنل شما تمام شده است؛ برای ساخت کاربر تازه اول پنل را تمدید کنید")
+		}
+		if mode == database.BillingManual {
+			return fmt.Errorf("حجم پنل شما تمام شده است؛ برای ساخت کاربر تازه اول پنل را تمدید کنید")
+		}
 		return fmt.Errorf("موجودی کیف پول پنل تمام شده است؛ اول کیف پول پنل را شارژ کنید")
 	}
 	clients, _ := ws.db.ListClientsRaw()
@@ -853,8 +1043,16 @@ func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in res
 			allocated = saturatingAddInt64(allocated, trafficGBToBytes(c.TrafficLimitGB))
 		}
 	}
-	if mode != database.BillingPayg && existing == nil && reseller.MaxUsers > 0 && users >= reseller.MaxUsers {
-		return fmt.Errorf("سقف کاربر شما پر شده است")
+	// User cap: legacy/trial always enforce MaxUsers; PAYG
+	// enforces it when the cap came from a panel-offer purchase
+	// or an explicit admin edit (UserCapEnforced) — existing PAYG
+	// panels without that mark keep their historical uncapped
+	// behaviour until they buy/renew under an offer. Users above
+	// a lowered cap are never deleted; new creates stay blocked
+	// until the count drops below the cap.
+	if existing == nil && reseller.MaxUsers > 0 && users >= reseller.MaxUsers &&
+		(mode != database.BillingPayg || reseller.UserCapEnforced) {
+		return fmt.Errorf("سقف کاربر پنل شما پر شده است (حداکثر %d کاربر)؛ برای ساخت کاربر تازه اول یک کاربر حذف کنید یا پنل را با سقف بالاتر تمدید کنید", reseller.MaxUsers)
 	}
 	if mode == database.BillingLegacy && reseller.TrafficCapBytes > 0 {
 		if in.TrafficLimitGB <= 0 {
@@ -926,10 +1124,9 @@ func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resell
 	if in.MaxClients > 0 {
 		raw.MaxClients = in.MaxClients
 	}
-	// Legacy expiry cap.
-	wallet, _ := ws.resellerWalletState(reseller, now, false)
-	if reseller.ExpiresAt > 0 && (wallet == nil || wallet.BillingMode == database.BillingLegacy) {
-		capTime := time.Unix(reseller.ExpiresAt, 0)
+	// Expiry cap: legacy expiry and/or purchased offer end.
+	if capAt := ws.resellerClientExpiryCap(reseller, now); capAt > 0 {
+		capTime := time.Unix(capAt, 0)
 		if raw.ExpiresAt.IsZero() || raw.ExpiresAt.After(capTime) {
 			raw.ExpiresAt = capTime
 		}
@@ -1034,11 +1231,14 @@ func (ws *WebServer) handleResellerWallet(w http.ResponseWriter, r *http.Request
 		httpx.WriteJSONError(w, http.StatusInternalServerError, "wallet unavailable")
 		return
 	}
-	txs, _ := ws.db.ListResellerWalletTx(reseller.ID)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"wallet":         walletView(wallet, ws.loadPaygSettings()),
-		"service_active": active, "tx": txs,
-	})
+	page, err := ws.walletTxPage(r, reseller.ID)
+	if err != nil {
+		httpx.WriteJSONError(w, http.StatusInternalServerError, "wallet transactions unavailable")
+		return
+	}
+	page["wallet"] = walletView(wallet, ws.loadPaygSettings())
+	page["service_active"] = active
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (ws *WebServer) handleResellerClients(w http.ResponseWriter, r *http.Request, reseller *database.Reseller) {
@@ -1136,9 +1336,8 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 				base = client.ExpiresAt.Unix()
 			}
 			expiry := base + int64(in.ExtendDays)*86400
-			wallet, _ := ws.resellerWalletState(reseller, now, false)
-			if reseller.ExpiresAt > 0 && (wallet == nil || wallet.BillingMode == database.BillingLegacy) && expiry > reseller.ExpiresAt {
-				expiry = reseller.ExpiresAt
+			if capAt := ws.resellerClientExpiryCap(reseller, now); capAt > 0 && expiry > capAt {
+				expiry = capAt
 			}
 			client.ExpiresAt = time.Unix(expiry, 0)
 			client.Enabled = true
@@ -1271,10 +1470,9 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 		}
 		if in.Days > 0 {
 			expiry := now + int64(in.Days)*86400
-			// Legacy expiry cap, exactly like create/renew.
-			wallet, _ := ws.resellerWalletState(reseller, now, false)
-			if reseller.ExpiresAt > 0 && (wallet == nil || wallet.BillingMode == database.BillingLegacy) && expiry > reseller.ExpiresAt {
-				expiry = reseller.ExpiresAt
+			// Expiry cap, exactly like create/renew.
+			if capAt := ws.resellerClientExpiryCap(reseller, now); capAt > 0 && expiry > capAt {
+				expiry = capAt
 			}
 			client.ExpiresAt = time.Unix(expiry, 0)
 		}

@@ -107,6 +107,22 @@ func startACMERenewalLoop(m *acme.Manager, db *database.DB, renewChecks ...func(
 	}
 	go func() {
 		defer close(loop.done)
+		runPass := func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					log.Printf("[ACME] renewal panic recovered: %v", rec)
+				}
+			}()
+			runACMERenewalPassGated(m, persist, renewChecks,
+				loop.isStopping)
+		}
+		// Immediate first pass (round 15): the old shape waited
+		// a full six-hour tick, so a certificate that came due
+		// while the panel was down (or a shortlived IP cert
+		// near expiry at boot) sat unrenewed for hours after
+		// every restart. The checks are due-gated themselves,
+		// so an early pass is a no-op when nothing is due.
+		runPass()
 		ticker := time.NewTicker(acmeRenewalInterval)
 		defer ticker.Stop()
 		for {
@@ -114,15 +130,7 @@ func startACMERenewalLoop(m *acme.Manager, db *database.DB, renewChecks ...func(
 			case <-loop.stop:
 				return
 			case <-ticker.C:
-				func() {
-					defer func() {
-						if rec := recover(); rec != nil {
-							log.Printf("[ACME] renewal panic recovered: %v", rec)
-						}
-					}()
-					runACMERenewalPassGated(m, persist, renewChecks,
-						loop.isStopping)
-				}()
+				runPass()
 			}
 		}
 	}()

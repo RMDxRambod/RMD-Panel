@@ -1,10 +1,29 @@
 package nodeagent
 
 import (
+	"fmt"
 	"os"
 
 	"golang.org/x/sys/windows"
 )
+
+// openInstanceLockFile: Windows has no O_NOFOLLOW in syscall;
+// a reparse-point (symlink) lock path is refused by the
+// regular-file check in verifyInstanceLockFile after open.
+func openInstanceLockFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+}
+
+func verifyInstanceLockFile(f *os.File, path string) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("instance lock %s is not a regular file; refusing to use it", path)
+	}
+	return nil
+}
 
 // tryLockFile is the Windows equivalent of the Unix flock in
 // instance_lock_unix.go: a non-blocking exclusive LockFileEx on

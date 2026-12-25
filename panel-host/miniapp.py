@@ -47,8 +47,10 @@ INITDATA_MAX_AGE = 3600
 # Actions whose result is claimed/replayed by idempotency key.
 IDEMPOTENT_ACTIONS = frozenset((
     "buy", "wallet/charge", "panel/charge", "panel/create",
+    "panel/buy",
     "panel/trial", "trial", "wallet/transfer", "gift", "ticket",
-    "orders/resend", "sub/register-ip", "sub/reset-ip",
+    "orders/resend", "orders/continue-payment",
+    "sub/register-ip", "sub/reset-ip",
     "sub/auto-renew"))
 # A pending claim older than this is treated as abandoned (the
 # owner crashed mid-action) and may be taken over. It must exceed
@@ -72,6 +74,7 @@ IDEM_MAX_ROWS_TOTAL = 20000
 # the caps bound the non-financial rows.
 IDEM_FINANCIAL_ACTIONS = frozenset((
     "buy", "wallet/charge", "panel/charge", "panel/create",
+    "panel/buy",
     "panel/trial", "trial", "wallet/transfer", "gift",
     "sub/auto-renew"))
 # Completed responses replay for this long, then the row is
@@ -88,6 +91,10 @@ IDEM_SENSITIVE_KEYS = frozenset((
     "delivery", "payment_url", "reg_password",
     "subscription_url", "password", "token", "login_url"))
 IDEM_STORED_TEXT_MAX = 500
+# A minted continue-payment link is reused (not re-minted) for
+# this long: concurrent/duplicate requests for one order get
+# the SAME link instead of two live gateway links.
+CONTINUE_PAYMENT_LINK_TTL = 120
 
 
 def _idem_stored_response(response):
@@ -313,6 +320,19 @@ def ensure_tables(conn):
         "CREATE INDEX IF NOT EXISTS idx_miniapp_idem_user_created "
         "ON miniapp_idempotency(scope, telegram_user_id, "
         "created_at)")
+    # Per-order continue-payment claim: serializes link minting
+    # across processes/keys. The link itself is stored only
+    # encrypted and only until CONTINUE_PAYMENT_LINK_TTL.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS "
+        "miniapp_payment_link_claims ("
+        "order_id TEXT PRIMARY KEY, scope TEXT NOT NULL,"
+        "telegram_user_id TEXT NOT NULL,"
+        "claim_token TEXT NOT NULL, state TEXT NOT NULL,"
+        "payment_url_enc TEXT NOT NULL DEFAULT '',"
+        "response_json TEXT NOT NULL DEFAULT '',"
+        "created_at INTEGER NOT NULL,"
+        "expires_at INTEGER NOT NULL DEFAULT 0)")
 
 
 def miniapp_enabled(settings):
@@ -896,6 +916,26 @@ class MiniApp:
                     wallet["balance_micro"]),
                 "active": bool(active),
                 "billing_mode": wallet["billing_mode"],
+                "billing_label": master.panel_mode_label(
+                    wallet["billing_mode"],
+                    getattr(self, "lang", "fa")),
+                "max_users": int(existing["max_users"] or 0),
+                "traffic_cap_text": dns_sales.traffic_cap_text(
+                    existing["traffic_cap_bytes"],
+                    getattr(self, "lang", "fa")),
+                "term_text": (
+                    dns_sales.fmt_jalali_ts(
+                        master._row_value(
+                            existing, "panel_offer_expires_at")
+                        or existing["expires_at"],
+                        getattr(self, "lang", "fa"))
+                    if (master._row_value(
+                        existing, "panel_offer_expires_at")
+                        or existing["expires_at"]) else ""),
+                "users": conn.execute(
+                    "SELECT COUNT(*) AS c FROM node_users "
+                    "WHERE reseller_id=?",
+                    (existing["id"],)).fetchone()["c"],
                 "login_url": master.reseller_login_url(
                     self.app, conn),
             }
@@ -903,9 +943,34 @@ class MiniApp:
             "sellable": sellable, "card": card, "panel": panel,
             "cap_reached": dns_sales.panel_sales_cap_reached(conn),
             "min_balance": dns_sales.panel_min_balance(conn),
+            # Both limits of a new panel, shown before the
+            # buyer confirms: PAYG duration is balance-based
+            # and the user cap is this value (0 = unlimited).
+            "max_users": dns_sales.panel_max_users(conn),
+            "trial_max_users": master.get_int_setting(
+                conn, "dns_sales_panel_trial_max_users", 5,
+                1, 100000),
             # The trial button must disappear once used (or
             # when a panel already exists / panel sales are
             # off): the action would only reject it.
+            # Panel products of both models, type+duration+caps
+            # shown before buying (main bot only).
+            "products": [{
+                "id": o["id"],
+                "billing_mode": dns_sales.offer_billing_mode(o),
+                "title": dns_sales.offer_title(
+                    o, getattr(self, "lang", "fa")),
+                "summary": dns_sales.offer_summary(
+                    o, getattr(self, "lang", "fa"),
+                    price=dns_sales.offer_price(conn, o)),
+                "price": dns_sales.offer_price(conn, o),
+                "max_users": dns_sales._offer_max_users(o),
+                "traffic_cap_bytes": int(
+                    o["traffic_cap_bytes"] or 0),
+            } for o in dns_sales.list_offers(
+                conn, MAIN, "reseller", enabled_only=True)
+                if sellable and dns_sales.offer_sellable(
+                    conn, MAIN, o)],
             "trial_days": int(self.settings_cache.get(
                 "panel_trial_days") or 0) if (
                     hasattr(self, "settings_cache")
@@ -1375,9 +1440,18 @@ class MiniApp:
                 conn.commit()
                 raise MiniAppError("ساخت لینک پرداخت ناموفق بود؛ "
                                    "روش دیگری را انتخاب کنید.")
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE sales_orders SET gateway_ref=?,updated_at=? "
-                "WHERE id=?", (ref, self.app.now(), order["id"]))
+                "WHERE id=? AND status IN "
+                "('pending','awaiting_payment')",
+                (ref, self.app.now(), order["id"]))
+            if cur.rowcount != 1:
+                # Rejected/cancelled/approved while the link
+                # was being minted: never hand out a live
+                # payment link for a dead order.
+                conn.rollback()
+                raise MiniAppError(
+                    "وضعیت سفارش عوض شده است؛ صفحه را تازه کنید.")
             conn.commit()
             split_line = dns_sales.order_split_text(order, lang)
             return {"status": "pending",
@@ -1456,6 +1530,26 @@ class MiniApp:
         cached, claim_token = self._idem_reserve(
             conn, user["id"], idem, name, fingerprint)
         if cached is not None:
+            if name == "orders/continue-payment" and \
+                    isinstance(cached, dict) and \
+                    not cached.get("payment_url"):
+                # The stored replay strips the one-time link;
+                # a concurrent duplicate still gets the SAME
+                # link from the per-order claim (encrypted,
+                # short-lived), never a second minted link.
+                ensure_tables(conn)
+                row = conn.execute(
+                    "SELECT * FROM miniapp_payment_link_claims "
+                    "WHERE order_id=? AND scope=? AND "
+                    "telegram_user_id=? AND state='done' AND "
+                    "expires_at>?",
+                    (str(body.get("order_id") or ""), self.scope,
+                     str(user["id"]), self.app.now())).fetchone()
+                if row is not None:
+                    url = master.decrypt_secret(
+                        self.app, row["payment_url_enc"])
+                    if url:
+                        cached = dict(cached, payment_url=url)
             return cached
         stop = threading.Event()
         heartbeat = threading.Thread(
@@ -1704,12 +1798,16 @@ class MiniApp:
                 pass
             return result
         if name == "orders/continue-payment":
-            # The payment link is never stored (it is a one-time
-            # credential), so a lost response used to strand a
-            # pending gateway order with no way to pay it. Mint a
-            # FRESH link for the same order instead: same amount,
-            # same split wallet share (already deducted), new
-            # gateway_ref. The old link is superseded.
+            # Minting is serialized per order (claim table) on
+            # top of the idempotency key: concurrent requests
+            # -- same key, different keys, different processes
+            # -- get the SAME link instead of two live gateway
+            # links. A fresh mint only happens after the short
+            # reuse window; the message never claims an older
+            # link is invalid at the gateway (it may still be
+            # payable there, it just no longer matches the
+            # order ref), it tells the buyer to pay only the
+            # latest link.
             order = dns_sales.get_order(conn, body.get("order_id", ""))
             if order is None or order["owner"] != self.scope or \
                     str(order["telegram_user_id"]) != str(uid):
@@ -1732,6 +1830,107 @@ class MiniApp:
             if external <= 0:
                 raise MiniAppError(
                     "مبلغ پرداخت آنلاین این سفارش صفر است.")
+            ensure_tables(conn)
+            if conn.in_transaction:
+                conn.commit()
+            claim_token = secrets.token_urlsafe(18)
+            deadline = time.monotonic() + IDEM_WAIT_SECONDS
+            while True:
+                now = self.app.now()
+                row = conn.execute(
+                    "SELECT * FROM miniapp_payment_link_claims "
+                    "WHERE order_id=?", (order["id"],)).fetchone()
+                if row is not None and (
+                        row["scope"] != self.scope or
+                        str(row["telegram_user_id"]) != str(uid)):
+                    raise MiniAppError("سفارش پیدا نشد.", 404)
+                if row is not None and row["state"] == "done" \
+                        and int(row["expires_at"]) > now:
+                    url = master.decrypt_secret(
+                        self.app, row["payment_url_enc"])
+                    if url:
+                        fresh = dns_sales.get_order(
+                            conn, order["id"])
+                        if fresh is None or fresh["status"] \
+                                not in ("pending",
+                                        "awaiting_payment"):
+                            raise MiniAppError(
+                                "وضعیت سفارش عوض شده است؛ "
+                                "صفحه را تازه کنید.")
+                        try:
+                            cached = json.loads(
+                                row["response_json"] or "{}")
+                        except ValueError:
+                            cached = {}
+                        if not isinstance(cached, dict):
+                            cached = {}
+                        cached.update({
+                            "status": "pending",
+                            "order_code": dns_sales.order_code(
+                                order["id"]),
+                            "payment_url": url,
+                            "external_amount": external,
+                            "message": "لینک پرداخت آماده است؛ "
+                                       "فقط همین لینک را "
+                                       "پرداخت کنید."})
+                        self._idem_checkpoint(conn, cached)
+                        conn.commit()
+                        return cached
+                if row is not None and row["state"] == "pending" \
+                        and now - int(row["created_at"]) < \
+                        IDEM_PENDING_TTL:
+                    if time.monotonic() >= deadline:
+                        raise MiniAppError(
+                            "درخواست قبلی هنوز در حال انجام "
+                            "است؛ کمی بعد دوباره تلاش کنید.", 409)
+                    time.sleep(0.05)
+                    continue
+                # No claim, an expired done claim, or an
+                # abandoned pending claim: take it atomically.
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    row = conn.execute(
+                        "SELECT * FROM "
+                        "miniapp_payment_link_claims "
+                        "WHERE order_id=?",
+                        (order["id"],)).fetchone()
+                    now = self.app.now()
+                    if row is not None and not (
+                            (row["state"] == "done" and
+                             int(row["expires_at"]) <= now) or
+                            (row["state"] == "pending" and
+                             now - int(row["created_at"]) >=
+                             IDEM_PENDING_TTL)):
+                        conn.rollback()
+                        continue
+                    conn.execute(
+                        "DELETE FROM miniapp_payment_link_claims "
+                        "WHERE order_id=?", (order["id"],))
+                    conn.execute(
+                        "INSERT INTO miniapp_payment_link_claims"
+                        "(order_id,scope,telegram_user_id,"
+                        "claim_token,state,created_at,expires_at) "
+                        "VALUES(?,?,?,?, 'pending',?,0)",
+                        (order["id"], self.scope, str(uid),
+                         claim_token, now))
+                    conn.commit()
+                    break
+                except Exception:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    if time.monotonic() >= deadline:
+                        raise MiniAppError(
+                            "درخواست قبلی هنوز در حال انجام "
+                            "است؛ کمی بعد دوباره تلاش کنید.", 409)
+                    time.sleep(0.05)
+                    continue
+
+            def _release_claim():
+                conn.execute(
+                    "DELETE FROM miniapp_payment_link_claims "
+                    "WHERE order_id=? AND claim_token=?",
+                    (order["id"], claim_token))
+                conn.commit()
             import gateways as gw
             callback = dns_sales.gateway_callback_url(
                 self.app, conn, self.scope, gateway_id, order["id"])
@@ -1744,14 +1943,11 @@ class MiniApp:
                 url, ref = result[0], result[1]
                 note = result[2] if len(result) > 2 else ""
             except Exception:
-                # Order stays pending and payable later; nothing
-                # is rejected or re-charged on a link failure.
+                _release_claim()
                 raise MiniAppError(
                     "ساخت لینک پرداخت ناموفق بود؛ سفارش شما "
                     "سر جایش است، کمی بعد دوباره «ادامه پرداخت» "
                     "را بزنید.")
-            # Only replace the ref if the order is still pending
-            # (a callback may have approved it meanwhile).
             cur = conn.execute(
                 "UPDATE sales_orders SET gateway_ref=?,"
                 "updated_at=? WHERE id=? AND status IN "
@@ -1759,15 +1955,30 @@ class MiniApp:
                 (ref, self.app.now(), order["id"]))
             if cur.rowcount != 1:
                 conn.rollback()
+                _release_claim()
                 raise MiniAppError(
                     "وضعیت سفارش عوض شده است؛ صفحه را تازه کنید.")
+            response = {
+                "status": "pending",
+                "order_code": dns_sales.order_code(order["id"]),
+                "payment_url": url, "note": _plain(note),
+                "external_amount": external,
+                "message": "لینک پرداخت تازه ساخته شد؛ فقط "
+                           "همین لینک را پرداخت کنید و لینک‌های "
+                           "قبلی را پرداخت نکنید."}
+            self._idem_checkpoint(conn, response)
+            conn.execute(
+                "UPDATE miniapp_payment_link_claims SET "
+                "state='done',payment_url_enc=?,"
+                "response_json=?,expires_at=? WHERE order_id=? "
+                "AND claim_token=?",
+                (master.encrypt_secret(self.app, url),
+                 json.dumps(_idem_stored_response(response),
+                            ensure_ascii=False),
+                 self.app.now() + CONTINUE_PAYMENT_LINK_TTL,
+                 order["id"], claim_token))
             conn.commit()
-            return {"status": "pending",
-                    "order_code": dns_sales.order_code(order["id"]),
-                    "payment_url": url, "note": _plain(note),
-                    "external_amount": external,
-                    "message": "لینک پرداخت تازه ساخته شد؛ لینک "
-                               "قبلی دیگر معتبر نیست."}
+            return response
         if name == "orders/resend":
             order = dns_sales.get_order(conn, body.get("order_id", ""))
             receipt = str(body.get("receipt_text") or "").strip()
@@ -1823,6 +2034,9 @@ class MiniApp:
                     str(uid) or (sub["reseller_id"] or "") != owner:
                 raise MiniAppError("اشتراک پیدا نشد.", 404)
             if name == "sub/auto-renew":
+                if body.get("enabled") and not sub["expires_at"]:
+                    raise MiniAppError(
+                        "اشتراک مادام‌العمر تمدید خودکار ندارد.")
                 if body.get("enabled"):
                     # Consent is to a specific amount: it is
                     # stored as the ceiling, and a later price
@@ -1848,6 +2062,9 @@ class MiniApp:
                 conn.commit()
                 return result
             if name == "sub/reset-ip":
+                if not (sub["registered_ip"] or "").strip():
+                    raise MiniAppError(
+                        "IP ثبت‌شده‌ای برای پاک‌کردن نیست.")
                 conn.execute(
                     "UPDATE node_users SET registered_ip='',"
                     "updated_at=? WHERE id=?",
@@ -1936,6 +2153,15 @@ class MiniApp:
                         dns_sales.panel_min_balance(conn):
                     raise MiniAppError(
                         "مبلغ ساخت پنل را تأیید کنید.")
+                _confirm_cap = body.get("confirm_max_users")
+                if _confirm_cap is not None and not (
+                        isinstance(_confirm_cap, int) and
+                        not isinstance(_confirm_cap, bool) and
+                        _confirm_cap ==
+                        dns_sales.panel_max_users(conn)):
+                    raise MiniAppError(
+                        "سقف کاربر پنل تغییر کرده است؛ صفحه را "
+                        "تازه کنید و دوباره بررسی کنید.")
                 self._join_gate(conn, settings, user)
                 if self.bot._my_panel(conn, uid) is not None:
                     raise MiniAppError("شما پنل دارید؛ کیف پول پنل "
@@ -2000,16 +2226,86 @@ class MiniApp:
                 self._idem_checkpoint(conn, result)
                 conn.commit()
                 return result
+            if name == "panel/buy":
+                self._join_gate(conn, settings, user)
+                offer = dns_sales.get_offer(
+                    conn, body.get("offer_id", ""))
+                if offer is None or offer["kind"] != "reseller" \
+                        or offer["owner"] != MAIN or \
+                        not dns_sales.offer_sellable(
+                            conn, MAIN, offer):
+                    raise MiniAppError(
+                        "این محصول پنل فعال نیست.", 404)
+                existing = self.bot._my_panel(conn, uid)
+                amount, off, code = self._amount_off(
+                    conn, settings, user, offer,
+                    str(body.get("discount_code") or "").strip())
+                method = str(body.get("method") or "")
+                receipt = str(body.get("receipt_text") or "").strip()
+                if method in ("card", "split:card") and \
+                        len(receipt) < 4:
+                    raise MiniAppError(
+                        "رسید کارت‌به‌کارت را به‌صورت متن وارد کنید.")
+                return self._pay(
+                    conn, settings, user, "reseller", amount,
+                    method,
+                    lambda m, w=0: dns_sales.create_order(
+                        conn, MAIN, offer, uid, user["username"],
+                        receipt_text=receipt if m in (
+                            "card", "split:card") else "",
+                        receipt_kind="text" if m in (
+                            "card", "split:card") else "",
+                        renew_reseller_id=(
+                            existing["id"] if existing else ""),
+                        now=self.app.now(), price=amount,
+                        payment_method=m, wallet_amount=w,
+                        discount_code=code, discount_off=off))
             if name == "panel/charge":
                 reseller = self.bot._my_panel(conn, uid)
                 if reseller is None:
                     raise MiniAppError("اول پنل بسازید.", 404)
+                _w = master.get_reseller_wallet(
+                    conn, reseller["id"])
+                if _w is not None and \
+                        _w["billing_mode"] == "manual":
+                    raise MiniAppError(
+                        "این پنل دستی است و کیف پول ندارد؛ برای "
+                        "تمدید محصول دستی بخرید.")
                 amount = _amount(body.get("amount"))
                 prices = master.payg_prices(conn)
                 if amount < prices["min_charge"]:
                     raise MiniAppError(
                         "حداقل شارژ کیف پول پنل %s تومان است." %
                         "{:,}".format(prices["min_charge"]))
+                cfg = settings.get("config") or {}
+                max_charge = int(cfg.get("max_charge") or
+                                 100000000)
+                if amount > max_charge:
+                    raise MiniAppError(
+                        "حداکثر شارژ در هر سفارش %s تومان است." %
+                        "{:,}".format(max_charge))
+                # Panel-wallet cap, checked BEFORE payment so a
+                # paid order never hits the credit cap: current
+                # balance + already-pending panel charges +
+                # this amount must fit.
+                wallet = master.get_reseller_wallet(
+                    conn, reseller["id"])
+                balance_micro = int(
+                    wallet["balance_micro"] or 0) \
+                    if wallet is not None else 0
+                pending = conn.execute(
+                    "SELECT COALESCE(SUM(price),0) AS s FROM "
+                    "sales_orders WHERE kind='panel_wallet' AND "
+                    "renew_reseller_id=? AND status IN "
+                    "('pending','awaiting_payment')",
+                    (reseller["id"],)).fetchone()["s"]
+                if balance_micro + (int(pending or 0) + amount) \
+                        * master.MICRO > \
+                        master.MAX_WALLET_AMOUNT_TOMAN * \
+                        master.MICRO:
+                    raise MiniAppError(
+                        "موجودی کیف پول پنل به سقف مجاز نزدیک "
+                        "است؛ مبلغ کمتری شارژ کنید.")
                 method = str(body.get("method") or "")
                 receipt = str(body.get("receipt_image")
                               or "").strip()
@@ -2157,7 +2453,7 @@ box-shadow:0 10px 30px rgba(0,0,0,.35)}
 .card h2{font-size:15px;margin:0 0 10px}
 .muted{color:#8fb3bd;font-size:13px;line-height:1.9}
 .big{font-size:24px;font-weight:800}
-.price{color:var(--accent,#00e5ff);font-weight:800}
+.price{color:var(--accent-text,#00e5ff);font-weight:800}
 .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.row>*{min-width:0}img{max-width:100%}
 .spacer{flex:1}
 button{font-family:inherit;cursor:pointer;border:0;border-radius:13px;padding:12px 16px;
@@ -2181,8 +2477,8 @@ border-top:1px solid #1b2b35;padding:8px 8px calc(8px + env(safe-area-inset-bott
 nav .inner{max-width:560px;margin:0 auto;display:flex;gap:4px}
 nav button{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:transparent;color:#8fb3bd;padding:9px 1px;font-size:11px;border-radius:12px}
 @media(max-width:380px){nav button{font-size:10px;padding:9px 0}}
-nav button.active{background:#0d2129;color:var(--accent,#00e5ff)}
-button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent,#00e5ff);outline-offset:2px}
+nav button.active{background:#0d2129;color:var(--accent-text,#00e5ff)}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent-text,#00e5ff);outline-offset:2px}
 .toast{position:fixed;inset-inline:14px;bottom:86px;max-width:532px;margin:0 auto;z-index:9;
 background:#0b1c24;border:1px solid rgba(0,229,255,.5);color:#dff8ff;border-radius:14px;
 padding:13px 15px;font-size:13px;line-height:1.9;display:none;white-space:pre-wrap}
@@ -2197,7 +2493,7 @@ color:#eef6f8;border:1px solid #213845;margin:0 0 8px}
 .method.sel{border-color:#00e5ff;box-shadow:0 0 0 1px #00e5ff inset}
 pre{white-space:pre-wrap;font-family:inherit;font-size:13px;line-height:2;margin:0}
 .empty{text-align:center;color:#8fb3bd;padding:22px 8px;font-size:13px;line-height:2}
-a{color:var(--accent,#00e5ff)}a.btn-link{display:block;text-align:center;text-decoration:none;font-family:inherit;cursor:pointer;border-radius:13px;padding:12px 16px;font-size:14px;font-weight:700;background:linear-gradient(135deg,#00c2ff,#00e5a0);color:#02141a}a.btn-link.ghost{background:#0d1821;color:#cfeef5;border:1px solid #213845}.banner{width:100%;max-height:220px;object-fit:cover;border-radius:18px;margin:0 0 12px;display:block}.logo img{width:100%;height:100%;object-fit:contain;border-radius:13px}
+a{color:var(--accent-text,#00e5ff)}a.btn-link{display:block;text-align:center;text-decoration:none;font-family:inherit;cursor:pointer;border-radius:13px;padding:12px 16px;font-size:14px;font-weight:700;background:linear-gradient(135deg,#00c2ff,#00e5a0);color:#02141a}a.btn-link.ghost{background:#0d1821;color:#cfeef5;border:1px solid #213845}.banner{width:100%;max-height:220px;object-fit:cover;border-radius:18px;margin:0 0 12px;display:block}.logo img{width:100%;height:100%;object-fit:contain;border-radius:13px}
 </style></head><body>
 <div class="wrap">
 <header><div class="logo" id="logo">__LOGO__</div><div><h1 id="brand" title="DNS گیمینگ">DNS گیمینگ</h1>
@@ -2260,7 +2556,7 @@ mySubs:"🎮 اشتراک‌های من",
 noSubs:"هنوز اشتراکی ندارید.<br>قدم بعدی: یک پلن گیمینگ بخرید.",
 buySub:"خرید اشتراک",activeShort:"فعال",inactiveShort:"غیرفعال/منقضی",
 daysLeft:" روز مانده",usage:"مصرف: ",of:" از ",registeredIps:"IP ثبت‌شده",
-delete:"حذف",subLink:"لینک اشتراک",copyLink:"📋 کپی لینک",open:"بازکردن",
+delete:"حذف",deleteIpAria:"حذف IP {ip}",noRegisteredIp:"IP ثبت‌شده‌ای نیست.",subLink:"لینک اشتراک",copyLink:"📋 کپی لینک",open:"بازکردن",
 ipPassword:"رمز ثبت IP",registerIp:"ثبت IP من",replaceOldest:"جایگزینی قدیمی‌ترین",
 renew:"🔁 تمدید",autoRenewOff:"🔕 خاموش‌کردن تمدید خودکار",
 autoRenewOn:"🔔 تمدید خودکار از کیف پول",resetIp:"🧹 بازنشانی IP",
@@ -2282,7 +2578,8 @@ fromWallet:"👛 از کیف پول: ",externalPay:"پرداخت بیرونی: "
 continuePay:"ادامه پرداخت",resendReceipt:"ارسال رسید جدید",
 noOrders:"سفارشی ندارید.",lastTx:"آخرین تراکنش‌ها",
 detailsPrices:"جزئیات و قیمت‌ها",
-panelDetails:"🎮 گیمینگ · دی‌ان‌اس کاربری {dns}<br>🌐 ترافیک نامحدود · 👤 کاربر نامحدود · 📱 دستگاه هر کاربر ۱ تا ۵<br>⏱ هزینهٔ ثابت پنل: {fixed} در ساعت<br>💵 هر کاربر فعال: {user} در ساعت ({monthly} در ماه)<br>🔋 فقط به اندازهٔ دقیقه‌های فعال از موجودی پنل کم می‌شود؛ پیش‌پرداخت ندارد.",
+panelProducts:"محصول‌های پنل (Pay as you go / دستی)",buyPanelProduct:"خرید این محصول پنل",renewPanelProduct:"تمدید با این محصول",panelTypeColon:"نوع پنل: ",panelTermColon:"مدت پنل تا: ",unlimited:"نامحدود",
+panelDetails:"🎮 گیمینگ · دی‌ان‌اس کاربری {dns}<br>🌐 ترافیک نامحدود · 👤 {cap} · 📱 دستگاه هر کاربر ۱ تا ۵<br>⏳ اعتبار پنل: نامحدود تا وقتی موجودی تمام نشده<br>⏱ هزینهٔ ثابت پنل: {fixed} در ساعت<br>💵 هر کاربر فعال: {user} در ساعت ({monthly} در ماه)<br>🔋 فقط به اندازهٔ دقیقه‌های فعال از موجودی پنل کم می‌شود؛ پیش‌پرداخت ندارد.",
 panelReady:"👑 پنل شما آماده است",panelLoginInfo:"اطلاعات ورود پنل نمایندگی شما",
 panelName:"نام پنل: ",loginAddress:"آدرس ورود: ",usernameColon:"نام کاربری: ",
 passwordColon:"رمز عبور: ",panelBalance:"موجودی کیف پول پنل: ",
@@ -2294,7 +2591,9 @@ passwordNote:"رمز عبور فقط هنگام تحویل یا بازنشانی
 panelCap:"سقف فروش پنل تکمیل شده است.",noPanel:"هنوز پنلی ندارید.",
 createPanelTitle:"ساخت پنل",
 createPanelText:"حداقل {amount} موجودی کیف پول ربات لازم است؛ همان مبلغ به کیف پول پنل شما منتقل می‌شود.",
-createPanel:"ساخت پنل",panelTrial:"🎁 تست رایگان پنل ({days} روز)",
+createPanel:"ساخت پنل",panelTrial:"🎁 تست رایگان پنل (مدت {days} روز · {cap})",
+userCap:"سقف کاربر: حداکثر {n} کاربر",userCapUnlimited:"سقف کاربر: نامحدود",
+panelUsers:"کاربر فعلی: ",
 education:"📚 آموزش راه‌اندازی DNS",support:"🎫 پشتیبانی",supportColon:"پشتیبانی: ",
 department:"دپارتمان",ticketText:"متن تیکت",
 ticketPlaceholder:"پیام شما برای پشتیبانی…",sendTicket:"ارسال تیکت",
@@ -2392,7 +2691,7 @@ mySubs:"🎮 My subscriptions",
 noSubs:"You have no subscription yet.<br>Next step: buy a gaming plan.",
 buySub:"Buy subscription",activeShort:"Active",
 inactiveShort:"Inactive/expired",daysLeft:" days left",usage:"Used: ",
-of:" of ",registeredIps:"Registered IPs",delete:"Delete",
+of:" of ",registeredIps:"Registered IPs",delete:"Delete",deleteIpAria:"Delete IP {ip}",noRegisteredIp:"No registered IP.",
 subLink:"Subscription link",copyLink:"📋 Copy link",open:"Open",
 ipPassword:"IP registration password",registerIp:"Register my IP",
 replaceOldest:"Replace oldest",renew:"🔁 Renew",
@@ -2418,7 +2717,8 @@ fromWallet:"👛 From wallet: ",externalPay:"External payment: ",
 continuePay:"Continue payment",resendReceipt:"Send a new receipt",
 noOrders:"You have no orders.",lastTx:"Latest transactions",
 detailsPrices:"Details and prices",
-panelDetails:"🎮 Gaming · User DNS {dns}<br>🌐 Unlimited traffic · 👤 Unlimited users · 📱 1 to 5 devices per user<br>⏱ Fixed panel cost: {fixed} per hour<br>💵 Per active user: {user} per hour ({monthly} per month)<br>🔋 Only active minutes are deducted from the panel balance; no prepayment.",
+panelProducts:"Panel products (Pay as you go / Manual)",buyPanelProduct:"Buy this panel product",renewPanelProduct:"Renew with this product",panelTypeColon:"Panel type: ",panelTermColon:"Panel term until: ",unlimited:"unlimited",
+panelDetails:"🎮 Gaming · User DNS {dns}<br>🌐 Unlimited traffic · 👤 {cap} · 📱 1 to 5 devices per user<br>⏳ Panel validity: unlimited while balance remains<br>⏱ Fixed panel cost: {fixed} per hour<br>💵 Per active user: {user} per hour ({monthly} per month)<br>🔋 Only active minutes are deducted from the panel balance; no prepayment.",
 panelReady:"👑 Your panel is ready",
 panelLoginInfo:"Your reseller panel sign-in details",
 panelName:"Panel name: ",loginAddress:"Sign-in address: ",
@@ -2433,7 +2733,9 @@ passwordNote:"The password is only shown at delivery or reset; do not send it to
 panelCap:"Panel sales cap reached.",noPanel:"You do not have a panel yet.",
 createPanelTitle:"Create panel",
 createPanelText:"At least {amount} bot-wallet balance is required; the same amount moves to your panel wallet.",
-createPanel:"Create panel",panelTrial:"🎁 Free panel trial ({days} days)",
+createPanel:"Create panel",panelTrial:"🎁 Free panel trial ({days} days · {cap})",
+userCap:"User cap: max {n} users",userCapUnlimited:"User cap: unlimited",
+panelUsers:"Current users: ",
 education:"📚 DNS setup guides",support:"🎫 Support",supportColon:"Support: ",
 department:"Department",ticketText:"Ticket text",
 ticketPlaceholder:"Your message for support…",sendTicket:"Send ticket",
@@ -2506,6 +2808,7 @@ function t(k,vars){let v=(STR[LANG]&&STR[LANG][k])||STR.fa[k]||k;
  if(vars)Object.keys(vars).forEach(x=>{v=String(v).split("{"+x+"}").join(vars[x]);});
  return v;}
 function money(n){return fa(n)+" "+t("toman");}
+function capText(n){return Number(n)>0?t("userCap",{n:fa(n)}):t("userCapUnlimited");}
 function applyLang(){
  document.documentElement.lang=LANG;
  document.documentElement.dir=LANG==="en"?"ltr":"rtl";
@@ -2747,13 +3050,37 @@ function trustCard(){
  esc((data.texts||{}).trust_intro||"")+
  '</p><a class="btn-link ghost" href="'+esc(tc.link)+'" target="_blank" rel="noopener">'+
  t("trustView")+'</a></div>':"";}
+function readableAccent(color){
+ const m=/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(
+  String(color||"").trim());
+ if(!m)return "";
+ let hex=m[1];
+ if(hex.length===3)hex=hex.split("").map(c=>c+c).join("");
+ const rgb=[0,2,4].map(i=>parseInt(hex.slice(i,i+2),16));
+ const lum=c=>{const f=v=>{v/=255;return v<=0.03928?v/12.92:
+  Math.pow((v+0.055)/1.055,2.4);};
+  return 0.2126*f(c[0])+0.7152*f(c[1])+0.0722*f(c[2]);};
+ const bg=lum([13,33,41]); /* #0d2129 active-tab surface */
+ for(let step=0;step<=25;step++){
+  const f=step*0.04;
+  const mixed=rgb.map(v=>Math.round(v*(1-f)+255*f));
+  if((lum(mixed)+0.05)/(bg+0.05)>=4.6)
+   return "#"+mixed.map(v=>v.toString(16).padStart(2,"0"))
+    .join("");}
+ return "#ffffff";}
 function render(){
  if(!data)return;
  const savedFocus=captureFocus();
  $("brand").textContent=data.brand;$("brand").title=data.brand||"";
  const ap=data.appearance||{};
- if(ap.accent_color)document.documentElement.style.setProperty(
+ if(ap.accent_color){document.documentElement.style.setProperty(
   "--accent",ap.accent_color);
+  /* Dark accent as TEXT on the dark background is unreadable
+     (price/link/active tab/focus): derive a readable variant
+     for text/focus only; the stored accent is untouched. */
+  const readable=readableAccent(ap.accent_color);
+  if(readable)document.documentElement.style.setProperty(
+   "--accent-text",readable);}
  const logo=ap.panel_logo_url||ap.logo_url;
  if(logo)$("logo").innerHTML='<img alt="" src="'+esc(logo)+'">';
  setServerOnline(data.server_online);
@@ -2829,7 +3156,7 @@ function vSubs(){
  '<br>'+t("registeredIps")+' ('+fa(s.registered_ips.length)+t("of")+fa(s.max_clients)+'):</p>'+
  (s.registered_ips.length?s.registered_ips.map(ip=>
   '<div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(ip)+'</span>'+
-  '<button class="danger" onclick="confirmDeleteIp(\\''+s.id+'\\',\\''+esc(ip)+'\\')">'+t("delete")+'</button></div>').join("")
+  '<button class="danger" aria-label="'+esc(t("deleteIpAria",{ip:ip}))+'" onclick="confirmDeleteIp(\\''+s.id+'\\',\\''+esc(ip)+'\\')">'+t("delete")+'</button></div>').join("")
   :'<p class="muted">—</p>')+
  '<span class="muted">'+t("subLink")+'</span><div class="mono">'+esc(s.subscription_url)+'</div>'+
  '<div class="row"><button class="ghost" onclick="copySub(\\''+s.id+'\\',\\'subscription_url\\')">'+t("copyLink")+'</button>'+
@@ -2842,10 +3169,11 @@ function vSubs(){
  (s.registered_ips.length>=s.max_clients?
   '<button class="ghost" onclick="confirmReplaceIp(\\''+s.id+'\\')">'+t("replaceOldest")+'</button>':"")+
  '</div>'+
- '<div class="row" style="margin-top:8px"><button class="ghost" onclick="renewSub(\\''+s.id+'\\')">'+t("renew")+'</button>'+
- '<button class="ghost" onclick="autoRenew(\\''+s.id+"',"+(!s.auto_renew)+')">'+
- (s.auto_renew?t("autoRenewOff"):t("autoRenewOn"))+'</button>'+
- '<button class="danger" onclick="confirmResetIp(\\''+s.id+'\\')">'+t("resetIp")+'</button></div></div>'
+ '<div class="row" style="margin-top:8px">'+
+ (s.expires_at?'<button class="ghost" onclick="renewSub(\\''+s.id+'\\')">'+t("renew")+'</button>':"")+
+ ((s.expires_at||s.auto_renew)?'<button class="ghost" onclick="autoRenew(\\''+s.id+"',"+(!s.auto_renew)+')">'+
+ (s.auto_renew?t("autoRenewOff"):t("autoRenewOn"))+'</button>':"")+
+ '<button class="danger"'+(s.registered_ips.length?"":" disabled")+' onclick="confirmResetIp(\\''+s.id+'\\')">'+t("resetIp")+'</button></div></div>'
  ).join("");}
 window.renewSub=id=>{$("view").innerHTML=
  '<h2 style="font-size:15px;margin:4px 2px 10px">'+t("renewSubTitle")+'</h2>'+
@@ -2910,33 +3238,49 @@ function vPanel(){
  const c=p.card;
  const details='<details><summary>'+t("detailsPrices")+'</summary>'+
  '<p class="muted">'+t("panelDetails",{dns:money(c.display_dns_price),
+  cap:capText(p.panel?p.panel.max_users:p.max_users),
   fixed:money(c.fixed_hourly),user:money(c.user_hourly),
   monthly:money(c.monthly_per_user)})+'</p></details>';
  let h="";
+ const products=(p.products||[]).map(o=>'<p class="muted"><b>'+
+  esc(o.summary)+'</b></p><button class="block ghost" '+
+  'onclick="checkoutPanel(&quot;'+o.id+'&quot;)">'+
+  (p.panel?t("renewPanelProduct"):t("buyPanelProduct"))+
+  '</button>').join("");
+ const productsCard=products?'<div class="card"><h2>'+
+  t("panelProducts")+'</h2>'+products+'</div>':"";
  if(p.panel){h+='<div class="card"><h2>'+t("panelReady")+'</h2>'+
   '<p class="muted">'+t("panelLoginInfo")+'</p>'+
   '<p>'+t("panelName")+'<b dir="ltr">'+esc(p.panel.username)+'</b>'+
   '<br>'+t("loginAddress")+'<span dir="ltr">'+esc(p.panel.login_url)+'</span>'+
   '<br>'+t("usernameColon")+'<b dir="ltr">'+esc(p.panel.username)+'</b>'+
   '<br>'+t("passwordColon")+'••••••••••'+
-  '<br>'+t("panelBalance")+'<b>'+esc(p.panel.balance_text)+' '+t("toman")+'</b>'+
+  '<br>'+t("panelTypeColon")+esc(p.panel.billing_label||"")+
+  (p.panel.billing_mode==="manual"?
+   '<br>'+t("panelTermColon")+esc(p.panel.term_text||t("unlimited"))+
+   '<br>'+esc(p.panel.traffic_cap_text||""):
+   '<br>'+t("panelBalance")+'<b>'+esc(p.panel.balance_text)+' '+t("toman")+'</b>')+
   '<br>'+t("statusColon")+(p.panel.active?t("active"):t("stopped"))+
+  '<br>'+capText(p.panel.max_users)+
+  '<br>'+t("panelUsers")+fa(p.panel.users||0)+
   '<br>'+t("minCharge")+money(c.min_charge)+'</p>'+
-  '<div class="grid">'+(c.charge_amounts||[]).map(a=>'<button class="ghost" onclick="chargePanelAmt('+a+')">'+money(a)+'</button>').join("")+'</div>'+
+  (p.panel.billing_mode==="manual"?"":'<div class="grid">'+(c.charge_amounts||[]).map(a=>'<button class="ghost" onclick="chargePanelAmt('+a+')">'+money(a)+'</button>').join("")+'</div>'+
   '<label for="panelAmt">'+t("chargeAmount")+'</label><div class="row"><input id="panelAmt" inputmode="numeric" placeholder="'+t("chargeAmount")+'" '+
   'style="flex:1;min-width:150px"><button onclick="chargePanel()">'+t("chargePanelWallet")+'</button></div>'+
-  '<p class="muted">'+t("minCharge")+money(c.min_charge)+'</p>'+
+  '<p class="muted">'+t("minCharge")+money(c.min_charge)+'</p>')+
   '<a class="btn-link" href="'+esc(p.panel.login_url)+'" target="_blank" rel="noopener">'+t("enterPanel")+'</a>'+
   '<button class="ghost block" onclick="copyPanelInfo()">'+t("copyPanelInfo")+'</button>'+
   '<p class="muted">'+t("nextSteps")+'</p>'+
   '<p class="muted">'+t("passwordNote")+'</p>'+
-  details+'</div>';}
+  details+'</div>'+productsCard;}
  else if(p.cap_reached)h+='<div class="card"><div class="empty">'+t("panelCap")+'</div></div>';
  else{h+='<div class="card"><h2>'+t("myPanels")+'</h2><p class="muted">'+t("noPanel")+'</p><h2>'+t("createPanelTitle")+'</h2>'+
-  '<p class="muted">'+t("createPanelText",{amount:money(p.min_balance)})+'</p>'+
+  '<p class="muted">'+t("createPanelText",{amount:money(p.min_balance)})+
+  '<br>'+capText(p.max_users)+'</p>'+
   '<button class="block" onclick="createPanel()">'+t("createPanel")+'</button>'+
   (p.trial_days?'<br><button class="ghost block" onclick="panelTrial()">'+
-   t("panelTrial",{days:fa(p.trial_days)})+'</button>':"")+details+"</div>";}
+   t("panelTrial",{days:fa(p.trial_days),
+    cap:capText(p.trial_max_users)})+'</button>':"")+details+"</div>"+productsCard;}
  $("view").innerHTML=h;}
 function deptLabel(d){
  const known={"فروش":"deptSales","فنی DNS":"deptTech",
@@ -3105,7 +3449,7 @@ function renderPaySheet(){
   document.querySelector(".method");
  if(sel)pickMethod(sel);}
 async function quoteDiscount(manual){
- if(!payCtx||payCtx.path!=="buy")return;
+ if(!payCtx||payCtx.path!=="buy"){if(manual)toast(t("noDiscount"));return;}
  const code=(($("discount")||{}).value||"").trim();
  payCtx.discount=code;
  if(!manual&&code)return;
@@ -3234,6 +3578,15 @@ window.checkout=(offerId,renew)=>{
   '<input id="discount" placeholder="'+t("discountCode")+'" style="flex:1">'+
   '<button class="ghost" onclick="quoteDiscount(true)">'+t("applyDiscount")+'</button></div>',true);
  payCtx.path="buy";payCtx.body={offer_id:offerId,renew_user_id:renew||""};};
+window.checkoutPanel=(offerId)=>{
+ const o=((data.panel||{}).products||[]).find(x=>x.id===offerId);
+ if(!o)return;
+ payCtx={path:"panel/buy",body:{offer_id:offerId}};
+ paySheet(o.summary,o.price,data.panel_methods||data.methods,
+  '<label for="discount">'+t("discountOptional")+'</label><div class="row">'+
+  '<input id="discount" placeholder="'+t("discountCode")+'" style="flex:1">'+
+  '<button class="ghost" onclick="quoteDiscount(true)">'+t("applyDiscount")+'</button></div>',true);
+ payCtx.path="panel/buy";payCtx.body={offer_id:offerId};};
 window.chargeWallet=amt=>{
  const amount=amt||Number(digits(($("chargeAmt")||{}).value));
  if(!amt){
@@ -3280,14 +3633,17 @@ window.claimTrial=()=>simple("trial",{});
 window.panelTrial=()=>simple("panel/trial",{});
 window.createPanel=()=>{
  const amount=(data.panel&&data.panel.min_balance)||0;
+ const cap=(data.panel&&data.panel.max_users)||0;
  openSheet('<h2 style="margin:0 0 8px">'+t("confirmCreatePanel")+'</h2>'+
- '<p class="muted">'+t("confirmCreateText",{amount:money(amount)})+'</p>'+
+ '<p class="muted">'+t("confirmCreateText",{amount:money(amount)})+
+ '<br>'+capText(cap)+'</p>'+
  '<button class="block" onclick="confirmCreatePanel('+
- amount+')">'+t("confirmCreateBtn")+'</button><br>'+
+ amount+','+cap+')">'+t("confirmCreateBtn")+'</button><br>'+
  '<button class="ghost block" data-autofocus="1" '+
  'onclick="closeSheet()">'+t("cancel")+'</button>');};
-window.confirmCreatePanel=async amount=>{closeSheet();
- await simple("panel/create",{confirm_amount:amount});};
+window.confirmCreatePanel=async (amount,cap)=>{closeSheet();
+ await simple("panel/create",
+  {confirm_amount:amount,confirm_max_users:cap||0});};
 window.redeemGift=()=>{
  const code=(($("giftCode")||{}).value||"").trim();
  if(!code)return invalidField("giftCode",t("enterGift"));
@@ -3340,6 +3696,7 @@ window.replaceIp=async id=>{closeSheet();
   password:ipPassword(id),ip_action:"replace"});};
 window.confirmResetIp=id=>{
  const s=(data.subs||[]).find(x=>x.id===id);
+ if(!s||!s.registered_ips.length){toast(t("noRegisteredIp"),1);return;}
  openSheet('<h2 style="margin:0 0 8px">'+t("resetIpTitle")+'</h2>'+
  '<p class="muted">'+t("resetIpText",{ips:s&&s.registered_ips.length?
   ' ('+esc(s.registered_ips.join(", "))+')':""})+'</p>'+
@@ -3367,8 +3724,11 @@ window.confirmAutoRenew=async(id,price)=>{closeSheet();
   confirm:true,confirm_amount:price||undefined});};
 window.continuePayment=async id=>{
  if(busy)return;busy=true;
+ const st=stableIdem("orders/continue-payment",{order_id:id});
  try{const r=await api("orders/continue-payment?scope="+
-   encodeURIComponent(SCOPE),{order_id:id});
+   encodeURIComponent(SCOPE),
+   {order_id:id,idempotency_key:st.key});
+  store.del(st.storeKey);
   showResult(r);
   if(r.payment_url){if(tg&&tg.openLink)tg.openLink(r.payment_url);
    else window.open(r.payment_url,"_blank");}}

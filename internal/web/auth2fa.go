@@ -13,7 +13,6 @@ import (
 	"whiteprivatedns/internal/auth"
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/httpx"
-	"whiteprivatedns/internal/netutil"
 )
 
 // The v2.1 authentication surface: TOTP enrollment and LDAP directory
@@ -147,7 +146,7 @@ func (ws *WebServer) totpGate(w http.ResponseWriter, r *http.Request, code strin
 	// Guessing a 6-digit code must be rate-limited exactly like
 	// guessing the password: same tracker, per address+account.
 	identity := ws.sessionIdentity(r)
-	key := "reauth:" + netutil.ClientIP(r) + ":" + identity.Username
+	key := reauthAttemptKey(r, identity.Username)
 	tracker := ws.reauthTracker()
 	if tracker.IsBlocked(key) {
 		httpx.WriteJSONError(w, http.StatusTooManyRequests, "Too many failed attempts; try again later")
@@ -199,6 +198,34 @@ func decodeBodyMap(w http.ResponseWriter, r *http.Request) (mapGetter, bool) {
 	return mapGetter(m), true
 }
 
+// primaryPasswordReauth verifies the primary admin's current
+// password under the shared reauth tracker (round 15): block check
+// BEFORE the KDF, a wrong non-empty guess spends budget, and the
+// caller clears the budget only after every factor it demands has
+// passed (recordReauthSuccess). submittedUser is the username the
+// 2FA endpoints carry in the body; "" (LDAP) verifies the primary
+// password alone. The tracker key is the session identity, exactly
+// like requireSensitiveReauth/totpGate, so guesses accumulate
+// across surfaces instead of resetting per endpoint.
+func (ws *WebServer) primaryPasswordReauth(w http.ResponseWriter, r *http.Request, submittedUser, password string, failStatus int, failMsg string) bool {
+	identity := ws.sessionIdentity(r)
+	if ws.reauthBlocked(w, r, identity.Username) {
+		return false
+	}
+	ok := false
+	if submittedUser != "" {
+		ok, _ = ws.verifyAdminPassword(submittedUser, password)
+	} else {
+		ok = ws.reauthCurrentPassword(password)
+	}
+	if !ok {
+		ws.recordReauthFailure(r, identity.Username, password)
+		httpx.WriteJSONError(w, failStatus, failMsg)
+		return false
+	}
+	return true
+}
+
 // handleAuth2FASetup opens a TOTP enrollment. Requires the current password;
 // when 2FA is already active it refuses — disabling first is the deliberate
 // downgrade step. The response carries the secret and the otpauth URI exactly
@@ -213,11 +240,12 @@ func (ws *WebServer) handleAuth2FASetup(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if ok, _ := ws.verifyAdminPassword(body.Get("username"), body.Get("current_password")); !ok {
-		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
+	if !ws.primaryPasswordReauth(w, r, body.Get("username"), body.Get("current_password"),
+		http.StatusUnauthorized, "Invalid credentials") {
 		return
 	}
 
+	ws.recordReauthSuccess(r, ws.sessionIdentity(r).Username)
 	secret := auth.GenerateTOTPSecret()
 	if err := ws.authSettings.SetTOTPPending(secret, func(a *database.AuthSettings) error {
 		return ws.db.SetSetting("auth", a)
@@ -251,16 +279,19 @@ func (ws *WebServer) handleAuth2FAEnable(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if ok, _ := ws.verifyAdminPassword(body.Get("username"), body.Get("current_password")); !ok {
-		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
+	if !ws.primaryPasswordReauth(w, r, body.Get("username"), body.Get("current_password"),
+		http.StatusUnauthorized, "Invalid credentials") {
 		return
 	}
 
 	// A validated code is spent before it can be replayed on any
 	// other gated endpoint (login included) in its validity window.
 	code := strings.TrimSpace(body.Get("code"))
-	if pending := ws.authSettings.GetPendingSecret(); pending != "" &&
+	pending := ws.authSettings.GetPendingSecret()
+	if pending != "" &&
 		auth.ValidateTOTP(pending, code) && !ws.spendTOTP(ws.primaryUsername(), code) {
+		// A replayed code is a failed guess, not a free retry.
+		ws.recordReauthFailure(r, ws.sessionIdentity(r).Username, code)
 		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
@@ -276,10 +307,16 @@ func (ws *WebServer) handleAuth2FAEnable(w http.ResponseWriter, r *http.Request)
 	}
 	if !confirmed {
 		// The enrollment stays open; nothing changed. The shared string keeps
-		// wrong codes indistinguishable from wrong passwords.
+		// wrong codes indistinguishable from wrong passwords. A wrong
+		// code against an open enrollment spends reauth budget
+		// (round 15); no pending enrollment is not a guess.
+		if pending != "" {
+			ws.recordReauthFailure(r, ws.sessionIdentity(r).Username, code)
+		}
 		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
+	ws.recordReauthSuccess(r, ws.sessionIdentity(r).Username)
 
 	if ws.sessions != nil {
 		ws.sessions.DeleteAll()
@@ -300,18 +337,21 @@ func (ws *WebServer) handleAuth2FADisable(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	if ok, _ := ws.verifyAdminPassword(body.Get("username"), body.Get("current_password")); !ok {
-		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
+	if !ws.primaryPasswordReauth(w, r, body.Get("username"), body.Get("current_password"),
+		http.StatusUnauthorized, "Invalid credentials") {
 		return
 	}
 	if ws.authSettings.TOTPEnabledNow() {
 		code := strings.TrimSpace(body.Get("code"))
 		if code == "" || !auth.ValidateTOTP(ws.authSettings.GetTOTPSecret(), code) ||
 			!ws.spendTOTP(ws.primaryUsername(), code) {
+			ws.recordReauthFailure(r, ws.sessionIdentity(r).Username, code)
 			httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 			return
 		}
+		ws.recordReauthSuccess(r, ws.sessionIdentity(r).Username)
 	} else {
+		ws.recordReauthSuccess(r, ws.sessionIdentity(r).Username)
 		// Disabling when nothing is enabled is a no-op success, not an error:
 		// the UI and the server agree without a second round trip.
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
@@ -377,12 +417,16 @@ func (ws *WebServer) handleLDAPSettings(w http.ResponseWriter, r *http.Request) 
 	// bare session would let a stolen token mint a durable admin login
 	// against whatever server the request names. Password always, current
 	// code when 2FA is in force.
-	if !ws.reauthCurrentPassword(body.Get("current_password")) {
-		httpx.WriteJSONError(w, http.StatusForbidden, "Current password is incorrect")
+	if !ws.primaryPasswordReauth(w, r, "", body.Get("current_password"),
+		http.StatusForbidden, "Current password is incorrect") {
 		return
 	}
-	if !ws.totpGate(w, r, body.Get("code")) {
-		return
+	if ws.authSettings.TOTPEnabledNow() {
+		if !ws.totpGate(w, r, body.Get("code")) {
+			return
+		}
+	} else {
+		ws.recordReauthSuccess(r, ws.sessionIdentity(r).Username)
 	}
 
 	enabled := body.Get("enabled") == "true"

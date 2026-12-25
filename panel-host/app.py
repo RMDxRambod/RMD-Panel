@@ -149,6 +149,13 @@ DEFAULT_SESSION_DAYS = 30
 MAX_SESSION_DAYS = 30
 DEFAULT_SESSION_IDLE_MINUTES = 720
 MAX_WALLET_AMOUNT_TOMAN = 10 ** 12
+# An unverified subscription-domain claim expires after this
+# long so one reseller cannot squat a domain forever without
+# proving ownership (verified domains never expire).
+SUB_DOMAIN_CLAIM_TTL_SECONDS = 7 * 86400
+# Previous Telegram webhook secret stays acceptable only this
+# long after rotation (in-flight queued updates), never forever.
+PREV_WEBHOOK_SECRET_TTL_SECONDS = 3600
 MAX_THEMES_PER_OWNER = 50
 MAX_THEME_CSS_TOTAL_BYTES = 512 * 1024
 # Row cap sized to the byte caps below: a generated backup
@@ -1551,6 +1558,10 @@ CREATE TABLE IF NOT EXISTS resellers (
     max_users INTEGER NOT NULL DEFAULT 0,
     traffic_cap_bytes INTEGER NOT NULL DEFAULT 0,
     expires_at INTEGER,
+    -- Purchased panel-product term end (both models) + the order
+    -- that applied it (renewal idempotency).
+    panel_offer_expires_at INTEGER,
+    panel_offer_order_id TEXT NOT NULL DEFAULT '',
     allowed_plans TEXT NOT NULL DEFAULT '[]',
     -- master = admin-assigned master nodes; own = reseller gateways.
     node_mode TEXT NOT NULL DEFAULT 'master',
@@ -1575,6 +1586,8 @@ CREATE TABLE IF NOT EXISTS resellers (
     bot_pause_dns INTEGER NOT NULL DEFAULT 0,
     bot_webhook_secret_hash TEXT NOT NULL DEFAULT '',
     bot_webhook_secret_hash_prev TEXT NOT NULL DEFAULT '',
+    bot_webhook_secret_hash_prev_expires_at INTEGER,
+    bot_webhook_secret_hash_prev_expiry_hash TEXT NOT NULL DEFAULT '',
     bot_webhook_status TEXT NOT NULL DEFAULT '',
     bot_webhook_error TEXT NOT NULL DEFAULT '',
     bot_webhook_checked_at INTEGER,
@@ -1587,6 +1600,7 @@ CREATE TABLE IF NOT EXISTS resellers (
     sub_domain_status TEXT NOT NULL DEFAULT 'none',
     sub_domain_token TEXT NOT NULL DEFAULT '',
     sub_domain_checked_at INTEGER,
+    sub_domain_claimed_at INTEGER,
     sub_tls_status TEXT NOT NULL DEFAULT 'manual',
     sub_domain_detail TEXT NOT NULL DEFAULT '',
     sub_locked INTEGER NOT NULL DEFAULT 0,
@@ -1603,7 +1617,8 @@ CREATE TABLE IF NOT EXISTS resellers (
 CREATE TABLE IF NOT EXISTS reseller_wallets (
     reseller_id TEXT PRIMARY KEY REFERENCES resellers(id),
     -- legacy = pre-PAYG reseller, exempt until admin converts;
-    -- trial = free trial window; payg = Pay as you go.
+    -- trial = free trial window; payg = Pay as you go;
+    -- manual = دستی (fixed duration/user/traffic caps, fixed price).
     billing_mode TEXT NOT NULL DEFAULT 'legacy',
     balance_micro INTEGER NOT NULL DEFAULT 0,
     trial_ends_at INTEGER,
@@ -1613,6 +1628,13 @@ CREATE TABLE IF NOT EXISTS reseller_wallets (
     -- not systematically round the charge down.
     billing_remainder INTEGER NOT NULL DEFAULT 0,
     suspended INTEGER NOT NULL DEFAULT 0,
+    -- Manual (دستی) traffic accounting: accumulated consumed
+    -- bytes this term + last-seen per-user usage (JSON map), so
+    -- resets/deletions never refund volume. manual_order_id
+    -- stamps the renewal that already reset the accumulator.
+    manual_traffic_used_bytes INTEGER NOT NULL DEFAULT 0,
+    manual_traffic_seen TEXT NOT NULL DEFAULT '{}',
+    manual_order_id TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -1710,6 +1732,10 @@ CREATE TABLE IF NOT EXISTS sales_offers (
     owner TEXT NOT NULL DEFAULT 'main',
     -- kind: 'dns' subscription or 'reseller' account (main only).
     kind TEXT NOT NULL DEFAULT 'dns',
+    -- Panel products (kind='reseller'): 'payg' | 'manual' (دستی),
+    -- chosen explicitly by the admin, never defaulted on the add
+    -- form. '' = pre-model row (legacy PAYG panel / DNS plan).
+    billing_mode TEXT NOT NULL DEFAULT '',
     title_fa TEXT NOT NULL DEFAULT '',
     title_en TEXT NOT NULL DEFAULT '',
     plan TEXT NOT NULL DEFAULT 'gaming',
@@ -2357,6 +2383,13 @@ def _repair_duplicate_domains_and_wallet_tx(conn):
         conn.execute(
             "UPDATE resellers SET sub_domain=NULL,"
             "sub_domain_status='none' WHERE sub_domain=''")
+        if "sub_domain_claimed_at" in cols:
+            conn.execute(
+                "UPDATE resellers SET sub_domain_claimed_at="
+                "COALESCE(sub_domain_checked_at,updated_at,"
+                "created_at) WHERE sub_domain IS NOT NULL "
+                "AND sub_domain_status<>'verified' "
+                "AND sub_domain_claimed_at IS NULL")
         conn.execute(
             "UPDATE resellers SET sub_domain=lower(trim(sub_domain))"
             " WHERE sub_domain IS NOT NULL")
@@ -2551,7 +2584,13 @@ def _migrate_db_inner(conn):
                  "INTEGER NOT NULL DEFAULT 0"))),
             ("reseller_wallets", (
                 ("billing_remainder",
-                 "INTEGER NOT NULL DEFAULT 0"),)),
+                 "INTEGER NOT NULL DEFAULT 0"),
+                ("manual_traffic_used_bytes",
+                 "INTEGER NOT NULL DEFAULT 0"),
+                ("manual_traffic_seen",
+                 "TEXT NOT NULL DEFAULT '{}'"),
+                ("manual_order_id",
+                 "TEXT NOT NULL DEFAULT ''"))),
             ("gateway_join_codes", (
                 ("identity_public_key",
                  "TEXT NOT NULL DEFAULT ''"),
@@ -2649,6 +2688,7 @@ def _migrate_db_inner(conn):
                 ("sub_domain_status", "TEXT NOT NULL DEFAULT 'none'"),
                 ("sub_domain_token", "TEXT NOT NULL DEFAULT ''"),
                 ("sub_domain_checked_at", "INTEGER"),
+                ("sub_domain_claimed_at", "INTEGER"),
                 ("sub_tls_status", "TEXT NOT NULL DEFAULT 'manual'"),
                 ("sub_domain_detail", "TEXT NOT NULL DEFAULT ''"),
                 ("sub_locked", "INTEGER NOT NULL DEFAULT 0"),
@@ -2681,10 +2721,17 @@ def _migrate_db_inner(conn):
                  "TEXT NOT NULL DEFAULT ''"),
                 ("bot_webhook_secret_hash_prev",
                  "TEXT NOT NULL DEFAULT ''"),
+                ("bot_webhook_secret_hash_prev_expires_at",
+                 "INTEGER"),
+                ("bot_webhook_secret_hash_prev_expiry_hash",
+                 "TEXT NOT NULL DEFAULT ''"),
                 ("bot_webhook_status", "TEXT NOT NULL DEFAULT ''"),
                 ("bot_webhook_error", "TEXT NOT NULL DEFAULT ''"),
                 ("bot_webhook_checked_at", "INTEGER"),
-                ("node_mode", "TEXT NOT NULL DEFAULT 'master'"))),
+                ("node_mode", "TEXT NOT NULL DEFAULT 'master'"),
+                ("panel_offer_expires_at", "INTEGER"),
+                ("panel_offer_order_id",
+                 "TEXT NOT NULL DEFAULT ''"))),
             ("sales_orders", (
                 ("offer_snapshot", "TEXT NOT NULL DEFAULT ''"),
                 ("payment_method",
@@ -2714,6 +2761,7 @@ def _migrate_db_inner(conn):
                 ("starts_at", "INTEGER"),)),
             ("sales_offers", (
                 ("stock_limit", "INTEGER NOT NULL DEFAULT 0"),
+                ("billing_mode", "TEXT NOT NULL DEFAULT ''"),
                 ("category", "TEXT NOT NULL DEFAULT ''"),)),
             ("sales_tickets", (
                 ("answered_by", "TEXT NOT NULL DEFAULT ''"),
@@ -4280,6 +4328,28 @@ def _sanitize_bot_error(error, *tokens):
     return re.sub(r"\d{5,}:[A-Za-z0-9_\-]{20,}", "***", text)[:300]
 
 
+def _prev_webhook_secret_ok(now, supplied_hash, previous_hash,
+                            expires_at, expiry_hash):
+    """(accepted, stamp_expires_at_or_None, clear_bool) for the
+    previous Telegram webhook secret. It is accepted only
+    inside PREV_WEBHOOK_SECRET_TTL_SECONDS of rotation. When
+    the rotation was recorded without an expiry stamp (the
+    reseller sync lives in dns_sales), the first in-flight
+    update stamps the window for THIS previous hash; after it
+    passes the secret is rejected and cleared. A stamp bound
+    to a different hash never extends a newer previous secret
+    beyond its own first-use window, and rotation replaces
+    the previous hash at least every sync cycle."""
+    if not previous_hash or not supplied_hash or \
+            not hmac.compare_digest(supplied_hash, previous_hash):
+        return False, None, False
+    if expiry_hash == previous_hash and expires_at:
+        if int(now) <= int(expires_at):
+            return True, None, False
+        return False, None, True
+    return True, int(now) + PREV_WEBHOOK_SECRET_TTL_SECONDS, False
+
+
 def sync_bot_webhook(app, conn, transport=None, previous_token=""):
     """Validate the saved bot and (re)register its Telegram webhook.
 
@@ -4323,6 +4393,10 @@ def sync_bot_webhook(app, conn, transport=None, previous_token=""):
         set_setting(conn, "bot_webhook_checked_at", now)
         set_setting(conn, "bot_webhook_secret_hash", "")
         set_setting(conn, "bot_webhook_secret_hash_prev", "")
+        set_setting(
+            conn, "bot_webhook_secret_hash_prev_expires_at", "")
+        set_setting(
+            conn, "bot_webhook_secret_hash_prev_expiry_hash", "")
         record_bot_status(conn, status, error, now=now)
         return {"ok": not settings["enabled"], "status": status,
                 "username": settings.get("username", ""),
@@ -4355,6 +4429,13 @@ def sync_bot_webhook(app, conn, transport=None, previous_token=""):
         # keep the previous hash acceptable for in-flight updates
         # Telegram already queued with the old secret.
         set_setting(conn, "bot_webhook_secret_hash_prev", previous_hash)
+        set_setting(
+            conn, "bot_webhook_secret_hash_prev_expires_at",
+            now + PREV_WEBHOOK_SECRET_TTL_SECONDS
+            if previous_hash else "")
+        set_setting(
+            conn, "bot_webhook_secret_hash_prev_expiry_hash",
+            previous_hash)
         set_setting(conn, "bot_webhook_secret_hash",
                     hashlib.sha256(secret.encode()).hexdigest())
         info = telegram_api_call(token, "getWebhookInfo", {}, timeout=8,
@@ -4932,7 +5013,7 @@ SAFE_SETTING_KEYS = [
     "dns_sales_pause_dns", "dns_sales_pause_panel",
     "dns_sales_panel_trial_days",
     "dns_sales_panel_trial_max_users",
-    "dns_sales_panel_sales_cap",
+    "dns_sales_panel_sales_cap", "dns_sales_panel_max_users",
     "dns_sales_panel_invite_required",
     "dns_sales_panel_price_per_user_month",
     "dns_sales_panel_discount_3m", "dns_sales_panel_discount_6m",
@@ -4964,7 +5045,8 @@ SAFE_SETTING_KEYS = [
     "backup_last_sent_at", "backup_last_attempt_at",
     "backup_last_verified_at",
     "panel_update_blacklist", "panel_update_latest",
-    "panel_update_checked_at", "auto_update_last_attempt_at",
+    "panel_update_checked_at", "panel_update_last_attempt_at",
+    "panel_update_check_failed", "auto_update_last_attempt_at",
     "auto_update_last_result", "dns_sales_cap_alert_key",
     "split_payment_backfill_done",
 ]
@@ -5029,7 +5111,8 @@ BACKUP_SECRET_COLUMNS = {
     "resellers": ("password_hash", "bot_token_enc",
                   "sub_domain_token", "bot_gateways_enc",
                   "bot_webhook_secret_hash",
-                  "bot_webhook_secret_hash_prev"),
+                  "bot_webhook_secret_hash_prev",
+                  "bot_webhook_secret_hash_prev_expiry_hash"),
     "gateway_join_codes": ("code_hash",),
     "api_keys": ("key_hash",),
     "webhooks": ("secret_enc",),
@@ -5047,6 +5130,7 @@ BACKUP_SECRET_SETTING_KEYS = (
     "api_key_hash", "api_key_enc",
     "ldap_bind_password_enc",
     "bot_webhook_secret_hash", "bot_webhook_secret_hash_prev",
+    "bot_webhook_secret_hash_prev_expiry_hash",
     "totp_pending_secret_enc", "bot_connect_code_hash",
 )
 
@@ -5350,6 +5434,25 @@ def restore_central_backup(app, conn, data, trusted_secrets=False):
                     raise ValueError(
                         "backup value in %s.%s has a bad type"
                         % (table, key))
+                # A user cap outside 0..1,000,000 (0=unlimited)
+                # is corrupt, never a value the panel writes:
+                # reject before anything is restored instead of
+                # importing a negative/absurd cap. A legit
+                # over-cap user list (cap lowered later) still
+                # restores as-is: existing users are
+                # grandfathered and new creation stays blocked
+                # until the count is under the cap.
+                if key == "max_users" and table in (
+                        "resellers", "sales_offers") and \
+                        value is not None and not (
+                            (isinstance(value, int) and
+                             not isinstance(value, bool) or
+                             isinstance(value, str) and
+                             re.fullmatch(r"\d+", value.strip()))
+                            and 0 <= int(value) <= 1000000):
+                    raise ValueError(
+                        "backup value in %s.max_users is out of "
+                        "range" % table)
             pk_columns = table_pk[table]
             if pk_columns:
                 pk = tuple(_canon(table, col, item.get(col))
@@ -7887,6 +7990,7 @@ STATUS_LINES = {
     405: "405 Method Not Allowed", 409: "409 Conflict",
     413: "413 Payload Too Large",
     410: "410 Gone", 429: "429 Too Many Requests",
+    500: "500 Internal Server Error",
     502: "502 Bad Gateway",
     503: "503 Service Unavailable",
 }
@@ -8758,6 +8862,12 @@ def valid_webhook_url(url, allow_loopback=False):
         return False, "url must be http(s)://host/..."
     if parsed.username or parsed.password:
         return False, "url must not contain credentials"
+    try:
+        port = parsed.port
+    except ValueError:
+        return False, "url port is not valid"
+    if port is not None and not 1 <= port <= 65535:
+        return False, "url port must be between 1 and 65535"
     host = parsed.hostname.lower()
     if _webhook_is_loopback_host(host):
         if not allow_loopback:
@@ -9890,6 +10000,132 @@ def handle_setup(app, req, conn):
 # buyer preview are computed from the same fields the bot sells from,
 # so what is previewed is what the buyer sees in Telegram.
 
+
+# --- unlimited-cap fields (volume / user cap / duration / ...) -------
+# One state machine everywhere a cap can be unlimited (0 on the
+# wire): the switch and the typed number are separate draft state.
+# Clearing the number only empties the field — it never turns the
+# switch on and never restores the old number; typing a number
+# turns the switch off; switching unlimited on hides+disables the
+# number (no stale "100 GB" beside an on switch), switching it off
+# brings back the last typed value or an empty editable field.
+# The hidden "<name>_cap_ui" marker tells the server the switch UI
+# was used, so an empty number with the switch off is a save error
+# there, never silently stored as unlimited; legacy posts without
+# the marker keep their old empty=0 meaning.
+
+_CAP_FIELD_JS = r"""
+<script>(function(){
+if(window.__rmdCapField)return;window.__rmdCapField=1;
+function sync(wrap){
+  var sw=wrap.querySelector("[data-cap-unlimited]");
+  var inp=wrap.querySelector("[data-cap-value]");
+  if(!sw||!inp)return;
+  if(sw.checked){
+    if(inp.value)inp.setAttribute("data-last",inp.value);
+    inp.hidden=true;inp.disabled=true;
+  }else{
+    var wasHidden=inp.hidden;
+    inp.hidden=false;inp.disabled=false;
+    if(wasHidden&&!inp.value&&inp.getAttribute("data-last"))
+      inp.value=inp.getAttribute("data-last");
+  }
+}
+document.addEventListener("change",function(e){
+  var sw=e.target.closest?e.target.closest("[data-cap-unlimited]"):null;
+  if(sw){var w=sw.closest("[data-cap-field]");if(w)sync(w);}
+});
+document.addEventListener("input",function(e){
+  var inp=e.target.closest?e.target.closest("[data-cap-value]"):null;
+  if(!inp)return;
+  var w=inp.closest("[data-cap-field]");if(!w)return;
+  var sw=w.querySelector("[data-cap-unlimited]");
+  // Typing a real number turns unlimited off; clearing the field
+  // leaves the switch exactly as it is (empty != unlimited).
+  if(inp.value.trim()!==""&&sw&&sw.checked){sw.checked=false;sync(w);}
+  if(inp.value.trim()!=="")inp.setAttribute("data-last",inp.value);
+});
+document.querySelectorAll("[data-cap-field]").forEach(sync);
+})();</script>
+"""
+
+
+def cap_field_html(name, value, lang="fa", step="1", max_value=None,
+                   unlimited_label=None):
+    """Switch + number for one unlimited-able cap (0 = unlimited).
+
+    ``value`` is the stored cap: >0 renders the number with the
+    switch off, 0/None renders the switch on and the number hidden
+    and empty (never a stale value beside an on switch)."""
+    en = lang == "en"
+    try:
+        num = float(value or 0)
+    except (TypeError, ValueError):
+        num = 0
+    unlimited = num <= 0
+    shown = "" if unlimited else (
+        str(int(num)) if num == int(num) else "%g" % num)
+    label = unlimited_label or ("Unlimited" if en else "نامحدود")
+    return (
+        '<div data-cap-field>'
+        '<input type="hidden" name="%s_cap_ui" value="1">'
+        '<label class="check offer-unlimited">'
+        '<input type="checkbox" name="%s_unlimited" value="1" '
+        'data-cap-unlimited%s> %s</label>'
+        '<input type="number" name="%s" dir="ltr" min="0" step="%s"%s '
+        'inputmode="%s" value="%s" data-cap-value%s%s>'
+        '</div>%s'
+        % (name, name, " checked" if unlimited else "", esc(label),
+           name, step,
+           ' max="%s"' % max_value if max_value else "",
+           "decimal" if step == "any" else "numeric",
+           esc(shown),
+           ' data-last="%s"' % esc(shown) if shown else "",
+           " hidden disabled" if unlimited else "",
+           _CAP_FIELD_JS))
+
+
+def parse_cap_field(form, name, allow_float=False):
+    """(value, error) for one cap field post.
+
+    Switch on -> 0 (unlimited). Switch UI used, switch off and the
+    number empty/zero -> error (never silently unlimited). No cap
+    UI marker (legacy post) -> old meaning, empty = 0."""
+    if form.get(name + "_unlimited"):
+        return 0.0 if allow_float else 0, None
+    raw = str(form.get(name) or "").strip()
+    for fa_digit, en_digit in zip("۰۱۲۳۴۵۶۷۸۹", "0123456789"):
+        raw = raw.replace(fa_digit, en_digit)
+    for ar_digit, en_digit in zip("٠١٢٣٤٥٦٧٨٩", "0123456789"):
+        raw = raw.replace(ar_digit, en_digit)
+    raw = raw.replace(",", "").replace("٬", "").replace(" ", "")
+    if not raw:
+        if form.get(name + "_cap_ui"):
+            return None, name
+        return 0.0 if allow_float else 0, None
+    try:
+        value = float(raw) if allow_float else int(raw)
+    except ValueError:
+        return None, name
+    if value < 0 or value != value or value in (
+            float("inf"), float("-inf")):
+        return None, name
+    if form.get(name + "_cap_ui") and value == 0:
+        return None, name
+    return value, None
+
+
+def panel_mode_label(mode, lang="fa"):
+    """Buyer/admin label for a panel billing model."""
+    if mode == "manual":
+        return "Manual" if lang == "en" else "دستی"
+    if mode == "trial":
+        return "Trial" if lang == "en" else "تست"
+    if mode == "legacy":
+        return "Legacy" if lang == "en" else "قدیمی"
+    return "Pay as you go"
+
+
 def _fmt_toman(value):
     return format(int(value or 0), ",")
 
@@ -9905,9 +10141,12 @@ def offer_card_title(offer, lang="fa"):
     price = ("%s Toman" % _fmt_toman(offer["price"]) if en else
              "%s تومان" % _fmt_toman(offer["price"])) \
         if offer["price"] else ("no price" if en else "بدون قیمت")
+    vol = float(offer.get("volume_gb") or 0)
+    vol_text = ("%g GB" % vol if en else "%g گیگ" % vol) if vol else \
+        ("unlimited volume" if en else "حجم نامحدود")
     return " • ".join([plans, duration_text(
         offer["duration_months"], offer["duration_days"], lang),
-        cap_text, price])
+        vol_text, cap_text, price])
 
 
 def offer_buyer_preview(offer, lang="fa"):
@@ -9922,9 +10161,14 @@ def offer_buyer_preview(offer, lang="fa"):
     cap = offer["max_clients"]
     cap_value = str(cap) if cap else ("unlimited" if en else "نامحدود")
     cap_label = "Client cap" if en else "سقف مشتری"
+    vol = float(offer.get("volume_gb") or 0)
+    vol_value = ("%g GB" % vol if en else "%g گیگ" % vol) if vol \
+        else ("unlimited" if en else "نامحدود")
+    vol_label = "Volume" if en else "حجم"
     return {
-        "chosen": "%s • %s • %s: %s" % (label, duration, cap_label,
-                                         cap_value),
+        "chosen": "%s • %s • %s: %s • %s: %s" % (
+            label, duration, vol_label, vol_value, cap_label,
+            cap_value),
         "duration_button": "%s — %s %s" % (
             duration, "From" if en else "شروع از", price),
         "cap_button": "%s: %s — %s" % (cap_label, cap_value, price),
@@ -9968,14 +10212,20 @@ def offer_card_html(index, offer, lang="fa"):
         'value="%d"></label></div></div>'
         '<div class="offer-grid">'
         '<div class="offer-field"><span class="offer-label">%s</span>'
+        '<input type="hidden" name="offer_%d_max_clients_cap_ui" '
+        'value="1">'
         '<label class="check offer-unlimited"><input type="checkbox" '
-        'data-f="cap_unlimited"%s> %s</label>'
+        'data-f="cap_unlimited" name="offer_%d_max_clients_unlimited" '
+        'value="1"%s> %s</label>'
         '<input type="number" data-f="max_clients" '
         'name="offer_%d_max_clients" min="0" max="1000000" '
-        'inputmode="numeric" value="%d"%s></div>'
+        'inputmode="numeric" value="%s"%s></div>'
         '<div class="offer-field"><span class="offer-label">%s</span>'
+        '<input type="hidden" name="offer_%d_volume_gb_cap_ui" '
+        'value="1">'
         '<label class="check offer-unlimited"><input type="checkbox" '
-        'data-f="vol_unlimited"%s> %s</label>'
+        'data-f="vol_unlimited" name="offer_%d_volume_gb_unlimited" '
+        'value="1"%s> %s</label>'
         '<input type="number" data-f="volume_gb" '
         'name="offer_%d_volume_gb" min="0" step="any" '
         'inputmode="decimal" value="%s"%s></div>'
@@ -10013,15 +10263,19 @@ def offer_card_html(index, offer, lang="fa"):
            "Months" if en else "ماه", index, offer["duration_months"],
            "Days" if en else "روز", index, offer["duration_days"],
            "Client cap" if en else "سقف مشتری",
+           index, index,
            " checked" if cap_unlimited else "",
            "Unlimited" if en else "نامحدود",
-           index, offer["max_clients"],
-           " disabled" if cap_unlimited else "",
+           index,
+           "" if cap_unlimited else str(offer["max_clients"]),
+           " hidden disabled" if cap_unlimited else "",
            "Volume (GB)" if en else "حجم (گیگ)",
+           index, index,
            " checked" if vol_unlimited else "",
            "Unlimited" if en else "نامحدود",
-           index, ("%g" % offer["volume_gb"]),
-           " disabled" if vol_unlimited else "",
+           index,
+           "" if vol_unlimited else ("%g" % offer["volume_gb"]),
+           " hidden disabled" if vol_unlimited else "",
            "Price (Toman)" if en else "قیمت (تومان)",
            index, _fmt_toman(offer["price"]) if offer["price"] else "",
            "Display name (optional)" if en else
@@ -10050,15 +10304,23 @@ var list=document.getElementById("offer-list");
 if(!list)return;
 var count=document.getElementById("offer-count");
 var empty=document.getElementById("offer-empty");
-function num(v){v=String(v||"").replace(/[۰-۹]/g,function(c){return "۰۱۲۳۴۵۶۷۸۹".indexOf(c);}).replace(/[٠-٩]/g,function(c){return "٠١٢٣٤٥٦٧٨٩".indexOf(c);}).replace(/[^0-9.]/g,"");var n=parseFloat(v);return isNaN(n)?0:n;}
+function digits(v){return String(v||"").trim().replace(/[۰-۹]/g,function(c){return "۰۱۲۳۴۵۶۷۸۹".indexOf(c);}).replace(/[٠-٩]/g,function(c){return "٠١٢٣٤٥٦٧٨٩".indexOf(c);}).replace(/[\s,٬_]/g,"");}
+function num(v){var t=digits(v);if(!t)return 0;if(!/^[0-9]+(\.[0-9]+)?$/.test(t))return NaN;return parseFloat(t);}
+function intOk(v){var t=digits(v);return !t||/^[0-9]+$/.test(t);}
+function floatOk(v){var t=digits(v);return !t||/^[0-9]+(\.[0-9]+)?$/.test(t);}
+function scrollBehavior(){return window.matchMedia&&window.matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth";}
+function focusCard(card){var el=card.querySelector('[data-f="months"]')||card.querySelector("input,select,textarea,button");if(el)el.focus({preventScroll:true});}
 function fmt(n){return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g,",");}
 function f(card,name){return card.querySelector('[data-f="'+name+'"]');}
 function read(card){
   var plans=[];card.querySelectorAll('[data-f="plans"]').forEach(function(b){if(b.checked)plans.push(b.value);});
-  return {plans:plans,months:num(f(card,"months").value),days:num(f(card,"days").value),
-    cap:f(card,"cap_unlimited").checked?0:num(f(card,"max_clients").value),
-    vol:f(card,"vol_unlimited").checked?0:num(f(card,"volume_gb").value),
-    price:num(f(card,"price").value),enabled:f(card,"enabled").checked,
+  function nz(x){return isNaN(x)?0:x;}
+  var capRaw=f(card,"max_clients").value,volRaw=f(card,"volume_gb").value;
+  return {plans:plans,months:nz(num(f(card,"months").value)),days:nz(num(f(card,"days").value)),
+    cap:f(card,"cap_unlimited").checked?0:(digits(capRaw)===""||num(capRaw)===0?null:nz(num(capRaw))),
+    vol:f(card,"vol_unlimited").checked?0:(digits(volRaw)===""||num(volRaw)===0?null:nz(num(volRaw))),
+    price:nz(num(f(card,"price").value)),enabled:f(card,"enabled").checked,
+    badNumber:!(intOk(f(card,"months").value)&&intOk(f(card,"days").value)&&intOk(f(card,"price").value)&&(f(card,"cap_unlimited").checked||intOk(f(card,"max_clients").value))&&(f(card,"vol_unlimited").checked||floatOk(f(card,"volume_gb").value))),
     label:(L.en?f(card,"label_en").value:f(card,"label_fa").value).trim()};}
 function duration(o){var p=[];if(o.months)p.push(o.months+" "+L.month);if(o.days)p.push(o.days+" "+L.day);return p.join(" + ")||"—";}
 function planNames(o){return o.plans.map(function(p){return L.plans[p]||p;}).join(" + ");}
@@ -10070,20 +10332,30 @@ function refresh(){
     card.querySelectorAll("[name]").forEach(function(el){
       el.name=el.name.replace(/^offer_\d+_/,"offer_"+i+"_");});
     var o=read(card);
-    var capText=o.cap?L.cap+" "+o.cap+" "+L.clients:L.capUnlimited;
+    var capText=o.cap===null?"—":o.cap?L.cap+" "+o.cap+" "+L.clients:L.capUnlimited;
+    var volText=o.vol===null?"—":o.vol?o.vol+" "+L.gb:L.volUnlimited;
     var priceText=o.price?fmt(o.price)+" "+L.toman:L.noPrice;
     card.querySelector(".offer-title").textContent=
-      (planNames(o)||L.noPlan)+" • "+duration(o)+" • "+capText+" • "+priceText;
+      (planNames(o)||L.noPlan)+" • "+duration(o)+" • "+volText+" • "+capText+" • "+priceText;
     var label=o.label||planNames(o);
     card.querySelector(".offer-preview-chosen").textContent=
-      label+" • "+duration(o)+" • "+L.capLabel+": "+(o.cap||L.unlimited);
+      label+" • "+duration(o)+" • "+L.volLabel+": "+(o.vol===null?"—":o.vol?o.vol+" "+L.gb:L.unlimited)+" • "+L.capLabel+": "+(o.cap===null?"—":o.cap||L.unlimited);
     var btns=card.querySelectorAll(".offer-preview-btn");
     btns[0].textContent=duration(o)+" — "+L.fromPrice+" "+fmt(o.price)+" "+L.toman;
-    btns[1].textContent=L.capLabel+": "+(o.cap||L.unlimited)+" — "+fmt(o.price)+" "+L.toman;
+    btns[1].textContent=L.capLabel+": "+(o.cap===null?"—":o.cap||L.unlimited)+" — "+fmt(o.price)+" "+L.toman;
     card.querySelector(".offer-preview-off").hidden=o.enabled;
-    f(card,"max_clients").disabled=f(card,"cap_unlimited").checked;
-    f(card,"volume_gb").disabled=f(card,"vol_unlimited").checked;
+    // Unlimited on: hide+disable the number (no stale value beside
+    // the switch); off: editable field with the last typed value.
+    [["max_clients","cap_unlimited"],["volume_gb","vol_unlimited"]].forEach(function(pair){
+      var inp=f(card,pair[0]),sw=f(card,pair[1]);
+      if(sw.checked){if(inp.value)inp.setAttribute("data-last",inp.value);
+        inp.hidden=true;inp.disabled=true;}
+      else{var wasHidden=inp.hidden;inp.hidden=false;inp.disabled=false;
+        if(wasHidden&&!inp.value&&inp.getAttribute("data-last"))inp.value=inp.getAttribute("data-last");}
+    });
     var errs=[];
+    if(o.badNumber)errs.push(L.errNumber);
+    if(o.cap===null||o.vol===null)errs.push(L.errCapEmpty);
     if(!o.plans.length)errs.push(L.errNoPlan);
     if(!o.months&&!o.days)errs.push(L.errDuration);
     if(o.enabled&&!o.price)errs.push(L.errPrice);
@@ -10097,7 +10369,15 @@ function refresh(){
 function newId(){return "offer-"+Date.now().toString(36)+Math.random().toString(36).slice(2,7);}
 function bind(card){
   card.addEventListener("input",function(e){
-    if(e.target.getAttribute("data-f")==="price"){
+    var df=e.target.getAttribute("data-f");
+    if(df==="max_clients"||df==="volume_gb"){
+      var sw=f(card,df==="max_clients"?"cap_unlimited":"vol_unlimited");
+      // Typing a number turns unlimited off; clearing only empties
+      // the field — the switch stays off and nothing comes back.
+      if(e.target.value.trim()!==""){sw.checked=false;
+        e.target.setAttribute("data-last",e.target.value);}
+    }
+    if(df==="price"&&intOk(e.target.value)){
       var raw=num(e.target.value);e.target.value=raw?fmt(raw):"";}
     refresh();});
   card.addEventListener("change",refresh);
@@ -10125,7 +10405,8 @@ function bind(card){
       if(el.type==="checkbox")el.checked=src.checked;else el.value=src.value;});
     f(clone,"id").value=newId();
     card.after(clone);bind(clone);refresh();
-    clone.scrollIntoView({behavior:"smooth",block:"center"});});
+    clone.scrollIntoView({behavior:scrollBehavior(),block:"center"});
+    focusCard(clone);});
 }
 list.querySelectorAll("[data-offer-card]").forEach(bind);
 document.getElementById("offer-add").addEventListener("click",function(){
@@ -10133,13 +10414,23 @@ document.getElementById("offer-add").addEventListener("click",function(){
   var node=tpl.content.firstElementChild.cloneNode(true);
   f(node,"id").value=newId();
   list.appendChild(node);bind(node);refresh();
-  node.scrollIntoView({behavior:"smooth",block:"center"});});
+  node.scrollIntoView({behavior:scrollBehavior(),block:"center"});
+  focusCard(node);});
 var form=list.closest("form");
 if(form)form.addEventListener("submit",function(e){
   refresh();
   var bad=list.querySelector(".offer-card.has-error");
   if(bad){e.preventDefault();
-    bad.scrollIntoView({behavior:"smooth",block:"center"});}});
+    bad.scrollIntoView({behavior:scrollBehavior(),block:"center"});
+    var box=bad.querySelector(".offer-errors");
+    var target=null;
+    ["months","days","max_clients","volume_gb","price"].forEach(function(n){
+      if(!target){var el=f(bad,n);
+        if(el&&!el.disabled&&((n==="volume_gb")?!floatOk(el.value):!intOk(el.value)))target=el;}});
+    if(!target&&!bad.querySelector('[data-f="plans"]:checked'))
+      target=bad.querySelector('[data-f="plans"]');
+    if(target)target.focus({preventScroll:true});
+    else if(box){box.setAttribute("tabindex","-1");box.focus({preventScroll:true});}}});
 refresh();
 })();</script>
 """
@@ -10155,6 +10446,13 @@ def offers_editor_html(offers, lang="fa"):
         "clients": "clients" if en else "مشتری",
         "cap": "cap" if en else "سقف",
         "capUnlimited": "unlimited cap" if en else "سقف نامحدود",
+        "volUnlimited": "unlimited volume" if en else "حجم نامحدود",
+        "volLabel": "Volume" if en else "حجم",
+        "gb": "GB" if en else "گیگ",
+        "errCapEmpty": ("Type a cap or turn Unlimited on — an "
+                        "empty cap is not unlimited.") if en else
+            "عدد سقف را وارد کنید یا نامحدود را روشن کنید؛ "
+            "خالی یعنی نامحدود نیست.",
         "capLabel": "Client cap" if en else "سقف مشتری",
         "unlimited": "unlimited" if en else "نامحدود",
         "toman": "Toman" if en else "تومان",
@@ -10167,6 +10465,11 @@ def offers_editor_html(offers, lang="fa"):
             "مدت نباید صفر باشد.",
         "errPrice": "An enabled package needs a price." if en else
             "بستهٔ فعال باید قیمت داشته باشد.",
+        "errNumber": "Numbers must be plain non-negative whole "
+            "numbers (no minus, decimal or exponent)."
+            if en else
+            "عددها باید صحیح نامنفی ساده باشند (بدون منفی، "
+            "اعشار یا نماد علمی).",
         "errDuplicate": "Duplicate package — change or delete one."
             if en else "این بسته تکراری است؛ یکی را تغییر دهید یا حذف کنید.",
         "confirmDelete": "Delete this package? Click again to "
@@ -10562,26 +10865,54 @@ def handle_bot_settings(app, req, conn):
     # Sale-package cards: the one pricing source. A stale form that
     # still posts the old simple plan_* fields is converted to the
     # equivalent cards instead of writing a second pricing copy.
-    def _num(value):
-        text = str(value or "")
+    def _digits(value):
+        text = str(value or "").strip()
         for fa_digit, en_digit in zip("۰۱۲۳۴۵۶۷۸۹", "0123456789"):
             text = text.replace(fa_digit, en_digit)
         for ar_digit, en_digit in zip("٠١٢٣٤٥٦٧٨٩", "0123456789"):
             text = text.replace(ar_digit, en_digit)
-        return re.sub(r"[^0-9.]", "", text)
+        return text
 
     def _int_field(name):
-        text = _num(form.get(name))
-        return int(float(text)) if text else 0
+        # Strict: grouped digits only. "-500" must not become
+        # 500, "1.5" must not become 1 and "1e9" must not
+        # become 19 by stripping characters.
+        text = re.sub(r"[\s,٬_]", "", _digits(form.get(name)))
+        if not text:
+            return 0
+        if not re.fullmatch(r"[0-9]+", text):
+            raise ValueError(name)
+        return int(text)
+
+    def _cap_field(name, allow_float=False):
+        # Unlimited only via its switch; an empty typed cap with
+        # the switch off is an error, never stored as unlimited.
+        value, error = parse_cap_field(
+            form, name, allow_float=allow_float)
+        if error:
+            raise ValueError(name)
+        return value
+
+    def _float_field(name):
+        text = re.sub(r"[\s,٬_]", "", _digits(form.get(name)))
+        if not text:
+            return 0.0
+        if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", text):
+            raise ValueError(name)
+        return float(text)
 
     offers = None
     offer_error = None
     if "offer_count" in form:
         offers = []
         try:
-            offer_count = int(form.get("offer_count") or 0)
+            _oc = str(form.get("offer_count") or "0").strip()
+            if not re.fullmatch(r"[0-9]+", _oc):
+                raise ValueError("offer_count")
+            offer_count = int(_oc)
         except ValueError:
             offer_count = 0
+            offer_error = "invalid"
         for index in range(max(0, min(offer_count, 50))):
             offer_id = (form.get("offer_%d_id" % index) or "").strip()
             offer_plans = normalize_allowed_plans(
@@ -10597,10 +10928,11 @@ def handle_bot_settings(app, req, conn):
                         "offer_%d_months" % index),
                     "duration_days": _int_field(
                         "offer_%d_days" % index),
-                    "max_clients": _int_field(
+                    "max_clients": _cap_field(
                         "offer_%d_max_clients" % index),
-                    "volume_gb": float(_num(
-                        form.get("offer_%d_volume_gb" % index)) or 0),
+                    "volume_gb": _cap_field(
+                        "offer_%d_volume_gb" % index,
+                        allow_float=True),
                     "enabled": bool(
                         form.get("offer_%d_enabled" % index)),
                     "label_fa": (form.get(
@@ -10672,10 +11004,14 @@ def handle_bot_settings(app, req, conn):
         messages = {
             "invalid": (
                 "Sale packages are invalid: each needs at least one "
-                "plan, non-negative price/cap/volume and a positive "
-                "duration." if lang == "en" else
+                "plan, plain non-negative whole numbers for "
+                "price/duration/cap (no minus, decimal or "
+                "exponent), a non-negative volume and a "
+                "positive duration." if lang == "en" else
                 "بسته‌های فروش معتبر نیستند: هر بسته حداقل یک پلن، "
-                "قیمت/سقف/حجم نامنفی و مدت مثبت لازم دارد."),
+                "عدد صحیح نامنفی ساده برای قیمت/مدت/سقف (بدون "
+                "منفی، اعشار یا نماد علمی)، حجم نامنفی و مدت "
+                "مثبت لازم دارد."),
             "duplicate": (
                 "Two sale packages are identical; change or delete "
                 "one." if lang == "en" else
@@ -12270,9 +12606,14 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                 return secret_page(
                     "API key" if en else "کلید API", raw)
             if sub_action == "revoke":
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE api_keys SET enabled=0,revoked_at=?,"
                     "updated_at=? WHERE id=?", (now, now, key_id))
+                if cur.rowcount == 0:
+                    conn.rollback()
+                    return _advanced_error(req, (
+                        "API key not found." if en else
+                        "کلید API پیدا نشد."), 404)
                 conn.commit()
                 return redirect(req, back + "advanced_saved")
             return _advanced_error(req, (
@@ -12789,11 +13130,25 @@ def handle_backup_snapshot_action(app, req, conn, name, action):
             req, "/admin/settings?tab=backup&msg=backup_restored"
                  "&snapshot=" + name)
     if action == "delete":
-        for path in (item["path"], item["path"] + ".meta.json"):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        try:
+            os.remove(item["path"])
+        except FileNotFoundError:
+            pass  # already gone: the goal state holds
+        except OSError as exc:
+            return _advanced_error(req, (
+                "Snapshot could not be deleted: %s" % exc
+                if en else
+                "اسنپ‌شات حذف نشد: %s" % exc), 500)
+        try:
+            os.remove(item["path"] + ".meta.json")
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return _advanced_error(req, (
+                "Snapshot deleted but its metadata could not "
+                "be removed: %s" % exc if en else
+                "اسنپ‌شات حذف شد ولی متادیتای آن پاک نشد: %s"
+                % exc), 500)
         return redirect(req, "/admin/settings?tab=backup")
     if action == "restore":
         if not req.form.get("confirm_restore"):
@@ -14744,21 +15099,7 @@ def effective_user_status_key(conn, user, now):
         wallet = conn.execute(
             "SELECT * FROM reseller_wallets WHERE reseller_id=?",
             (reseller_id,)).fetchone()
-        mode = wallet["billing_mode"] if wallet is not None \
-            else "legacy"
-        if reseller["expires_at"] and \
-                int(reseller["expires_at"]) <= now and \
-                mode == "legacy":
-            return "disabled"
-        if mode == "legacy":
-            pass
-        elif mode == "trial" and wallet["trial_ends_at"] and \
-                now < int(wallet["trial_ends_at"]):
-            pass
-        elif int(wallet["balance_micro"] or 0) > 0 and \
-                not wallet["suspended"]:
-            pass
-        else:
+        if not reseller_service_active(reseller, wallet, now):
             return "disabled"
     return "active"
 
@@ -14771,6 +15112,7 @@ def _assigned_user_config(user, node, gateway_enabled, now,
     if user["reseller_id"]:
         reseller_ok = bool(reseller) and bool(reseller["enabled"]) \
             and wallet_active \
+            and not panel_offer_expired(reseller, now) \
             and not (expiry_applies and reseller["expires_at"]
                      and int(reseller["expires_at"]) <= now)
         if not reseller_ok and status == "active":
@@ -14897,11 +15239,13 @@ def _gateway_config_fingerprint(conn, gateway):
              "u.usage_reset_at FROM node_users u JOIN nodes n "
              "ON n.id=u.node_id WHERE n.gateway_id=? "
              "ORDER BY u.rowid", (gid,)),
-            ("SELECT id,enabled,expires_at FROM resellers "
+            ("SELECT id,enabled,expires_at,panel_offer_expires_at,"
+             "traffic_cap_bytes,max_users FROM resellers "
              "WHERE id IN " + referenced + " OR id=" + owner +
              " ORDER BY id", (gid, gid)),
             ("SELECT reseller_id,billing_mode,suspended,"
-             "trial_ends_at,CASE WHEN balance_micro>0 THEN 1 "
+             "trial_ends_at,manual_traffic_used_bytes,"
+             "CASE WHEN balance_micro>0 THEN 1 "
              "ELSE 0 END FROM reseller_wallets "
              "WHERE reseller_id IN " + referenced +
              " OR reseller_id=" + owner +
@@ -15038,20 +15382,7 @@ def gateway_config(conn, gateway, now=None, app=None,
             if wallet is None:
                 wallet_active[rid] = (True, True)
                 continue
-            if not rrow["enabled"]:
-                active = False
-            elif wallet["billing_mode"] == "legacy":
-                active = True
-            elif wallet["billing_mode"] == "trial" and \
-                    wallet["trial_ends_at"] and \
-                    now < int(wallet["trial_ends_at"]):
-                active = True
-            elif reseller_active(rrow, now) or \
-                    wallet["billing_mode"] != "legacy":
-                active = int(wallet["balance_micro"] or 0) > 0 \
-                    and not wallet["suspended"]
-            else:
-                active = False
+            active = reseller_service_active(rrow, wallet, now)
             wallet_active[rid] = (
                 active, wallet["billing_mode"] == "legacy")
         _decrypt_cache = {}
@@ -16553,7 +16884,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.56"
+PANEL_VERSION = "1.0.57"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -16632,7 +16963,14 @@ def fetch_panel_update(opener=None):
 
 
 def panel_update_status(app, conn, force=False, opener=None):
-    """Cached update status; checks GitHub at most every 6 hours."""
+    """Cached update status; checks GitHub at most every 6 hours.
+
+    A failed fetch is reported honestly (``check_failed``): it
+    never advances ``panel_update_checked_at`` (the last
+    SUCCESSFUL check), never overwrites the cached latest
+    release, and never reads as "up to date". Failures are
+    throttled by a separate last-attempt stamp so a broken
+    network is not retried on every page load."""
     now = app.now()
     cached = {}
     try:
@@ -16640,21 +16978,32 @@ def panel_update_status(app, conn, force=False, opener=None):
             conn, "panel_update_latest", "") or "{}")
     except Exception:
         cached = {}
-    try:
-        checked = int(get_setting(
-            conn, "panel_update_checked_at", "0") or 0)
-    except ValueError:
-        checked = 0
+    def _stamp(key):
+        try:
+            return int(get_setting(conn, key, "0") or 0)
+        except ValueError:
+            return 0
+    checked = _stamp("panel_update_checked_at")
+    attempt = _stamp("panel_update_last_attempt_at")
+    check_failed = get_setting(
+        conn, "panel_update_check_failed", "") == "1"
     if not isinstance(cached, dict):
         cached = {}
-    if force or now - checked >= 6 * 3600 or not cached:
+    if force or now - max(checked, attempt) >= 6 * 3600 \
+            or (not cached and not attempt):
         found = fetch_panel_update(opener)
-        checked = now
-        set_setting(conn, "panel_update_checked_at", now)
+        set_setting(conn, "panel_update_last_attempt_at", now)
         if found:
             cached = found
+            checked = now
+            check_failed = False
+            set_setting(conn, "panel_update_checked_at", now)
             set_setting(conn, "panel_update_latest",
                         json.dumps(found))
+            set_setting(conn, "panel_update_check_failed", "0")
+        else:
+            check_failed = True
+            set_setting(conn, "panel_update_check_failed", "1")
         conn.commit()
     if not cached:
         cached = {"version": PANEL_VERSION,
@@ -16670,8 +17019,8 @@ def panel_update_status(app, conn, force=False, opener=None):
         cached.get("version")) > _version_tuple(PANEL_VERSION) \
         and not cached["blacklisted"]
     cached["checked_at"] = checked
+    cached["check_failed"] = bool(check_failed)
     return cached
-
 
 _UPDATE_CORE_MODULES = ("app.py", "dns_sales.py", "miniapp.py",
                         "gateways.py")
@@ -16983,6 +17332,8 @@ def _recover_update_journal_locked(app, install_dir, conn=None,
                             target)
                 set_setting(conn, "panel_update_latest", "")
                 set_setting(conn, "panel_update_checked_at", 0)
+                set_setting(conn, "panel_update_last_attempt_at", 0)
+                set_setting(conn, "panel_update_check_failed", "0")
                 set_setting(conn, "auto_update_last_result",
                             "ok: نسخه %s بعد از Restart سالم "
                             "تأیید شد." % target)
@@ -17618,6 +17969,10 @@ def _apply_panel_update_locked(app, conn, opener=None,
                        "نمی‌کند. برای تلاش دستی، اول آن را از "
                        "لیست سیاه در همین صفحه بردارید."
                        % status.get("version"))
+    if status.get("check_failed") and not status.get("available"):
+        return False, ("بررسی نسخهٔ تازه ناموفق بود (دریافت از "
+                       "GitHub انجام نشد)؛ معلوم نیست آپدیتی هست "
+                       "یا نه. اتصال را بررسی و دوباره تلاش کنید.")
     if not status.get("available"):
         return False, "نسخه تازه‌ای نیست؛ پنل به‌روز است."
     if not status.get("sha256"):
@@ -17744,6 +18099,8 @@ def _apply_panel_update_locked(app, conn, opener=None,
     # back automatically and blacklists the version.
     set_setting(conn, "panel_update_latest", "")
     set_setting(conn, "panel_update_checked_at", 0)
+    set_setting(conn, "panel_update_last_attempt_at", 0)
+    set_setting(conn, "panel_update_check_failed", "0")
     conn.commit()
     # Keep only the newest (validated) backup.
     _prune_update_backups(app, keep_path=backup_path)
@@ -17816,6 +18173,8 @@ def _rollback_panel_update_locked(app, conn, install_dir=None):
     set_setting(conn, "panel_update_applied_version", "")
     set_setting(conn, "panel_update_latest", "")
     set_setting(conn, "panel_update_checked_at", 0)
+    set_setting(conn, "panel_update_last_attempt_at", 0)
+    set_setting(conn, "panel_update_check_failed", "0")
     conn.commit()
     _prune_update_backups(app, keep_path=snapshot_path)
     _touch_restart(app, install_dir)
@@ -17836,9 +18195,20 @@ def handle_panel_update(app, req, conn):
     if req.method == "POST":
         action = (req.form.get("action") or "").strip()
         if action == "check":
-            panel_update_status(app, conn, force=True)
-            message = ("Version check done." if en
-                       else "بررسی نسخه انجام شد.")
+            _st = panel_update_status(app, conn, force=True)
+            if _st.get("check_failed"):
+                message_ok = False
+                message = (
+                    "Version check failed: the release could not "
+                    "be fetched, so it is unknown whether an "
+                    "update exists. Check the connection and "
+                    "retry." if en else
+                    "بررسی نسخه ناموفق بود: دریافت نسخه از "
+                    "GitHub انجام نشد و معلوم نیست آپدیتی هست "
+                    "یا نه؛ اتصال را بررسی و دوباره تلاش کنید.")
+            else:
+                message = ("Version check done." if en
+                           else "بررسی نسخه انجام شد.")
         elif action == "apply":
             message_ok, message = apply_panel_update(app, conn)
         elif action == "unblacklist":
@@ -17878,6 +18248,11 @@ def handle_panel_update(app, req, conn):
                 % fa_digits(latest, lang) if en else
                 "⛔ نسخه %s قبلاً خراب نصب شد و در لیست سیاه است"
                 % fa_digits(latest, lang))
+    elif status.get("check_failed"):
+        head = ("⚠ Version check failed — unknown whether an "
+                "update exists" if en else
+                "⚠ بررسی نسخه ناموفق بود — معلوم نیست آپدیتی "
+                "هست یا نه")
     else:
         head = "✅ Panel is up to date" if en else "✅ پنل به‌روز است"
     apply_button = ""
@@ -18176,6 +18551,7 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
             return _nodes_error(
                 req, "This gateway is not pending approval." if en else
                 "این سرور نود در انتظار تأیید نیست.")
+        _settle_gateway_billing(conn, gateway_id, now)
         # Secure rotation: a fresh final credential replaces any old
         # one now; it is delivered via the provisional heartbeat and
         # the provisional dies when the final is first used.
@@ -18204,6 +18580,7 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
             return _nodes_error(
                 req, "This gateway is not pending approval." if en else
                 "این سرور نود در انتظار تأیید نیست.")
+        _settle_gateway_billing(conn, gateway_id, now)
         conn.execute(
             "UPDATE gateways SET approval_status='rejected',"
             "rejected_at=?,credential_hash='',"
@@ -18310,6 +18687,7 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
         conn.commit()
         return redirect(req, "/admin/nodes?msg=saved")
     if action == "revoke-credential":
+        _settle_gateway_billing(conn, gateway_id, now)
         conn.execute(
             "UPDATE gateways SET credential_hash='',"
             "prev_credential_hash='',prev_expires_at=NULL,"
@@ -18748,9 +19126,7 @@ def _user_form_fields(lang, values=None, allowed_plans=None,
         '</div>'
         '<div class="grid2">'
         '<div><label>%s</label><select name="plan">%s</select></div>'
-        '<div><label>%s</label>'
-        '<input type="number" name="traffic_cap_gb" dir="ltr" min="0" '
-        'step="any" value="%s"></div>'
+        '<div><label>%s</label>%s</div>'
         '</div>'
         '%s'
         '<div class="grid2">'
@@ -18765,8 +19141,10 @@ def _user_form_fields(lang, values=None, allowed_plans=None,
         % ("Customer" if en else "مشتری", val("customer"),
            "Username" if en else "نام کاربری", val("username"),
            "Plan" if en else "پلن", plan_options_html + plan_note,
-           "Traffic cap (GB, 0 = unlimited)" if en else
-           "سقف ترافیک (گیگابایت، ۰ = نامحدود)", val("traffic_cap_gb"),
+           "Traffic cap (GB)" if en else "سقف ترافیک (گیگابایت)",
+           cap_field_html("traffic_cap_gb",
+                          v.get("traffic_cap_gb") or 0, lang,
+                          step="any"),
            registered_ip_note,
            "Number of clients (number of IPs that can be registered)" if en else
            "تعداد کلاینت (تعداد IP های قابل ثبت)",
@@ -18805,8 +19183,15 @@ def parse_node_user_form(req, existing_registered_ip="",
     # Ignore any submitted value so create starts empty and edit keeps
     # the IPs already registered by the user.
     registered_ip = existing_registered_ip or ""
+    cap_gb, _cap_err = parse_cap_field(
+        form, "traffic_cap_gb", allow_float=True)
+    if _cap_err:
+        return None, (
+            "Type the traffic cap or turn Unlimited on; an empty "
+            "cap is not unlimited." if en else
+            "حجم را وارد کنید یا «نامحدود» را روشن کنید؛ خالی "
+            "یعنی نامحدود نیست.")
     try:
-        cap_gb = float(form.get("traffic_cap_gb") or 0)
         raw_clients = str(form.get("max_clients") or "1").strip()
         raw_clients = raw_clients.translate(str.maketrans(
             "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
@@ -18887,7 +19272,10 @@ def parse_node_user_form(req, existing_registered_ip="",
     return {
         "customer": customer, "username": username, "plan": plan,
         "registered_ip": registered_ip,
-        "traffic_cap_bytes": int(cap_gb * 1024 ** 3),
+        # PAYG traffic is unlimited by model; never store a
+        # cap that would not be enforced.
+        "traffic_cap_bytes": 0 if billing_mode == "payg"
+        else int(cap_gb * 1024 ** 3),
         "max_clients": max_clients, "expires_at": expires_at,
         "download_enabled": download_enabled,
         "custom_policies": custom_policies,
@@ -19044,16 +19432,20 @@ def handle_node_user_action(app, req, conn, user_id, action):
         new_expiry = None
         if user["expires_at"]:
             new_expiry = max(now, int(user["expires_at"])) + 30 * 86400
-        conn.execute("UPDATE node_users SET expires_at=?,enabled=1,"
+        # Extend extends expiry only: it must not lift an
+        # operator suspension (enabled=0), like REST renew.
+        conn.execute("UPDATE node_users SET expires_at=?,"
                      "updated_at=? WHERE id=?",
                      (new_expiry, now, user_id))
         bump_gateway_config(conn, gateway_id, now)
         log_node_event(conn, gateway_id, "user_extended",
                        "username=%s" % user["username"], req.ip, now,
                        node_id=user["node_id"])
-        emit_webhook_event(conn, "client.renewed", {
-            "client": _rest_client_json(
-                conn, get_node_user(conn, user_id), now)}, now=now)
+        if user["expires_at"]:
+            emit_webhook_event(conn, "client.renewed", {
+                "client": _rest_client_json(
+                    conn, get_node_user(conn, user_id), now)},
+                now=now)
         conn.commit()
         kick_webhook_delivery(app)
         return redirect(req, "/admin/users?msg=user_saved")
@@ -19258,6 +19650,158 @@ def get_reseller_wallet(conn, reseller_id):
         return None
 
 
+
+def _row_value(row, key, default=None):
+    try:
+        return row[key] if key in row.keys() else default
+    except Exception:
+        return default
+
+
+def manual_panel_expired(reseller, now):
+    """Manual (دستی) fixed term over: purchased-product end or an
+    admin-set expiry on the manual panel."""
+    for key in ("panel_offer_expires_at", "expires_at"):
+        value = _row_value(reseller, key)
+        if value and int(value) <= int(now):
+            return True
+    return False
+
+
+def panel_offer_expired(reseller, now):
+    value = _row_value(reseller, "panel_offer_expires_at")
+    return bool(value and int(value) <= int(now))
+
+
+def _manual_seen(wallet):
+    try:
+        data = json.loads(
+            _row_value(wallet, "manual_traffic_seen") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    seen = {}
+    for key, value in data.items():
+        try:
+            seen[str(key)] = max(0, int(value or 0))
+        except (TypeError, ValueError):
+            continue
+    return seen
+
+
+def manual_traffic_baseline(conn, reseller_id):
+    """{user_id: usage_bytes} now — renewal/conversion baseline so
+    only consumption from this moment counts toward the new cap."""
+    return {row[0]: max(0, int(row[1] or 0)) for row in conn.execute(
+        "SELECT id,usage_bytes FROM node_users WHERE reseller_id=?",
+        (reseller_id,)).fetchall()}
+
+
+def sync_manual_wallet(conn, wallet, reseller, now):
+    """Fold the manual panel's users' traffic into the term
+    accumulator and flip suspension when the term or the traffic
+    cap runs out (and back on renewal). Per-user last-seen values
+    make the total survive per-user resets (post-reset bytes count
+    again) and deletions (counted bytes stay counted). Data is
+    never deleted on exhaustion — panel and users pause until
+    renewed. Caller commits."""
+    now = int(now)
+    seen = _manual_seen(wallet)
+    used = max(0, int(_row_value(
+        wallet, "manual_traffic_used_bytes") or 0))
+    present = set()
+    for user_id, usage in conn.execute(
+            "SELECT id,usage_bytes FROM node_users "
+            "WHERE reseller_id=?", (reseller["id"],)).fetchall():
+        total = max(0, int(usage or 0))
+        present.add(user_id)
+        prev = seen.get(user_id)
+        if prev is None:
+            used += total
+        elif total >= prev:
+            used += total - prev
+        else:
+            used += total  # per-user reset: new bytes count again
+        seen[user_id] = total
+    for user_id in list(seen):
+        if user_id not in present:
+            del seen[user_id]
+    cap = int(reseller["traffic_cap_bytes"] or 0)
+    suspended = manual_panel_expired(reseller, now) or (
+        cap > 0 and used >= cap)
+    conn.execute(
+        "UPDATE reseller_wallets SET manual_traffic_used_bytes=?,"
+        "manual_traffic_seen=?,last_billed_at=MAX(last_billed_at,?),"
+        "updated_at=? WHERE reseller_id=?",
+        (used, json.dumps(seen), now, now, reseller["id"]))
+    fresh = get_reseller_wallet(conn, reseller["id"])
+    if fresh is not None:
+        _set_wallet_suspended(conn, fresh, suspended, now)
+    return get_reseller_wallet(conn, reseller["id"])
+
+
+def reseller_service_active(reseller, wallet, now):
+    """Stored-state service check, one rule for every surface.
+
+    Legacy: admin expiry only. Trial: its window. Pay as you go:
+    balance + not suspended. Manual (دستی): fixed term running,
+    traffic cap not spent, not suspended. A purchased-product
+    term end (panel_offer_expires_at) binds every mode. A disabled
+    panel never serves."""
+    now = int(now)
+    if not reseller or not reseller["enabled"]:
+        return False
+    if panel_offer_expired(reseller, now):
+        return False
+    mode = wallet["billing_mode"] if wallet is not None else "legacy"
+    if mode == "legacy":
+        return not (reseller["expires_at"] and
+                    int(reseller["expires_at"]) <= now)
+    if mode == "manual":
+        if manual_panel_expired(reseller, now):
+            return False
+        cap = int(reseller["traffic_cap_bytes"] or 0)
+        used = int(_row_value(
+            wallet, "manual_traffic_used_bytes") or 0)
+        if cap > 0 and used >= cap:
+            return False
+        return not wallet["suspended"]
+    if _trial_active(wallet, now):
+        return True
+    return int(wallet["balance_micro"] or 0) > 0 and \
+        not wallet["suspended"]
+
+
+def _trial_active(wallet, now):
+    """Trial wallet still in its free window. A NULL
+    trial_ends_at means an unlimited trial (the admin cleared
+    the expiry), NOT an already-ended one: it must never flip
+    the panel to PAYG/suspended on its own."""
+    if wallet is None or wallet["billing_mode"] != "trial":
+        return False
+    ends = wallet["trial_ends_at"] \
+        if "trial_ends_at" in wallet.keys() else None
+    return not ends or int(now) < int(ends)
+
+
+def _convert_trial_user_cap(conn, reseller_id, now):
+    """Trial -> PAYG conversion stamps the paid panel cap.
+
+    Only when the reseller still carries the trial cap: a cap
+    the admin set by hand for this reseller is preserved.
+    Existing users are never deleted by the change.
+    """
+    trial_cap = get_int_setting(
+        conn, "dns_sales_panel_trial_max_users", 5, 1, 100000)
+    paid_cap = get_int_setting(
+        conn, "dns_sales_panel_max_users", 0, 0, 1000000)
+    conn.execute(
+        "UPDATE resellers SET max_users=?,updated_at=? "
+        "WHERE id=? AND max_users=?",
+        (paid_cap, now, reseller_id, trial_cap))
+
+
 def _wallet_tx(conn, reseller_id, amount_micro, balance_after,
                kind, now, order_id="", period_start=None,
                period_end=None, detail=""):
@@ -19347,11 +19891,9 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
     # with a positive balance. Anything else takes the lock
     # and re-reads under it.
     peek = get_reseller_wallet(conn, reseller_id)
-    if peek is not None and (
+    if peek is not None and peek["billing_mode"] != "manual" and (
             peek["billing_mode"] == "legacy"
-            or (peek["billing_mode"] == "trial"
-                and peek["trial_ends_at"]
-                and now < int(peek["trial_ends_at"]))
+            or _trial_active(peek, now)
             or (now <= int(peek["last_billed_at"] or now)
                 and int(peek["balance_micro"] or 0) > 0)):
         return peek
@@ -19360,6 +19902,12 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
     if wallet is None or wallet["billing_mode"] == "legacy":
         return wallet
     reseller = get_reseller(conn, reseller_id)
+    if wallet["billing_mode"] == "manual":
+        # دستی: no wallet accrual — fold user traffic into the
+        # term accumulator and suspend on term/volume exhaustion.
+        if reseller is None:
+            return wallet
+        return sync_manual_wallet(conn, wallet, reseller, now)
     if reseller is not None and not reseller["enabled"]:
         # Disabled panel: no fixed fee, no per-user fee. Advance
         # the billing clock so re-enabling resumes from then, not
@@ -19385,6 +19933,7 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
                 "UPDATE resellers SET expires_at=NULL,updated_at=? "
                 "WHERE id=? AND expires_at=?",
                 (now, reseller_id, int(wallet["trial_ends_at"])))
+            _convert_trial_user_cap(conn, reseller_id, now)
             wallet = get_reseller_wallet(conn, reseller_id)
         if wallet["billing_mode"] == "payg" and \
                 int(wallet["balance_micro"] or 0) <= 0:
@@ -19393,7 +19942,9 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
     start = int(wallet["last_billed_at"] or now)
     trial_end = wallet["trial_ends_at"]
     if wallet["billing_mode"] == "trial":
-        if trial_end and now < int(trial_end):
+        if not trial_end or now < int(trial_end):
+            # Unlimited trial (no end date) or still inside it:
+            # nothing accrues and it never converts to PAYG.
             return wallet
         # Trial over: billing starts at trial end, never before.
         start = max(start, int(trial_end or now))
@@ -19409,6 +19960,7 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
                 "UPDATE resellers SET expires_at=NULL,updated_at=? "
                 "WHERE id=? AND expires_at=?",
                 (now, reseller_id, int(trial_end)))
+        _convert_trial_user_cap(conn, reseller_id, now)
         wallet = get_reseller_wallet(conn, reseller_id)
     if now <= start:
         if int(wallet["balance_micro"] or 0) <= 0:
@@ -19601,6 +20153,12 @@ def credit_reseller_wallet(conn, reseller_id, amount_toman,
     amount = amount_toman * MICRO
     _wallet_write_lock(conn)
     wallet = ensure_reseller_wallet(conn, reseller_id, now=now)
+    if wallet is not None and wallet["billing_mode"] == "manual":
+        # دستی has no wallet to charge; renewal is a manual
+        # product purchase, never a top-up.
+        raise ValueError(
+            "این پنل دستی است و کیف پول ندارد؛ برای تمدید محصول "
+            "دستی بخرید.")
     # Settle usage first so a charge after suspension is not eaten
     # by the suspended period, then credit.
     wallet = bill_reseller_wallet(conn, reseller_id, now)
@@ -19647,8 +20205,7 @@ def credit_reseller_wallet(conn, reseller_id, amount_toman,
         return get_reseller_wallet(conn, reseller_id), False
     conn.execute("RELEASE rmd_wallet_credit")
     wallet = get_reseller_wallet(conn, reseller_id)
-    if not (mode == "trial" and wallet["trial_ends_at"] and
-            now < int(wallet["trial_ends_at"])):
+    if not _trial_active(wallet, now):
         _set_wallet_suspended(conn, wallet, False, now)
     wallet = get_reseller_wallet(conn, reseller_id)
     emit_webhook_event(conn, "wallet.charged", {
@@ -19675,6 +20232,9 @@ def debit_reseller_wallet(conn, reseller_id, amount_toman,
     amount = amount_toman * MICRO
     _wallet_write_lock(conn)
     wallet = bill_reseller_wallet(conn, reseller_id, now)
+    if wallet is not None and wallet["billing_mode"] == "manual":
+        raise ValueError(
+            "این پنل دستی است و کیف پول ندارد.")
     if order_id:
         seen = conn.execute(
             "SELECT 1 FROM reseller_wallet_tx "
@@ -19722,23 +20282,7 @@ def reseller_wallet_state(conn, reseller, now=None, bill=True):
         conn, reseller["id"], now=now)
     if bill:
         wallet = bill_reseller_wallet(conn, reseller["id"], now)
-    if not reseller_active(reseller, now):
-        # PAYG panels have no expiry; reseller_active only fails
-        # here when disabled or a legacy expiry passed.
-        if not reseller["enabled"]:
-            return wallet, False
-        if wallet["billing_mode"] != "legacy":
-            pass
-        else:
-            return wallet, False
-    if wallet["billing_mode"] == "legacy":
-        return wallet, True
-    if wallet["billing_mode"] == "trial" and \
-            wallet["trial_ends_at"] and \
-            now < int(wallet["trial_ends_at"]):
-        return wallet, True
-    return wallet, int(wallet["balance_micro"] or 0) > 0 and \
-        not wallet["suspended"]
+    return wallet, reseller_service_active(reseller, wallet, now)
 
 
 def track_reseller_user_billing(conn, user_id, reseller_id, now):
@@ -19795,8 +20339,113 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
                " checked" if node["id"] in selected_nodes else "",
                esc(node["gateway_name"]), esc(node["name"]),
                esc(node["tenant_id"])))
-    return (
+    prices = payg_prices(conn)
+    mode = v.get("billing_mode") or ""
+    # Panel type first, neither model pre-selected on create: the
+    # admin picks Pay as you go or دستی (Manual), then sees that
+    # model's form. On edit the current type is shown/checked and
+    # may be changed (conversion), legacy/trial included.
+    type_choices = [("payg", "Pay as you go",
+                     "Panel wallet; fixed fee + per active user, "
+                     "with a minimum charge. Active while balance "
+                     "remains." if en else
+                     "کیف پول پنل؛ هزینهٔ ثابت + هر کاربر فعال، با "
+                     "حداقل شارژ. تا وقتی موجودی هست پنل فعال است."),
+                    ("manual", "Manual" if en else "دستی",
+                     "Fixed duration, user cap, traffic cap and a "
+                     "fixed price; when duration or volume ends, "
+                     "the panel and its users pause until renewal "
+                     "and no data is deleted." if en else
+                     "مدت ثابت، سقف تعداد کاربر، سقف حجم ترافیک و "
+                     "قیمت ثابت؛ بعد از تمام‌شدن مدت یا حجم، پنل و "
+                     "کاربران تا تمدید غیرفعال می‌شوند و داده پاک "
+                     "نمی‌شود.")]
+    if not creating:
+        type_choices += [
+            ("trial", "Trial" if en else "تست", ""),
+            ("legacy", "Legacy" if en else "قدیمی", "")]
+    type_html = (
+        '<div class="card" style="margin:0 0 14px;padding:14px" '
+        'data-panel-type-picker>'
+        '<input type="hidden" name="billing_mode_ui" value="1">'
+        '<h3>%s</h3>%s</div>'
+        % ("Choose the reseller panel type" if en else
+           "نوع پنل نمایندگی را انتخاب کنید",
+           "".join(
+               '<label class="check"><input type="radio" '
+               'name="billing_mode" value="%s" data-panel-type%s>'
+               '<span><b>%s</b>'
+               '<span class="sub" style="display:block">%s</span>'
+               '</span></label>'
+               % (value,
+                  " checked" if (not creating and mode == value)
+                  else "",
+                  esc(label), esc(desc))
+               for value, label, desc in type_choices)))
+    payg_html = (
+        '<div data-panel-model="payg"%s>'
+        '<p class="muted small">%s</p>'
+        '<div class="grid2"><div><label>%s</label>'
+        '<input type="number" name="initial_balance" dir="ltr" '
+        'min="0" step="1" value="%s"></div></div></div>'
+        % ("" if (not creating and mode == "payg") else " hidden",
+           ("Pay as you go: panel wallet at a fixed %s Toman/hour "
+            "+ %s Toman/hour per active user, minimum charge %s "
+            "Toman; when the balance runs out the panel pauses "
+            "until charged." % (
+                "{:,}".format(prices["fixed_hourly"]),
+                "{:,}".format(prices["user_hourly"]),
+                "{:,}".format(prices["min_charge"]))) if en else
+           ("Pay as you go: کیف پول پنل با هزینهٔ ثابت %s تومان/ساعت "
+            "+ هر کاربر فعال %s تومان/ساعت و حداقل شارژ %s تومان؛ "
+            "با تمام‌شدن موجودی پنل تا شارژ بعدی متوقف می‌شود." % (
+                "{:,}".format(prices["fixed_hourly"]),
+                "{:,}".format(prices["user_hourly"]),
+                "{:,}".format(prices["min_charge"]))),
+           "Initial panel wallet balance (Toman)" if en else
+           "موجودی اولیهٔ کیف پول پنل (تومان)",
+           val("initial_balance") or (
+               str(prices["min_charge"]) if creating else "0")))
+    manual_html = (
+        '<div data-panel-model="manual"%s>'
         '<div class="grid2">'
+        '<div><label>%s</label>%s</div>'
+        '<div><label>%s</label>'
+        '<input type="number" name="manual_price" dir="ltr" '
+        'min="0" step="1" value="%s"></div>'
+        '</div></div>'
+        % ("" if (not creating and mode == "manual") else " hidden",
+           "Manual panel duration" if en else "مدت پنل دستی",
+           cap_field_html(
+               "manual_duration_days",
+               v.get("manual_duration_days")
+               if v.get("manual_duration_days") is not None
+               else (30 if creating else 0), lang,
+               max_value=36500),
+           "Fixed price (Toman)" if en else "قیمت ثابت (تومان)",
+           val("manual_price")))
+    type_js = (
+        "<script>(function(){"
+        "var picker=document.currentScript.previousElementSibling;"
+        "while(picker&&!picker.querySelector('[data-panel-type]'))"
+        "picker=picker.previousElementSibling;"
+        "if(!picker)return;"
+        "var form=picker.closest('form');if(!form)return;"
+        "function sync(){var sel=form.querySelector("
+        "'[data-panel-type]:checked');"
+        "form.querySelectorAll('[data-panel-model]').forEach("
+        "function(el){el.hidden=!sel||"
+        "el.getAttribute('data-panel-model')!==sel.value;});"
+        "var rest=form.querySelector('[data-panel-rest]');"
+        "if(rest)rest.hidden=!sel;}"
+        "form.querySelectorAll('[data-panel-type]').forEach("
+        "function(r){r.addEventListener('change',sync);});"
+        "sync();})();</script>")
+    rest_hidden = ' hidden' if creating else ""
+    return (
+        type_html + type_js
+        + '<div data-panel-rest%s>' % rest_hidden
+        + '<div class="grid2">'
         '<div><label>%s *</label>'
         '<input type="text" name="username" dir="ltr" required '
         'maxlength="64" value="%s"></div>'
@@ -19811,13 +20460,16 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
         '<input type="text" name="brand_name" maxlength="80" '
         'value="%s"></div>'
         '</div>'
-        '<div class="grid2">'
-        '<div><label>%s</label>'
-        '<input type="number" name="max_users" dir="ltr" min="0" '
-        'step="1" value="%s"></div>'
-        '<div><label>%s</label>'
-        '<input type="number" name="traffic_cap_gb" dir="ltr" min="0" '
-        'step="any" value="%s"></div>'
+        % ("Username" if en else "نام کاربری", val("username"),
+           "Password" if en else "رمز عبور",
+           " *" if creating else
+           (" (empty = unchanged)" if en else " (خالی = بدون تغییر)"),
+           "Name" if en else "نام", val("name"),
+           "Brand name" if en else "نام برند", val("brand_name"))
+        + payg_html + manual_html
+        + ('<div class="grid2">'
+        '<div><label>%s</label>%s</div>'
+        '<div><label>%s</label>%s</div>'
         '</div>'
         '<label>%s</label>'
         '<input type="datetime-local" name="expires_at_input" value="%s">'
@@ -19831,16 +20483,13 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
         '<input type="password" name="bot_token" dir="ltr" '
         'autocomplete="off" placeholder="%s"></div>'
         '</div>'
-        % ("Username" if en else "نام کاربری", val("username"),
-           "Password" if en else "رمز عبور",
-           " *" if creating else
-           (" (empty = unchanged)" if en else " (خالی = بدون تغییر)"),
-           "Name" if en else "نام", val("name"),
-           "Brand name" if en else "نام برند", val("brand_name"),
-           "Max users (0 = unlimited)" if en else
-           "سقف کاربر (۰ = نامحدود)", val("max_users"),
-           "Traffic cap GB (0 = unlimited)" if en else
-           "سقف حجم گیگابایت (۰ = نامحدود)", val("traffic_cap_gb"),
+        % ("User cap" if en else "سقف کاربر",
+           cap_field_html("max_users", v.get("max_users") or 0,
+                          lang, max_value=1000000),
+           "Traffic cap (GB)" if en else "سقف حجم (گیگ)",
+           cap_field_html("traffic_cap_gb",
+                          v.get("traffic_cap_gb") or 0, lang,
+                          step="any"),
            "Reseller expiry (Tehran, empty = none)" if en else
            "انقضای نمایندگی (تهران، خالی = بدون انقضا)",
            val("expires_at_input"),
@@ -19885,7 +20534,7 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
            val("bot_username"),
            "Sales bot token" if en else "توکن ربات فروش",
            "stored encrypted, never shown" if en else
-           "رمزنگاری‌شده ذخیره می‌شود و نمایش داده نمی‌شود")
+           "رمزنگاری‌شده ذخیره می‌شود و نمایش داده نمی‌شود"))
         + '<p class="muted small">%s</p>' % (
             "The reseller manages their sales bot (token, card, "
             "plans, orders) from their own panel → Sales bot; "
@@ -19897,7 +20546,8 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
         'name="sub_locked" value="1"%s><span>%s</span></label>'
         % (" checked" if v.get("sub_locked") else "",
            "Lock subscription theme & domain" if en else
-           "قفل تم و دامنهٔ اشتراک"))
+           "قفل تم و دامنهٔ اشتراک")
+        + '</div>')
 
 
 def parse_reseller_form(app, req, conn, existing=None):
@@ -19916,12 +20566,54 @@ def parse_reseller_form(app, req, conn, existing=None):
     if password and len(password) < 8:
         return None, ("Password must be at least 8 characters." if en
                       else "رمز عبور باید حداقل ۸ نویسه باشد.")
+    # Panel type: chosen explicitly, never defaulted. The form
+    # marker makes a missing choice an error; a legacy post
+    # without the marker keeps the old legacy panel.
+    billing_mode = (form.get("billing_mode") or "").strip()
+    if existing is None:
+        if billing_mode not in ("payg", "manual"):
+            if form.get("billing_mode_ui") or billing_mode:
+                return None, (
+                    "Choose the panel type first: Pay as you go "
+                    "or Manual." if en else
+                    "اول نوع پنل را انتخاب کنید: Pay as you go "
+                    "یا دستی.")
+            billing_mode = "legacy"
+    elif billing_mode and billing_mode not in (
+            "payg", "manual", "trial", "legacy"):
+        return None, ("Panel type is not valid." if en else
+                      "نوع پنل معتبر نیست.")
+    max_users, cap_error = parse_cap_field(form, "max_users")
+    cap_gb, vol_error = parse_cap_field(
+        form, "traffic_cap_gb", allow_float=True)
+    if cap_error or vol_error:
+        return None, (
+            "Type a cap or turn Unlimited on; an empty cap is "
+            "not unlimited." if en else
+            "عدد سقف را وارد کنید یا «نامحدود» را روشن کنید؛ "
+            "خالی یعنی نامحدود نیست.")
+    manual_days, days_error = parse_cap_field(
+        form, "manual_duration_days")
+    if billing_mode == "manual" and days_error:
+        return None, (
+            "Type the Manual duration or turn Unlimited on."
+            if en else
+            "مدت پنل دستی را وارد کنید یا «نامحدود» را روشن کنید.")
     try:
-        max_users = int(form.get("max_users") or 0)
-        cap_gb = float(form.get("traffic_cap_gb") or 0)
+        initial_balance = int(form.get("initial_balance") or 0)
+        manual_price = int(form.get("manual_price") or 0)
     except (TypeError, ValueError):
-        return None, ("Caps must be numbers." if en else
-                      "سقف‌ها باید عدد باشند.")
+        return None, ("Amounts must be numbers." if en else
+                      "مبلغ‌ها باید عدد باشند.")
+    if initial_balance < 0 or initial_balance > 10 ** 12 or \
+            manual_price < 0 or manual_price > 10 ** 12 or \
+            (manual_days or 0) > 36500:
+        return None, ("Amounts are out of range." if en else
+                      "مبلغ‌ها خارج از محدوده‌اند.")
+    if existing is None and billing_mode == "manual" and \
+            manual_price <= 0:
+        return None, ("Enter the fixed Manual price." if en else
+                      "قیمت ثابت پنل دستی را وارد کنید.")
     if max_users < 0 or max_users > 1000000 or cap_gb < 0 \
             or cap_gb > 10 ** 6:
         return None, ("Caps are out of range." if en else
@@ -19960,6 +20652,10 @@ def parse_reseller_form(app, req, conn, existing=None):
         "bot_username": bot_username,
         "sub_locked": 1 if form.get("sub_locked") else 0,
         "bot_token": (form.get("bot_token") or "").strip(),
+        "billing_mode": billing_mode,
+        "initial_balance": initial_balance,
+        "manual_duration_days": manual_days or 0,
+        "manual_price": manual_price,
     }, None
 
 
@@ -19979,19 +20675,41 @@ def _settle_billing_for_users(conn, user_rows, now):
         settle_reseller_billing(conn, reseller_id, now)
 
 
+def _settle_gateway_billing(conn, gateway_id, now):
+    """Settle PAYG billing for every reseller with users on a
+    gateway BEFORE its approval state changes. bill_reseller_
+    wallet skips a non-approved gateway's users for the whole
+    unsettled window, so approve without settling back-bills
+    the pending period and revoke/reject without settling
+    loses the approved period's per-user fee."""
+    _settle_billing_for_users(conn, conn.execute(
+        "SELECT DISTINCT u.reseller_id FROM node_users u "
+        "JOIN nodes n ON n.id=u.node_id WHERE n.gateway_id=? "
+        "AND u.reseller_id<>''", (gateway_id,)).fetchall(), now)
+
+
 def _save_reseller(app, conn, values, existing=None):
     now = app.now()
+    mode = values.get("billing_mode") or ""
     if existing is None:
         reseller_id = str(uuid.uuid4())
         conn.execute(
             "INSERT INTO resellers(id,username,password_hash,name,"
             "brand_name,max_users,traffic_cap_bytes,expires_at,"
+            "panel_offer_expires_at,"
             "allowed_plans,node_mode,bot_token_enc,bot_username,sub_locked,"
-            "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (reseller_id, values["username"],
              hash_password(values["password"]), values["name"],
              values["brand_name"], values["max_users"],
-             values["traffic_cap_bytes"], values["expires_at"],
+             values["traffic_cap_bytes"],
+             None if mode == "manual" else values["expires_at"],
+             (now + int(values.get("manual_duration_days") or 0)
+              * 86400)
+             if mode == "manual" and
+             int(values.get("manual_duration_days") or 0) > 0
+             else None,
              json.dumps(values["allowed_plans"]), values["node_mode"],
              encrypt_secret(app, values["bot_token"])
              if values["bot_token"] else "",
@@ -20019,16 +20737,115 @@ def _save_reseller(app, conn, values, existing=None):
         conn.execute(
             "DELETE FROM reseller_sessions WHERE reseller_id=?",
             (reseller_id,))
+    if existing is None and mode in ("payg", "manual"):
+        ensure_reseller_wallet(conn, reseller_id, mode=mode, now=now)
+        conn.execute(
+            "UPDATE reseller_wallets SET billing_mode=?,"
+            "last_billed_at=?,suspended=?,updated_at=? "
+            "WHERE reseller_id=?",
+            (mode, now,
+             1 if mode == "payg" and
+             not int(values.get("initial_balance") or 0) else 0,
+             now, reseller_id))
+        if mode == "payg" and int(
+                values.get("initial_balance") or 0) > 0:
+            credit_reseller_wallet(
+                conn, reseller_id,
+                int(values["initial_balance"]),
+                kind="panel_create",
+                order_id="admin-create:" + reseller_id, now=now,
+                detail="initial balance")
+        if mode == "manual":
+            conn.execute(
+                "UPDATE reseller_wallets SET "
+                "manual_traffic_used_bytes=0,manual_traffic_seen='{}',"
+                "manual_order_id='' WHERE reseller_id=?",
+                (reseller_id,))
+            _wallet_tx(conn, reseller_id, 0, 0, "manual_create",
+                       now, detail="fixed price %d" % int(
+                           values.get("manual_price") or 0))
+    elif existing is not None and mode:
+        _wallet = ensure_reseller_wallet(
+            conn, reseller_id, now=now)
+        if _wallet is not None and \
+                _wallet["billing_mode"] != mode:
+            # Admin conversion between models: settle/sync under
+            # the old model first, then switch; manual starts a
+            # fresh volume baseline, PAYG keeps its balance.
+            bill_reseller_wallet(conn, reseller_id, now)
+            conn.execute(
+                "UPDATE reseller_wallets SET billing_mode=?,"
+                "last_billed_at=?,updated_at=? WHERE reseller_id=?",
+                (mode, now, now, reseller_id))
+            if mode == "manual":
+                days = int(values.get(
+                    "manual_duration_days") or 0)
+                conn.execute(
+                    "UPDATE resellers SET expires_at=NULL,"
+                    "panel_offer_expires_at=? WHERE id=?",
+                    (now + days * 86400 if days > 0 else None,
+                     reseller_id))
+                conn.execute(
+                    "UPDATE reseller_wallets SET "
+                    "manual_traffic_used_bytes=0,"
+                    "manual_traffic_seen=?,suspended=0 "
+                    "WHERE reseller_id=?",
+                    (json.dumps(manual_traffic_baseline(
+                        conn, reseller_id)), reseller_id))
+            elif mode == "payg":
+                conn.execute(
+                    "UPDATE resellers SET traffic_cap_bytes=0 "
+                    "WHERE id=?", (reseller_id,))
+        elif mode == "manual" and int(
+                values.get("manual_duration_days") or 0) > 0:
+            # Manual renewal from the edit form: extend the term
+            # from max(now, current end), fresh volume baseline.
+            _fresh = get_reseller(conn, reseller_id)
+            _end = _row_value(_fresh, "panel_offer_expires_at") \
+                if _fresh is not None else None
+            _base = max(now, int(_end or 0))
+            conn.execute(
+                "UPDATE resellers SET panel_offer_expires_at=?,"
+                "expires_at=NULL WHERE id=?",
+                (_base + int(values["manual_duration_days"])
+                 * 86400, reseller_id))
+            bill_reseller_wallet(conn, reseller_id, now)
+            _w = get_reseller_wallet(conn, reseller_id)
+            _cap = int(values.get("traffic_cap_bytes") or 0)
+            _remaining = 0
+            if _w is not None and _fresh is not None and \
+                    int(_fresh["traffic_cap_bytes"] or 0) > 0 \
+                    and _cap > 0:
+                _remaining = max(0, int(
+                    _fresh["traffic_cap_bytes"]) - int(
+                    _row_value(_w, "manual_traffic_used_bytes")
+                    or 0))
+            if _cap > 0 and _remaining:
+                conn.execute(
+                    "UPDATE resellers SET traffic_cap_bytes=? "
+                    "WHERE id=?", (_cap + _remaining, reseller_id))
+            conn.execute(
+                "UPDATE reseller_wallets SET "
+                "manual_traffic_used_bytes=0,manual_traffic_seen=?,"
+                "suspended=0 WHERE reseller_id=?",
+                (json.dumps(manual_traffic_baseline(
+                    conn, reseller_id)), reseller_id))
     if existing is not None:
         # Keep a trial wallet's end in sync with the reseller
         # expiry the admin edits.
         _wallet = get_reseller_wallet(conn, reseller_id)
         if _wallet is not None and \
                 _wallet["billing_mode"] == "trial":
+            # Clearing the expiry means an unlimited trial
+            # (trial_ends_at NULL), never an ended one; lift
+            # any suspension so the panel does not stay dark.
+            _ends = values.get("expires_at")
             conn.execute(
                 "UPDATE reseller_wallets SET trial_ends_at=?,"
+                "suspended=CASE WHEN ? IS NULL OR ?>? "
+                "THEN 0 ELSE suspended END,"
                 "updated_at=? WHERE reseller_id=?",
-                (values.get("expires_at"), now, reseller_id))
+                (_ends, _ends, _ends, now, now, reseller_id))
     if existing is None:
         _fresh = get_reseller(conn, reseller_id)
         if _fresh is not None:
@@ -20069,8 +20886,12 @@ def handle_resellers(app, req, conn):
         rid = esc(reseller["id"])
         stats = reseller_stats(conn, reseller["id"])
         allowed_nodes = reseller_allowed_node_ids(conn, reseller["id"])
-        active = reseller_active(reseller, now)
-        status = ('<span class="badge b-active">%s</span>'
+        _wallet = get_reseller_wallet(conn, reseller["id"])
+        _mode = _wallet["billing_mode"] if _wallet else "legacy"
+        active = reseller_service_active(reseller, _wallet, now)
+        status = ('<span class="badge">%s</span> ' % esc(
+            panel_mode_label(_mode, lang))) + \
+            ('<span class="badge b-active">%s</span>'
                   % ("Active" if en else "فعال")) if active else \
             ('<span class="badge b-disabled">%s</span>'
              % ("Disabled/expired" if en else "غیرفعال/منقضی"))
@@ -20187,6 +21008,12 @@ def handle_resellers(app, req, conn):
                    "node_mode": reseller_node_mode(reseller),
                    "bot_username": reseller["bot_username"],
                    "sub_locked": reseller["sub_locked"],
+                   "billing_mode": (
+                       get_reseller_wallet(conn, reseller["id"])
+                       or {"billing_mode": "legacy"})["billing_mode"],
+                   # 0 = no renewal on a plain edit; typing days
+                   # (switch off) extends the manual term.
+                   "manual_duration_days": 0,
                }, creating=False),
                "Cancel" if en else "لغو", "Save" if en else "ذخیره"),
             lang=lang))
@@ -20498,30 +21325,52 @@ def handle_admin_reseller_detail(app, req, conn, reseller):
     wallet, wallet_active = reseller_wallet_state(
         conn, reseller, app.now())
     conn.commit()
+    _manual = wallet["billing_mode"] == "manual"
     wallet_card = card(
-        "Panel wallet (Pay as you go)" if en else
-        "کیف پول پنل (Pay as you go)",
-        "Legacy panels are exempt until converted or charged."
-        if en else
-        "پنل‌های قدیمی تا تبدیل یا شارژ، از کسر هزینه معاف‌اند.",
-        dl([("Mode" if en else "مدل", esc(wallet["billing_mode"])),
-            ("Balance (Toman)" if en else "موجودی (تومان)",
-             esc(fmt_micro(wallet["balance_micro"]))),
-            ("Service" if en else "سرویس",
-             esc("active" if wallet_active else "suspended")
-             if en else esc("فعال" if wallet_active
-                            else "متوقف"))])
-        + '<form method="post" action="/admin/resellers/%s/'
-          'wallet-charge">%s<div class="grid2">'
-          '<div><label>%s</label><input type="number" '
-          'name="amount" dir="ltr" min="1"></div></div>'
-          '<div class="form-foot"><button class="btn" '
-          'type="submit">%s</button></div></form>'
-          % (rid, csrf_field(csrf),
-             "Manual charge (Toman)" if en else
-             "شارژ دستی (تومان)",
-             "Charge panel wallet" if en else
-             "شارژ کیف پول پنل"))
+        ("Manual panel" if en else "پنل دستی") if _manual else
+        ("Panel wallet (Pay as you go)" if en else
+         "کیف پول پنل (Pay as you go)"),
+        ("Fixed term and caps; renew with a Manual product."
+         if en else
+         "مدت و سقف ثابت؛ تمدید با محصول دستی است.")
+        if _manual else
+        ("Legacy panels are exempt until converted or charged."
+         if en else
+         "پنل‌های قدیمی تا تبدیل یا شارژ، از کسر هزینه معاف‌اند."),
+        dl([("Mode" if en else "مدل",
+             esc(panel_mode_label(wallet["billing_mode"], lang)))]
+           + ([("Term until" if en else "مدت تا",
+                esc(fmt_ts(_row_value(
+                    reseller, "panel_offer_expires_at"), lang)
+                    if _row_value(
+                        reseller, "panel_offer_expires_at") else
+                    ("unlimited" if en else "نامحدود"))),
+               ("Traffic used / cap" if en else "مصرف / سقف حجم",
+                esc("%s / %s" % (
+                    human_bytes(int(_row_value(
+                        wallet, "manual_traffic_used_bytes") or 0)),
+                    human_bytes(reseller["traffic_cap_bytes"])
+                    if reseller["traffic_cap_bytes"] else
+                    ("unlimited" if en else "نامحدود"))))]
+              if _manual else
+              [("Balance (Toman)" if en else "موجودی (تومان)",
+                esc(fmt_micro(wallet["balance_micro"])))])
+           + [("Service" if en else "سرویس",
+               esc("active" if wallet_active else "suspended")
+               if en else esc("فعال" if wallet_active
+                              else "متوقف"))])
+        + ("" if _manual else
+           '<form method="post" action="/admin/resellers/%s/'
+           'wallet-charge">%s<div class="grid2">'
+           '<div><label>%s</label><input type="number" '
+           'name="amount" dir="ltr" min="1"></div></div>'
+           '<div class="form-foot"><button class="btn" '
+           'type="submit">%s</button></div></form>'
+           % (rid, csrf_field(csrf),
+              "Manual charge (Toman)" if en else
+              "شارژ دستی (تومان)",
+              "Charge panel wallet" if en else
+              "شارژ کیف پول پنل")))
     msg = req.query.get("msg", "")
     live_refresh = (live_refresh_html(15, lang)
                     if req.query.get("live") == "1" else "")
@@ -20625,10 +21474,10 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
         try:
             credit_reseller_wallet(
                 conn, reseller_id, amount, kind="manual", now=now)
-        except ValueError:
+        except ValueError as exc:
             conn.rollback()
             return _resellers_error(
-                req, "مبلغ شارژ معتبر نیست.")
+                req, str(exc) or "مبلغ شارژ معتبر نیست.")
         conn.commit()
         return redirect(
             req, "/admin/resellers/%s/settings?msg=reseller_saved"
@@ -21864,6 +22713,7 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
                 req, reseller,
                 "This server is not pending approval." if en else
                 "این سرور در انتظار تأیید نیست.")
+        _settle_gateway_billing(conn, gateway_id, now)
         final_credential = new_gateway_credential()
         cur = conn.execute(
             "UPDATE gateways SET approval_status='approved',"
@@ -21895,6 +22745,7 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
                 req, reseller,
                 "This server is not pending approval." if en else
                 "این سرور در انتظار تأیید نیست.")
+        _settle_gateway_billing(conn, gateway_id, now)
         cur = conn.execute(
             "UPDATE gateways SET approval_status='rejected',"
             "rejected_at=?,credential_hash='',"
@@ -21941,6 +22792,7 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
         return redirect(
             req, "/reseller/nodes?msg=gateway_join_code_revoked")
     if action == "revoke-credential":
+        _settle_gateway_billing(conn, gateway_id, now)
         cur = conn.execute(
             "UPDATE gateways SET credential_hash='',"
             "prev_credential_hash='',prev_expires_at=NULL,"
@@ -22085,11 +22937,13 @@ def handle_reseller_dashboard(app, req, conn, reseller):
     conn.commit()
     users_cap = "%d / %s" % (
         stats["users"],
-        reseller["max_users"]
-        if wallet["billing_mode"] != "payg" and
-        reseller["max_users"] else "∞")
+        reseller["max_users"] if reseller["max_users"] else "∞")
+    _manual_used = int(_row_value(
+        wallet, "manual_traffic_used_bytes") or 0)
     traffic_cap = "%s / %s" % (
-        human_bytes(stats["allocated"]),
+        human_bytes(_manual_used
+                    if wallet["billing_mode"] == "manual"
+                    else stats["allocated"]),
         human_bytes(reseller["traffic_cap_bytes"])
         if reseller["traffic_cap_bytes"] else "∞")
     _prices = payg_prices(conn)
@@ -22100,7 +22954,7 @@ def handle_reseller_dashboard(app, req, conn, reseller):
         '<p>%s: <b dir="ltr">%s</b><br>%s: '
         '<span dir="ltr">%s</span><br>%s: <b dir="ltr">%s</b><br>'
         '%s: ••••••••••<br>%s: <b>%s</b><br>%s: %s<br>'
-        '%s: %s</p>'
+        '%s: %s<br>%s</p>'
         '<p><a class="btn" href="%s">%s</a> '
         '<button class="btn ghost" type="button" '
         'data-copy="%s">%s</button></p>'
@@ -22115,16 +22969,34 @@ def handle_reseller_dashboard(app, req, conn, reseller):
             "Username" if en else "نام کاربری",
             esc(reseller["username"]),
             "Password" if en else "رمز عبور",
-            "Panel wallet" if en else "موجودی کیف پول پنل",
-            esc(fmt_micro(wallet["balance_micro"]) +
+            ("Panel type" if en else "نوع پنل")
+            if wallet["billing_mode"] == "manual" else
+            ("Panel wallet" if en else "موجودی کیف پول پنل"),
+            esc(panel_mode_label(wallet["billing_mode"], lang)
+                if wallet["billing_mode"] == "manual" else
+                fmt_micro(wallet["balance_micro"]) +
                 (" Toman" if en else " تومان")),
             "Status" if en else "وضعیت",
             "✅ Active" if wallet_active and en else
             "✅ فعال" if wallet_active else
             "⛔ Stopped" if en else "⛔ متوقف",
-            "Minimum charge" if en else "حداقل شارژ",
-            esc("{:,}".format(_prices["min_charge"]) +
+            ("Panel term" if en else "مدت پنل")
+            if wallet["billing_mode"] == "manual" else
+            ("Minimum charge" if en else "حداقل شارژ"),
+            esc((fmt_ts(_row_value(
+                reseller, "panel_offer_expires_at"), lang)
+                if _row_value(reseller,
+                              "panel_offer_expires_at") else
+                ("unlimited" if en else "نامحدود"))
+                if wallet["billing_mode"] == "manual" else
+                "{:,}".format(_prices["min_charge"]) +
                 (" Toman" if en else " تومان")),
+            esc(("User cap: %d users" % reseller["max_users"]
+                 if reseller["max_users"] else
+                 "User cap: unlimited") if en else
+                ("سقف کاربر: %d کاربر" % reseller["max_users"]
+                 if reseller["max_users"] else
+                 "سقف کاربر: نامحدود")),
             esc(_login_url),
             "Open panel" if en else "ورود به پنل",
             esc("Panel: %s\nLogin: %s\nUsername: %s" % (
@@ -22154,7 +23026,11 @@ def handle_reseller_dashboard(app, req, conn, reseller):
                 "حجم تخصیص‌یافته / سقف", esc(traffic_cap)),
            stat("Usage" if en else "مصرف واقعی",
                 esc(human_bytes(stats["usage"]))),
-           stat("Panel wallet" if en else "کیف پول پنل",
+           stat(("Panel type" if en else "نوع پنل")
+                if wallet["billing_mode"] == "manual" else
+                ("Panel wallet" if en else "کیف پول پنل"),
+                esc(panel_mode_label(wallet["billing_mode"], lang))
+                if wallet["billing_mode"] == "manual" else
                 esc(fmt_micro(wallet["balance_micro"]) +
                     (" تومان" if not en else " Toman"))
                 if wallet["billing_mode"] != "legacy" else
@@ -22250,13 +23126,23 @@ def _reseller_check_user_values(app, conn, reseller, node_id, values,
         else int(time.time()))
     mode = wallet["billing_mode"] if wallet else "legacy"
     if existing_user_id is None and not service_active:
+        if mode == "manual":
+            return ("مدت یا حجم پنل دستی تمام شده است؛ برای ادامه "
+                    "پنل را تمدید کنید.")
         return ("موجودی کیف پول پنل تمام شده است؛ اول کیف پول "
                 "پنل را شارژ کنید.")
     stats = reseller_stats(conn, reseller["id"])
-    if mode != "payg" and existing_user_id is None and \
-            reseller["max_users"] \
+    # The user cap binds every billing mode (legacy, trial and
+    # PAYG alike): a bought/configured cap is a hard ceiling on
+    # NEW users. Existing users are never deleted by a cap
+    # change; creation simply stays blocked until the count is
+    # back under the cap (deleting a user frees a slot).
+    if existing_user_id is None and reseller["max_users"] \
             and stats["users"] >= int(reseller["max_users"]):
-        return "Your user cap is reached."
+        return ("سقف کاربر پنل شما پر شده است (حداکثر %d کاربر)؛ "
+                "برای ساخت کاربر تازه اول یک کاربر را حذف کنید "
+                "یا سقف پنل را ارتقا دهید."
+                % int(reseller["max_users"]))
     if mode == "legacy" and reseller["traffic_cap_bytes"]:
         allocated = stats["allocated"]
         if existing_user_id:
@@ -22269,8 +23155,14 @@ def _reseller_check_user_values(app, conn, reseller, node_id, values,
         if allocated + values["traffic_cap_bytes"] > \
                 int(reseller["traffic_cap_bytes"]):
             return "Your traffic cap would be exceeded."
-    if mode == "legacy" and reseller["expires_at"]:
-        cap_expiry = int(reseller["expires_at"])
+    # A user never outlives the panel term (legacy/manual expiry
+    # or a purchased-product end in either model).
+    ends = [int(v) for v in (
+        reseller["expires_at"] if mode in ("legacy", "manual")
+        else None,
+        _row_value(reseller, "panel_offer_expires_at")) if v]
+    if ends:
+        cap_expiry = min(ends)
         if not values["expires_at"] or values["expires_at"] > cap_expiry:
             values["expires_at"] = cap_expiry
     return None
@@ -22587,13 +23479,16 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
                 (_w is None or _w["billing_mode"] == "legacy"):
             new_expiry = min(new_expiry, int(reseller["expires_at"]))
         settle_reseller_billing(conn, reseller["id"], now)
-        conn.execute("UPDATE node_users SET expires_at=?,enabled=1,"
+        # Extend must not lift an operator suspension.
+        conn.execute("UPDATE node_users SET expires_at=?,"
                      "updated_at=? WHERE id=? AND reseller_id=?",
                      (new_expiry, now, user_id, reseller["id"]))
         bump_gateway_config(conn, gateway_id, now)
-        emit_webhook_event(conn, "client.renewed", {
-            "client": _rest_client_json(
-                conn, get_node_user(conn, user_id), now)}, now=now)
+        if user["expires_at"]:
+            emit_webhook_event(conn, "client.renewed", {
+                "client": _rest_client_json(
+                    conn, get_node_user(conn, user_id), now)},
+                now=now)
         conn.commit()
         kick_webhook_delivery(app)
         return redirect(req, "/reseller/users?msg=user_saved")
@@ -22625,6 +23520,31 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
                                 status=404)
 
 
+def _release_expired_sub_domain_claim(conn, domain, now):
+    """Free an unverified domain claim older than the TTL.
+    Verified domains are never released. Caller commits."""
+    conn.execute(
+        "UPDATE resellers SET sub_domain=NULL,"
+        "sub_domain_status='none',sub_domain_token='',"
+        "sub_domain_claimed_at=NULL,sub_tls_status='manual',"
+        "sub_domain_detail=? WHERE lower(trim(sub_domain))=? "
+        "AND sub_domain_status<>'verified' "
+        "AND sub_domain_claimed_at IS NOT NULL "
+        "AND sub_domain_claimed_at<?",
+        (json.dumps({"claim_expired": domain}), domain,
+         int(now) - SUB_DOMAIN_CLAIM_TTL_SECONDS))
+
+
+def _sub_domain_claim_expired(reseller, now):
+    if not reseller["sub_domain"] or \
+            reseller["sub_domain_status"] == "verified":
+        return False
+    claimed = reseller["sub_domain_claimed_at"] \
+        if "sub_domain_claimed_at" in reseller.keys() else None
+    return bool(claimed) and int(claimed) < \
+        int(now) - SUB_DOMAIN_CLAIM_TTL_SECONDS
+
+
 def _apply_sub_domain(app, req, conn, reseller, domain_raw):
     """Validate + store a reseller custom domain. Returns error/None."""
     lang = getattr(req, "lang", "en")
@@ -22636,11 +23556,17 @@ def _apply_sub_domain(app, req, conn, reseller, domain_raw):
     domain = domain.split(":", 1)[0].strip().rstrip(".")
     if domain == (reseller["sub_domain"] or "").strip().lower() \
             .rstrip("."):
+        if domain and _sub_domain_claim_expired(
+                reseller, app.now()):
+            conn.execute(
+                "UPDATE resellers SET sub_domain_claimed_at=? "
+                "WHERE id=?", (app.now(), reseller["id"]))
         return None
     if not domain:
         conn.execute(
             "UPDATE resellers SET sub_domain=NULL,"
             "sub_domain_status='none',sub_domain_token='',"
+            "sub_domain_claimed_at=NULL,"
             "sub_tls_status='manual' WHERE id=?", (reseller["id"],))
         return None
     if not valid_domain(domain) or "." not in domain:
@@ -22651,6 +23577,7 @@ def _apply_sub_domain(app, req, conn, reseller, domain_raw):
             domain.endswith("." + "example.com"):
         return ("This domain cannot be used as a subscription domain."
                 if en else "این دامنه برای اشتراک قابل استفاده نیست.")
+    _release_expired_sub_domain_claim(conn, domain, app.now())
     other = conn.execute(
         "SELECT id FROM resellers "
         "WHERE lower(trim(sub_domain))=? AND id<>?",
@@ -22664,8 +23591,9 @@ def _apply_sub_domain(app, req, conn, reseller, domain_raw):
         conn.execute(
             "UPDATE resellers SET sub_domain=?,sub_domain_status='pending',"
             "sub_domain_token=?,sub_domain_checked_at=NULL,"
+            "sub_domain_claimed_at=?,"
             "sub_tls_status='manual' WHERE id=?",
-            (domain, token, reseller["id"]))
+            (domain, token, app.now(), reseller["id"]))
     except sqlite3.IntegrityError:
         # Lost a race with another reseller claiming the domain.
         return ("This domain is already claimed by another "
@@ -22696,9 +23624,14 @@ def domain_status_label(reseller, lang):
         return "Ownership verified, not connected yet (links stay on the main domain)" if en else \
             "مالکیت تأیید شده، هنوز وصل نیست (لینک‌ها روی دامنه اصلی‌اند)"
     if status == "failed":
-        return "Check failed — records not found yet" if en else \
-            "بررسی ناموفق — رکوردها هنوز دیده نمی‌شوند"
-    return "Waiting for connection" if en else "منتظر اتصال"
+        return ("Check failed — records not found yet "
+                "(unverified claims expire after 7 days)"
+                if en else
+                "بررسی ناموفق — رکوردها هنوز دیده نمی‌شوند "
+                "(ثبت تأییدنشده بعد از ۷ روز آزاد می‌شود)")
+    return ("Waiting for connection (unverified claims "
+            "expire after 7 days)" if en else
+            "منتظر اتصال (ثبت تأییدنشده بعد از ۷ روز آزاد می‌شود)")
 
 
 def _copy_row(label, value, lang):
@@ -22897,6 +23830,18 @@ def handle_reseller_domain_check(app, req, conn, reseller):
             req, reseller,
             "Set a subscription domain first." if en else
             "اول دامنهٔ اشتراک را تنظیم کنید.")
+    if _sub_domain_claim_expired(reseller, app.now()):
+        _release_expired_sub_domain_claim(
+            conn, (reseller["sub_domain"] or "").strip().lower(),
+            app.now())
+        conn.commit()
+        return _reseller_user_error(
+            req, reseller,
+            "The unverified domain claim expired and was "
+            "released; save the domain again to claim it anew."
+            if en else
+            "مهلت تأیید دامنه تمام شد و دامنه آزاد شد؛ برای "
+            "ثبت دوباره، دامنه را دوباره ذخیره کنید.")
     if app.recent_failures(conn, "domain_check", req.ip, 3600) >= 10:
         return _reseller_user_error(
             req, reseller,
@@ -27210,11 +28155,32 @@ def handle_telegram_webhook(app, req, conn):
         if supplied else ""
     previous_hash = get_setting(
         conn, "bot_webhook_secret_hash_prev", "")
+    _prev_exp = get_setting(
+        conn, "bot_webhook_secret_hash_prev_expires_at", "")
+    _prev_ok, _stamp, _clear = _prev_webhook_secret_ok(
+        app.now(), supplied_hash, previous_hash,
+        int(_prev_exp) if str(_prev_exp).isdigit() else None,
+        get_setting(
+            conn, "bot_webhook_secret_hash_prev_expiry_hash", ""))
+    if _stamp is not None:
+        set_setting(
+            conn, "bot_webhook_secret_hash_prev_expires_at",
+            _stamp)
+        set_setting(
+            conn, "bot_webhook_secret_hash_prev_expiry_hash",
+            previous_hash)
+        conn.commit()
+    elif _clear:
+        set_setting(conn, "bot_webhook_secret_hash_prev", "")
+        set_setting(
+            conn, "bot_webhook_secret_hash_prev_expires_at", "")
+        set_setting(
+            conn, "bot_webhook_secret_hash_prev_expiry_hash", "")
+        conn.commit()
     if not supplied_hash or not (
             (expected_hash and hmac.compare_digest(
                 supplied_hash, expected_hash))
-            or (previous_hash and hmac.compare_digest(
-                supplied_hash, previous_hash))):
+            or _prev_ok):
         if _webhook_error_write_due("main", app.now()):
             set_setting(conn, "bot_webhook_error",
                         "Unauthorized webhook attempt rejected.")
@@ -27283,11 +28249,34 @@ def handle_reseller_webhook(app, req, conn, reseller_id):
         if supplied else ""
     expected = reseller["bot_webhook_secret_hash"] or ""
     previous = reseller["bot_webhook_secret_hash_prev"] or ""
+    _prev_exp = reseller[
+        "bot_webhook_secret_hash_prev_expires_at"] \
+        if "bot_webhook_secret_hash_prev_expires_at" \
+        in reseller.keys() else None
+    _prev_ok, _stamp, _clear = _prev_webhook_secret_ok(
+        app.now(), supplied_hash, previous, _prev_exp,
+        reseller["bot_webhook_secret_hash_prev_expiry_hash"]
+        if "bot_webhook_secret_hash_prev_expiry_hash"
+        in reseller.keys() else "")
+    if _stamp is not None:
+        conn.execute(
+            "UPDATE resellers SET "
+            "bot_webhook_secret_hash_prev_expires_at=?,"
+            "bot_webhook_secret_hash_prev_expiry_hash=? "
+            "WHERE id=?", (_stamp, previous, reseller_id))
+        conn.commit()
+    elif _clear:
+        conn.execute(
+            "UPDATE resellers SET "
+            "bot_webhook_secret_hash_prev='',"
+            "bot_webhook_secret_hash_prev_expires_at=NULL,"
+            "bot_webhook_secret_hash_prev_expiry_hash='' "
+            "WHERE id=?", (reseller_id,))
+        conn.commit()
     if not supplied_hash or not (
             (expected and hmac.compare_digest(supplied_hash,
                                               expected))
-            or (previous and hmac.compare_digest(supplied_hash,
-                                                 previous))):
+            or _prev_ok):
         if _webhook_error_write_due(reseller_id, app.now()):
             conn.execute(
                 "UPDATE resellers SET bot_webhook_error=? "
@@ -27374,8 +28363,11 @@ def _lang_referer_ok(referer_path, on_reseller_host):
 
 
 def wrong_host_page(app, req, conn, for_reseller):
-    """Clear signpost when a panel is opened on the other panel's
-    domain: no login form, no session, just the correct address."""
+    """Signpost when a panel is opened on the other panel's
+    domain. On the RESELLER domain this must leak nothing about
+    the master: no admin address/domain, no master brand in
+    the title — just a neutral pointer to the reseller sign-in
+    on this same host."""
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     if for_reseller:
@@ -27388,22 +28380,29 @@ def wrong_host_page(app, req, conn, for_reseller):
                 "حساب نماینده را قبول نمی‌کند.")
         button = "Go to reseller sign-in" if en else \
             "رفتن به ورود نماینده"
-    else:
-        url = admin_login_url(app)
-        title = "Admin sign-in" if en else "ورود مدیر"
-        text = ("This is the reseller domain. The admin panel "
-                "lives on its own domain." if en else
-                "این دامنه نماینده‌هاست؛ پنل مدیر روی دامنه خودش است.")
-        button = "Go to admin sign-in" if en else "رفتن به ورود مدیر"
+        body = ('<div class="card"><h1>%s</h1>'
+                '<p class="muted">%s</p>'
+                '<p class="mono" dir="ltr" '
+                'style="word-break:break-all">%s</p>'
+                '<div class="form-foot"><a class="btn block" '
+                'href="%s">%s</a></div></div>'
+                % (esc(title), esc(text), esc(url), esc(url),
+                   esc(button)))
+        return respond(req, 403, page(req, title, body))
+    title = "Reseller sign-in" if en else "ورود نماینده"
+    text = ("This address is for reseller accounts. "
+            "Sign in with your reseller account here."
+            if en else
+            "این آدرس برای حساب‌های نمایندگی است؛ با حساب "
+            "نمایندگی خودتان همین‌جا وارد شوید.")
+    button = "Go to reseller sign-in" if en else \
+        "رفتن به ورود نماینده"
     body = ('<div class="card"><h1>%s</h1>'
             '<p class="muted">%s</p>'
-            '<p class="mono" dir="ltr" '
-            'style="word-break:break-all">%s</p>'
-            '<div class="form-foot"><a class="btn block" href="%s">'
-            '%s</a></div></div>'
-            % (esc(title), esc(text), esc(url), esc(url), esc(button)))
-    return respond(req, 403, page(req, title, body))
-
+            '<div class="form-foot"><a class="btn block" '
+            'href="/reseller/login">%s</a></div></div>'
+            % (esc(title), esc(text), esc(button)))
+    return respond(req, 403, page(req, title, body, brand=""))
 
 def _miniapp_scope_host_ok(app, req, conn, scope):
     """Bind a miniapp scope to the host it may be served on.
@@ -28502,6 +29501,10 @@ def _rest_wallet_json(conn, reseller, now):
         "suspended": bool(wallet["suspended"]),
         "service_active": bool(active),
         "trial_ends_at": wallet["trial_ends_at"],
+        "manual_traffic_used_bytes": int(_row_value(
+            wallet, "manual_traffic_used_bytes") or 0),
+        "panel_offer_expires_at": int(_row_value(
+            reseller, "panel_offer_expires_at") or 0) or None,
         "last_billed_at": int(wallet["last_billed_at"] or 0),
         "prices": payg_prices(conn),
     }
@@ -28522,6 +29525,8 @@ def _rest_reseller_json(conn, reseller, now, with_wallet=False,
             int(reseller["traffic_cap_bytes"] or 0),
         "expires_at": int(reseller["expires_at"])
         if reseller["expires_at"] else None,
+        "panel_offer_expires_at": int(_row_value(
+            reseller, "panel_offer_expires_at") or 0) or None,
         "allowed_plans": reseller_allowed_plans(reseller),
         "node_mode": reseller_node_mode(reseller),
         "node_ids": (node_ids if node_ids is not None
@@ -29072,6 +30077,17 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 except (TypeError, ValueError):
                     return _rest_fail(req, 400, "bad_request",
                                       "expires_at must be a number")
+            _eff_expires = updates.get(
+                "expires_at", row["expires_at"])
+            if updates.get("enabled") and _eff_expires and \
+                    int(_eff_expires) <= now:
+                # Enabling an expired key without a fresh
+                # future expiry would report success for a key
+                # that still cannot authenticate.
+                return _rest_fail(req, 400, "bad_request",
+                                  "api key is expired; send a "
+                                  "future expires_at (or null) "
+                                  "to enable it")
             if updates.get("expires_at") is not None and \
                     updates["expires_at"] <= now and \
                     updates.get("enabled", row["enabled"]):
@@ -29937,6 +30953,32 @@ def _rest_reseller_values(app, conn, data, existing, now):
         node_ids = reseller_allowed_node_ids(conn, existing["id"])
     else:
         node_ids = []
+    # Billing model: absent keeps legacy/existing behaviour for
+    # old API clients; an explicit value must be a real model.
+    _existing_wallet = get_reseller_wallet(conn, existing["id"]) \
+        if existing else None
+    billing_mode = str(data.get("billing_mode") or "").strip()
+    if billing_mode and billing_mode not in (
+            "payg", "manual", "legacy", "trial"):
+        return None, "billing_mode must be payg or manual"
+    if not billing_mode:
+        billing_mode = (_existing_wallet["billing_mode"]
+                        if _existing_wallet else "legacy")
+    manual_days = _rest_bounded_int(
+        data.get("manual_duration_days") or 0, 0, REST_MAX_DAYS)
+    if manual_days is None:
+        return None, "manual_duration_days out of range"
+    manual_price = _rest_bounded_int(
+        data.get("manual_price") or 0, 0, 10 ** 12)
+    if manual_price is None:
+        return None, "manual_price out of range"
+    if existing is None and billing_mode == "manual" and \
+            manual_price <= 0:
+        return None, "manual_price is required for a manual panel"
+    initial_balance = _rest_bounded_int(
+        data.get("initial_balance") or 0, 0, 10 ** 12)
+    if initial_balance is None:
+        return None, "initial_balance out of range"
     bot_username = str(pick(
         "bot_username",
         existing["bot_username"] if existing else "") or "").strip()
@@ -29964,6 +31006,10 @@ def _rest_reseller_values(app, conn, data, existing, now):
         "node_ids": node_ids, "node_mode": node_mode,
         "bot_username": bot_username, "sub_locked": sub_locked,
         "bot_token": str(data.get("bot_token") or "").strip(),
+        "billing_mode": billing_mode,
+        "manual_duration_days": manual_days,
+        "manual_price": manual_price,
+        "initial_balance": initial_balance,
     }, ""
 
 
@@ -30554,8 +31600,15 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
                     req, 400, "bad_request",
                     "days_to_add must be between 0 and %d"
                     % REST_MAX_DAYS)
-            base = max(now, int(user["expires_at"] or now))
-            updates["expires_at"] = base + add * 86400
+            _base_expiry = updates.get(
+                "expires_at", user["expires_at"])
+            if _base_expiry:
+                base = max(now, int(_base_expiry))
+                updates["expires_at"] = base + add * 86400
+            else:
+                # Unlimited stays unlimited: days_to_add must
+                # not turn it into a finite (expiring) account.
+                updates["expires_at"] = None
         if "enabled" in data:
             enabled_flag = _rest_bool(data.get("enabled"))
             if enabled_flag is None:
@@ -30650,7 +31703,7 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
                            "api username=%s" % updates.get(
                                "username", user["username"]),
                            req.ip, now, node_id=user["node_id"])
-        if data.get("days_to_add") is not None:
+        if data.get("days_to_add") and updates.get("expires_at"):
             emit_webhook_event(conn, "client.renewed", {
                 "client": _rest_client_json(
                     conn, get_node_user(conn, user["id"]), now)},
@@ -31090,7 +32143,8 @@ def _dispatch_inner(app, req):
             if not req.csrf_ok():
                 return respond(req, 403, page(
                     req, "خروج", alert_html(
-                        "err", "درخواست نامعتبر است (CSRF).")))
+                        "err", "درخواست نامعتبر است (CSRF)."),
+                    brand=""))
             if True:
                 token = req.cookies.get("wpd_reseller_session", "")
                 if token:

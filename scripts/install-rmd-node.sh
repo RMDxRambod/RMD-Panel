@@ -130,6 +130,7 @@ PANEL_DATA_DIRS=()
 PANEL_JOIN_FILES=()
 TARGET_PANEL_NAME=""
 NAME_GIVEN=0
+INSTANCE_EXPLICIT=0
 ADD_TO_GATEWAY=""
 JOIN_WAIT_SECONDS="${RMD_NODE_JOIN_WAIT_SECONDS:-10}"
 case "${JOIN_WAIT_SECONDS}" in *[!0-9]*|"") JOIN_WAIT_SECONDS=10 ;; esac
@@ -308,15 +309,20 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
                         امروز/این ماه/کل همان نود نشان داده می‌شود
                         (بدون آی‌پی یا نام کاربر و بدون نوشتن اسم در دستور)
   sudo bash install-rmd-node.sh logs --name <نام> [--gateway <نام-gateway>] [--lines <عدد>]
-  sudo bash install-rmd-node.sh uninstall --name <نام> [--gateway <نام-gateway>] [--keep-data] [--purge] [--yes]
+  sudo bash install-rmd-node.sh uninstall --name <نام> [--gateway <نام-gateway>|--instance] [--keep-data] [--purge] [--yes]
                         با --gateway فقط همان اتصال حذف می‌شود و بقیهٔ
-                        نودها و gateway دست‌نخورده می‌مانند.
+                        نودها و gateway دست‌نخورده می‌مانند؛ با --instance
+                        کل نمونهٔ هم‌نام حذف می‌شود (وقتی اسم نمونه و اسم
+                        اتصال روی gateway دیگری یکی است، بدون یکی از این
+                        دو دستور مبهم رد می‌شود).
   sudo bash install-rmd-node.sh list
 
 گزینه‌ها:
   --name <نام>          نام نود/نمونه (پیش‌فرض node1؛ حروف کوچک، عدد، خط تیره)
   --gateway <نام>       در install: افزودن اتصال جدا به این gateway؛ در
                         status/logs/uninstall: انتخاب همان اتصال
+  --instance            در reinstall/uninstall: اسم --name حتماً نمونه است،
+                        نه اتصال روی gateway دیگر
   --mode <حالت>         standalone/dedicated یا gateway؛ روی IPای که از
                         قبل gateway دارد، install بدون standalone نود
                         تازه را اتصال جدا به همان gateway می‌کند
@@ -1261,21 +1267,68 @@ require_root() {
 # different instances stay independent. Read-only commands
 # (preflight/status/usage/logs/list) never lock.
 INSTALLER_LOCK_HELD=0
+
+# secure_lock_open <fd> <path> [root|any]: open the lock file
+# on <fd> without following a symlink and without truncating
+# anything (round 15). The lock path is predictable in a
+# world-writable /run/lock: a planted symlink used to redirect
+# a root `exec 9>...` onto another file, and a swapped inode
+# split the lock so two operations both believed they held it.
+# `<>` never truncates; after opening, the fd must be the same
+# regular-file inode the path names (not a link), owned by
+# root/this user (policy root) and not group/other-writable.
+# Returns non-zero on any doubt; callers must not continue
+# without the lock.
+secure_lock_open() {
+    local _fd="$1" _path="$2" _policy="${3:-root}"
+    case "${_fd}" in ''|*[!0-9]*) return 1 ;; esac
+    mkdir -p "$(dirname "${_path}")" 2>/dev/null || return 1
+    [ -L "${_path}" ] && return 2
+    eval "exec ${_fd}<>\"\$2\"" || return 1
+    local _fd_inode _path_inode _owner _mode _perm
+    _fd_inode="$(stat -L -c %i "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _path_inode="$(stat -c %i "${_path}" 2>/dev/null || true)"
+    _owner="$(stat -L -c %u "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _mode="$(stat -L -c %a "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    if [ -L "${_path}" ] || [ ! -f "/proc/self/fd/${_fd}" ] \
+        || [ -z "${_fd_inode}" ] || [ "${_fd_inode}" != "${_path_inode}" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 2
+    fi
+    if [ "${_policy}" = "root" ] \
+        && [ "${_owner}" != "0" ] && [ "${_owner}" != "$(id -u)" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 3
+    fi
+    case "${_mode}" in ''|*[!0-9]*) _perm=0 ;; *) _perm=$((8#${_mode})) ;; esac
+    if [ $((_perm & 022)) -ne 0 ]; then
+        if [ "${_owner}" = "$(id -u)" ] && [ ! -L "${_path}" ]; then
+            chmod 0644 "${_path}" 2>/dev/null || {
+                eval "exec ${_fd}>&-" || true
+                return 3
+            }
+        elif [ "${_policy}" = "root" ]; then
+            eval "exec ${_fd}>&-" || true
+            return 3
+        fi
+    fi
+    return 0
+}
 acquire_installer_lock() {
     [ "${INSTALLER_LOCK_HELD}" = "1" ] && return 0
-    [ "${DRY_RUN}" = "1" ] && return 0
+    # Dry-run of an existing instance also locks (round 15):
+    # reading config/credentials while another operation
+    # mutates them is a race, and the old dry-run even rebuilt
+    # node.json before the dry-run check.
     local lock_name="${INST_NAME:-${NAME:-}}"
     valid_name "${lock_name}" \
         || die "نام نمونه برای قفل عملیات مشخص نیست؛ چیزی تغییر نکرد."
     if ! command -v flock >/dev/null 2>&1; then
-        warn "flock روی این سرور نیست؛ هم‌زمانی دو عملیات نصب/آپدیت نود قفل نمی‌شود. مطمئن شوید عملیات دیگری هم‌زمان اجرا نمی‌شود."
-        INSTALLER_LOCK_HELD=1
-        return 0
+        die "flock روی این سرور نیست و قفل عملیات ممکن نیست؛ چیزی تغییر نکرد و کد مصرف نشد. پکیج util-linux را نصب کنید و دوباره اجرا کنید."
     fi
     local lock_dir="${ROOT}/run/lock"
-    mkdir -p "${lock_dir}" 2>/dev/null || true
-    if ! exec 9>"${lock_dir}/rmd-node-${lock_name}.lock"; then
-        die "قفل نصب‌کننده ساخته نشد؛ دستور را با sudo اجرا کنید."
+    if ! secure_lock_open 9 "${lock_dir}/rmd-node-${lock_name}.lock" root; then
+        die "فایل قفل نمونه امن نیست (symlink، مالک/مجوز نامعتبر یا غیرقابل‌نوشتن) و عملیات بدون قفل ادامه پیدا نمی‌کند؛ چیزی تغییر نکرد و کد مصرف نشد. دستور را با sudo اجرا کنید و اگر symlink است خودتان حذفش کنید."
     fi
     if ! flock -n 9; then
         die "یک عملیات نصب/آپدیت دیگر روی همین نمونهٔ نود همین حالا در حال اجراست؛ صبر کنید تمام شود و دوباره اجرا کنید. چیزی تغییر نکرد و کد مصرف نشد."
@@ -1711,9 +1764,10 @@ EOF_FIND_IP
 # اتصال پنل با این اسم در کدام نمونه است؟ خروجی در CONN_GATEWAY و
 # CONN_COUNT. هر اتصال فقط در panels[] نمونهٔ خودش پیدا می‌شود.
 CONN_GATEWAY=""
+CONN_GATEWAYS=""
 CONN_COUNT=0
 find_panel_connection() { # find_panel_connection <node-name>
-    CONN_GATEWAY=""; CONN_COUNT=0
+    CONN_GATEWAY=""; CONN_GATEWAYS=""; CONN_COUNT=0
     local iname ikind
     # Round 14: keep-data and manifest-lost (recovered)
     # gateways too -- `reinstall --name <connection>` on a
@@ -1726,6 +1780,7 @@ find_panel_connection() { # find_panel_connection <node-name>
         if panel_index "$1" >/dev/null; then
             CONN_COUNT=$((CONN_COUNT + 1))
             [ -n "${CONN_GATEWAY}" ] || CONN_GATEWAY="${iname}"
+            CONN_GATEWAYS="${CONN_GATEWAYS} ${iname}"
         fi
     done <<EOF_FIND_CONN
 $(scan_reinstall_candidates)
@@ -2389,7 +2444,54 @@ EOF
 # files, expired cert) used to be trusted on size alone and DoT/DoH
 # then failed at runtime with CERT_READY=1 in the manifest.
 node_certificate_pair_valid() {
-    cert_pair_valid "${INST_CERT_FILE}" "${INST_KEY_FILE}"
+    cert_pair_valid "${INST_CERT_FILE}" "${INST_KEY_FILE}" \
+        && node_certificate_san_valid "${INST_CERT_FILE}"
+}
+
+# node_certificate_san_valid <cert>: the self-signed pair is
+# only reused when its SAN still covers the CURRENT identity
+# (round 15): after a domain/IP change the old pair was
+# reused with the stale SAN, so DoT/DoH presented a
+# certificate for the previous name/address. Requires
+# IP:BIND_IP (and IP:PUBLIC_IP when different) and exactly
+# DNS:DOMAIN when a domain is set, no DNS SAN when it is not.
+node_certificate_san_valid() {
+    command -v openssl >/dev/null 2>&1 || return 0
+    local san_text
+    san_text="$(openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null || true)"
+    if [ -z "${san_text}" ]; then
+        san_text="$(openssl x509 -in "$1" -noout -text 2>/dev/null \
+            | sed -n '/Subject Alternative Name/{n;p;}' || true)"
+    fi
+    # Normalize "IP Address:1.2.3.4, DNS:example.com" and
+    # "IP:1.2.3.4" spellings to space-separated tokens.
+    san_text="$(printf '%s' "${san_text}" \
+        | sed 's/IP Address:/IP:/g' | tr ',' ' ' \
+        | tr '[:upper:]' '[:lower:]' \
+        | tr -s '[:space:]' ' ')"
+    local domain_lc
+    domain_lc="$(printf '%s' "${DOMAIN:-}" | tr '[:upper:]' '[:lower:]')"
+    case " ${san_text} " in
+        *" ip:${BIND_IP} "*) : ;;
+        *) return 1 ;;
+    esac
+    if [ -n "${PUBLIC_IP:-}" ] && [ "${PUBLIC_IP}" != "${BIND_IP}" ]; then
+        case " ${san_text} " in
+            *" ip:${PUBLIC_IP} "*) : ;;
+            *) return 1 ;;
+        esac
+    fi
+    if [ -n "${domain_lc}" ]; then
+        case " ${san_text} " in
+            *" dns:${domain_lc} "*) : ;;
+            *) return 1 ;;
+        esac
+    else
+        case " ${san_text} " in
+            *" dns:"*) return 1 ;;
+        esac
+    fi
+    return 0
 }
 
 cert_pair_valid() { # cert_pair_valid <cert> <key>
@@ -2425,10 +2527,13 @@ ensure_node_certificate() {
         return 0
     fi
     if [ -e "${INST_CERT_FILE}" ] || [ -e "${INST_KEY_FILE}" ]; then
-        warn "جفت کلید/سرتیفیکیت موجود نود معتبر نیست (ناقص، ناهماهنگ یا منقضی)؛ جفت تازه ساخته می‌شود تا DoT/DoH با سرتیفیکیت خراب بالا نیاید. جفت قبلی تا آماده‌شدن جفت تازه دست نمی‌خورد و در بکاپ rollback هست."
+        warn "جفت کلید/سرتیفیکیت موجود نود معتبر نیست (ناقص، ناهماهنگ، منقضی یا SAN آن با دامنه/IP فعلی نمی‌خواند)؛ جفت تازه ساخته می‌شود تا DoT/DoH با سرتیفیکیت خراب یا قدیمی بالا نیاید. جفت قبلی تا آماده‌شدن جفت تازه دست نمی‌خورد و در بکاپ rollback هست."
     fi
     local cn="${DOMAIN:-${INST_NAME}}"
     local san="IP:${BIND_IP}"
+    if [ -n "${PUBLIC_IP:-}" ] && [ "${PUBLIC_IP}" != "${BIND_IP}" ]; then
+        san="${san},IP:${PUBLIC_IP}"
+    fi
     [ -n "${DOMAIN}" ] && san="${san},DNS:${DOMAIN}"
     local tmp_key tmp_cert
     tmp_key="$(mktemp "$(dirname "${INST_KEY_FILE}")/.node-key.XXXXXX")" || return 1
@@ -2576,8 +2681,56 @@ UNIT=__UNIT__
 META=__META__
 BIN="${DIR}/bin/rmd-node"
 RECORD="${ETC}/binary.sha256"
-mkdir -p /run/lock 2>/dev/null || true
-exec 9>"/run/lock/rmd-node-__NAME__.lock"
+# secure_lock_open <fd> <path> [root|any]: open the lock file
+# on <fd> without following a symlink and without truncating
+# anything (round 15). The lock path is predictable in a
+# world-writable /run/lock: a planted symlink used to redirect
+# a root `exec 9>...` onto another file, and a swapped inode
+# split the lock so two operations both believed they held it.
+# `<>` never truncates; after opening, the fd must be the same
+# regular-file inode the path names (not a link), owned by
+# root/this user (policy root) and not group/other-writable.
+# Returns non-zero on any doubt; callers must not continue
+# without the lock.
+secure_lock_open() {
+    local _fd="$1" _path="$2" _policy="${3:-root}"
+    case "${_fd}" in ''|*[!0-9]*) return 1 ;; esac
+    mkdir -p "$(dirname "${_path}")" 2>/dev/null || return 1
+    [ -L "${_path}" ] && return 2
+    eval "exec ${_fd}<>\"\$2\"" || return 1
+    local _fd_inode _path_inode _owner _mode _perm
+    _fd_inode="$(stat -L -c %i "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _path_inode="$(stat -c %i "${_path}" 2>/dev/null || true)"
+    _owner="$(stat -L -c %u "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _mode="$(stat -L -c %a "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    if [ -L "${_path}" ] || [ ! -f "/proc/self/fd/${_fd}" ] \
+        || [ -z "${_fd_inode}" ] || [ "${_fd_inode}" != "${_path_inode}" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 2
+    fi
+    if [ "${_policy}" = "root" ] \
+        && [ "${_owner}" != "0" ] && [ "${_owner}" != "$(id -u)" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 3
+    fi
+    case "${_mode}" in ''|*[!0-9]*) _perm=0 ;; *) _perm=$((8#${_mode})) ;; esac
+    if [ $((_perm & 022)) -ne 0 ]; then
+        if [ "${_owner}" = "$(id -u)" ] && [ ! -L "${_path}" ]; then
+            chmod 0644 "${_path}" 2>/dev/null || {
+                eval "exec ${_fd}>&-" || true
+                return 3
+            }
+        elif [ "${_policy}" = "root" ]; then
+            eval "exec ${_fd}>&-" || true
+            return 3
+        fi
+    fi
+    return 0
+}
+secure_lock_open 9 "/run/lock/rmd-node-__NAME__.lock" root || {
+    echo "staged update: instance lock file is unsafe (symlink, wrong owner/permissions or unwritable); refusing to continue without a lock" >&2
+    exit 1
+}
 flock -w 240 9 || exit 1
 [ -f "${META}" ] || exit 0
 # Round 13: root executes a copy of BIN only when the whole
@@ -2651,6 +2804,10 @@ HELPER
     fsync_path "${helper_tmp}"
     mv -f "${helper_tmp}" "${INST_UPDATE_HELPER}"
     fsync_path "${INST_ETC}"
+    # /run/lock in ReadWritePaths (round 15): the helper takes
+    # the shared per-instance flock there; under
+    # ProtectSystem=strict without it the lock open failed and
+    # every staged update exited before applying anything.
     unit_tmp="$(mktemp "$(dirname "${INST_UPDATE_UNIT_FILE}")/.unit.XXXXXX")" \
         || die "یونیت آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
     cat > "${unit_tmp}" <<EOF
@@ -2664,7 +2821,7 @@ ExecStart=/bin/bash $(systemd_escape_path "${INST_UPDATE_HELPER_REAL}")
 TimeoutStartSec=300s
 SyslogIdentifier=rmd-node-${INST_NAME}-update
 ProtectSystem=strict
-ReadWritePaths=$(systemd_escape_path "${INST_DIR_REAL}") $(systemd_escape_path "${INST_ETC_REAL}")
+ReadWritePaths=$(systemd_escape_path "${INST_DIR_REAL}") $(systemd_escape_path "${INST_ETC_REAL}") /run/lock
 ProtectHome=true
 PrivateTmp=true
 
@@ -2922,12 +3079,16 @@ scrub_backups_join_codes() { # scrub_backups_join_codes [except-backup-dir]
         # now is the one exception: it is that operation's
         # rollback source and is removed by the operation itself
         # on success or after a successful rollback restore.
-        case "${d}" in
-            */.reinstall-data.tmp.*)
+        [ -n "${except_dir}" ] && [ "${d}" = "${except_dir}" ] && continue
+        # Match on the basename only: a parent path segment such
+        # as ".tmp-test" must never classify a real backup as a
+        # stale temp dir.
+        case "${d##*/}" in
+            .reinstall-data.tmp.*)
                 # Incomplete snapshot (killed mid-copy): never
                 # restorable, holds credential copies: remove.
                 rm -rf "${d}"; continue ;;
-            */.reinstall-data*)
+            .reinstall-data*)
                 [ -n "${REINSTALL_DATA_SNAPSHOT_DIR:-}" ] \
                     && [ "${d}" = "${REINSTALL_DATA_SNAPSHOT_DIR}" ] \
                     && continue
@@ -2937,9 +3098,8 @@ scrub_backups_join_codes() { # scrub_backups_join_codes [except-backup-dir]
                     rm -rf "${d}"
                 fi
                 continue ;;
-            *.tmp-*|*/.snapshot.*) rm -rf "${d}"; continue ;;
+            *.tmp-*|.snapshot.*) rm -rf "${d}"; continue ;;
         esac
-        [ -n "${except_dir}" ] && [ "${d}" = "${except_dir}" ] && continue
         # The node key pair snapshot is only for the running
         # operation's rollback; it must not accumulate in backups.
         rm -f "${d}/node-key.prev" "${d}/node-crt.prev"
@@ -3651,6 +3811,14 @@ txn_rollback_delete() {
 # تا نصب خودکار گیر نکند.
 prompt_node_name() {
     [ -n "${NAME}" ] && return 0
+    # --yes is the non-interactive/robot form (round 15): it
+    # must never read /dev/tty. Without --name the documented
+    # default node1 is used, exactly as in a non-tty run.
+    if [ "${ASSUME_YES}" = "1" ]; then
+        NAME="node1"
+        info "اسم نود: «node1» (پیش‌فرض اجرای غیرتعاملی --yes؛ برای اسم دیگر --name بدهید)."
+        return 0
+    fi
     local answer="" interactive=0 use_tty=0 read_ok=1
     if (exec 3<>/dev/tty) 2>/dev/null; then
         interactive=1; use_tty=1
@@ -3972,11 +4140,30 @@ cmd_install() {
     fi
     check_foreign_collision
     if [ "${EXISTING}" = "1" ] && [ ! -f "${INST_CONFIG}" ]; then
-        recover_missing_node_config || true
+        # Under the instance lock (round 15): recovery writes
+        # node.json, so it must not race another operation;
+        # dry-run only probes recoverability and writes nothing.
+        acquire_installer_lock
+        if [ "${DRY_RUN}" = "1" ]; then
+            if recover_missing_node_config_probe; then
+                info "dry-run: node.json نمونهٔ «${NAME}» نیست ولی credential اتصال‌ها (${RECOVER_CONN_NAMES}) سالم است و در نصب واقعی کانفیگ از همان‌ها بازسازی می‌شود؛ در dry-run هیچ فایلی نوشته نشد."
+                load_recovered_panels_in_memory
+            else
+                die "dry-run: کانفیگ نود «${NAME}» پیدا نشد و اتصال‌هایش خودکار قابل بازسازی نیستند؛ هیچ فایلی تغییر نکرد. node.json را از بکاپ برگردانید و دوباره اجرا کنید؛ کد تازه نزنید."
+            fi
+        else
+            recover_missing_node_config || true
+        fi
     fi
     local cfg_snapshot
     cfg_snapshot="$(config_snapshot_hash)"
     load_panels
+    if [ "${DRY_RUN}" = "1" ] && [ ! -f "${INST_CONFIG}" ] \
+        && [ "${#RECOVER_NAMES_ARR[@]}" -gt 0 ]; then
+        # load_panels reset the in-memory recovered panels;
+        # restore them (still no file written).
+        load_recovered_panels_in_memory
+    fi
     TARGET_PANEL_NAME="${NAME}"
     if [ "${REINSTALL}" = "1" ] && [ "${#PANEL_NAMES[@]}" -gt 0 ]; then
         # در نصب مجدد اتصال هدف تازه‌ای نیست؛ بکاپ کد اتصال و برگشت
@@ -4801,31 +4988,84 @@ EOF_REINSTALL_EXPECTED
 # credential value. RECOVER_CONN_NAMES lists what was found
 # for the precise failure message.
 RECOVER_CONN_NAMES=""
-recover_missing_node_config() {
-    [ -f "${INST_CONFIG}" ] && return 0
-    RECOVER_CONN_NAMES=""
-    local -a names=() urls=()
+RECOVER_NAMES_ARR=()
+RECOVER_URLS_ARR=()
+# recover_scan_credentials: read-only scan of surviving
+# credentials (names + their panel_url when recorded).
+# Shared by the real rebuild and the dry-run probe so the
+# probe's verdict is exactly the real run's (round 15).
+recover_scan_credentials() {
+    RECOVER_NAMES_ARR=(); RECOVER_URLS_ARR=()
     local cred dir_name url
     for cred in "${INST_DIR}"/data/panels/*/node-credential.json \
                 "${INST_DIR}"/data/panels/*/credential.json; do
         [ -f "${cred}" ] && [ ! -L "${cred}" ] || continue
         dir_name="$(basename "$(dirname "${cred}")")"
         valid_name "${dir_name}" || continue
-        case " ${names[*]:-} " in *" ${dir_name} "*) continue ;; esac
-        names+=("${dir_name}")
+        case " ${RECOVER_NAMES_ARR[*]:-} " in *" ${dir_name} "*) continue ;; esac
+        RECOVER_NAMES_ARR+=("${dir_name}")
         url="$(config_string_field "${cred}" panel_url)"
-        urls+=("${url}")
+        RECOVER_URLS_ARR+=("${url}")
     done
-    if [ "${#names[@]}" -eq 0 ] \
+    if [ "${#RECOVER_NAMES_ARR[@]}" -eq 0 ] \
         && { [ -f "${INST_CREDENTIAL_FILE}" ] \
              || [ -f "${INST_DIR}/data/credential.json" ]; }; then
         local inst_cred="${INST_CREDENTIAL_FILE}"
         [ -f "${inst_cred}" ] || inst_cred="${INST_DIR}/data/credential.json"
-        names+=("${INST_NAME}")
-        urls+=("$(config_string_field "${inst_cred}" panel_url)")
+        RECOVER_NAMES_ARR+=("${INST_NAME}")
+        RECOVER_URLS_ARR+=("$(config_string_field "${inst_cred}" panel_url)")
     fi
-    RECOVER_CONN_NAMES="${names[*]:-}"
-    [ "${#names[@]}" -gt 0 ] || return 1
+    RECOVER_CONN_NAMES="${RECOVER_NAMES_ARR[*]:-}"
+    [ "${#RECOVER_NAMES_ARR[@]}" -gt 0 ]
+}
+
+# recover_missing_node_config_probe: dry-run verdict, writes
+# nothing. True iff recover_missing_node_config would rebuild
+# node.json (all credential panel_urls present, or a backup
+# node.json covering every credential connection).
+recover_missing_node_config_probe() {
+    [ -f "${INST_CONFIG}" ] && return 0
+    recover_scan_credentials || return 1
+    local i all_urls=1
+    for i in "${!RECOVER_NAMES_ARR[@]}"; do
+        case "${RECOVER_URLS_ARR[$i]}" in
+            https://*) : ;;
+            *) all_urls=0 ;;
+        esac
+    done
+    if [ "${all_urls}" = "1" ]; then
+        return 0
+    fi
+    local backup_cfg covers
+    # shellcheck disable=SC2012
+    for backup_cfg in $(ls -1dt "${INST_DIR}/backups"/*/node.json 2>/dev/null); do
+        [ -f "${backup_cfg}" ] && [ ! -L "${backup_cfg}" ] || continue
+        covers=1
+        for i in "${!RECOVER_NAMES_ARR[@]}"; do
+            grep -q "\"name\"[[:space:]]*:[[:space:]]*\"${RECOVER_NAMES_ARR[$i]}\"" \
+                "${backup_cfg}" 2>/dev/null || covers=0
+        done
+        [ "${covers}" = "1" ] || continue
+        grep -q '"panel_url"' "${backup_cfg}" 2>/dev/null || continue
+        return 0
+    done
+    return 1
+}
+
+# load_recovered_panels_in_memory: dry-run only; panels[] from
+# the credential scan, no file written.
+load_recovered_panels_in_memory() {
+    reset_panels
+    local i
+    for i in "${!RECOVER_NAMES_ARR[@]}"; do
+        add_panel_entry "${RECOVER_NAMES_ARR[$i]}" "${RECOVER_URLS_ARR[$i]}"
+    done
+}
+
+recover_missing_node_config() {
+    [ -f "${INST_CONFIG}" ] && return 0
+    recover_scan_credentials || return 1
+    local -a names=("${RECOVER_NAMES_ARR[@]}") urls=("${RECOVER_URLS_ARR[@]}")
     local i all_urls=1
     for i in "${!names[@]}"; do
         case "${urls[$i]}" in
@@ -4901,6 +5141,24 @@ EOF_RECOVER_CFG
     return 1
 }
 
+# ambiguous_name_gateways <name>: gateways OTHER than the
+# instance of the same name that contain a connection called
+# <name> (round 15). A bare --name matching both an instance
+# and a connection elsewhere used to silently pick the
+# instance -- for uninstall that deletes the whole instance
+# when the operator meant one connection. Sets
+# AMBIG_GATEWAYS (space-separated, may be empty).
+AMBIG_GATEWAYS=""
+ambiguous_name_gateways() {
+    AMBIG_GATEWAYS=""
+    find_panel_connection "$1" || return 0
+    local g
+    for g in ${CONN_GATEWAYS}; do
+        [ "${g}" = "$1" ] || AMBIG_GATEWAYS="${AMBIG_GATEWAYS} ${g}"
+    done
+    AMBIG_GATEWAYS="${AMBIG_GATEWAYS# }"
+}
+
 cmd_reinstall() {
     require_root
     # نصب مجدد تنظیمات نمونه را عوض نمی‌کند؛ گزینه‌ای که هویت/IP/حالت/
@@ -4932,6 +5190,9 @@ $(scan_reinstall_candidates)
 EOF_REINSTALL_CANDIDATES
 
     local target=""
+    if [ "${INSTANCE_EXPLICIT}" = "1" ] && [ -n "${GATEWAY}" ]; then
+        die "--instance و --gateway با هم نمی‌شوند؛ چیزی تغییر نکرد. برای کل نمونه: reinstall --instance --name <نام-نمونه> — برای اتصال روی gateway: reinstall --gateway <نام-gateway> --name <نام-نود>"
+    fi
     if [ -n "${GATEWAY}" ]; then
         valid_name "${GATEWAY}" || die "نام gateway معتبر نیست."
         target="${GATEWAY}"
@@ -4941,7 +5202,22 @@ EOF_REINSTALL_CANDIDATES
         for c in "${candidates[@]}"; do
             [ "${c}" = "${NAME}" ] && target="${NAME}"
         done
+        if [ -n "${target}" ] && [ "${INSTANCE_EXPLICIT}" != "1" ]; then
+            ambiguous_name_gateways "${NAME}"
+            if [ -n "${AMBIG_GATEWAYS}" ]; then
+                local amb_cmds="" g
+                for g in ${AMBIG_GATEWAYS}; do
+                    amb_cmds="${amb_cmds}
+  sudo bash install-rmd-node.sh reinstall --gateway ${g} --name ${NAME}"
+                done
+                die "نام «${NAME}» مبهم است: هم نمونه‌ای با این اسم هست، هم اتصالی با همین اسم روی gateway دیگری (${AMBIG_GATEWAYS})؛ چیزی تغییر نکرد و نمونه‌ای انتخاب نشد. برای نصب مجدد کل نمونهٔ «${NAME}»: sudo bash install-rmd-node.sh reinstall --instance --name ${NAME} — برای نصب مجدد gatewayای که اتصال «${NAME}» رویش است:${amb_cmds}"
+            fi
+            instance_paths "${target}"
+        fi
         if [ -z "${target}" ]; then
+            if [ "${INSTANCE_EXPLICIT}" = "1" ]; then
+                reinstall_not_found "${NAME}"
+            fi
             # اسم یک اتصال داخل gateway: کل نمونهٔ درگاه نصب مجدد
             # می‌شود و همهٔ اتصال‌هایش حفظ می‌شوند.
             if find_panel_connection "${NAME}"; then
@@ -5020,12 +5296,31 @@ EOF_REINSTALL_CANDIDATES
     instance_paths "${NAME}"
     check_foreign_collision
     [ "${EXISTING}" = "1" ] || reinstall_not_found "${NAME}"
-    if [ ! -f "${INST_CONFIG}" ]; then
+    # Lock BEFORE reading/recovering config (round 15): the
+    # recovery rebuild used to run unlocked, and in --dry-run
+    # it wrote node.json to disk before the dry-run check.
+    acquire_installer_lock
+    if [ ! -f "${INST_CONFIG}" ] && [ "${DRY_RUN}" != "1" ]; then
         recover_missing_node_config || true
     fi
     VALIDATE_CONFIG=1
     load_panels
-    if [ ! -f "${INST_CONFIG}" ]; then
+    if [ ! -f "${INST_CONFIG}" ] && [ "${DRY_RUN}" = "1" ]; then
+        # Read-only recoverability probe: would the real run
+        # rebuild node.json from the surviving credentials?
+        if recover_missing_node_config_probe; then
+            info "dry-run: node.json نمونهٔ «${NAME}» نیست ولی credential اتصال‌ها (${RECOVER_CONN_NAMES}) سالم است و در نصب مجدد واقعی کانفیگ از همان‌ها بازسازی می‌شود؛ در dry-run هیچ فایلی نوشته نشد."
+            # Populate panels in memory only so identity/preflight
+            # below see the real connections.
+            load_recovered_panels_in_memory
+        else
+            if [ -n "${RECOVER_CONN_NAMES:-}" ]; then
+                die "dry-run: کانفیگ نود «${NAME}» (${INST_DIR_REAL}/node.json) پیدا نشد و اتصال‌ها (${RECOVER_CONN_NAMES}) خودکار قابل بازسازی نیستند (آدرس پنل در credential قدیمی یا بکاپ‌ها نیست)؛ هیچ فایلی تغییر نکرد. راه خروج در نصب واقعی همان برگرداندن node.json از بکاپ است؛ کد تازه نزنید."
+            fi
+            die "dry-run: کانفیگ نود «${NAME}» (${INST_DIR_REAL}/node.json) پیدا نشد و credential سالمی هم برای بازسازی اتصال نیست؛ هیچ فایلی تغییر نکرد."
+        fi
+    fi
+    if [ ! -f "${INST_CONFIG}" ] && [ "${DRY_RUN}" != "1" ]; then
         if [ -n "${RECOVER_CONN_NAMES:-}" ]; then
             die "کانفیگ نود «${NAME}» (${INST_DIR_REAL}/node.json) پیدا نشد ولی credential اتصال‌ها سالم مانده است: ${RECOVER_CONN_NAMES}. آدرس پنل این اتصال‌ها نه در credential قدیمی هست نه در بکاپ‌های ${INST_DIR_REAL}/backups، پس اتصال‌ها خودکار بازسازی نشدند و چیزی تغییر نکرد و credentialها دست نخوردند. راه خروج: node.json را از بکاپ برگردانید، یا آدرس پنل هر اتصال را از فروشنده بگیرید و node.json را با همان panels[] بسازید و دوباره بزنید: sudo bash install-rmd-node.sh reinstall --name ${NAME} — کد تازه نزنید؛ ثبت تازه زمان باقی‌مانده را از نو شروع می‌کند."
         fi
@@ -5833,6 +6128,9 @@ delete_connection() { # delete_connection <gateway> <node>
 cmd_uninstall() {
     require_root
     valid_name "${NAME}" || die "نام نود معتبر نیست."
+    if [ "${INSTANCE_EXPLICIT}" = "1" ] && [ -n "${GATEWAY}" ]; then
+        die "--instance و --gateway با هم نمی‌شوند؛ چیزی حذف نشد. برای حذف کل نمونه: uninstall --instance --name <نام-نمونه> — برای حذف فقط یک اتصال: uninstall --gateway <نام-gateway> --name <نام-نود>"
+    fi
     if [ -n "${GATEWAY}" ]; then
         valid_name "${GATEWAY}" || die "نام gateway معتبر نیست."
         delete_connection "${GATEWAY}" "${NAME}"
@@ -5840,7 +6138,25 @@ cmd_uninstall() {
     fi
 
     instance_paths "${NAME}"
+    if [ -f "${INST_MANIFEST}" ] && [ "${INSTANCE_EXPLICIT}" != "1" ]; then
+        # Ambiguous name (round 15): an instance AND a
+        # connection on another gateway share this name. The
+        # old shape silently deleted the WHOLE instance.
+        ambiguous_name_gateways "${NAME}"
+        if [ -n "${AMBIG_GATEWAYS}" ]; then
+            local amb_cmds="" g
+            for g in ${AMBIG_GATEWAYS}; do
+                amb_cmds="${amb_cmds}
+  sudo bash install-rmd-node.sh uninstall --gateway ${g} --name ${NAME}"
+            done
+            die "نام «${NAME}» مبهم است: هم نمونه‌ای با این اسم هست، هم اتصالی با همین اسم روی gateway دیگری (${AMBIG_GATEWAYS})؛ چیزی حذف نشد. برای حذف کل نمونهٔ «${NAME}» و همهٔ اتصال‌هایش: sudo bash install-rmd-node.sh uninstall --instance --name ${NAME} — برای حذف فقط اتصال «${NAME}» از gateway خودش:${amb_cmds}"
+        fi
+        instance_paths "${NAME}"
+    fi
     if [ ! -f "${INST_MANIFEST}" ]; then
+        if [ "${INSTANCE_EXPLICIT}" = "1" ]; then
+            die "نمونه‌ای با نام «${NAME}» پیدا نشد؛ چیزی حذف نشد."
+        fi
         if find_panel_connection "${NAME}"; then
             if [ "${CONN_COUNT}" -gt 1 ]; then
                 die "نود «${NAME}» روی چند gateway هست؛ gateway را با --gateway مشخص کنید. چیزی حذف نشد."
@@ -5874,6 +6190,34 @@ cmd_uninstall() {
 
     local was_active=0
     systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null && was_active=1
+    # Archive space BEFORE stopping anything (round 15): a
+    # full /root discovered after the stop left the node down
+    # for an uninstall that then aborted. Estimate the
+    # uncompressed size of everything the archive will hold.
+    if [ "${KEEP_DATA}" != "1" ]; then
+        local archive_dir_pre="${ROOT}/root/rmd-node-backups"
+        if ! mkdir -p "${archive_dir_pre}" 2>/dev/null; then
+            die "پوشهٔ آرشیو پیش از حذف (${archive_dir_pre#${ROOT}}) ساخته نشد؛ سرویس متوقف نشد و چیزی حذف نشد. فضای دیسک و دسترسی /root را بررسی کنید."
+        fi
+        chmod 0700 "${archive_dir_pre}" 2>/dev/null || true
+        local need_kb=16384 free_kb member_kb _m
+        for _m in "${INST_DIR}" "${INST_ETC}"; do
+            if [ -e "${_m}" ]; then
+                member_kb="$(du -sk "${_m}" 2>/dev/null | awk '{print $1}')"
+                case "${member_kb}" in ''|*[!0-9]*) member_kb=0 ;; esac
+                need_kb=$((need_kb + member_kb))
+            fi
+        done
+        free_kb="$(df -Pk "${archive_dir_pre}" 2>/dev/null | awk 'NR==2 {print $4}')"
+        case "${free_kb}" in
+            ''|*[!0-9]*)
+                warn "فضای آزاد دیسک آرشیو خوانده نشد؛ حذف ادامه پیدا می‌کند ولی آرشیو ممکن است کامل نشود." ;;
+            *)
+                if [ "${free_kb}" -lt "${need_kb}" ]; then
+                    die "فضای آزاد برای آرشیو پیش از حذف کافی نیست (حدود ${need_kb}KB لازم است، ${free_kb}KB آزاد است)؛ سرویس متوقف نشد و چیزی حذف نشد. فضای /root را آزاد کنید و دوباره اجرا کنید."
+                fi ;;
+        esac
+    fi
     # Stop watcher, updater and service and PROVE they stopped before
     # deleting anything: a running updater could reinstall the binary
     # mid-uninstall, and a service that ignored stop would keep
@@ -5925,12 +6269,25 @@ cmd_uninstall() {
         fi
         if [ "${archive_ok}" != "1" ]; then
             [ -n "${archive_file}" ] && rm -f "${archive_file}"
+            # Report the REAL restart outcome (round 15): the
+            # old message claimed the service was back even
+            # when enable/restart had failed.
+            local enable_ok=1 restart_state=""
             systemctl enable "${INST_UNIT}" "${INST_UPDATE_UNIT}" \
-                "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
+                "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || enable_ok=0
             if [ "${was_active}" = "1" ]; then
-                systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
+                if systemctl restart "${INST_UNIT}" >/dev/null 2>&1 \
+                    && systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null; then
+                    restart_state="سرویس دوباره فعال و در حال اجراست"
+                else
+                    restart_state="سرویس دوباره بالا نیامد؛ وضعیت را ببینید: systemctl status ${INST_UNIT}"
+                fi
+            else
+                restart_state="سرویس خاموش ماند (پیش از حذف هم خاموش بود)"
             fi
-            die "آرشیو پیش از حذف کامل نشد؛ حذف انجام نشد، یونیت‌ها و etc و دادهٔ نمونه سر جایشان ماندند و سرویس دوباره فعال شد. فضای دیسک /root را بررسی کنید و دوباره اجرا کنید."
+            [ "${enable_ok}" = "1" ] \
+                || restart_state="${restart_state}؛ فعال‌سازی خودکار یونیت‌ها برای بوت هم ناموفق بود: systemctl enable ${INST_UNIT}"
+            die "آرشیو پیش از حذف کامل نشد؛ حذف انجام نشد، یونیت‌ها و etc و دادهٔ نمونه سر جایشان ماندند و ${restart_state}. فضای دیسک /root را بررسی کنید و دوباره اجرا کنید."
         fi
         if systemctl is-active --quiet "${INST_UNIT}" 2>/dev/null; then
             die "سرویس نمونه دوباره دستی فعال شده است؛ حذف متوقف شد و یونیت‌ها و داده پاک نشدند. آرشیو پیش از حذف در ${archive_file#${ROOT}} ماند."
@@ -5996,6 +6353,7 @@ main() {
         case "$1" in
             --name)    [ $# -ge 2 ] || die "برای --name مقدار بدهید."; NAME="$2"; NAME_GIVEN=1; shift 2 ;;
             --gateway) [ $# -ge 2 ] || die "برای --gateway مقدار بدهید."; GATEWAY="$2"; shift 2 ;;
+            --instance) INSTANCE_EXPLICIT=1; shift ;;
             --ip)      [ $# -ge 2 ] || die "برای --ip مقدار بدهید."; BIND_IP="$2"; shift 2 ;;
             --public-ip) [ $# -ge 2 ] || die "برای --public-ip مقدار بدهید."; PUBLIC_IP="$2"; shift 2 ;;
             --mode)
@@ -6099,6 +6457,68 @@ main "$@"
 # به‌صورت اتمیک — دانلود در فایل موقت همان پوشه، بررسی syntax، بعد
 # rename؛ دانلود ناقص دستور فعلی را خراب نمی‌کند و دستورهای فقط‌خواندنی
 # (status/list/usage/logs/preflight/dry-run) هیچ چیزی را عوض نمی‌کنند.
+
+# rmd_cli_version_newer <a> <b>: true iff a is strictly newer
+# than b (vX.Y.Z, optional -prerelease; release > prerelease).
+rmd_cli_version_newer() {
+    local a="${1#v}" b="${2#v}" a_core b_core a_pre="" b_pre=""
+    a_core="${a%%-*}"; b_core="${b%%-*}"
+    case "${a}" in *-*) a_pre="${a#*-}" ;; esac
+    case "${b}" in *-*) b_pre="${b#*-}" ;; esac
+    local -a a_parts b_parts a_pre_parts b_pre_parts
+    local IFS=.
+    # shellcheck disable=SC2206
+    a_parts=(${a_core}); b_parts=(${b_core})
+    local i x y
+    for i in 0 1 2; do
+        x="${a_parts[$i]:-0}"; y="${b_parts[$i]:-0}"
+        case "${x}" in ''|*[!0-9]*) return 1 ;; esac
+        case "${y}" in ''|*[!0-9]*) return 1 ;; esac
+        [ $((10#${x})) -gt $((10#${y})) ] && return 0
+        [ $((10#${x})) -lt $((10#${y})) ] && return 1
+    done
+    if [ -z "${a_pre}" ] && [ -n "${b_pre}" ]; then return 0; fi
+    if [ -n "${a_pre}" ] && [ -z "${b_pre}" ]; then return 1; fi
+    if [ -z "${a_pre}" ] && [ -z "${b_pre}" ]; then return 1; fi
+    # shellcheck disable=SC2206
+    a_pre_parts=(${a_pre}); b_pre_parts=(${b_pre})
+    local n="${#a_pre_parts[@]}"
+    [ "${#b_pre_parts[@]}" -gt "${n}" ] && n="${#b_pre_parts[@]}"
+    for ((i = 0; i < n; i++)); do
+        x="${a_pre_parts[$i]:-}"; y="${b_pre_parts[$i]:-}"
+        [ "${x}" = "${y}" ] && continue
+        [ -z "${x}" ] && return 1
+        [ -z "${y}" ] && return 0
+        case "${x}" in *[!0-9]*) : ;; *)
+            case "${y}" in *[!0-9]*) : ;; *)
+                [ $((10#${x})) -gt $((10#${y})) ] && return 0
+                return 1 ;;
+            esac ;;
+        esac
+        [ "${x}" \> "${y}" ] && return 0
+        return 1
+    done
+    return 1
+}
+# rmd_cli_installed_version <path>: the version stamp an
+# installer wrote into the shared CLI, or empty (pre-stamp CLI).
+rmd_cli_installed_version() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 0
+    sed -n 's/^# rmd-cli-version: \(v[0-9][0-9.]*\(-[A-Za-z0-9.-]*\)\?\)$/\1/p' "$1" 2>/dev/null | head -n 1
+}
+# rmd_cli_stamp_version <file> <tag>: record the release this
+# CLI came from, right after the shebang (after checksum
+# verification, so the stamp never affects the verified bytes).
+rmd_cli_stamp_version() {
+    local stamped="$1.stamped"
+    { head -n 1 "$1"
+      printf '# rmd-cli-version: %s\n' "$2"
+      tail -n +2 "$1"
+    } > "${stamped}" || { rm -f "${stamped}"; return 1; }
+    chmod 0755 "${stamped}"
+    mv -f "${stamped}" "$1"
+}
+
 install_rmd_cli() {
     # Pin the CLI to the release of the binary this operation
     # installed (round 8), verified against that release's
@@ -6114,6 +6534,16 @@ install_rmd_cli() {
         v[0-9]*.[0-9]*.[0-9]*) : ;;
         *) return 1 ;;
     esac
+    # Never downgrade the shared CLI (round 15): an older
+    # node installer used to overwrite a newer rmd installed
+    # by a newer panel/node release.
+    local existing_cli_version
+    existing_cli_version="$(rmd_cli_installed_version "${dest_dir}/rmd")"
+    if [ -n "${existing_cli_version}" ] \
+        && rmd_cli_version_newer "${existing_cli_version}" "${tag}"; then
+        echo "دستور مدیریت rmd موجود (${existing_cli_version}) از نسخهٔ این نصب (${tag}) تازه‌تر است و دست نخورد."
+        return 0
+    fi
     local base="https://github.com/RMDxRambod/RMD-Panel/releases/download/${tag}"
     mkdir -p "${dest_dir}" 2>/dev/null || return 1
     tmp="$(mktemp "${dest_dir}/.rmd.XXXXXX" 2>/dev/null || true)"
@@ -6130,6 +6560,8 @@ install_rmd_cli() {
         && got="$(sha256sum "${tmp}" | awk '{print $1}')" \
         && [ "${got}" = "${want}" ]; then
         chmod 0755 "${tmp}"
+        rmd_cli_stamp_version "${tmp}" "${tag}" || { rm -f "${tmp}"; return 1; }
+        bash -n "${tmp}" 2>/dev/null || { rm -f "${tmp}"; return 1; }
         if mv -f "${tmp}" "${dest_dir}/rmd"; then
             echo 'دستور مدیریت: rmd'
             return 0

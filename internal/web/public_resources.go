@@ -231,10 +231,17 @@ func (ws *WebServer) pubResellerWallet(w http.ResponseWriter, r *http.Request, i
 			pubErr(w, http.StatusInternalServerError, "internal", "wallet unavailable")
 			return
 		}
-		txs, _ := ws.db.ListResellerWalletTx(reseller.ID)
+		page, err := ws.walletTxPage(r, reseller.ID)
+		if err != nil {
+			pubErr(w, http.StatusInternalServerError, "internal", "wallet transactions unavailable")
+			return
+		}
 		pubOK(w, http.StatusOK, map[string]any{
 			"wallet":         walletView(wallet, ws.loadPaygSettings()),
-			"service_active": active, "transactions": txs,
+			"service_active": active, "transactions": page["tx"],
+			"transactions_total": page["tx_total"],
+			"limit":              page["tx_limit"], "offset": page["tx_offset"],
+			"has_more": page["tx_has_more"], "has_older": page["tx_has_older"],
 		})
 	case http.MethodPost:
 		ws.pubIdempotent(w, r, ident, func(w http.ResponseWriter) {
@@ -755,16 +762,24 @@ func sensitiveKeyScopes(scopes []string) bool {
 	return false
 }
 
-// requireAdminKeyReauth gates minting/rotating/upgrading a key
-// from a dashboard SESSION: a stolen session must not silently
-// mint a durable credential of any scope, read-only included.
-// Master/admin keys already are that credential and skip reauth.
-func (ws *WebServer) requireAdminKeyReauth(w http.ResponseWriter, ident *pubIdentity, password, code string) bool {
+// requireSessionReauth gates a sensitive management action from a
+// dashboard SESSION (round 15 extends the round-13 API-key rule to
+// webhook management, key revoke and rate-limit raises): a stolen
+// session must not silently mint/rotate/revoke a durable
+// credential, repoint a webhook at an attacker receiver, or widen
+// a key's budget. API-key callers (master/scoped, scope already
+// enforced by pubAuth) skip reauth — they already ARE a durable
+// credential, and the key contract must not break. Guesses spend
+// the shared reauth budget (same key as the dashboard surfaces).
+func (ws *WebServer) requireSessionReauth(w http.ResponseWriter, r *http.Request, ident *pubIdentity, password, code, action string) bool {
 	if ident == nil || !ident.Session {
 		return true
 	}
-	// Rate-limited like every other reauth surface.
-	key := "reauth:apikey:" + ident.Username
+	username := ident.Username
+	if username == "" {
+		username = ws.primaryUsername()
+	}
+	key := reauthAttemptKey(r, username)
 	tracker := ws.reauthTracker()
 	if tracker.IsBlocked(key) {
 		pubErr(w, http.StatusTooManyRequests, "reauth_locked",
@@ -793,11 +808,58 @@ func (ws *WebServer) requireAdminKeyReauth(w http.ResponseWriter, ident *pubIden
 			tracker.RecordFailure(key)
 		}
 		pubErr(w, http.StatusUnauthorized, "reauth_required",
-			"current_password (and two-factor code when enabled) is required to create or rotate an API key")
+			"current_password (and two-factor code when enabled) is required to "+action)
 		return false
 	}
 	tracker.RecordSuccess(key)
 	return true
+}
+
+// effectiveKeyRate resolves a stored rate_per_min to the budget
+// the limiter actually applies (0 = default, capped at the max).
+func effectiveKeyRate(rate int) int {
+	if rate <= 0 {
+		return publicapi.DefaultRatePerMin
+	}
+	if rate > publicapi.MaxRatePerMin {
+		return publicapi.MaxRatePerMin
+	}
+	return rate
+}
+
+// requireAdminKeyReauth is requireSessionReauth for key
+// minting/rotation (round 13 wording kept for existing clients).
+func (ws *WebServer) requireAdminKeyReauth(w http.ResponseWriter, r *http.Request, ident *pubIdentity, password, code string) bool {
+	return ws.requireSessionReauth(w, r, ident, password, code, "create or rotate an API key")
+}
+
+// parseReauthBody reads the optional {current_password, code}
+// body of a body-less management call (webhook rotate/delete, key
+// revoke). DELETE bodies are dropped by some proxies, so the
+// X-Current-Password / X-TOTP-Code headers are accepted as a
+// fallback; an absent/unreadable body is simply empty credentials
+// (the reauth gate then refuses a session caller, while API-key
+// callers proceed exactly as before).
+func parseReauthBody(w http.ResponseWriter, r *http.Request) (password, code string) {
+	password = r.Header.Get("X-Current-Password")
+	code = r.Header.Get("X-TOTP-Code")
+	if r.Body == nil {
+		return password, code
+	}
+	var in struct {
+		CurrentPassword string `json:"current_password"`
+		Code            string `json:"code"`
+	}
+	if body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10)); len(body) > 0 {
+		_ = json.Unmarshal(body, &in)
+	}
+	if in.CurrentPassword != "" {
+		password = in.CurrentPassword
+	}
+	if in.Code != "" {
+		code = in.Code
+	}
+	return password, code
 }
 
 func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
@@ -839,7 +901,7 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 				pubErr(w, http.StatusBadRequest, "invalid_request", "rate_per_min out of range")
 				return
 			}
-			if !ws.requireAdminKeyReauth(w, ident, in.CurrentPassword, in.Code) {
+			if !ws.requireAdminKeyReauth(w, r, ident, in.CurrentPassword, in.Code) {
 				return
 			}
 			if strings.TrimSpace(in.Name) == "" {
@@ -886,6 +948,14 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 			methodNotAllowed(w, "POST")
 			return
 		}
+		// Round 15: revoking a key from a dashboard session needs
+		// reauth like minting one — a stolen session must not be
+		// able to kill the operator's integrations (or cover its
+		// tracks) with the bare session. API-key callers skip.
+		password, code := parseReauthBody(w, r)
+		if !ws.requireSessionReauth(w, r, ident, password, code, "revoke an API key") {
+			return
+		}
 		found, err := revokeKey()
 		if err != nil {
 			pubErr(w, http.StatusInternalServerError, "internal", err.Error())
@@ -914,7 +984,7 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 		// scopes — read-only included (round 13) — so a session
 		// always reauths. requireAdminKeyReauth itself skips
 		// master/admin-key callers.
-		if !ws.requireAdminKeyReauth(w, ident, rin.CurrentPassword, rin.Code) {
+		if !ws.requireAdminKeyReauth(w, r, ident, rin.CurrentPassword, rin.Code) {
 			return
 		}
 		raw := publicapi.GenerateKey()
@@ -963,12 +1033,35 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 		if !pubDecode(w, r, &in) {
 			return
 		}
+		// Round 15: a rate-limit RAISE is a widening of a durable
+		// credential exactly like a scope upgrade, so it takes the
+		// same session reauth. Compared on the EFFECTIVE rate
+		// (0 = the 300/min default): setting 0 on a 100/min key is
+		// a raise, setting 200 on a default key is a cut. Lowering
+		// or renaming stays reauth-free; API-key callers skip.
+		needsReauth := false
+		action := "create or rotate an API key"
 		if in.Scopes != nil {
 			if scopes, ok := publicapi.NormalizeScopes(*in.Scopes); ok &&
-				sensitiveKeyScopes(scopes) &&
-				!ws.requireAdminKeyReauth(w, ident, in.CurrentPassword, in.Code) {
-				return
+				sensitiveKeyScopes(scopes) {
+				needsReauth = true
+				action = "upgrade an API key"
 			}
+		}
+		if in.RatePerMin != nil && ident != nil && ident.Session {
+			st := ws.db.LoadPublicAPIState()
+			for _, k := range st.Keys {
+				if k.ID == id && effectiveKeyRate(*in.RatePerMin) > effectiveKeyRate(k.RatePerMin) {
+					needsReauth = true
+					if action == "create or rotate an API key" {
+						action = "raise an API key rate limit"
+					}
+				}
+			}
+		}
+		if needsReauth &&
+			!ws.requireSessionReauth(w, r, ident, in.CurrentPassword, in.Code, action) {
+			return
 		}
 		var found *database.PublicAPIKey
 		err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
@@ -1015,6 +1108,10 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 		}
 		pubOK(w, http.StatusOK, apiKeyView(*found))
 	case http.MethodDelete:
+		password, code := parseReauthBody(w, r)
+		if !ws.requireSessionReauth(w, r, ident, password, code, "revoke an API key") {
+			return
+		}
 		found, err := revokeKey()
 		if err != nil {
 			pubErr(w, http.StatusInternalServerError, "internal", err.Error())

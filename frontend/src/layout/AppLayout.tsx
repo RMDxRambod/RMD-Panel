@@ -106,13 +106,31 @@ export default function AppLayout() {
     }
     const key = Object.keys(titles).find((k) => pathname.startsWith(k))
     document.title = key ? `${titles[key]} · RMD PANEL` : 'RMD PANEL'
-    document.querySelectorAll('.ant-table-content, .ant-table-body').forEach((el) => {
-      el.setAttribute('tabindex', '0')
-      el.setAttribute('role', 'region')
-      el.setAttribute('aria-label', fa ? 'جدول — برای اسکرول افقی فوکوس کنید' : 'Table — focus to scroll horizontally')
-      el.classList.add('table-scroll')
-    })
   }, [pathname, t, i18n.language])
+  // Tables mounted after the route/language effect ran (async data,
+  // filters, modals) must be keyboard-focusable scroll regions too:
+  // observe DOM additions and decorate any table scroll box that
+  // appears, throttled to one pass per frame.
+  useEffect(() => {
+    const label = fa ? 'جدول — برای اسکرول افقی فوکوس کنید' : 'Table — focus to scroll horizontally'
+    const decorate = () => {
+      document.querySelectorAll('.ant-table-content, .ant-table-body').forEach((el) => {
+        if (el.getAttribute('tabindex') !== '0') el.setAttribute('tabindex', '0')
+        if (el.getAttribute('role') !== 'region') el.setAttribute('role', 'region')
+        if (el.getAttribute('aria-label') !== label) el.setAttribute('aria-label', label)
+        el.classList.add('table-scroll')
+      })
+    }
+    decorate()
+    let queued = false
+    const observer = new MutationObserver(() => {
+      if (queued) return
+      queued = true
+      requestAnimationFrame(() => { queued = false; decorate() })
+    })
+    observer.observe(document.body, { childList: true, subtree: true })
+    return () => observer.disconnect()
+  }, [fa])
   // Focus moves to main ONLY on a route change. This used to ride
   // the effect above, so switching language in the header (t and
   // i18n.language change, pathname does not) yanked focus from the

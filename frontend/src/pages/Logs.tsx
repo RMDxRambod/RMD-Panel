@@ -93,17 +93,17 @@ export default function Logs() {
     cols.push({
       title: t('logs.col.decision'),
       key: 'decision',
-      width: wide ? 150 : 104,
+      width: wide ? 190 : 150,
       render: (_: unknown, q) => {
         const d = decisionOf(q.action)
         return (
           <Space size={4} wrap={false}>
             <Tooltip title={d ? `${t(`logs.tip.${d}`)} (${q.action})` : q.action} trigger={['hover', 'focus', 'click']}>
-              <Tag color={d ? COLOR[d] : undefined} tabIndex={0} style={{ marginInlineEnd: 0 }}>{d ? t(`logs.tag.${d}`) : q.action}</Tag>
+              <Tag color={d ? COLOR[d] : undefined} tabIndex={0} aria-label={d ? `${t(`logs.tag.${d}`)}: ${t(`logs.tip.${d}`)}` : q.action} style={{ marginInlineEnd: 0 }}>{d ? t(`logs.tag.${d}`) : q.action}</Tag>
             </Tooltip>
             {q.cached && (
               <Tooltip title={t('logs.tip.CACHED')} trigger={['hover', 'focus', 'click']}>
-                <Tag color="cyan" style={{ marginInlineEnd: 0 }}>{t('logs.tag.CACHED')}</Tag>
+                <Tag color="cyan" tabIndex={0} aria-label={`${t('logs.tag.CACHED')}: ${t('logs.tip.CACHED')}`} style={{ marginInlineEnd: 0 }}>{t('logs.tag.CACHED')}</Tag>
               </Tooltip>
             )}
           </Space>

@@ -88,6 +88,13 @@ def systemctl(args):
     if args == ['show', 'whiteprivatedns', '--property=LoadState', '--value']:
         print(state.get('loadstate', 'loaded'))
         return 0
+    if args == ['show', 'whiteprivatedns', '--property=UnitFileState', '--value']:
+        # Round 15: restore records any pre-existing mask and
+        # returns to it; state may preset 'unit_file_state'.
+        print(state.get('unit_file_state', 'enabled'))
+        return 0
+    if args == ['mask', '--runtime', 'whiteprivatedns']:
+        return int(state.get('mask_runtime_status', 0))
     if args == ['show', 'whiteprivatedns', '--property=ActiveState', '--value']:
         if (FIXTURE / 'stopped').exists():
             print(state.get('active_after_stop', 'inactive'))

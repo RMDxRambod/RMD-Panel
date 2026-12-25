@@ -284,7 +284,7 @@ func (a *Agent) stageUpdate(ctx context.Context,
 	}
 	// Anti-downgrade: once an update has been applied, a panel may
 	// only push a strictly newer release.
-	if raw, err := os.ReadFile(a.cfg.appliedUpdateMeta()); err == nil {
+	if raw, err := readStateFileBounded(a.cfg.appliedUpdateMeta(), 64<<10); err == nil {
 		var applied stagedUpdate
 		if err := json.Unmarshal(raw, &applied); err != nil {
 			// Corrupt applied-state may hide the anti-downgrade
@@ -299,7 +299,7 @@ func (a *Agent) stageUpdate(ctx context.Context,
 		return "", fmt.Errorf("read applied update state: %w", err)
 	}
 	want := strings.ToLower(strings.TrimSpace(d.SHA256))
-	if raw, err := os.ReadFile(a.cfg.failedUpdateMeta()); err == nil {
+	if raw, err := readStateFileBounded(a.cfg.failedUpdateMeta(), 64<<10); err == nil {
 		var failed stagedUpdate
 		if err := json.Unmarshal(raw, &failed); err != nil {
 			// Corrupt failed-state may hide the rolled-back
@@ -313,6 +313,10 @@ func (a *Agent) stageUpdate(ctx context.Context,
 			// instead of downloading and failing again.
 			return "failed-rolled-back:" + d.Version, nil
 		}
+	} else if !os.IsNotExist(err) {
+		// Oversized/non-regular/unreadable failed-state may
+		// hide the rolled-back issuance; refuse to stage.
+		return "", fmt.Errorf("read failed update state: %w", err)
 	}
 	if len(want) != 64 {
 		return "", fmt.Errorf("update sha256 malformed")
@@ -336,7 +340,7 @@ func (a *Agent) stageUpdate(ctx context.Context,
 	// new IssuedAt) is written once with a fresh StagedAt.
 	if sum, err := fileSHA256(a.cfg.stagedUpdateBinary()); err == nil &&
 		sum == want {
-		if raw, rerr := os.ReadFile(a.cfg.stagedUpdateMeta()); rerr == nil {
+		if raw, rerr := readStateFileBounded(a.cfg.stagedUpdateMeta(), 64<<10); rerr == nil {
 			var existing stagedUpdate
 			if json.Unmarshal(raw, &existing) == nil &&
 				existing.Version == d.Version &&

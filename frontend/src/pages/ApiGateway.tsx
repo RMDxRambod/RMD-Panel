@@ -709,9 +709,21 @@ function WebhooksCard() {
                   >
                     {L('Edit', 'ویرایش')}
                   </Button>
-                  <Button size="small" loading={act.isPending} disabled={act.isPending} onClick={() => { if (!act.isPending) act.mutate({ id: h.id, kind: 'test' }) }}>
+                  <Button
+                    size="small"
+                    loading={act.isPending}
+                    disabled={act.isPending || !h.enabled}
+                    title={h.enabled ? undefined : L('Enable the webhook first — the server rejects test pings for a disabled webhook', 'اول وبهوک را فعال کنید؛ سرور تست پینگ وبهوک خاموش را رد می‌کند')}
+                    aria-label={h.enabled ? undefined : L('Test ping (enable the webhook first)', 'تست پینگ (اول وبهوک را فعال کنید)')}
+                    onClick={() => { if (!act.isPending && h.enabled) act.mutate({ id: h.id, kind: 'test' }) }}
+                  >
                     {L('Test ping', 'تست پینگ')}
                   </Button>
+                  {!h.enabled && (
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {L('Enable to test', 'برای تست فعال کنید')}
+                    </Typography.Text>
+                  )}
                   <Popconfirm
                     title={L(
                       `Rotate the secret of “${h.name || h.url}”? The old secret stops working immediately.`,

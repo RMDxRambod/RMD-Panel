@@ -30,6 +30,11 @@ import { errText } from '../lib/panel'
 import { SALES_TREE, salesHref } from '../lib/salesTree'
 import { fmtNum, fmtUnixDateTime, statusLabel } from '../lib/locale'
 import SalesBotSection from './settings/panelSections/SalesBotSection'
+import CapInput from '../components/CapInput'
+import {
+  newPanelProduct, panelModelLabel, panelProductPreview, panelProductValid,
+  type PanelBillingMode, type PanelProduct,
+} from '../lib/panelModels'
 
 // Bot web panel: the host panel's Faoxima tree, every page real —
 // all state comes from /api/sales-panel (the same records the bot
@@ -279,12 +284,12 @@ function Num({ ctx, k, label, min, max, suffix }: { ctx: Ctx; k: string; label: 
   return (
     <Field label={label}>
       <InputNumber
-        value={Number(ctx.shop[k] ?? 0)}
+        value={ctx.shop[k] === null || ctx.shop[k] === undefined ? null : Number(ctx.shop[k])}
         min={min}
         max={max}
         addonAfter={suffix}
         style={{ width: '100%' }}
-        onChange={(v) => ctx.set({ [k]: v ?? 0 })}
+        onChange={(v) => ctx.set({ [k]: typeof v === 'number' ? v : null })}
       />
     </Field>
   )
@@ -378,7 +383,8 @@ function Readiness({ ctx }: { ctx: Ctx }) {
   const plans = (bot.plans ?? []).filter((p: any) => p.enabled && p.price > 0)
   const cardOK = Boolean(bot.config?.card_number)
   const gwOK = d.gateways.some((g) => g.enabled && g.configured)
-  const checks: Array<[boolean, string, string]> = [
+  const joinChannels = (ctx.shop.join_channels ?? []) as any[]
+  const checks: Array<[boolean | null, string, string]> = [
     [Boolean(bot.has_token && bot.enabled), L('Bot token saved & bot on', 'توکن ربات ثبت و ربات روشن است'), '/sales?tab=sales'],
     [Boolean(bot.webhook_connected), L('Webhook connected', 'Webhook وصل است'), '/settings?tab=bot'],
     [Boolean(bot.manager_connected), L('Telegram manager connected', 'مدیر تلگرام وصل است'), '/settings?tab=bot'],
@@ -386,14 +392,19 @@ function Readiness({ ctx }: { ctx: Ctx }) {
     [cardOK || gwOK, L('A payment method is ready (card or gateway)', 'یک روش پرداخت آماده است (کارت یا درگاه)'), '/sales?tab=pay'],
     [!ctx.shop.pause_dns && !ctx.shop.pause_panel, L('Sales are not paused', 'فروش متوقف نیست'), '/sales?tab=sales'],
     [Boolean(d.public_origin?.startsWith('https://')), L('HTTPS domain for mini-app / online payment', 'دامنهٔ HTTPS برای مینی‌اپ و پرداخت آنلاین'), '/settings?tab=advanced'],
-    [((ctx.shop.join_channels ?? []) as any[]).every((c) => !c.enabled || String(c.chat ?? '').trim() !== ''), L('Forced-join channels configured (optional)', 'کانال‌های جوین اجباری (اختیاری)'), '/sales?tab=join'],
+    // No (enabled) channel is "not set", not a green Ready: every()
+    // on an empty list is vacuously true.
+    [!joinChannels.some((c) => c.enabled)
+      ? null
+      : joinChannels.every((c) => !c.enabled || String(c.chat ?? '').trim() !== ''),
+     L('Forced-join channels configured (optional)', 'کانال‌های جوین اجباری (اختیاری)'), '/sales?tab=join'],
   ]
   return (
     <Card>
       <Space orientation="vertical" size={10} style={{ width: '100%' }}>
         {checks.map(([ok, label, href], i) => (
           <div key={i} style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-            <Tag color={ok ? 'green' : 'red'}>{ok ? L('Ready', 'آماده') : L('Not ready', 'آماده نیست')}</Tag>
+            <Tag color={ok === null ? 'default' : ok ? 'green' : 'red'}>{ok === null ? L('Not set', 'تنظیم نشده') : ok ? L('Ready', 'آماده') : L('Not ready', 'آماده نیست')}</Tag>
             <span style={{ flex: 1 }}>{label}</span>
             <Button size="small" type="link" aria-label={`${fa ? 'تنظیم' : 'Set up'}: ${label}`} onClick={() => nav(href)}>
               {fa ? 'تنظیم' : 'Set up'}
@@ -957,14 +968,15 @@ function SalesMode({ ctx }: { ctx: Ctx }) {
                   ]}
                 />
               </Field>
-              <Num ctx={ctx} k="panel_trial_days" label={L('Panel trial days', 'روزهای تست پنل')} min={1} max={30} />
-              <Num ctx={ctx} k="panel_trial_max_users" label={L('Panel trial user cap', 'سقف کاربر تست پنل')} min={1} />
+              <Num ctx={ctx} k="panel_trial_days" label={L('Free panel trial duration (days)', 'مدت تست رایگان پنل (روز)')} min={1} max={30} />
+              <Num ctx={ctx} k="panel_trial_max_users" label={L('Free panel trial user cap (users)', 'سقف کاربر تست رایگان پنل (کاربر)')} min={1} />
               <Field label={L('Pending order cap per buyer (0 = unlimited)', 'سقف سفارش در انتظار هر خریدار (۰ = نامحدود)')}>
                 <InputNumber
-                  value={ctx.shop.pending_limit ?? 3}
+                  value={ctx.shop.pending_limit === null ? null : (ctx.shop.pending_limit ?? 3)}
                   min={0}
+                  status={ctx.shop.pending_limit === null ? 'error' : undefined}
                   style={{ width: '100%' }}
-                  onChange={(v) => ctx.set({ pending_limit: v ?? 3 })}
+                  onChange={(v) => ctx.set({ pending_limit: typeof v === 'number' ? v : null })}
                 />
               </Field>
               <Field label={L('Expiry reminder days', 'روزهای یادآوری انقضا')}>
@@ -988,7 +1000,7 @@ function SalesMode({ ctx }: { ctx: Ctx }) {
             {L('Mini-app URL', 'آدرس مینی‌اپ')}: <code dir="ltr">{d.miniapp_url || '—'}</code>
           </Typography.Text>
           <div>
-            <Button type="primary" loading={ctx.busy} disabled={ctx.busy} onClick={() => void saveAll()}>
+            <Button type="primary" loading={ctx.busy} disabled={ctx.busy || ctx.shop.pending_limit === null} onClick={() => void saveAll()}>
               {L('Save all', 'ذخیره همه')}
             </Button>
           </div>
@@ -1035,10 +1047,94 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
   const setP = (patch: any) => setPayg({ ...p, ...patch })
   const active = (d.resellers ?? []).filter((r: any) => r.enabled).length
   const cap = Number(p.panel_sales_cap ?? 0)
+  // Sold-panel user cap (panel_max_users, 0 = unlimited): a
+  // non-negative integer only. Invalid input stays visible with a
+  // clear error and blocks saving — it is never silently turned
+  // into 0/unlimited.
+  const [userCapError, setUserCapError] = useState('')
+  const userCap = p.panel_max_users ?? 0
+  const trialDays = Number(ctx.shop.panel_trial_days ?? 1) || 1
+  const trialUsers = Number(ctx.shop.panel_trial_max_users ?? 5) || 5
+  const userCapText = Number(userCap) > 0
+    ? L(`up to ${fmt(ctx.fa, Number(userCap))} users`, `حداکثر ${fmt(ctx.fa, Number(userCap))} کاربر`)
+    : L('unlimited users', 'کاربر نامحدود')
   const num = (k: string, label: string) => (
     <Field label={label}>
-      <InputNumber value={Number(p[k] ?? 0)} min={0} style={{ width: '100%' }} onChange={(v) => setP({ [k]: v ?? 0 })} />
+      <InputNumber
+        value={p[k] === null || p[k] === undefined ? null : Number(p[k])}
+        min={0}
+        status={p[k] === null ? 'error' : undefined}
+        style={{ width: '100%' }}
+        onChange={(v) => setP({ [k]: typeof v === 'number' ? v : null })}
+      />
     </Field>
+  )
+  const numericKeys = ['panel_sales_cap', 'panel_min_balance', 'display_dns_price', 'fixed_hourly', 'user_hourly', 'min_charge']
+  const numericError = numericKeys.some((k) => p[k] === null || p[k] === undefined)
+    ? L('Fill every numeric field; clearing a field does not make it unlimited or zero.', 'همهٔ فیلدهای عددی را وارد کنید؛ خالی‌کردن فیلد آن را نامحدود یا صفر نمی‌کند.')
+    : ''
+  // Admin-defined panel products. Adding one starts with the model
+  // choice — Pay as you go or دستی (Manual), neither pre-selected —
+  // and only then shows that model's form. Products save with the
+  // rest of this page (save_payg carries panel_products).
+  const products: PanelProduct[] = Array.isArray(p.panel_products) ? p.panel_products : []
+  const [newProductMode, setNewProductMode] = useState<PanelBillingMode | null>(null)
+  const [addingProduct, setAddingProduct] = useState(false)
+  const setProducts = (next: PanelProduct[]) => setP({ panel_products: next })
+  const updProduct = (id: string, patch: Partial<PanelProduct>) =>
+    setProducts(products.map((x) => (x.id === id ? { ...x, ...patch } : x)))
+  const productsError = products.some((x) => !panelProductValid(x))
+    ? L('Complete every panel product: caps need a number or Unlimited, a Manual product needs duration and a fixed price, a Pay as you go product needs its wallet prices.', 'همهٔ محصول‌های پنل را کامل کنید: سقف‌ها عدد یا «نامحدود» می‌خواهند، محصول دستی مدت و قیمت ثابت و محصول Pay as you go قیمت‌های کیف پولش را می‌خواهد.')
+    : ''
+  const productFields = (x: PanelProduct) => (
+    <>
+      {grid(
+        <>
+          <Field label={L('Product title', 'عنوان محصول')}>
+            <Input value={x.title} onChange={(e) => updProduct(x.id, { title: e.target.value })} />
+          </Field>
+          {x.billing_mode === 'manual' ? (
+            <>
+              <Field label={L('Duration', 'مدت')}>
+                <CapInput fa={ctx.fa} integer max={36500} unit={L('days', 'روز')} ariaLabel={L('Manual duration (days)', 'مدت پنل دستی (روز)')}
+                  value={x.duration_days} onChange={(v) => updProduct(x.id, { duration_days: v })} />
+              </Field>
+              <Field label={L('Fixed price (Toman)', 'قیمت ثابت (تومان)')}>
+                <InputNumber value={x.price} min={0} status={x.price === null || x.price <= 0 ? 'error' : undefined}
+                  style={{ width: '100%' }} onChange={(v) => updProduct(x.id, { price: typeof v === 'number' ? v : null })} />
+              </Field>
+            </>
+          ) : (
+            <>
+              <Field label={L('Fixed hourly cost (Toman)', 'هزینهٔ ثابت ساعتی (تومان)')}>
+                <InputNumber value={x.fixed_hourly} min={0} status={x.fixed_hourly === null ? 'error' : undefined}
+                  style={{ width: '100%' }} onChange={(v) => updProduct(x.id, { fixed_hourly: typeof v === 'number' ? v : null })} />
+              </Field>
+              <Field label={L('Per active user / hour (Toman)', 'هر کاربر فعال در ساعت (تومان)')}>
+                <InputNumber value={x.user_hourly} min={0} status={x.user_hourly === null ? 'error' : undefined}
+                  style={{ width: '100%' }} onChange={(v) => updProduct(x.id, { user_hourly: typeof v === 'number' ? v : null })} />
+              </Field>
+              <Field label={L('Min panel wallet charge (Toman)', 'حداقل شارژ کیف پول پنل (تومان)')}>
+                <InputNumber value={x.min_charge} min={0} status={x.min_charge === null ? 'error' : undefined}
+                  style={{ width: '100%' }} onChange={(v) => updProduct(x.id, { min_charge: typeof v === 'number' ? v : null })} />
+              </Field>
+            </>
+          )}
+          <Field label={L('User cap', 'سقف کاربر')}>
+            <CapInput fa={ctx.fa} integer unit={L('users', 'کاربر')} ariaLabel={L('Product user cap', 'سقف کاربر محصول')}
+              value={x.max_users} onChange={(v) => updProduct(x.id, { max_users: v })} />
+          </Field>
+          <Field label={L('Traffic cap', 'سقف حجم ترافیک')}>
+            <CapInput fa={ctx.fa} unit="GB" ariaLabel={L('Product traffic cap (GB)', 'سقف حجم محصول (گیگ)')}
+              value={x.traffic_cap_gb} onChange={(v) => updProduct(x.id, { traffic_cap_gb: v })} />
+          </Field>
+        </>,
+      )}
+      <div style={{ border: '1px dashed rgba(148,163,184,0.35)', borderRadius: 10, padding: '8px 12px', marginTop: 10, overflowWrap: 'anywhere' }}>
+        <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{L('Buyer preview', 'پیش‌نمایش خریدار')}: </Typography.Text>
+        <span style={{ fontWeight: 700 }}>{panelProductPreview(x, ctx.fa)}</span>
+      </div>
+    </>
   )
   return (
     <Card>
@@ -1047,10 +1143,32 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
           <Descriptions.Item label={L('Active panels', 'پنل‌های فعال')}>{active}</Descriptions.Item>
           <Descriptions.Item label={L('Sales cap', 'سقف فروش')}>{cap || L('Unlimited', 'نامحدود')}</Descriptions.Item>
           <Descriptions.Item label={L('Free slots', 'جای خالی')}>{cap ? Math.max(0, cap - active) : '∞'}</Descriptions.Item>
+          <Descriptions.Item label={L('Sold panel user cap', 'سقف کاربر پنل فروخته‌شده')}>{userCapText}</Descriptions.Item>
+          <Descriptions.Item label={L('Free trial', 'تست رایگان')}>{L(`${fmt(ctx.fa, trialDays)} day(s) · up to ${fmt(ctx.fa, trialUsers)} users`, `${fmt(ctx.fa, trialDays)} روز · حداکثر ${fmt(ctx.fa, trialUsers)} کاربر`)}</Descriptions.Item>
         </Descriptions>
         {grid(
           <>
             {num('panel_sales_cap', L('Panel sales cap (0 = unlimited)', 'سقف فروش پنل (۰ = نامحدود)'))}
+            <Field label={L('User cap per sold panel (0 = unlimited)', 'سقف کاربر هر پنل فروخته‌شده (۰ = نامحدود)')}
+              help={userCapError || L('Applies to new panels sold from the bot, PAYG included; each reseller cap can still be changed in Edit reseller. Deleting a user frees a slot.', 'روی پنل‌های تازهٔ فروخته‌شده از ربات اعمال می‌شود، PAYG هم شاملش است؛ سقف هر نماینده در ویرایش نماینده جداگانه قابل تغییر است و حذف کاربر جا باز می‌کند.')}>
+              <InputNumber
+                value={userCap}
+                min={0}
+                step={1}
+                precision={0}
+                status={userCapError ? 'error' : undefined}
+                style={{ width: '100%' }}
+                onChange={(v) => {
+                  if (v === null || v === undefined || !Number.isInteger(v) || v < 0) {
+                    setUserCapError(L('User cap must be a non-negative integer (0 = unlimited).', 'سقف کاربر باید عدد صحیح نامنفی باشد (۰ = نامحدود).'))
+                    setP({ panel_max_users: v ?? null })
+                  } else {
+                    setUserCapError('')
+                    setP({ panel_max_users: v })
+                  }
+                }}
+              />
+            </Field>
             <Num ctx={ctx} k="cap_alert_remaining" label={L('Alert when free slots ≤', 'هشدار وقتی جای خالی ≤')} min={0} />
             {num('panel_min_balance', L('Min bot wallet to create panel (Toman)', 'حداقل موجودی کیف پول برای ساخت پنل (تومان)'))}
             {num('display_dns_price', L('Displayed DNS price (Toman)', 'قیمت نمایشی DNS (تومان)'))}
@@ -1074,7 +1192,91 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
           </>,
         )}
         <div>
-          <Button type="primary" loading={ctx.busy} disabled={ctx.busy} onClick={() => void saveAll()}>
+          <Typography.Text strong>{L('Panel products for sale', 'محصول‌های پنل برای فروش')}</Typography.Text>
+          <div>
+            <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+              {L('Buyers see exactly these products. Add a Pay as you go product or a Manual (دستی) product — the type is never pre-selected.', 'خریدار دقیقاً همین محصول‌ها را می‌بیند. محصول Pay as you go یا دستی اضافه کنید؛ نوع هیچ‌وقت از قبل انتخاب‌شده نیست.')}
+            </Typography.Text>
+          </div>
+          <Space orientation="vertical" size={12} style={{ width: '100%', marginTop: 12 }}>
+            {products.length === 0 && (
+              <Typography.Text type="secondary">{L('No panel product yet; the legacy Pay as you go offer below is what buyers get.', 'هنوز محصول پنلی نیست؛ همان پیشنهاد Pay as you go زیر به خریدار می‌رسد.')}</Typography.Text>
+            )}
+            {products.map((x) => (
+              <div key={x.id} style={{ border: '1px solid rgba(148,163,184,0.25)', borderRadius: 14, padding: 16, minWidth: 0 }}>
+                <Space wrap style={{ marginBottom: 12 }}>
+                  <Tag color="blue">{panelModelLabel(x.billing_mode, ctx.fa)}</Tag>
+                  <Switch checked={x.enabled} onChange={(v) => updProduct(x.id, { enabled: v })} aria-label={L('Product enabled', 'فعال بودن محصول')} />
+                  <Typography.Text>{L('Enabled', 'فعال')}</Typography.Text>
+                  <Button size="small" danger type="text" onClick={() => setProducts(products.filter((y) => y.id !== x.id))}>
+                    {L('Delete product', 'حذف محصول')}
+                  </Button>
+                </Space>
+                {productFields(x)}
+              </div>
+            ))}
+            {!addingProduct ? (
+              <Button onClick={() => { setAddingProduct(true); setNewProductMode(null) }}>
+                {L('Add panel product', 'افزودن محصول پنل')}
+              </Button>
+            ) : !newProductMode ? (
+              <Space orientation="vertical" size={10} style={{ width: '100%' }}>
+                <Typography.Text strong>{L('Choose the panel product type', 'نوع محصول پنل را انتخاب کنید')}</Typography.Text>
+                <Button block size="large" style={{ height: 'auto', padding: '12px 16px', textAlign: 'start' }}
+                  onClick={() => setNewProductMode('payg')}>
+                  <div>
+                    <div style={{ fontWeight: 800 }}>Pay as you go</div>
+                    <Typography.Text type="secondary">{L('Wallet: fixed fee + per active user, minimum charge.', 'کیف پول: هزینهٔ ثابت + هر کاربر فعال، با حداقل شارژ.')}</Typography.Text>
+                  </div>
+                </Button>
+                <Button block size="large" style={{ height: 'auto', padding: '12px 16px', textAlign: 'start' }}
+                  onClick={() => setNewProductMode('manual')}>
+                  <div>
+                    <div style={{ fontWeight: 800 }}>{L('Manual', 'دستی')}</div>
+                    <Typography.Text type="secondary">{L('Fixed duration, user cap, traffic cap and a fixed price.', 'مدت ثابت، سقف کاربر، سقف حجم و قیمت ثابت.')}</Typography.Text>
+                  </div>
+                </Button>
+                <Button type="text" onClick={() => setAddingProduct(false)}>{L('Cancel', 'انصراف')}</Button>
+              </Space>
+            ) : (
+              <Space wrap>
+                <Tag color="blue">{panelModelLabel(newProductMode, ctx.fa)}</Tag>
+                <Button type="primary" onClick={() => {
+                  setProducts([...products, newPanelProduct(newProductMode)])
+                  setAddingProduct(false)
+                  setNewProductMode(null)
+                }}>
+                  {L('Create this product', 'ساخت این محصول')}
+                </Button>
+                <Button type="text" onClick={() => setNewProductMode(null)}>{L('Change type', 'تغییر نوع')}</Button>
+              </Space>
+            )}
+          </Space>
+          {(productsError || numericError) && (
+            <Alert type="error" showIcon style={{ marginTop: 12 }} message={productsError || numericError} />
+          )}
+        </div>
+        <div style={{ border: '1px dashed rgba(148,163,184,0.35)', borderRadius: 12, padding: '12px 14px' }}>
+          <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+            {L('What the buyer gets', 'چیزی که خریدار می‌گیرد')}
+          </Typography.Text>
+          {products.some((x) => x.enabled) ? (
+            <Space orientation="vertical" size={6} style={{ marginTop: 6, width: '100%' }}>
+              {products.filter((x) => x.enabled).map((x) => (
+                <div key={x.id} style={{ fontWeight: 700, overflowWrap: 'anywhere' }}>{panelProductPreview(x, ctx.fa)}</div>
+              ))}
+            </Space>
+          ) : (
+          <div style={{ fontWeight: 700, marginTop: 6, overflowWrap: 'anywhere' }}>
+            {L(
+              `Pay-as-you-go panel (no fixed expiry while the panel wallet has balance) · ${userCapText} · free trial ${fmt(ctx.fa, trialDays)} day(s), up to ${fmt(ctx.fa, trialUsers)} users`,
+              `پنل Pay as you go (بدون انقضای ثابت تا وقتی کیف پول پنل موجودی دارد) · ${userCapText} · تست رایگان ${fmt(ctx.fa, trialDays)} روزه، حداکثر ${fmt(ctx.fa, trialUsers)} کاربر`,
+            )}
+          </div>
+          )}
+        </div>
+        <div>
+          <Button type="primary" loading={ctx.busy} disabled={ctx.busy || !!userCapError || !!productsError || !!numericError} onClick={() => void saveAll()}>
             {L('Save all', 'ذخیره همه')}
           </Button>
         </div>

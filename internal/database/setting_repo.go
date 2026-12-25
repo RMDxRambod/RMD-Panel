@@ -238,6 +238,16 @@ func ValidateBackupSetting(key string, raw json.RawMessage) error {
 			PanelDefaultNodeMode string `json:"panel_default_node_mode"`
 			SellMode             string `json:"sell_mode"`
 			PanelSalesCap        int    `json:"panel_sales_cap"`
+			PanelDurationDays    int    `json:"panel_duration_days"`
+			PanelMaxUsers        int    `json:"panel_max_users"`
+			PanelProducts        []struct {
+				ID           string  `json:"id"`
+				BillingMode  string  `json:"billing_mode"`
+				DurationDays int     `json:"duration_days"`
+				MaxUsers     int     `json:"max_users"`
+				TrafficCapGB float64 `json:"traffic_cap_gb"`
+				Price        int64   `json:"price"`
+			} `json:"panel_products"`
 		}
 		if err := json.Unmarshal(raw, &s); err != nil {
 			return fmt.Errorf("invalid payg_settings fields: %w", err)
@@ -245,6 +255,10 @@ func ValidateBackupSetting(key string, raw json.RawMessage) error {
 		if s.DisplayDNSPrice < 0 || s.FixedHourly < 0 || s.UserHourly < 0 ||
 			s.MinCharge < 0 || s.PanelMinBalance < 0 || s.PanelSalesCap < 0 {
 			return fmt.Errorf("payg_settings contains negative amounts")
+		}
+		if s.PanelDurationDays < 0 || s.PanelDurationDays > 36500 ||
+			s.PanelMaxUsers < 0 || s.PanelMaxUsers > 1000000 {
+			return fmt.Errorf("payg_settings panel offer caps out of range")
 		}
 		switch s.PanelDefaultNodeMode {
 		case "", NodeModeMaster, NodeModeOwn:
@@ -255,6 +269,30 @@ func ValidateBackupSetting(key string, raw json.RawMessage) error {
 		case "", "both", "dns", "panel":
 		default:
 			return fmt.Errorf("payg_settings sell_mode %q invalid", s.SellMode)
+		}
+		if len(s.PanelProducts) > 50 {
+			return fmt.Errorf("payg_settings panel_products too many")
+		}
+		seenProducts := map[string]bool{}
+		for _, p := range s.PanelProducts {
+			if p.ID == "" || seenProducts[p.ID] {
+				return fmt.Errorf("payg_settings panel_products duplicate or empty id")
+			}
+			seenProducts[p.ID] = true
+			if p.DurationDays < 0 || p.DurationDays > 36500 ||
+				p.MaxUsers < 0 || p.MaxUsers > 1000000 ||
+				p.TrafficCapGB < 0 || p.Price < 0 {
+				return fmt.Errorf("payg_settings panel product caps out of range")
+			}
+			switch p.BillingMode {
+			case BillingPayg:
+			case BillingManual:
+				if p.DurationDays <= 0 || p.Price <= 0 {
+					return fmt.Errorf("payg_settings manual panel product needs duration and price")
+				}
+			default:
+				return fmt.Errorf("payg_settings panel product billing_mode %q invalid", p.BillingMode)
+			}
 		}
 	case "panel_admins":
 		var admins []struct {

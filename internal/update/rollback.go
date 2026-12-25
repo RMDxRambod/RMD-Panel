@@ -134,7 +134,7 @@ func (c *Checker) operationActiveRaw(now time.Time) (operationState, []byte, boo
 // acquire cannot interleave.
 func (c *Checker) operationActiveRawLocked(now time.Time) (operationState, []byte, bool) {
 	var op operationState
-	raw, err := os.ReadFile(c.operationPath())
+	raw, err := readStateFileBounded(c.operationPath(), 64<<10)
 	if err != nil {
 		return op, nil, false
 	}
@@ -291,7 +291,7 @@ func (c *Checker) clearOperationIf(expected []byte) bool {
 // clearOperationMatchingLocked deletes the guard iff its exact
 // current bytes match. Caller holds the guard lock.
 func (c *Checker) clearOperationMatchingLocked(match func([]byte) bool) bool {
-	got, err := os.ReadFile(c.operationPath())
+	got, err := readStateFileBounded(c.operationPath(), 64<<10)
 	if err != nil || !match(got) {
 		return false
 	}
@@ -354,7 +354,7 @@ func (c *Checker) LoadState() UpdateState {
 // "no update ever failed" nor overwritten by the next save.
 func (c *Checker) loadStateStrict() (UpdateState, error) {
 	var st UpdateState
-	raw, err := os.ReadFile(c.statePath())
+	raw, err := readStateFileBounded(c.statePath(), 64<<10)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return st, nil

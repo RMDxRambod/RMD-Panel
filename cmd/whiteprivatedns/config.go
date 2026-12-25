@@ -9,7 +9,6 @@ package main
 import (
 	"encoding/json"
 	"log"
-	"os"
 	"strings"
 	"time"
 
@@ -109,7 +108,7 @@ func applyConfigFile(path string, server *database.ServerSettings, dns *database
 	if path == "" || server == nil || dns == nil || sni == nil || tls == nil {
 		return nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := readStateFileBounded(path, 4<<20)
 	if err != nil {
 		return nil // file absent is fine — defaults & DB govern
 	}
@@ -286,7 +285,7 @@ func applyRulesFromConfig(path string, m *matcher.Matcher) {
 	if path == "" || m == nil {
 		return
 	}
-	data, err := os.ReadFile(path)
+	data, err := readStateFileBounded(path, 4<<20)
 	if err != nil {
 		return
 	}

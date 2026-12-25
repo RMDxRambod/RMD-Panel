@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"whiteprivatedns/internal/database"
@@ -28,6 +29,15 @@ import (
 // inside the panel is never overridden.
 const tlsModeMarkerName = "tls-mode.desired"
 
+// tlsModeCurrentName mirrors the DB tls record the daemon
+// actually booted with (domain:<domain> | ip | none), written
+// by the daemon itself after the marker/heal decision. The
+// rmd CLI reads it BEFORE a domain/IP change so rollback
+// restores the real previous DB state, not a guess from
+// config.json (which the DB record outranks and may disagree
+// with after a panel-side change).
+const tlsModeCurrentName = "tls-mode.current"
+
 // consumeTLSModeMarker applies and removes the marker at markerPath,
 // mutating tls and persisting it through persist (db.SetSetting).
 // It reports whether a valid marker was applied.
@@ -50,7 +60,7 @@ func consumeTLSModeMarker(markerPath string, tls *database.TLSSettings, persist 
 	if tls == nil {
 		return false, database.ErrTLSSettingsNil
 	}
-	raw, err := os.ReadFile(markerPath)
+	raw, err := readStateFileBounded(markerPath, 4096)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -64,7 +74,12 @@ func consumeTLSModeMarker(markerPath string, tls *database.TLSSettings, persist 
 
 	content := strings.TrimSpace(string(raw))
 	domain := ""
+	none := false
 	switch {
+	case content == "none":
+		// Loopback-only: the rollback target when the real
+		// previous DB state had neither domain nor IP mode.
+		none = true
 	case content == "ip":
 		// domain stays empty: IP mode below.
 	case strings.HasPrefix(content, "domain:"):
@@ -84,6 +99,10 @@ func consumeTLSModeMarker(markerPath string, tls *database.TLSSettings, persist 
 		tls.Domain = domain
 		tls.IPMode = false
 		tls.PanelHTTPS = true
+	} else if none {
+		tls.Domain = ""
+		tls.IPMode = false
+		tls.PanelHTTPS = false
 	} else {
 		tls.Domain = ""
 		tls.IPMode = true
@@ -93,7 +112,8 @@ func consumeTLSModeMarker(markerPath string, tls *database.TLSSettings, persist 
 	}
 	// Both modes issue/renew automatically: the domain certificate
 	// in domain mode, the short-lived IP certificate in IP mode.
-	tls.AutoRenewACME = true
+	// Loopback-only (none) issues nothing.
+	tls.AutoRenewACME = !none
 
 	if persist != nil {
 		if err := persist(tls); err != nil {
@@ -104,6 +124,8 @@ func consumeTLSModeMarker(markerPath string, tls *database.TLSSettings, persist 
 	}
 	if domain != "" {
 		log.Printf("[Main] TLS mode from CLI/installer marker: domain %s (certificate issuance starts automatically; DNS A record and port 80 required)", domain)
+	} else if none {
+		log.Printf("[Main] TLS mode from CLI/installer marker: loopback-only (no domain, no IP mode)")
 	} else {
 		log.Printf("[Main] TLS mode from CLI/installer marker: IP mode (no domain)")
 	}
@@ -150,6 +172,61 @@ func healLegacyTLSMode(tls *database.TLSSettings, fileIPMode bool, persist func(
 	log.Printf("[Main] Legacy TLS mode rescued to IP mode (stored record was %s); panel binds the server IP and the IP certificate is issued automatically",
 		map[bool]string{true: "an example domain", false: "loopback-only"}[example])
 	return true
+}
+
+// tlsModeCurrentContent renders the DB tls record as the
+// marker grammar: domain:<domain> | ip | none.
+func tlsModeCurrentContent(tls *database.TLSSettings) string {
+	if tls == nil {
+		return "none"
+	}
+	if d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(tls.Domain)), "."); d != "" && validMarkerDomain(d) {
+		return "domain:" + d
+	}
+	if tls.IPMode {
+		return "ip"
+	}
+	return "none"
+}
+
+// writeTLSModeCurrent atomically mirrors the booted DB tls
+// record beside the database for the rmd CLI's rollback.
+// Best-effort: a failure only loses the exact rollback target
+// (the CLI then falls back to probing/config and says so).
+func writeTLSModeCurrent(dir string, tls *database.TLSSettings) error {
+	if dir == "" {
+		return nil
+	}
+	content := tlsModeCurrentContent(tls) + "\n"
+	tmp, err := os.CreateTemp(dir, ".tls-mode-current-")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filepath.Join(dir, tlsModeCurrentName)); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 func removeTLSModeMarker(markerPath string) error {

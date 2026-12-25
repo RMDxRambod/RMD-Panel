@@ -393,6 +393,17 @@
   overflow-wrap: anywhere;
 }
 
+/* The subtitle is a sentence (Persian on the fa page), not an
+   address: .mono's direction:ltr rendered it LTR and left-aligned
+   inside the RTL page. Keep the mono face, take the document
+   direction; the Latin brand/version run still reads LTR inside
+   it by bidi embedding. */
+.subtitle.mono {
+  direction: inherit;
+  unicode-bidi: isolate;
+  text-align: start;
+}
+
 /* The three preference controls in the topbar: language, theme, and sync. It wraps
    because at 360px the brand block already takes the full width, and these dropping
    to a second line is the correct outcome — the alternative is a horizontal scrollbar

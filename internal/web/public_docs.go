@@ -47,10 +47,10 @@ var pubRoutes = []pubRoute{
 	{"GET", "/nodes", "read", "List nodes (online/offline)", ""},
 	{"GET", "/nodes/{id}", "read", "One node or gateway", ""},
 	{"GET", "/resellers", "read", "List resellers", ""},
-	{"POST", "/resellers", "resellers:write", "Create reseller", `{"username":"shop1","password":"StrongPass1!","billing_mode":"payg"}`},
+	{"POST", "/resellers", "resellers:write", "Create reseller (billing_mode is required: payg = Pay as you go, manual = fixed term/caps)", `{"username":"shop1","password":"StrongPass1!","billing_mode":"manual","duration_days":30,"max_users":50,"traffic_cap_gb":100}`},
 	{"GET", "/resellers/{id}", "read", "Get reseller", ""},
 	{"PATCH", "/resellers/{id}", "resellers:write", "Update reseller (partial)", `{"enabled":true,"sub_theme_id":"gaming-neon"}`},
-	{"GET", "/resellers/{id}/wallet", "read", "PAYG panel wallet + ledger", ""},
+	{"GET", "/resellers/{id}/wallet", "read", "PAYG panel wallet + ledger page (?limit=&offset=, default latest 200, transactions_total/has_more)", ""},
 	{"POST", "/resellers/{id}/wallet", "wallet:write", "Charge/debit PAYG wallet (Idempotency-Key)", `{"action":"credit","amount":500000,"order_id":"ext-123"}`},
 	{"GET", "/wallet/{telegram_user_id}", "read", "Bot user wallet", ""},
 	{"POST", "/wallet/{telegram_user_id}/adjust", "wallet:write", "Adjust bot wallet (Idempotency-Key)", `{"delta":100000}`},
@@ -412,7 +412,12 @@ b{color:#10b981}a{color:#38bdf8}</style></head><body><main>
 <h2>Scopes / دسترسی‌ها</h2><p><code>%s</code></p>
 <h2>Webhooks / وبهوک‌ها</h2><p><code>%s</code><br>
 Signature header: <code>X-RMD-Signature: t=&lt;unix&gt;,v1=HMAC-SHA256(secret, t + "." + body)</code>;
-retries with backoff; delivery log at <code>GET /webhooks/deliveries</code>.</p>
+retries with backoff; delivery log at <code>GET /webhooks/deliveries</code>.
+Managing webhooks (create/update/delete/rotate-secret), revoking an API key, or raising a key's
+rate limit from a <b>dashboard session</b> requires re-authentication:
+<code>{"current_password":"…","code":"…"}</code> in the body (code only when 2FA is on;
+DELETE may use the <code>X-Current-Password</code>/<code>X-TOTP-Code</code> headers).
+API-key callers are unchanged.</p>
 <h2>Endpoints</h2><ul>%s</ul>%s
 </main></body></html>`,
 		map[bool]string{true: "fa", false: "en"}[fa], dir, title, title, intro,

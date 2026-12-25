@@ -164,7 +164,10 @@ class RmdDomainMarkerTest(unittest.TestCase):
                                         "restart2:ip:600"])
             self.assertFalse((panel / "tls-mode.desired").exists())
             self.assertIn("مصرف نشد", out)
-            self.assertIn("حالت قبلی برگشت", out)
+            # Round 15: with no database mirror/probe the
+            # previous state is a config guess and the message
+            # says so instead of claiming an exact rollback.
+            self.assertIn("حدس زده شد", out)
             self.assertNotIn("از داخل خود پنل عوض", out)
 
     def test_installer_writes_marker_on_explicit_change(self):

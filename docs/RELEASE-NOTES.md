@@ -1,3 +1,18 @@
+# RMD PANEL v1.0.57
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.57
+
+- **دو مدل پنل نمایندگی**: ساخت پنل داخل هر دو پنل و افزودن محصول پنل در ربات و پنل تحت وب ربات اول انتخاب نوع دارد — «Pay as you go» یا «دستی» — و هیچ‌کدام پیش‌فرض نیست؛ ادمین خودش انتخاب می‌کند. Pay as you go همان مدل قبلی ربات است (کیف پول پنل، هزینه ثابت + هر کاربر فعال). دستی مدت ثابت، سقف تعداد کاربر، سقف حجم ترافیک و قیمت ثابت دارد؛ بعد از تمام‌شدن مدت یا حجم، پنل و کاربرانش تا تمدید غیرفعال می‌شوند و داده پاک نمی‌شود. تمدید دستی همان پنل را تمدید می‌کند. خریدار نوع و سقف‌ها را قبل از خرید در ربات و مینی‌اپ می‌بیند و کارت تحویل هم نشانشان می‌دهد.
+- **سقف کاربر فروش پنل**: هر محصول پنل کنار مدت، سقف تعداد کاربر دارد (۰ = نامحدود) و در هر دو مدل از همه مسیرها (پنل وب، API، ربات، مینی‌اپ، ایمپورت/بازیابی) enforce می‌شود؛ حذف کاربر جا باز می‌کند و تست رایگان همان ۱ روز و ۵ کاربر است.
+- **باگ سقف حجم فرم بسته/پلن** اصلاح شد: پاک‌کردن حجم دیگر خودکار نامحدود نمی‌کند و عدد قبلی برنمی‌گردد؛ تایپ عدد سوییچ نامحدود را خاموش می‌کند و ذخیره حجم مشخص همان را ذخیره می‌کند.
+- **دور پانزدهم ممیزی**: قفل تلاش reauth اصلی و وبهوک خروجی، شارژ پنل نماینده غیرفعال وسط settle، inbox وبهوک تلگرام، صف وبهوک پولی و شارژ همگانی و صفحه‌بندی تراکنش‌ها؛ PAYG گیت‌وی، لینک پرداخت مینی‌اپ، trial، آپدیت دروغین هاست، نشت برند روی دامنه نماینده و چند موفقیت دروغین؛ آپدیت staged نود زیر sandbox، قفل‌های امن، درخواست آپدیت کهنه، dry-run فقط‌خواندنی، reinstall غیرتعاملی و برخورد نام، restore و mask و probe و rollback دامنه و CLI و ACME و SAN؛ جدول و فوکوس و کنتراست و کوپن و لندینگ و مینی‌اپ‌ها.
+- این نسخه اصلاح‌های دور چهاردهم و نصب مجدد ربات‌محور نود را هم دارد: `curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes` کاملاً غیرتعاملی است و هویت و داده و زمان باقی‌مانده را حفظ می‌کند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.57: two reseller-panel models — Pay as you go (unchanged wallet model) and Manual (fixed duration, user cap, traffic cap, fixed price; panel and its users disable after duration/traffic ends until renewal, data kept). Creating a panel in either panel and adding a panel product in the bot/bot web panel starts with a model choice and no default. Panel products carry a user cap beside duration, enforced on every path in both models; free trial stays 1 day / 5 users. The package traffic-cap field no longer snaps back to unlimited when cleared. Fifteenth audit round across backend, host, installer/node and UI, plus the fourteenth-round fixes and bot-driven node reinstall. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.56
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

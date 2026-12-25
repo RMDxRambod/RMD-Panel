@@ -721,6 +721,204 @@ func (rt *salesBotRuntime) panelTrialDays() int {
 	return days
 }
 
+// panelTrialCap is the one resolution of the panel-trial user
+// cap (shop setting, floor of 5 — the 1 day / 5 users trial).
+func (rt *salesBotRuntime) panelTrialCap() int {
+	maxUsers := rt.shop().PanelTrialCap
+	if maxUsers < 1 {
+		maxUsers = 5
+	}
+	if maxUsers > maxPanelMaxUsers {
+		maxUsers = maxPanelMaxUsers
+	}
+	return maxUsers
+}
+
+// panelOfferLabel is the buyer-facing caps line, identical in the
+// bot, the delivery card and (mirrored) the mini app:
+// «مدت: X روز · سقف کاربر: Y کاربر/نامحدود». A zero duration is
+// the balance-driven PAYG panel (no fixed end); a zero cap is
+// unlimited users.
+func panelOfferLabel(lang string, durationDays, maxUsers int) string {
+	duration := shopText(lang, "بدون محدودیت زمان (تا وقتی موجودی هست)",
+		"no fixed duration (while balance remains)")
+	if durationDays > 0 {
+		duration = fmt.Sprintf(shopText(lang, "%d روز", "%d day(s)"), durationDays)
+	}
+	capText := shopText(lang, "نامحدود", "unlimited")
+	if maxUsers > 0 {
+		capText = fmt.Sprintf(shopText(lang, "%d کاربر", "%d user(s)"), maxUsers)
+	}
+	return fmt.Sprintf(shopText(lang, "مدت: %s · سقف کاربر: %s",
+		"Duration: %s · User cap: %s"), duration, capText)
+}
+
+// panelModeLabel is the buyer-facing model name: «دستی» in
+// Persian, "Manual" in English; the other model is always
+// "Pay as you go".
+func panelModeLabel(lang, mode string) string {
+	switch mode {
+	case database.BillingManual:
+		return shopText(lang, "دستی", "Manual")
+	case database.BillingTrial:
+		return shopText(lang, "تست", "Trial")
+	case database.BillingLegacy:
+		return shopText(lang, "قدیمی", "Legacy")
+	default:
+		return "Pay as you go"
+	}
+}
+
+// panelTrafficLabel renders a traffic cap in GB (0 = unlimited).
+func panelTrafficLabel(lang string, capGB float64) string {
+	if capGB <= 0 {
+		return shopText(lang, "نامحدود", "unlimited")
+	}
+	return fmt.Sprintf(shopText(lang, "%s گیگ", "%s GB"),
+		strconv.FormatFloat(capGB, 'f', -1, 64))
+}
+
+// panelProductLabel is the full buyer-facing product line, shown
+// before purchase in the bot and (mirrored) the mini app: model,
+// duration, user cap, and for manual also the traffic cap and
+// fixed price; for PAYG the minimum starting balance.
+func panelProductLabel(lang string, p panelProduct, settings paygSettings) string {
+	name := strings.TrimSpace(p.Name)
+	prefix := panelModeLabel(lang, p.BillingMode)
+	if name != "" {
+		prefix = name + " (" + prefix + ")"
+	}
+	line := prefix + " · " + panelOfferLabel(lang, p.DurationDays, p.MaxUsers)
+	if p.BillingMode == database.BillingManual {
+		line += shopText(lang, " · سقف حجم: ", " · Traffic cap: ") +
+			panelTrafficLabel(lang, p.TrafficCapGB)
+		line += shopText(lang, " · قیمت: ", " · Price: ") + sbFormatPrice(p.Price, lang)
+	} else {
+		line += shopText(lang, " · حداقل موجودی شروع: ", " · Minimum starting balance: ") +
+			sbFormatPrice(settings.PanelMinBalance, lang)
+	}
+	return line
+}
+
+// orderPanelMode resolves a panel order's model; legacy
+// snapshot orders (no mode recorded) are PAYG.
+func orderPanelMode(order *salesBotOrder) string {
+	if order != nil && order.PanelBillingMode == database.BillingManual {
+		return database.BillingManual
+	}
+	return database.BillingPayg
+}
+
+// applyPanelOffer lands a purchased panel product's caps on
+// the reseller — the same panel is renewed, never a new one:
+// MaxUsers becomes the product cap (enforced in both models)
+// and the duration extends PanelOfferExpiresAt from max(now,
+// current future end) — a renewal before expiry continues from
+// the current end, an expired panel restarts from now, and a
+// zero-duration PAYG offer clears the fixed end. Users above a
+// lowered cap are kept; new creates block until under the cap
+// (checkResellerClientCaps).
+//
+// Manual («دستی») renewal volume: the accumulator resets and
+// unconsumed volume carries over — the effective traffic cap
+// becomes remaining + the new product's cap (an exhausted or
+// unlimited old cap contributes no remaining), so renewing
+// early loses neither time nor volume, and renewing after
+// exhaustion grants exactly the new product's volume.
+//
+// Idempotent per order: a settle retry with the same order id
+// extends neither duration nor volume twice (PanelOfferOrderID
+// on the reseller, ManualOrderID on the wallet). Legacy orders
+// without a snapshot leave caps untouched. Caller holds
+// salesBotMu; the cap lock serialises against client creates
+// and admin edits (lock order cap -> paygMu).
+func (ws *WebServer) applyPanelOffer(resellerID string, order *salesBotOrder, now int64) (*database.Reseller, error) {
+	if order == nil || !order.PanelOfferSnapshot {
+		return ws.db.GetReseller(resellerID)
+	}
+	unlock := lockResellerCaps(resellerID)
+	defer unlock()
+	mode := orderPanelMode(order)
+	// Settle/sync first so the manual remaining-volume maths
+	// reads the freshest accumulator.
+	wallet, err := ws.billResellerWallet(resellerID, now)
+	if err != nil {
+		return nil, err
+	}
+	before, err := ws.db.GetReseller(resellerID)
+	if err != nil || before == nil {
+		return nil, fmt.Errorf("panel not found")
+	}
+	alreadyApplied := before.PanelOfferOrderID == order.ID
+	effectiveTrafficCap := before.TrafficCapBytes
+	if mode == database.BillingManual && !alreadyApplied {
+		newCap := trafficGBToBytes(order.PanelTrafficCapGB)
+		effectiveTrafficCap = newCap
+		if wallet != nil && wallet.BillingMode == database.BillingManual &&
+			before.TrafficCapBytes > 0 && newCap > 0 {
+			remaining := before.TrafficCapBytes - wallet.ManualTrafficUsedBytes
+			if remaining < 0 {
+				remaining = 0
+			}
+			effectiveTrafficCap = saturatingAddInt64(remaining, newCap)
+		}
+	}
+	var saved *database.Reseller
+	err = ws.db.MutateReseller(resellerID, func(fresh *database.Reseller) error {
+		if fresh.PanelOfferOrderID == order.ID {
+			cp := *fresh
+			saved = &cp
+			return nil // already applied by an earlier settle attempt
+		}
+		fresh.MaxUsers = order.PanelMaxUsers
+		fresh.UserCapEnforced = true
+		if order.PanelDurationDays > 0 {
+			base := now
+			if fresh.PanelOfferExpiresAt > base {
+				base = fresh.PanelOfferExpiresAt
+			}
+			fresh.PanelOfferExpiresAt = base + int64(order.PanelDurationDays)*86400
+		} else {
+			fresh.PanelOfferExpiresAt = 0
+		}
+		if mode == database.BillingManual {
+			fresh.TrafficCapBytes = effectiveTrafficCap
+			fresh.ExpiresAt = 0
+		}
+		fresh.PanelOfferOrderID = order.ID
+		fresh.UpdatedAt = now
+		cp := *fresh
+		saved = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if mode == database.BillingManual {
+		baseline := ws.manualTrafficBaseline(resellerID)
+		if err := ws.setWalletBillingMode(resellerID, database.BillingManual, now, 0,
+			func(w *database.ResellerWallet) {
+				w.TrialEndsAt = 0
+				if w.ManualOrderID != order.ID {
+					w.ManualTrafficUsedBytes = 0
+					w.ManualTrafficSeen = baseline
+					w.ManualOrderID = order.ID
+				}
+				w.Suspended = false
+			}); err != nil {
+			return nil, err
+		}
+		// Flip suspension under the renewed term/cap at once.
+		if _, err := ws.billResellerWallet(resellerID, now); err != nil {
+			return nil, err
+		}
+		if fresh, err := ws.db.GetReseller(resellerID); err == nil && fresh != nil {
+			saved = fresh
+		}
+	}
+	return saved, nil
+}
+
 // panelTrialLabel is the buyer-facing trial button label with
 // the real configured duration (was hardcoded to 1 day).
 func (rt *salesBotRuntime) panelTrialLabel(lang string) string {
@@ -734,24 +932,132 @@ func (rt *salesBotRuntime) panelTrialLabel(lang string) string {
 	return fmt.Sprintf("🧪 Panel trial (%d days)", days)
 }
 
-// provisionPanel creates (or returns) the buyer's PAYG panel.
+// creditEnabledPanelWallet credits a panel wallet only if the
+// panel is STILL enabled at credit time, serialised against the
+// disable path (round 15 TOCTOU): updateReseller flips Enabled
+// under the tenant's cap lock, so the Enabled re-check, the
+// credit and the trial conversion all run under that same lock
+// (lock order salesBotMu -> cap -> paygMu, as everywhere). The
+// old settle checked Enabled on a snapshot, then credited
+// unlocked — a disable landing between the two still received
+// the buyer's money into a dead panel. On refusal nothing is
+// credited and the caller leaves the order pending for the admin
+// (re-enable + approve, or reject = refund), exactly like the
+// round-14 disabled-callback path. The webhook event emits after
+// the cap lock is released.
+func (ws *WebServer) creditEnabledPanelWallet(resellerID string, amount int64, kind, orderID string, now int64, detail string, convertTrial bool) (*database.Reseller, error) {
+	unlock := lockResellerCaps(resellerID)
+	fresh, err := ws.db.GetReseller(resellerID)
+	if err != nil || fresh == nil {
+		unlock()
+		return nil, fmt.Errorf("panel not found")
+	}
+	if !fresh.Enabled {
+		unlock()
+		return nil, fmt.Errorf("panel is disabled")
+	}
+	_, _, event, err := ws.creditResellerWalletPending(fresh.ID, amount, kind, orderID, now, detail)
+	if err == nil && convertTrial {
+		err = ws.convertTrialPanelToPayg(fresh, now)
+	}
+	unlock()
+	if event != nil {
+		ws.emitPublicEvent(event.event, event.data)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return fresh, nil
+}
+
+// convertManualPanelToPayg converts a manual panel buying a
+// PAYG product: the traffic cap lifts and the wallet model
+// takes over (the purchase amount then credits the wallet).
+// Refuses a disabled panel before mutating anything.
+func (ws *WebServer) convertManualPanelToPayg(reseller *database.Reseller, now int64) error {
+	wallet, err := ws.db.GetResellerWallet(reseller.ID)
+	if err != nil || wallet == nil || wallet.BillingMode != database.BillingManual {
+		return nil
+	}
+	unlock := lockResellerCaps(reseller.ID)
+	defer unlock()
+	fresh, err := ws.db.GetReseller(reseller.ID)
+	if err != nil || fresh == nil {
+		return fmt.Errorf("panel not found")
+	}
+	if !fresh.Enabled {
+		return fmt.Errorf("panel is disabled")
+	}
+	if err := ws.setWalletBillingMode(reseller.ID, database.BillingPayg, now, 0,
+		func(w *database.ResellerWallet) {
+			w.TrialEndsAt = 0
+			w.Suspended = w.BalanceMicro <= 0
+		}); err != nil {
+		return err
+	}
+	return ws.db.MutateReseller(reseller.ID, func(r *database.Reseller) error {
+		r.TrafficCapBytes = 0
+		r.UpdatedAt = now
+		return nil
+	})
+}
+
+// provisionPanel creates (or returns) the buyer's panel, in
+// whichever model the purchased product names. A repeat
+// purchase renews/converts the SAME panel, never a second one.
 func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*database.Reseller, string, error) {
 	ws := rt.ws
 	if ws.salesScope != "" {
 		return nil, "", fmt.Errorf("panel sale is master-only")
 	}
 	if existing := ws.resellerByTelegramID(order.TelegramUserID); existing != nil {
-		if !existing.Enabled && order.Kind == "panel" {
-			// Never approve money into a disabled panel (round
-			// 13); createPanelOrder already refuses before money
-			// moves, this covers a disable mid-payment.
-			return nil, "", fmt.Errorf("panel is disabled")
-		}
-		// Repeat purchase returns the existing panel; a paid panel
-		// order tops its wallet up instead of creating a second one.
-		if order.Kind == "panel" && order.Price > 0 {
-			if _, _, err := ws.creditResellerWallet(existing.ID, order.Price, "panel_purchase", order.ID, rt.now, "شارژ پنل"); err != nil {
-				return nil, "", err
+		// Never approve money into a disabled panel (round 13),
+		// re-checked under the cap lock at credit time so a
+		// disable mid-payment cannot slip through (round 15).
+		if order.Kind == "panel" {
+			if !existing.Enabled {
+				return nil, "", fmt.Errorf("panel is disabled")
+			}
+			if orderPanelMode(order) == database.BillingManual {
+				// Manual renewal/conversion: no wallet credit —
+				// the fixed price bought term + caps, applied
+				// to this same panel. Trial caps lift first.
+				if err := ws.liftTrialCaps(existing, rt.now); err != nil {
+					return nil, "", err
+				}
+				applied, err := ws.applyPanelOffer(existing.ID, order, rt.now)
+				if err != nil {
+					return nil, "", err
+				}
+				if applied != nil {
+					existing = applied
+				}
+			} else {
+				if err := ws.convertManualPanelToPayg(existing, rt.now); err != nil {
+					return nil, "", err
+				}
+				if order.Price > 0 {
+					fresh, err := ws.creditEnabledPanelWallet(existing.ID, order.Price,
+						"panel_purchase", order.ID, rt.now, "شارژ پنل", true)
+					if err != nil {
+						return nil, "", err
+					}
+					existing = fresh
+				}
+				// Renewal/upgrade: the purchased product's
+				// duration and user cap land together
+				// (idempotent per order), also on a zero-price
+				// order (PanelMinBalance=0). A trial panel
+				// converts first so its trial cap lifts before
+				// the product cap lands.
+				if err := ws.convertTrialPanelToPayg(existing, rt.now); err != nil {
+					return nil, "", err
+				}
+				if applied, err := ws.applyPanelOffer(existing.ID, order, rt.now); err != nil {
+					return nil, "", err
+				} else if applied != nil {
+					existing = applied
+				}
 			}
 		}
 		// No password is known for an existing panel; delivery text
@@ -792,19 +1098,38 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 	wallet := &database.ResellerWallet{ResellerID: reseller.ID, CreatedAt: now, UpdatedAt: now}
 	if trial {
 		days := rt.panelTrialDays()
-		maxUsers := rt.shop().PanelTrialCap
-		if maxUsers < 1 {
-			maxUsers = 5
-		}
 		wallet.BillingMode = database.BillingTrial
 		wallet.TrialEndsAt = now + int64(days)*24*3600
 		// Trial caps ride the first save: a second save whose error
 		// was swallowed used to leave an uncapped trial panel.
-		reseller.MaxUsers = maxUsers
+		reseller.MaxUsers = rt.panelTrialCap()
 		reseller.ExpiresAt = wallet.TrialEndsAt
+	} else if orderPanelMode(order) == database.BillingManual {
+		wallet.BillingMode = database.BillingManual
+		wallet.LastBilledAt = now
+		wallet.ManualOrderID = order.ID
+		// The manual product's fixed term + caps ride the first
+		// save: duration end, user cap and traffic cap.
+		reseller.MaxUsers = order.PanelMaxUsers
+		reseller.UserCapEnforced = true
+		reseller.TrafficCapBytes = trafficGBToBytes(order.PanelTrafficCapGB)
+		reseller.PanelOfferOrderID = order.ID
+		if order.PanelDurationDays > 0 {
+			reseller.PanelOfferExpiresAt = now + int64(order.PanelDurationDays)*86400
+		}
 	} else {
 		wallet.BillingMode = database.BillingPayg
 		wallet.LastBilledAt = now
+		// The purchased product's caps ride the first save too:
+		// duration end + user cap (enforced for PAYG).
+		if order.PanelOfferSnapshot {
+			reseller.MaxUsers = order.PanelMaxUsers
+			reseller.UserCapEnforced = true
+			reseller.PanelOfferOrderID = order.ID
+			if order.PanelDurationDays > 0 {
+				reseller.PanelOfferExpiresAt = now + int64(order.PanelDurationDays)*86400
+			}
+		}
 	}
 	if err := ws.db.SaveReseller(*reseller); err != nil {
 		return nil, "", err
@@ -821,8 +1146,9 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 		}
 		return nil, "", err
 	}
-	if order.Kind == "panel" && order.Price > 0 {
-		if _, _, err := ws.creditResellerWallet(reseller.ID, order.Price, "panel_purchase", order.ID, rt.now, "موجودی اولیه پنل"); err != nil {
+	if order.Kind == "panel" && order.Price > 0 &&
+		orderPanelMode(order) != database.BillingManual {
+		if _, err := ws.creditEnabledPanelWallet(reseller.ID, order.Price, "panel_purchase", order.ID, rt.now, "موجودی اولیه پنل", false); err != nil {
 			// Panel exists but is unfunded; keep the password
 			// recoverable by resetting it to the value this
 			// attempt generated, and surface the error so the
@@ -870,14 +1196,50 @@ func (rt *salesBotRuntime) panelDeliveryText(lang string, reseller *database.Res
 			"اگر رمز پنل را ندارید، از پشتیبانی همین ربات درخواست ریست رمز کنید.",
 			"If you do not have the panel password, ask this bot's support to reset it."))
 	}
+	// The caps the buyer now holds, on the delivery card itself.
+	capUsers := 0
+	if reseller.UserCapEnforced || (wallet != nil && wallet.BillingMode != database.BillingPayg) {
+		capUsers = reseller.MaxUsers
+	}
+	remainDays := 0
+	if wallet != nil && wallet.BillingMode == database.BillingTrial && wallet.TrialEndsAt > rt.now {
+		remainDays = int((wallet.TrialEndsAt - rt.now + 86399) / 86400)
+	} else if reseller.PanelOfferExpiresAt > rt.now {
+		remainDays = int((reseller.PanelOfferExpiresAt - rt.now + 86399) / 86400)
+	}
+	mode := database.BillingLegacy
+	if wallet != nil {
+		mode = wallet.BillingMode
+	}
 	lines = append(lines, "",
-		fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "موجودی پنل", "Panel balance"), sbFormatPrice(balance, lang)),
-		fmt.Sprintf(shopText(lang,
-			"هزینه پنل ساعتی از موجودی کم می‌شود: هزینه ثابت %d تومان + هر کاربر فعال %d تومان. حداقل شارژ %s است.",
-			"Panel cost is deducted hourly from the balance: fixed %d Toman + %d Toman per active user. Minimum charge is %s."),
-			settings.FixedHourly, settings.UserHourly, sbFormatPrice(settings.MinCharge, lang)),
-		shopText(lang, "برای شارژ پنل از همین ربات «شارژ پنل» را بزنید.",
-			"Use “Charge panel” in this bot to top it up."))
+		shopText(lang, "نوع پنل: ", "Panel type: ")+"<b>"+panelModeLabel(lang, mode)+"</b>")
+	capsLine := shopText(lang, "سقف‌های پنل شما: ", "Your panel caps: ") +
+		panelOfferLabel(lang, remainDays, capUsers)
+	if mode == database.BillingManual {
+		capGB := float64(reseller.TrafficCapBytes) / (1024 * 1024 * 1024)
+		usedGB := float64(0)
+		if wallet != nil {
+			usedGB = float64(wallet.ManualTrafficUsedBytes) / (1024 * 1024 * 1024)
+		}
+		capsLine += shopText(lang, " · سقف حجم: ", " · Traffic cap: ") +
+			panelTrafficLabel(lang, capGB) +
+			fmt.Sprintf(shopText(lang, " (مصرف‌شده: %s گیگ)", " (used: %s GB)"),
+				strconv.FormatFloat(usedGB, 'f', -1, 64))
+		lines = append(lines, capsLine,
+			shopText(lang,
+				"بعد از تمام‌شدن مدت یا حجم، پنل و کاربرانش موقت غیرفعال می‌شوند و با تمدید از همین ربات برمی‌گردند؛ داده‌ای پاک نمی‌شود.",
+				"When the term or traffic runs out, the panel and its users pause and return on renewal from this bot; no data is deleted."))
+	} else {
+		lines = append(lines,
+			fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "موجودی پنل", "Panel balance"), sbFormatPrice(balance, lang)),
+			capsLine,
+			fmt.Sprintf(shopText(lang,
+				"هزینه پنل ساعتی از موجودی کم می‌شود: هزینه ثابت %d تومان + هر کاربر فعال %d تومان. حداقل شارژ %s است.",
+				"Panel cost is deducted hourly from the balance: fixed %d Toman + %d Toman per active user. Minimum charge is %s."),
+				settings.FixedHourly, settings.UserHourly, sbFormatPrice(settings.MinCharge, lang)),
+			shopText(lang, "برای شارژ پنل از همین ربات «شارژ پنل» را بزنید.",
+				"Use “Charge panel” in this bot to top it up."))
+	}
 	return strings.Join(lines, "\n")
 }
 
@@ -892,7 +1254,8 @@ func (rt *salesBotRuntime) panelDeliveryText(lang string, reseller *database.Res
 //     pending for the admin (re-enable + approve, or reject =
 //     refund), it is never approved into a dead panel.
 //   - A TRIAL panel that pays converts to PAYG immediately: the
-//     trial caps (user cap, trial expiry) lift, billing starts
+//     trial caps (user cap, trial expiry) lift — a panel purchase
+//     then applies the offer's own duration/user cap — billing starts
 //     at conversion (the trial period is never back-billed), and
 //     the paid balance is what keeps it serving. Keeping the
 //     trial after payment left a paid panel capped and expiring
@@ -902,6 +1265,45 @@ func (rt *salesBotRuntime) panelDeliveryText(lang string, reseller *database.Res
 //
 // Idempotent: a retry after a partial settle finds PAYG already
 // and does nothing; the credit itself is order-idempotent.
+// liftTrialCaps removes the trial's own caps (trial expiry,
+// trial user cap) from the reseller row before a purchased
+// product's caps land, whichever model was bought. An
+// admin-enforced cap is the admin's and survives. No-op when
+// the panel is not on trial.
+func (ws *WebServer) liftTrialCaps(reseller *database.Reseller, now int64) error {
+	wallet, err := ws.db.GetResellerWallet(reseller.ID)
+	if err != nil {
+		if errors.Is(err, database.ErrWalletNotFound) {
+			return nil
+		}
+		return err
+	}
+	if wallet.BillingMode != database.BillingTrial {
+		return nil
+	}
+	trialEnds := wallet.TrialEndsAt
+	if err := ws.db.MutateReseller(reseller.ID, func(fresh *database.Reseller) error {
+		if trialEnds > 0 && fresh.ExpiresAt == trialEnds {
+			fresh.ExpiresAt = 0
+		}
+		if !fresh.UserCapEnforced {
+			fresh.MaxUsers = 0
+		}
+		fresh.UpdatedAt = now
+		return nil
+	}); err != nil {
+		return err
+	}
+	if trialEnds > 0 && reseller.ExpiresAt == trialEnds {
+		reseller.ExpiresAt = 0
+	}
+	if !reseller.UserCapEnforced {
+		reseller.MaxUsers = 0
+	}
+	reseller.UpdatedAt = now
+	return nil
+}
+
 func (ws *WebServer) convertTrialPanelToPayg(reseller *database.Reseller, now int64) error {
 	wallet, err := ws.db.GetResellerWallet(reseller.ID)
 	if err != nil {
@@ -913,34 +1315,19 @@ func (ws *WebServer) convertTrialPanelToPayg(reseller *database.Reseller, now in
 	if wallet.BillingMode != database.BillingTrial {
 		return nil
 	}
-	trialEnds := wallet.TrialEndsAt
-	if err := ws.setWalletBillingMode(reseller.ID, database.BillingPayg, now, 0,
+	// The trial caps on the reseller row were the trial's, not an
+	// admin cap (see liftTrialCaps): a product purchase then
+	// lands its own cap via applyPanelOffer, a plain wallet
+	// charge leaves the converted PAYG panel uncapped until a
+	// renewal purchase.
+	if err := ws.liftTrialCaps(reseller, now); err != nil {
+		return err
+	}
+	return ws.setWalletBillingMode(reseller.ID, database.BillingPayg, now, 0,
 		func(w *database.ResellerWallet) {
 			w.TrialEndsAt = 0
 			w.Suspended = w.BalanceMicro <= 0
-		}); err != nil {
-		return err
-	}
-	// The trial expiry cap on the reseller row was the trial's,
-	// not an admin cap: clear it only when it still equals the
-	// trial end (an admin-set expiry is left alone). MaxUsers is
-	// ignored for PAYG panels, so it needs no clearing.
-	if trialEnds > 0 && reseller.ExpiresAt == trialEnds {
-		// Mutate the fresh row (round 14): only the expiry moves,
-		// a concurrent edit/delete is never overwritten/resurrected.
-		if err := ws.db.MutateReseller(reseller.ID, func(fresh *database.Reseller) error {
-			if fresh.ExpiresAt == trialEnds {
-				fresh.ExpiresAt = 0
-				fresh.UpdatedAt = now
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-		reseller.ExpiresAt = 0
-		reseller.UpdatedAt = now
-	}
-	return nil
+		})
 }
 
 // settlePanelOrder finishes panel / panel_wallet / panel_trial.
@@ -959,18 +1346,17 @@ func (rt *salesBotRuntime) settlePanelOrder(order *salesBotOrder) error {
 		if reseller == nil {
 			return fmt.Errorf("panel not found")
 		}
-		if !reseller.Enabled {
-			// Disabled while payment was in flight: never approve
-			// money into a dead panel (round 13). The order stays
-			// pending for the admin; rejection refunds the buyer.
-			return fmt.Errorf("panel is disabled")
-		}
-		if _, _, err := ws.creditResellerWallet(reseller.ID, order.Price, "panel_wallet", order.ID, rt.now, "شارژ پنل"); err != nil {
+		// Disabled while payment was in flight: never approve
+		// money into a dead panel (round 13), with the Enabled
+		// check serialised against the disable itself under the
+		// cap lock (round 15). The order stays pending for the
+		// admin; rejection refunds the buyer.
+		fresh, err := ws.creditEnabledPanelWallet(reseller.ID, order.Price,
+			"panel_wallet", order.ID, rt.now, "شارژ پنل", true)
+		if err != nil {
 			return err
 		}
-		if err := ws.convertTrialPanelToPayg(reseller, rt.now); err != nil {
-			return err
-		}
+		reseller = fresh
 		order.Status = "approved"
 		order.PanelClientID = reseller.ID
 		order.UpdatedAt = rt.now
@@ -983,11 +1369,12 @@ func (rt *salesBotRuntime) settlePanelOrder(order *salesBotOrder) error {
 		if err != nil {
 			return err
 		}
-		if order.Kind == "panel" {
-			// A paid panel order on an existing trial panel
+		if order.Kind == "panel" && orderPanelMode(order) != database.BillingManual {
+			// A paid PAYG order on an existing trial panel
 			// converts it to PAYG (round 13; see
 			// convertTrialPanelToPayg). A fresh panel is already
-			// PAYG and this is a no-op.
+			// PAYG and this is a no-op. A manual order already
+			// landed its model in provisionPanel.
 			if err := ws.convertTrialPanelToPayg(reseller, rt.now); err != nil {
 				return err
 			}
@@ -1014,6 +1401,15 @@ func isPanelOrderKind(kind string) bool {
 // cannot be paid partly from the balance it is charging.
 func (rt *salesBotRuntime) createPanelOrder(u *salesBotUser, kind string, amount int64,
 	payMethod, gatewayID, receiptText string) (*salesBotOrder, string, string, error) {
+	return rt.createPanelOrderProduct(u, kind, "", amount, payMethod, gatewayID, receiptText)
+}
+
+// createPanelOrderProduct is createPanelOrder with the buyer's
+// explicit product choice (kind "panel"): the product's model
+// and caps snapshot onto the order. An empty product id is
+// accepted only when a single product is on sale.
+func (rt *salesBotRuntime) createPanelOrderProduct(u *salesBotUser, kind, productID string, amount int64,
+	payMethod, gatewayID, receiptText string) (*salesBotOrder, string, string, error) {
 	ws := rt.ws
 	if !ws.panelSellEnabled() {
 		return nil, "", "", &checkoutError{"plan_unavailable"}
@@ -1033,14 +1429,35 @@ func (rt *salesBotRuntime) createPanelOrder(u *salesBotUser, kind string, amount
 		}
 	}
 	settings := ws.loadPaygSettings()
+	var product panelProduct
 	switch kind {
 	case "panel":
-		if amount < settings.PanelMinBalance {
+		p, ok := ws.panelProductByID(productID)
+		if !ok {
+			return nil, "", "", &checkoutError{"plan_unavailable"}
+		}
+		product = p
+		if product.BillingMode == database.BillingManual {
+			// Fixed price: the amount is the product's, never a
+			// buyer-chosen top-up.
+			if amount == 0 {
+				amount = product.Price
+			} else if amount != product.Price {
+				return nil, "", "", &checkoutError{"price_changed"}
+			}
+		} else if amount < settings.PanelMinBalance {
 			amount = settings.PanelMinBalance
 		}
 	case "panel_wallet":
-		if ws.resellerByTelegramID(u.ID) == nil {
+		existing := ws.resellerByTelegramID(u.ID)
+		if existing == nil {
 			return nil, "", "", &checkoutError{"plan_unavailable"}
+		}
+		if wallet, _ := ws.db.GetResellerWallet(existing.ID); wallet != nil &&
+			wallet.BillingMode == database.BillingManual {
+			// A manual panel has no wallet to charge; renewal
+			// is a manual product purchase.
+			return nil, "", "", &checkoutError{"panel_manual"}
 		}
 		if amount < settings.MinCharge {
 			return nil, "", "", &checkoutError{"amount_invalid"}
@@ -1086,6 +1503,17 @@ func (rt *salesBotRuntime) createPanelOrder(u *salesBotUser, kind string, amount
 		ID: sbRandomHex(8), TelegramUserID: u.ID, Username: u.Username, Kind: kind,
 		Price: amount, ListPrice: amount, PayMethod: payMethod,
 		ReceiptText: receiptText, CreatedAt: rt.now, UpdatedAt: rt.now,
+	}
+	if kind == "panel" {
+		// Snapshot the product the buyer saw (model + caps);
+		// approval later applies exactly these, whatever the
+		// admin edits meanwhile.
+		order.PanelOfferSnapshot = true
+		order.PanelProductID = product.ID
+		order.PanelBillingMode = product.BillingMode
+		order.PanelDurationDays = product.DurationDays
+		order.PanelMaxUsers = product.MaxUsers
+		order.PanelTrafficCapGB = product.TrafficCapGB
 	}
 	if existing := ws.resellerByTelegramID(u.ID); existing != nil {
 		order.PlanID = existing.ID
@@ -1167,7 +1595,25 @@ func (rt *salesBotRuntime) showPanel(chatID int64, lang string, u *salesBotUser)
 	rt.sendBanner(chatID, "panel")
 	lines := []string{rt.introLine("panel_intro") + shopText(lang, "🖥 <b>پنل فروش DNS</b>", "🖥 <b>DNS sales panel</b>"), ""}
 	rows := [][]map[string]any{}
+	products := ws.enabledPanelProducts()
+	productLines := []string{}
+	productRows := [][]map[string]any{}
+	for _, product := range products {
+		productLines = append(productLines, "• "+sbEsc(panelProductLabel(lang, product, settings)))
+		label := panelModeLabel(lang, product.BillingMode)
+		if strings.TrimSpace(product.Name) != "" {
+			label = product.Name + " (" + label + ")"
+		}
+		if product.BillingMode == database.BillingManual {
+			label += fmt.Sprintf(shopText(lang, " · %d روز · %s", " · %d day(s) · %s"),
+				product.DurationDays, sbFormatPrice(product.Price, lang))
+		}
+		productRows = append(productRows, []map[string]any{
+			kbButton("🖥 "+label, "panel:buy:"+product.ID)})
+	}
 	if existing := ws.resellerByTelegramID(u.ID); existing != nil {
+		// Sync first so manual usage/suspension shown is fresh.
+		_, _ = ws.billResellerWallet(existing.ID, rt.now)
 		wallet, _ := ws.db.GetResellerWallet(existing.ID)
 		balance := int64(0)
 		mode := database.BillingLegacy
@@ -1175,27 +1621,78 @@ func (rt *salesBotRuntime) showPanel(chatID int64, lang string, u *salesBotUser)
 			balance = wallet.BalanceMicro / paygMicro
 			mode = wallet.BillingMode
 		}
+		capUsers := 0
+		if existing.UserCapEnforced || mode != database.BillingPayg {
+			capUsers = existing.MaxUsers
+		}
+		remainDays := 0
+		if mode == database.BillingTrial && wallet != nil && wallet.TrialEndsAt > rt.now {
+			remainDays = int((wallet.TrialEndsAt - rt.now + 86399) / 86400)
+		} else if existing.PanelOfferExpiresAt > rt.now {
+			remainDays = int((existing.PanelOfferExpiresAt - rt.now + 86399) / 86400)
+		}
+		capsLine := shopText(lang, "سقف‌های فعلی پنل شما: ", "Your current panel caps: ") +
+			panelOfferLabel(lang, remainDays, capUsers)
+		if mode == database.BillingManual {
+			capGB := float64(existing.TrafficCapBytes) / (1024 * 1024 * 1024)
+			usedGB := float64(0)
+			if wallet != nil {
+				usedGB = float64(wallet.ManualTrafficUsedBytes) / (1024 * 1024 * 1024)
+			}
+			capsLine += shopText(lang, " · سقف حجم: ", " · Traffic cap: ") +
+				panelTrafficLabel(lang, capGB) +
+				fmt.Sprintf(shopText(lang, " (مصرف‌شده: %s گیگ)", " (used: %s GB)"),
+					strconv.FormatFloat(usedGB, 'f', -1, 64))
+		}
 		lines = append(lines,
 			fmt.Sprintf("%s: <code>%s</code>", shopText(lang, "نام کاربری پنل", "Panel username"), sbEsc(existing.Username)),
-			fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "موجودی پنل", "Panel balance"), sbFormatPrice(balance, lang)),
-			fmt.Sprintf("%s: %s", shopText(lang, "نوع صورتحساب", "Billing"), sbEsc(mode)), "",
-			shopText(lang, "هزینه پنل ساعتی از موجودی کم می‌شود؛ موجودی صفر شود پنل موقت تعلیق می‌شود و بعد از شارژ خودکار برمی‌گردد.",
-				"Panel cost is deducted hourly; at zero balance the panel pauses and returns automatically after charging."))
-		rows = append(rows, []map[string]any{
-			kbButton(shopText(lang, "➕ شارژ پنل", "➕ Charge panel"), "panel:charge"),
-		})
+			fmt.Sprintf("%s: %s", shopText(lang, "نوع پنل", "Panel type"), panelModeLabel(lang, mode)),
+			capsLine)
+		if mode == database.BillingManual {
+			lines = append(lines, shopText(lang,
+				"بعد از تمام‌شدن مدت یا حجم، پنل موقت غیرفعال می‌شود و با تمدید برمی‌گردد؛ داده‌ای پاک نمی‌شود.",
+				"When the term or traffic runs out, the panel pauses and returns on renewal; no data is deleted."))
+		} else {
+			lines = append(lines,
+				fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "موجودی پنل", "Panel balance"), sbFormatPrice(balance, lang)),
+				shopText(lang, "هزینه پنل ساعتی از موجودی کم می‌شود؛ موجودی صفر شود پنل موقت تعلیق می‌شود و بعد از شارژ خودکار برمی‌گردد.",
+					"Panel cost is deducted hourly; at zero balance the panel pauses and returns automatically after charging."))
+			rows = append(rows, []map[string]any{
+				kbButton(shopText(lang, "➕ شارژ پنل", "➕ Charge panel"), "panel:charge"),
+			})
+		}
+		if len(products) > 0 {
+			lines = append(lines, "", shopText(lang, "<b>تمدید پنل با محصول:</b>", "<b>Renew with a product:</b>"))
+			lines = append(lines, productLines...)
+			rows = append(rows, productRows...)
+		}
 	} else {
 		lines = append(lines,
 			shopText(lang, "با پنل خودتان می‌توانید کاربر بسازید و با ربات فروش خودتان بفروشید.",
-				"With your own panel you can create users and sell with your own bot."),
-			fmt.Sprintf(shopText(lang,
-				"هزینه: ثابت %d تومان/ساعت + هر کاربر فعال %d تومان/ساعت، از موجودی پنل کم می‌شود.",
-				"Cost: fixed %d Toman/hour + %d Toman/hour per active user, deducted from the panel balance."),
-				settings.FixedHourly, settings.UserHourly),
-			fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "حداقل موجودی شروع", "Minimum starting balance"),
-				sbFormatPrice(settings.PanelMinBalance, lang)))
+				"With your own panel you can create users and sell with your own bot."))
+		if len(products) > 0 {
+			lines = append(lines, "", shopText(lang, "<b>محصول‌های پنل:</b>", "<b>Panel products:</b>"))
+			lines = append(lines, productLines...)
+			// PAYG hourly prices, shown when a PAYG product is on sale.
+			for _, product := range products {
+				if product.BillingMode == database.BillingPayg {
+					lines = append(lines, fmt.Sprintf(shopText(lang,
+						"هزینه Pay as you go: ثابت %d تومان/ساعت + هر کاربر فعال %d تومان/ساعت، از موجودی پنل کم می‌شود.",
+						"Pay as you go cost: fixed %d Toman/hour + %d Toman/hour per active user, deducted from the panel balance."),
+						settings.FixedHourly, settings.UserHourly))
+					break
+				}
+			}
+			rows = append(rows, productRows...)
+		} else {
+			lines = append(lines, shopText(lang,
+				"فعلاً محصول پنلی برای فروش فعال نیست.",
+				"No panel product is on sale right now."))
+		}
+		lines = append(lines,
+			shopText(lang, "تست رایگان: ", "Free trial: ")+
+				panelOfferLabel(lang, rt.panelTrialDays(), rt.panelTrialCap()))
 		rows = append(rows, []map[string]any{
-			kbButton(shopText(lang, "🖥 خرید پنل", "🖥 Buy panel"), "panel:buy"),
 			kbButton(rt.panelTrialLabel(lang), "panel:trial"),
 		})
 	}
@@ -1203,14 +1700,20 @@ func (rt *salesBotRuntime) showPanel(chatID int64, lang string, u *salesBotUser)
 	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
 }
 
-func (rt *salesBotRuntime) showPanelPayChoice(chatID int64, lang string, u *salesBotUser, kind string, amount int64) {
+func (rt *salesBotRuntime) showPanelPayChoice(chatID int64, lang string, u *salesBotUser, kind, productID string, amount int64) {
 	u.SessionState = "panel_pay_choice"
-	u.Session = salesBotSession{Kind: kind, TopupAmount: amount}
+	u.Session = salesBotSession{Kind: kind, TopupAmount: amount, PanelProductID: productID}
 	rt.touchSession(u)
 	lines := []string{
 		shopText(lang, "💳 <b>پرداخت</b>", "💳 <b>Payment</b>"), "",
 		fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "مبلغ", "Amount"), sbFormatPrice(amount, lang)),
 		fmt.Sprintf("%s: <b>%s</b>", shopText(lang, "موجودی کیف پول", "Wallet balance"), sbFormatPrice(u.WalletBalance, lang)),
+	}
+	if kind == "panel" {
+		settings := rt.ws.loadPaygSettings()
+		if product, ok := rt.ws.panelProductByID(productID); ok {
+			lines = append(lines, sbEsc(panelProductLabel(lang, product, settings)))
+		}
 	}
 	rows := [][]map[string]any{}
 	if rt.walletEnabled() && u.WalletBalance >= amount {
@@ -1271,8 +1774,21 @@ func (rt *salesBotRuntime) panelCallback(chatID int64, lang string, u *salesBotU
 	switch {
 	case data == "menu:panel":
 		rt.showPanel(chatID, lang, u)
-	case data == "panel:buy":
-		rt.showPanelPayChoice(chatID, lang, u, "panel", settings.PanelMinBalance)
+	case data == "panel:buy" || strings.HasPrefix(data, "panel:buy:"):
+		productID := strings.TrimPrefix(data, "panel:buy:")
+		if data == "panel:buy" {
+			productID = ""
+		}
+		product, ok := rt.ws.panelProductByID(productID)
+		if !ok {
+			rt.showPanel(chatID, lang, u)
+			return true
+		}
+		amount := settings.PanelMinBalance
+		if product.BillingMode == database.BillingManual {
+			amount = product.Price
+		}
+		rt.showPanelPayChoice(chatID, lang, u, "panel", product.ID, amount)
 	case data == "panel:trial":
 		order, _, _, err := rt.createPanelOrder(u, "panel_trial", 0, "free", "", "")
 		u.clearSession()
@@ -1283,6 +1799,14 @@ func (rt *salesBotRuntime) panelCallback(chatID int64, lang string, u *salesBotU
 		}
 		_ = order
 	case data == "panel:charge":
+		if existing := rt.ws.resellerByTelegramID(u.ID); existing != nil {
+			if wallet, _ := rt.ws.db.GetResellerWallet(existing.ID); wallet != nil &&
+				wallet.BillingMode == database.BillingManual {
+				rt.presentHTML(chatID, checkoutErrText(lang, "panel_manual"),
+					inlineKeyboard(sbMainRow(lang)))
+				return true
+			}
+		}
 		u.SessionState = "awaiting_topup_amount"
 		u.Session = salesBotSession{Kind: "panel_wallet"}
 		rt.touchSession(u)
@@ -1337,7 +1861,7 @@ func (rt *salesBotRuntime) panelCallback(chatID int64, lang string, u *salesBotU
 				payMethod = "wallet_online"
 				gatewayID = strings.TrimPrefix(method, "wallet_online:")
 			}
-			order, payURL, note, err := rt.createPanelOrder(u, kind, amount, payMethod, gatewayID, "")
+			order, payURL, note, err := rt.createPanelOrderProduct(u, kind, u.Session.PanelProductID, amount, payMethod, gatewayID, "")
 			u.clearSession()
 			if err != nil {
 				code := "plan_unavailable"
@@ -1398,7 +1922,7 @@ func (rt *salesBotRuntime) panelSessionMessage(chatID int64, lang string, u *sal
 				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
 			return true
 		}
-		rt.showPanelPayChoice(chatID, lang, u, u.Session.Kind, amount)
+		rt.showPanelPayChoice(chatID, lang, u, u.Session.Kind, u.Session.PanelProductID, amount)
 		return true
 	case "awaiting_topup_receipt":
 		receipt := text
@@ -1436,7 +1960,7 @@ func (rt *salesBotRuntime) panelSessionMessage(chatID int64, lang string, u *sal
 			}
 			payMethod = "wallet_card"
 		}
-		order, _, _, err := rt.createPanelOrder(u, kind, amount, payMethod, "", receipt)
+		order, _, _, err := rt.createPanelOrderProduct(u, kind, u.Session.PanelProductID, amount, payMethod, "", receipt)
 		u.clearSession()
 		if err != nil {
 			code := "amount_invalid"

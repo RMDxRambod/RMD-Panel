@@ -270,7 +270,10 @@ class NodeRound14Test(InstallerTestCase):
         resp = self.srv.run(["uninstall", "--name", "node1", "--yes"])
         self.assertNotEqual(resp.returncode, 0)
         out = resp.stdout + resp.stderr
-        self.assertIn("حذف انجام نشد", out)
+        # Round 15: the archive directory/space is proven
+        # BEFORE the service stops, so this now fails earlier
+        # with the service still running.
+        self.assertIn("سرویس متوقف نشد و چیزی حذف نشد", out)
         self.assertTrue(inst.exists())
         self.assertTrue((self.srv.root / "etc/rmd-node-node1").exists())
         self.assertTrue((self.srv.root /

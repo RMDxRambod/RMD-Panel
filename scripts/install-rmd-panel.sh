@@ -244,6 +244,53 @@ require_real_backups_dir() {
 # the exact bytes it snapshotted -- a guard created/replaced
 # meanwhile has different bytes and survives.
 OPERATION_GUARD_SNAPSHOT=""
+
+# secure_lock_open <fd> <path> [root|any]: open the lock file
+# on <fd> without following a symlink and without truncating
+# anything (round 15). The lock path is predictable in a
+# world-writable /run/lock: a planted symlink used to redirect
+# a root `exec 9>...` onto another file, and a swapped inode
+# split the lock so two operations both believed they held it.
+# `<>` never truncates; after opening, the fd must be the same
+# regular-file inode the path names (not a link), owned by
+# root/this user (policy root) and not group/other-writable.
+# Returns non-zero on any doubt; callers must not continue
+# without the lock.
+secure_lock_open() {
+    local _fd="$1" _path="$2" _policy="${3:-root}"
+    case "${_fd}" in ''|*[!0-9]*) return 1 ;; esac
+    mkdir -p "$(dirname "${_path}")" 2>/dev/null || return 1
+    [ -L "${_path}" ] && return 2
+    eval "exec ${_fd}<>\"\$2\"" || return 1
+    local _fd_inode _path_inode _owner _mode _perm
+    _fd_inode="$(stat -L -c %i "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _path_inode="$(stat -c %i "${_path}" 2>/dev/null || true)"
+    _owner="$(stat -L -c %u "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _mode="$(stat -L -c %a "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    if [ -L "${_path}" ] || [ ! -f "/proc/self/fd/${_fd}" ] \
+        || [ -z "${_fd_inode}" ] || [ "${_fd_inode}" != "${_path_inode}" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 2
+    fi
+    if [ "${_policy}" = "root" ] \
+        && [ "${_owner}" != "0" ] && [ "${_owner}" != "$(id -u)" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 3
+    fi
+    case "${_mode}" in ''|*[!0-9]*) _perm=0 ;; *) _perm=$((8#${_mode})) ;; esac
+    if [ $((_perm & 022)) -ne 0 ]; then
+        if [ "${_owner}" = "$(id -u)" ] && [ ! -L "${_path}" ]; then
+            chmod 0644 "${_path}" 2>/dev/null || {
+                eval "exec ${_fd}>&-" || true
+                return 3
+            }
+        elif [ "${_policy}" = "root" ]; then
+            eval "exec ${_fd}>&-" || true
+            return 3
+        fi
+    fi
+    return 0
+}
 OPERATION_GUARD_ACQUIRED=0
 # with_operation_guard_lock <fn>: run fn under the SAME
 # flock the Go daemon takes for guard check/create/
@@ -252,10 +299,14 @@ OPERATION_GUARD_ACQUIRED=0
 # daemon's acquire: read snapshot, daemon replaces guard,
 # shell deletes the NEW guard.
 with_operation_guard_lock() {
-    if command -v flock >/dev/null 2>&1 && [ -d "${INSTALL_DIR}" ] \
-        && [ ! -L "${INSTALL_DIR}/.update-operation.lock" ]; then
+    if [ -d "${INSTALL_DIR}" ]; then
+        # Round 15: no unlocked fallback. The guard lock file
+        # lives in the service-writable install dir, so it is
+        # opened without following a symlink and must be a
+        # regular file (owner may be the service user).
+        command -v flock >/dev/null 2>&1 || return 1
         (
-            exec 8>>"${INSTALL_DIR}/.update-operation.lock" || exit 1
+            secure_lock_open 8 "${INSTALL_DIR}/.update-operation.lock" any || exit 1
             flock -w 30 8 || exit 1
             "$@"
         )
@@ -345,6 +396,7 @@ cleanup_fresh_install() {
           "${INSTALL_DIR}/rmd-panel.prev" \
           "${INSTALL_DIR}/default-node.desired" \
           "${INSTALL_DIR}/tls-mode.desired" \
+          "${INSTALL_DIR}/tls-mode.current" \
           "${UPDATE_REQUEST_FILE}"
     clear_operation_guard_if_unchanged
     if [ "${HAD_UPDATE_UNITS:-0}" != "1" ]; then
@@ -1054,6 +1106,7 @@ backup_pre_update() { # backup_pre_update <config|data>
         # operator's pending domain/IP instruction, so the
         # domain changed (or failed to change) by surprise.
         copy_into_backup "${INSTALL_DIR}/tls-mode.desired" tls-mode.desired
+        copy_into_backup "${INSTALL_DIR}/tls-mode.current" tls-mode.current
         copy_into_backup "${INSTALL_DIR}/version.json" version.json
     else
         copy_into_backup "${INSTALL_DIR}/data.db" data.db
@@ -1230,6 +1283,7 @@ rollback_previous_panel() {
                 "rmd-panel.env:${ENV_FILE}" \
                 "default-node.desired:${INSTALL_DIR}/default-node.desired" \
                 "tls-mode.desired:${INSTALL_DIR}/tls-mode.desired" \
+                "tls-mode.current:${INSTALL_DIR}/tls-mode.current" \
                 "rmd-panel.service:${UNIT_FILE}"; do
         src="${pair#*:}"
         if [ -f "${src}" ] && [ ! -L "${src}" ]; then
@@ -1256,11 +1310,13 @@ rollback_previous_panel() {
         for pair2 in "config.json:${INSTALL_DIR}/config.json" \
                      "rmd-panel.env:${ENV_FILE}" \
                      "default-node.desired:${INSTALL_DIR}/default-node.desired" \
-                     "tls-mode.desired:${INSTALL_DIR}/tls-mode.desired"; do
+                     "tls-mode.desired:${INSTALL_DIR}/tls-mode.desired" \
+                     "tls-mode.current:${INSTALL_DIR}/tls-mode.current"; do
             if [ -f "${keep_dir}/${pair2%%:*}" ]; then
                 safe_copy "${keep_dir}/${pair2%%:*}" "${pair2#*:}" 0600 || ok=0
             elif [ "${pair2%%:*}" = "default-node.desired" ] \
-                || [ "${pair2%%:*}" = "tls-mode.desired" ]; then
+                || [ "${pair2%%:*}" = "tls-mode.desired" ] \
+                || [ "${pair2%%:*}" = "tls-mode.current" ]; then
                 rm -f "${pair2#*:}"
             fi
         done
@@ -1271,7 +1327,8 @@ rollback_previous_panel() {
         chown "${SERVICE_USER}:${SERVICE_USER}" \
             "${INSTALL_DIR}/config.json" \
             "${INSTALL_DIR}/default-node.desired" \
-            "${INSTALL_DIR}/tls-mode.desired" 2>/dev/null || true
+            "${INSTALL_DIR}/tls-mode.desired" \
+            "${INSTALL_DIR}/tls-mode.current" 2>/dev/null || true
         if [ -f "${keep_dir}/rmd-panel.service" ]; then
             cp -f "${keep_dir}/rmd-panel.service" "${UNIT_FILE}.new" \
                 && chmod 0644 "${UNIT_FILE}.new" \
@@ -1311,20 +1368,23 @@ rollback_previous_panel() {
         for pair in "config.json:${INSTALL_DIR}/config.json" \
                     "rmd-panel.env:${ENV_FILE}" \
                     "default-node.desired:${INSTALL_DIR}/default-node.desired" \
-                    "tls-mode.desired:${INSTALL_DIR}/tls-mode.desired"; do
+                    "tls-mode.desired:${INSTALL_DIR}/tls-mode.desired" \
+                    "tls-mode.current:${INSTALL_DIR}/tls-mode.current"; do
             src="${BACKUP_DIR}/${pair%%:*}"
             if [ -f "${src}" ] && [ ! -L "${src}" ]; then
                 safe_copy "${src}" "${pair#*:}" 0600 \
                     || { rollback_failed; return 1; }
             elif [ "${pair%%:*}" = "default-node.desired" ] \
-                || [ "${pair%%:*}" = "tls-mode.desired" ]; then
+                || [ "${pair%%:*}" = "tls-mode.desired" ] \
+                || [ "${pair%%:*}" = "tls-mode.current" ]; then
                 rm -f "${pair#*:}"
             fi
         done
         chown "${SERVICE_USER}:${SERVICE_USER}" \
             "${INSTALL_DIR}/config.json" \
             "${INSTALL_DIR}/default-node.desired" \
-            "${INSTALL_DIR}/tls-mode.desired" 2>/dev/null || true
+            "${INSTALL_DIR}/tls-mode.desired" \
+            "${INSTALL_DIR}/tls-mode.current" 2>/dev/null || true
     fi
     if [ -f "${PREV_UNIT_FILE}" ] && [ ! -L "${PREV_UNIT_FILE}" ]; then
         cp -f "${PREV_UNIT_FILE}" "${UNIT_FILE}.new" \
@@ -1367,9 +1427,57 @@ REQUEST="${INSTALL_DIR}/.update-request.json"
 PROCESSING="${ENV_DIR}/.update-request.processing"
 QUEUED="${ENV_DIR}/.update-request.queued"
 OPERATION="${INSTALL_DIR}/.update-operation.json"
-mkdir -p /run/lock 2>/dev/null || true
+# secure_lock_open <fd> <path> [root|any]: open the lock file
+# on <fd> without following a symlink and without truncating
+# anything (round 15). The lock path is predictable in a
+# world-writable /run/lock: a planted symlink used to redirect
+# a root `exec 9>...` onto another file, and a swapped inode
+# split the lock so two operations both believed they held it.
+# `<>` never truncates; after opening, the fd must be the same
+# regular-file inode the path names (not a link), owned by
+# root/this user (policy root) and not group/other-writable.
+# Returns non-zero on any doubt; callers must not continue
+# without the lock.
+secure_lock_open() {
+    local _fd="$1" _path="$2" _policy="${3:-root}"
+    case "${_fd}" in ''|*[!0-9]*) return 1 ;; esac
+    mkdir -p "$(dirname "${_path}")" 2>/dev/null || return 1
+    [ -L "${_path}" ] && return 2
+    eval "exec ${_fd}<>\"\$2\"" || return 1
+    local _fd_inode _path_inode _owner _mode _perm
+    _fd_inode="$(stat -L -c %i "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _path_inode="$(stat -c %i "${_path}" 2>/dev/null || true)"
+    _owner="$(stat -L -c %u "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _mode="$(stat -L -c %a "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    if [ -L "${_path}" ] || [ ! -f "/proc/self/fd/${_fd}" ] \
+        || [ -z "${_fd_inode}" ] || [ "${_fd_inode}" != "${_path_inode}" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 2
+    fi
+    if [ "${_policy}" = "root" ] \
+        && [ "${_owner}" != "0" ] && [ "${_owner}" != "$(id -u)" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 3
+    fi
+    case "${_mode}" in ''|*[!0-9]*) _perm=0 ;; *) _perm=$((8#${_mode})) ;; esac
+    if [ $((_perm & 022)) -ne 0 ]; then
+        if [ "${_owner}" = "$(id -u)" ] && [ ! -L "${_path}" ]; then
+            chmod 0644 "${_path}" 2>/dev/null || {
+                eval "exec ${_fd}>&-" || true
+                return 3
+            }
+        elif [ "${_policy}" = "root" ]; then
+            eval "exec ${_fd}>&-" || true
+            return 3
+        fi
+    fi
+    return 0
+}
 # Shared per-install lock with installer/CLI/restore.
-exec 9>/run/lock/rmd-panel-install.lock
+secure_lock_open 9 /run/lock/rmd-panel-install.lock root || {
+    echo "rmd-panel update helper: install lock file is unsafe (symlink, wrong owner/permissions or unwritable); refusing to continue without a lock" >&2
+    exit 1
+}
 flock -w 900 9 || exit 1
 # Resume an orphaned claim (round 12): this helper holds the
 # install lock, so a .processing file here can only belong to a
@@ -1501,7 +1609,7 @@ clear_operation() {
     # could replace the guard between read and rm and this
     # helper would delete the new operation's guard.
     (
-        exec 8>>"${INSTALL_DIR}/.update-operation.lock" || exit 0
+        secure_lock_open 8 "${INSTALL_DIR}/.update-operation.lock" any || exit 0
         flock -w 30 8 || exit 0
         current=""
         if [ -f "${OPERATION}" ] && [ ! -L "${OPERATION}" ]; then
@@ -1523,6 +1631,72 @@ fail() {
     clear_operation
     restore_queued
     exit 1
+}
+# Request expiry + anti-downgrade (round 15): requested_at was
+# written by the daemon but never read, so a queued/spilled
+# request surviving an uninstall/reinstall (or a replayed old
+# request) could downgrade the panel long after it was asked
+# for. Requests live 24 hours (queued behind one operation is
+# minutes; a boot resume after a power cut is same-day), a
+# missing/future timestamp is invalid, and an update tag must
+# be strictly newer than the running binary.
+request_size="$(stat -c %s "${PROCESSING}" 2>/dev/null || echo 0)"
+case "${request_size}" in ''|*[!0-9]*) request_size=0 ;; esac
+[ "${request_size}" -le 65536 ] \
+    || fail "update request is oversized; refusing it"
+requested_at="$(sed -n 's/.*"requested_at"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "${PROCESSING}" | head -n 1)"
+case "${requested_at}" in
+    ''|*[!0-9]*)
+        fail "update request has no valid requested_at; refusing to replay it (ask for the update again from the panel)" ;;
+esac
+request_now="$(date +%s)"
+if [ "${requested_at}" -gt $((request_now + 3600)) ]; then
+    fail "update request requested_at is in the future; refusing it"
+fi
+if [ $((request_now - requested_at)) -gt 86400 ]; then
+    fail "update request expired (older than 24 hours); refusing to replay it (ask for the update again from the panel)"
+fi
+# version_newer <a> <b>: true iff a is strictly newer than b
+# (vX.Y.Z with optional -prerelease; release > prerelease).
+version_newer() {
+    local a="${1#v}" b="${2#v}" a_core b_core a_pre="" b_pre=""
+    a_core="${a%%-*}"; b_core="${b%%-*}"
+    case "${a}" in *-*) a_pre="${a#*-}" ;; esac
+    case "${b}" in *-*) b_pre="${b#*-}" ;; esac
+    local -a a_parts b_parts a_pre_parts b_pre_parts
+    local IFS=.
+    # shellcheck disable=SC2206
+    a_parts=(${a_core}); b_parts=(${b_core})
+    local i x y
+    for i in 0 1 2; do
+        x="${a_parts[$i]:-0}"; y="${b_parts[$i]:-0}"
+        case "${x}" in ''|*[!0-9]*) return 1 ;; esac
+        case "${y}" in ''|*[!0-9]*) return 1 ;; esac
+        [ $((10#${x})) -gt $((10#${y})) ] && return 0
+        [ $((10#${x})) -lt $((10#${y})) ] && return 1
+    done
+    if [ -z "${a_pre}" ] && [ -n "${b_pre}" ]; then return 0; fi
+    if [ -n "${a_pre}" ] && [ -z "${b_pre}" ]; then return 1; fi
+    if [ -z "${a_pre}" ] && [ -z "${b_pre}" ]; then return 1; fi
+    # shellcheck disable=SC2206
+    a_pre_parts=(${a_pre}); b_pre_parts=(${b_pre})
+    local n="${#a_pre_parts[@]}"
+    [ "${#b_pre_parts[@]}" -gt "${n}" ] && n="${#b_pre_parts[@]}"
+    for ((i = 0; i < n; i++)); do
+        x="${a_pre_parts[$i]:-}"; y="${b_pre_parts[$i]:-}"
+        [ "${x}" = "${y}" ] && continue
+        [ -z "${x}" ] && return 1
+        [ -z "${y}" ] && return 0
+        case "${x}" in *[!0-9]*) : ;; *)
+            case "${y}" in *[!0-9]*) : ;; *)
+                [ $((10#${x})) -gt $((10#${y})) ] && return 0
+                return 1 ;;
+            esac ;;
+        esac
+        [ "${x}" \> "${y}" ] && return 0
+        return 1
+    done
+    return 1
 }
 fsync_path() {
     if command -v python3 >/dev/null 2>&1; then
@@ -1725,6 +1899,14 @@ update)
     if ! printf '%s' "${tag}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$'; then
         fail "invalid update tag in request"
     fi
+    current_version="$(binary_version_as_service "${INSTALL_DIR}/rmd-panel")"
+    case "${current_version}" in
+        v[0-9]*.[0-9]*.[0-9]*) : ;;
+        *) fail "cannot verify the running panel version; refusing the update request (run the panel installer manually)" ;;
+    esac
+    if ! version_newer "${tag}" "${current_version}"; then
+        fail "update ${tag} is not newer than running ${current_version}; downgrade/replay refused"
+    fi
     work="$(mktemp -d /tmp/rmd-panel-update.XXXXXX)" || fail "mktemp failed"
     trap 'rm -rf "${work}"' EXIT
     base="https://github.com/RMDxRambod/RMD-Panel/releases/download/${tag}"
@@ -1784,9 +1966,23 @@ rollback)
         v[0-9]*.[0-9]*.[0-9]*) : ;;
         *) prev_version="" ;;
     esac
-    current_version="$(sed -n 's/.*"target_version"[[:space:]]*:[[:space:]]*"\(v[0-9][0-9.]*\)".*/\1/p' "${INSTALL_DIR}/.update-state.json" 2>/dev/null | head -n 1)"
+    current_version="$(binary_version_as_service "${bin}")"
     [ -n "${current_version}" ] \
-        || current_version="$(binary_version_as_service "${bin}")"
+        || current_version="$(sed -n 's/.*"target_version"[[:space:]]*:[[:space:]]*"\(v[0-9][0-9.]*\)".*/\1/p' "${INSTALL_DIR}/.update-state.json" 2>/dev/null | head -n 1)"
+    # Rollback replay guard (round 15): the previous binary
+    # must be strictly older than what is running now. A
+    # replayed rollback after it already landed (current ==
+    # prev) or after a later update must not restart the panel
+    # onto the old set again.
+    if [ -n "${prev_version}" ]; then
+        case "${current_version}" in
+            v[0-9]*.[0-9]*.[0-9]*) : ;;
+            *) fail "cannot verify the running panel version; refusing the rollback request (run the panel installer manually)" ;;
+        esac
+        if ! version_newer "${current_version}" "${prev_version}"; then
+            fail "rollback target ${prev_version} is not older than running ${current_version}; rollback replay refused"
+        fi
+    fi
     # Full rollback set: binary + config/env/default-node marker
     # from the pre-update backup the installer recorded in the
     # state file + the previous unit. Binary-only rollback booted
@@ -1838,6 +2034,7 @@ rollback)
                 "rmd-panel.env:${ENV_DIR}/rmd-panel.env" \
                 "default-node.desired:${INSTALL_DIR}/default-node.desired" \
                 "tls-mode.desired:${INSTALL_DIR}/tls-mode.desired" \
+                "tls-mode.current:${INSTALL_DIR}/tls-mode.current" \
                 "rmd-panel.service:/etc/systemd/system/rmd-panel.service"; do
         src="${pair#*:}"
         if [ -f "${src}" ] && [ ! -L "${src}" ]; then
@@ -1874,13 +2071,15 @@ rollback)
         else
             rm -f "${INSTALL_DIR}/default-node.desired"
         fi
-        if [ -f "${keep_dir}/tls-mode.desired" ]; then
-            restore_file "${keep_dir}/tls-mode.desired" \
-                "${INSTALL_DIR}/tls-mode.desired" 0600 || ok=0
-            chown rmd-panel:rmd-panel "${INSTALL_DIR}/tls-mode.desired" 2>/dev/null || true
-        else
-            rm -f "${INSTALL_DIR}/tls-mode.desired"
-        fi
+        for marker_name in tls-mode.desired tls-mode.current; do
+            if [ -f "${keep_dir}/${marker_name}" ]; then
+                restore_file "${keep_dir}/${marker_name}" \
+                    "${INSTALL_DIR}/${marker_name}" 0600 || ok=0
+                chown rmd-panel:rmd-panel "${INSTALL_DIR}/${marker_name}" 2>/dev/null || true
+            else
+                rm -f "${INSTALL_DIR}/${marker_name}"
+            fi
+        done
         if [ -f "${keep_dir}/rmd-panel.service" ]; then
             restore_file "${keep_dir}/rmd-panel.service" \
                 /etc/systemd/system/rmd-panel.service 0644 || ok=0
@@ -1930,14 +2129,16 @@ rollback)
         else
             rm -f "${INSTALL_DIR}/default-node.desired"
         fi
-        if [ -f "${backup_dir}/tls-mode.desired" ]; then
-            restore_file "${backup_dir}/tls-mode.desired" \
-                "${INSTALL_DIR}/tls-mode.desired" 0600 \
-                || rescue_keep "could not restore tls-mode marker"
-            chown rmd-panel:rmd-panel "${INSTALL_DIR}/tls-mode.desired" 2>/dev/null || true
-        else
-            rm -f "${INSTALL_DIR}/tls-mode.desired"
-        fi
+        for marker_name in tls-mode.desired tls-mode.current; do
+            if [ -f "${backup_dir}/${marker_name}" ]; then
+                restore_file "${backup_dir}/${marker_name}" \
+                    "${INSTALL_DIR}/${marker_name}" 0600 \
+                    || rescue_keep "could not restore ${marker_name}"
+                chown rmd-panel:rmd-panel "${INSTALL_DIR}/${marker_name}" 2>/dev/null || true
+            else
+                rm -f "${INSTALL_DIR}/${marker_name}"
+            fi
+        done
     fi
     if [ -f "${ENV_DIR}/rmd-panel.unit.prev" ] \
         && [ ! -L "${ENV_DIR}/rmd-panel.unit.prev" ]; then
@@ -2025,17 +2226,20 @@ EOF
 # Prints: domain:<san-dns-name> | ip | http | unknown
 probe_tls_mode() { # probe_tls_mode <port>
     local port="$1" san="" code=""
-    if command -v openssl >/dev/null 2>&1; then
-        san="$(printf '' | openssl s_client -connect "127.0.0.1:${port}" \
+    # Bounded probe (round 15): a stalled TLS listener must not
+    # hang the installer while it holds the install lock.
+    if command -v openssl >/dev/null 2>&1 \
+        && command -v timeout >/dev/null 2>&1; then
+        san="$(printf '' | timeout 5 openssl s_client -connect "127.0.0.1:${port}" \
             -servername "${DOMAIN:-localhost}" 2>/dev/null \
-            | openssl x509 -noout -ext subjectAltName 2>/dev/null \
+            | timeout 5 openssl x509 -noout -ext subjectAltName 2>/dev/null \
             | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | head -n 1)"
         if [ -n "${san}" ]; then
             printf 'domain:%s' "$(printf '%s' "${san}" | tr '[:upper:]' '[:lower:]')"
             return 0
         fi
         # TLS answers but with no DNS SAN: the IP certificate.
-        if printf '' | openssl s_client -connect "127.0.0.1:${port}" \
+        if printf '' | timeout 5 openssl s_client -connect "127.0.0.1:${port}" \
             2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
             printf 'ip'
             return 0
@@ -2193,14 +2397,14 @@ if [ "${DRY_RUN}" != "1" ] && [ "${RMD_PANEL_LOCK_HELD:-0}" != "1" ]; then
     # update interleave with a helper/CLI/restore operation on
     # the same install. The helper/CLI hold this lock while
     # launching the installer and pass RMD_PANEL_LOCK_HELD=1.
-    if command -v flock >/dev/null 2>&1; then
-        mkdir -p /run/lock 2>/dev/null || true
-        exec 9>/run/lock/rmd-panel-install.lock
-        if ! flock -n 9; then
-            die "یک نصب/آپدیت دیگر پنل همین حالا در حال اجراست؛ صبر کنید تمام شود و دوباره اجرا کنید. چیزی تغییر نکرد."
-        fi
-    else
-        warn "flock روی این سرور نیست؛ هم‌زمانی دو نصب/آپدیت پنل قفل نمی‌شود. مطمئن شوید نصب‌کننده یا آپدیت دیگری هم‌زمان اجرا نمی‌شود."
+    if ! command -v flock >/dev/null 2>&1; then
+        die "flock روی این سرور نیست و قفل عملیات ممکن نیست؛ چیزی تغییر نکرد. پکیج util-linux را نصب کنید و دوباره اجرا کنید."
+    fi
+    if ! secure_lock_open 9 /run/lock/rmd-panel-install.lock root; then
+        die "فایل قفل پنل امن نیست (symlink، مالک/مجوز نامعتبر یا غیرقابل‌نوشتن) و عملیات بدون قفل ادامه پیدا نمی‌کند؛ چیزی تغییر نکرد. دستور را با sudo اجرا کنید و اگر symlink است خودتان حذفش کنید."
+    fi
+    if ! flock -n 9; then
+        die "یک نصب/آپدیت دیگر پنل همین حالا در حال اجراست؛ صبر کنید تمام شود و دوباره اجرا کنید. چیزی تغییر نکرد."
     fi
     # A manual run supersedes an unclaimed in-panel update
     # request (a claimed one means the helper holds the lock
@@ -2211,6 +2415,19 @@ if [ "${DRY_RUN}" != "1" ] && [ "${RMD_PANEL_LOCK_HELD:-0}" != "1" ]; then
         warn "درخواست آپدیت داخل پنل هنوز توسط helper برداشته نشده بود؛ این اجرای دستی جای آن را می‌گیرد و درخواست قبلی حذف شد."
         rm -f "${UPDATE_REQUEST_FILE}"
     fi
+    # Queued/spilled/claimed requests in the root-only dir are
+    # superseded by this manual run too (round 15): left behind,
+    # the helper would promote and replay them after this
+    # install, possibly downgrading it. This run holds the
+    # install lock, so no live helper owns them.
+    for _stale_req in "${ENV_DIR}/.update-request.processing" \
+            "${ENV_DIR}/.update-request.queued" \
+            "${ENV_DIR}"/.update-request.queued.*; do
+        if [ -e "${_stale_req}" ] || [ -L "${_stale_req}" ]; then
+            warn "درخواست آپدیت صف‌شدهٔ قدیمی (${_stale_req}) با این اجرای دستی جایگزین و حذف شد تا بعداً replay نشود."
+            rm -f "${_stale_req}"
+        fi
+    done
     # Cover this install with the operation guard too (round
     # 11), snapshotting any guard already present so only
     # that exact record is lifted at the end.
@@ -3292,6 +3509,68 @@ echo "  انتقال سرور:  بکاپ رمزگذاری‌شده + نصب رو
 info "════════════════════════════════════════════════════════════"
 # دستور مدیریت rmd به‌صورت اتمیک: دانلود در فایل موقت همان پوشه،
 # بررسی syntax، بعد rename؛ دانلود ناقص دستور فعلی را خراب نمی‌کند.
+
+# rmd_cli_version_newer <a> <b>: true iff a is strictly newer
+# than b (vX.Y.Z, optional -prerelease; release > prerelease).
+rmd_cli_version_newer() {
+    local a="${1#v}" b="${2#v}" a_core b_core a_pre="" b_pre=""
+    a_core="${a%%-*}"; b_core="${b%%-*}"
+    case "${a}" in *-*) a_pre="${a#*-}" ;; esac
+    case "${b}" in *-*) b_pre="${b#*-}" ;; esac
+    local -a a_parts b_parts a_pre_parts b_pre_parts
+    local IFS=.
+    # shellcheck disable=SC2206
+    a_parts=(${a_core}); b_parts=(${b_core})
+    local i x y
+    for i in 0 1 2; do
+        x="${a_parts[$i]:-0}"; y="${b_parts[$i]:-0}"
+        case "${x}" in ''|*[!0-9]*) return 1 ;; esac
+        case "${y}" in ''|*[!0-9]*) return 1 ;; esac
+        [ $((10#${x})) -gt $((10#${y})) ] && return 0
+        [ $((10#${x})) -lt $((10#${y})) ] && return 1
+    done
+    if [ -z "${a_pre}" ] && [ -n "${b_pre}" ]; then return 0; fi
+    if [ -n "${a_pre}" ] && [ -z "${b_pre}" ]; then return 1; fi
+    if [ -z "${a_pre}" ] && [ -z "${b_pre}" ]; then return 1; fi
+    # shellcheck disable=SC2206
+    a_pre_parts=(${a_pre}); b_pre_parts=(${b_pre})
+    local n="${#a_pre_parts[@]}"
+    [ "${#b_pre_parts[@]}" -gt "${n}" ] && n="${#b_pre_parts[@]}"
+    for ((i = 0; i < n; i++)); do
+        x="${a_pre_parts[$i]:-}"; y="${b_pre_parts[$i]:-}"
+        [ "${x}" = "${y}" ] && continue
+        [ -z "${x}" ] && return 1
+        [ -z "${y}" ] && return 0
+        case "${x}" in *[!0-9]*) : ;; *)
+            case "${y}" in *[!0-9]*) : ;; *)
+                [ $((10#${x})) -gt $((10#${y})) ] && return 0
+                return 1 ;;
+            esac ;;
+        esac
+        [ "${x}" \> "${y}" ] && return 0
+        return 1
+    done
+    return 1
+}
+# rmd_cli_installed_version <path>: the version stamp an
+# installer wrote into the shared CLI, or empty (pre-stamp CLI).
+rmd_cli_installed_version() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 0
+    sed -n 's/^# rmd-cli-version: \(v[0-9][0-9.]*\(-[A-Za-z0-9.-]*\)\?\)$/\1/p' "$1" 2>/dev/null | head -n 1
+}
+# rmd_cli_stamp_version <file> <tag>: record the release this
+# CLI came from, right after the shebang (after checksum
+# verification, so the stamp never affects the verified bytes).
+rmd_cli_stamp_version() {
+    local stamped="$1.stamped"
+    { head -n 1 "$1"
+      printf '# rmd-cli-version: %s\n' "$2"
+      tail -n +2 "$1"
+    } > "${stamped}" || { rm -f "${stamped}"; return 1; }
+    chmod 0755 "${stamped}"
+    mv -f "${stamped}" "$1"
+}
+
 install_rmd_cli() {
     # Pin the CLI to the release this operation installed
     # (round 8): fetching rmd.sh + SHA256SUMS.txt from
@@ -3306,6 +3585,14 @@ install_rmd_cli() {
         v[0-9]*.[0-9]*.[0-9]*) : ;;
         *) return 1 ;;
     esac
+    # Never downgrade the shared CLI (round 15).
+    local existing_cli_version
+    existing_cli_version="$(rmd_cli_installed_version /usr/local/bin/rmd)"
+    if [ -n "${existing_cli_version}" ] \
+        && rmd_cli_version_newer "${existing_cli_version}" "${tag}"; then
+        echo "دستور مدیریت rmd موجود (${existing_cli_version}) از نسخهٔ این نصب (${tag}) تازه‌تر است و دست نخورد."
+        return 0
+    fi
     local base="https://github.com/RMDxRambod/RMD-Panel/releases/download/${tag}"
     local tmp="" sums="" want="" got=""
     tmp="$(mktemp /usr/local/bin/.rmd.XXXXXX 2>/dev/null || true)"
@@ -3322,6 +3609,8 @@ install_rmd_cli() {
         && got="$(sha256sum "${tmp}" | awk '{print $1}')" \
         && [ "${got}" = "${want}" ]; then
         chmod 0755 "${tmp}"
+        rmd_cli_stamp_version "${tmp}" "${tag}" || { rm -f "${tmp}"; return 1; }
+        bash -n "${tmp}" 2>/dev/null || { rm -f "${tmp}"; return 1; }
         if mv -f "${tmp}" /usr/local/bin/rmd; then
             echo 'دستور مدیریت: rmd'
             return 0

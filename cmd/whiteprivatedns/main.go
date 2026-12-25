@@ -320,6 +320,12 @@ func main() {
 	// forever while every update rolls back into it.
 	healLegacyTLSMode(tlsSettings, fileTLSIPMode,
 		func(s *database.TLSSettings) error { return db.SetSetting("tls", s) })
+	// Mirror the real DB tls state just booted with, so a later
+	// `rmd domain`/`rmd ip` rollback restores exactly this
+	// state instead of guessing from config.json (round 15).
+	if err := writeTLSModeCurrent(filepath.Dir(dPath), tlsSettings); err != nil {
+		log.Printf("[Main] Could not record current TLS mode for CLI rollback: %v", err)
+	}
 
 	// Default internal node (1.0.38): the panel's own engine appears
 	// in the Nodes list from the first install / by migration, can be
@@ -330,7 +336,14 @@ func main() {
 	// update; a plain update writes nothing, so the panel toggle
 	// survives. Consume the marker here, before any listener starts.
 	defaultNodeMarker := filepath.Join(filepath.Dir(dPath), "default-node.desired")
-	if raw, err := os.ReadFile(defaultNodeMarker); err == nil {
+	if raw, err := readStateFileBounded(defaultNodeMarker, 4096); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			// FIFO/oversized/unreadable marker: keep it (the
+			// operator instruction was not consumed) and say
+			// so instead of blocking or silently dropping it.
+			log.Printf("[Main] Default-node desired-state marker not applied: %v", err)
+		}
+	} else {
 		switch strings.TrimSpace(string(raw)) {
 		case "on":
 			dnsSettings.Enabled, sniSettings.Enabled = true, true
@@ -1178,8 +1191,11 @@ func checkVersionDrift(workDir string) {
 		"version.json",
 	}
 	for _, path := range candidates {
-		data, err := os.ReadFile(path)
+		data, err := readStateFileBounded(path, 64<<10)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("[Main] ⚠ version.json check: %v", err)
+			}
 			continue
 		}
 		if err := version.CheckDiskFile(data); err != nil {

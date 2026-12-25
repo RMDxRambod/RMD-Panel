@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # RMD PANEL management CLI — run `rmd` for the Persian menu.
+# rmd-cli-version: stamped by the installer with its release tag;
+# an older installer must never downgrade a newer shared CLI.
 set -u
 PANEL_DIR="${RMD_PANEL_DIR:-/opt/rmd-panel}"
 CONFIG="$PANEL_DIR/config.json"
@@ -18,6 +20,53 @@ ETC_DIR="${RMD_ETC_DIR:-/etc}"
 # daemon (config-derived) writes it, inside ReadWritePaths.
 IP_CERT_STATUS_FILE="${RMD_IP_CERT_STATUS_FILE:-$PANEL_DIR/certs/acme/ip-cert-status.json}"
 CLI_LOCK_HELD=0
+
+# secure_lock_open <fd> <path> [root|any]: open the lock file
+# on <fd> without following a symlink and without truncating
+# anything (round 15). The lock path is predictable in a
+# world-writable /run/lock: a planted symlink used to redirect
+# a root `exec 9>...` onto another file, and a swapped inode
+# split the lock so two operations both believed they held it.
+# `<>` never truncates; after opening, the fd must be the same
+# regular-file inode the path names (not a link), owned by
+# root/this user (policy root) and not group/other-writable.
+# Returns non-zero on any doubt; callers must not continue
+# without the lock.
+secure_lock_open() {
+    local _fd="$1" _path="$2" _policy="${3:-root}"
+    case "${_fd}" in ''|*[!0-9]*) return 1 ;; esac
+    mkdir -p "$(dirname "${_path}")" 2>/dev/null || return 1
+    [ -L "${_path}" ] && return 2
+    eval "exec ${_fd}<>\"\$2\"" || return 1
+    local _fd_inode _path_inode _owner _mode _perm
+    _fd_inode="$(stat -L -c %i "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _path_inode="$(stat -c %i "${_path}" 2>/dev/null || true)"
+    _owner="$(stat -L -c %u "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _mode="$(stat -L -c %a "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    if [ -L "${_path}" ] || [ ! -f "/proc/self/fd/${_fd}" ] \
+        || [ -z "${_fd_inode}" ] || [ "${_fd_inode}" != "${_path_inode}" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 2
+    fi
+    if [ "${_policy}" = "root" ] \
+        && [ "${_owner}" != "0" ] && [ "${_owner}" != "$(id -u)" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 3
+    fi
+    case "${_mode}" in ''|*[!0-9]*) _perm=0 ;; *) _perm=$((8#${_mode})) ;; esac
+    if [ $((_perm & 022)) -ne 0 ]; then
+        if [ "${_owner}" = "$(id -u)" ] && [ ! -L "${_path}" ]; then
+            chmod 0644 "${_path}" 2>/dev/null || {
+                eval "exec ${_fd}>&-" || true
+                return 3
+            }
+        elif [ "${_policy}" = "root" ]; then
+            eval "exec ${_fd}>&-" || true
+            return 3
+        fi
+    fi
+    return 0
+}
 # One mutating rmd operation at a time (update/backup/port/domain/
 # uninstall/...): two terminals must not interleave restart and
 # config restore. Read-only commands never lock.
@@ -28,18 +77,16 @@ acquire_cli_lock() {
   # a CLI-only lock let `rmd update`/backup/uninstall interleave
   # with a helper or manual installer run on the same panel.
   local lock_file="${RMD_LOCK_FILE:-/run/lock/rmd-panel-install.lock}"
-  if [ -L "$lock_file" ]; then
-    echo "هشدار: فایل قفل $lock_file symlink است و استفاده نشد؛ هم‌زمانی عملیات قفل نمی‌شود." >&2
-    return 0
-  fi
+  # Round 15: never continue without the lock. A symlinked,
+  # foreign-owned or unwritable lock path, or a missing flock,
+  # stops the operation before anything changes.
   if ! command -v flock >/dev/null 2>&1; then
-    echo "هشدار: flock نیست؛ هم‌زمانی عملیات rmd قفل نمی‌شود." >&2
-    return 0
+    echo "خطا: flock روی این سرور نیست و قفل عملیات ممکن نیست؛ چیزی تغییر نکرد. پکیج util-linux را نصب کنید و دوباره اجرا کنید." >&2
+    exit 1
   fi
-  mkdir -p "$(dirname "$lock_file")" 2>/dev/null || true
-  if ! exec 9>"$lock_file"; then
-    echo "هشدار: قفل عملیات ساخته نشد؛ ادامه بدون قفل." >&2
-    return 0
+  if ! secure_lock_open 9 "$lock_file" root; then
+    echo "خطا: فایل قفل $lock_file امن نیست (symlink، مالک/مجوز نامعتبر یا غیرقابل‌نوشتن) و عملیات بدون قفل ادامه پیدا نمی‌کند؛ چیزی تغییر نکرد. دستور را با sudo اجرا کنید و اگر symlink است خودتان حذفش کنید." >&2
+    exit 1
   fi
   if ! flock -n 9; then
     echo "یک عملیات دیگر rmd همین حالا در حال اجراست؛ صبر کنید تمام شود و دوباره اجرا کنید. چیزی تغییر نکرد." >&2
@@ -257,16 +304,20 @@ wait_panel_answer() { # wait_panel_answer <port>
 probe_tls_mode() { # probe_tls_mode <port> [servername]
   local port="$1" san="" code=""
   [ -n "$port" ] || { printf 'unknown'; return 0; }
-  if command -v openssl >/dev/null 2>&1; then
-    san=$(printf '' | openssl s_client -connect "127.0.0.1:${port}" \
+  # Bounded probe (round 15): s_client against a stalled TLS
+  # listener used to hang forever while holding the CLI lock.
+  # Without timeout(1) the openssl probe is skipped entirely.
+  if command -v openssl >/dev/null 2>&1 \
+      && command -v timeout >/dev/null 2>&1; then
+    san=$(printf '' | timeout 5 openssl s_client -connect "127.0.0.1:${port}" \
         -servername "${2:-localhost}" 2>/dev/null \
-        | openssl x509 -noout -ext subjectAltName 2>/dev/null \
+        | timeout 5 openssl x509 -noout -ext subjectAltName 2>/dev/null \
         | tr ',' '\n' | sed -n 's/^[[:space:]]*DNS://p' | head -n 1)
     if [ -n "$san" ]; then
       printf 'domain:%s' "$(printf '%s' "$san" | tr '[:upper:]' '[:lower:]')"
       return 0
     fi
-    if printf '' | openssl s_client -connect "127.0.0.1:${port}" \
+    if printf '' | timeout 5 openssl s_client -connect "127.0.0.1:${port}" \
         2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
       printf 'ip'
       return 0
@@ -796,6 +847,77 @@ PYEOF
     ip) printf 'ip' ;;
   esac
 }
+
+# tls_marker_for_current: the daemon mirrors the REAL database
+# TLS record into tls-mode.current at every boot (round 15).
+# Reading it gives rollback the true previous state instead
+# of a config guess. Same grammar as the desired marker,
+# plus "none" (loopback-only).
+tls_marker_for_current() {
+  local current="$PANEL_DIR/tls-mode.current" value=""
+  [ -f "$current" ] && [ ! -L "$current" ] || return 0
+  value=$(head -c 512 "$current" 2>/dev/null | tr -d '[:space:]')
+  case "$value" in
+    domain:*)
+      if valid_domain "${value#domain:}"; then
+        printf '%s' "$value"
+      fi
+      ;;
+    ip|none) printf '%s' "$value" ;;
+  esac
+}
+
+# capture_prev_tls_marker <config-backup>: sets PREV_TLS_MARKER
+# and PREV_TLS_SOURCE before a domain/IP change. Priority:
+# the served certificate (probe) when it proves a domain the
+# mirror does not know (panel-side change since last boot),
+# then the database mirror, then the probe, and only as a
+# last resort the config guess — named honestly in messages.
+PREV_TLS_MARKER=""
+PREV_TLS_SOURCE=""
+capture_prev_tls_marker() {
+  local backup="$1" mirror="" probe="" probe_marker="" port=""
+  mirror=$(tls_marker_for_current)
+  port=$(panel_real_port)
+  if [ -n "$port" ]; then
+    probe=$(probe_tls_mode "$port")
+  fi
+  case "$probe" in
+    domain:*)
+      if valid_domain "${probe#domain:}"; then
+        probe_marker="$probe"
+      fi
+      ;;
+    ip) probe_marker="ip" ;;
+  esac
+  PREV_TLS_MARKER=""
+  PREV_TLS_SOURCE=""
+  case "$probe_marker" in
+    domain:*)
+      if [ "$mirror" != "$probe_marker" ]; then
+        PREV_TLS_MARKER="$probe_marker"
+        PREV_TLS_SOURCE="probe"
+        return 0
+      fi
+      ;;
+  esac
+  if [ -n "$mirror" ]; then
+    PREV_TLS_MARKER="$mirror"
+    PREV_TLS_SOURCE="db"
+    return 0
+  fi
+  if [ -n "$probe_marker" ]; then
+    PREV_TLS_MARKER="$probe_marker"
+    PREV_TLS_SOURCE="probe"
+    return 0
+  fi
+  PREV_TLS_MARKER=$(tls_marker_for_config "$backup")
+  if [ -n "$PREV_TLS_MARKER" ]; then
+    PREV_TLS_SOURCE="config"
+  else
+    PREV_TLS_SOURCE="unknown"
+  fi
+}
 restore_config_backup() { # restore_config_backup <backup-path>
   # Round 14: preserve the service user's ownership (and
   # mode) of the live config. The mktemp+rename as root
@@ -846,6 +968,10 @@ set_domain_mode() { # set_domain_mode <domain|ip> [domain]
   backup=$(mktemp "${TMPDIR:-/tmp}/rmd-config-backup.XXXXXX") || return 1
   chmod 0600 "$backup"
   cp -f "$CONFIG" "$backup" || { rm -f "$backup"; echo "بکاپ کانفیگ گرفته نشد؛ چیزی تغییر نکرد." >&2; return 1; }
+  # Record the REAL previous TLS state (database mirror /
+  # served certificate) before touching anything, so a
+  # rollback restores it instead of a config guess.
+  capture_prev_tls_marker "$backup"
   if ! python3 - "$CONFIG" "$mode" "$domain" <<'PYEOF'
 import json, os, stat, sys, tempfile
 path, mode, domain = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -920,12 +1046,12 @@ PYEOF
   local port real_mode
   port=$(panel_real_port)
   # rollback مشترک شکست‌های بعد از ری‌استارت: کانفیگ قبلی برمی‌گردد
-  # و مارکر حالت قبلی (از روی بکاپ) نوشته می‌شود تا بوت بعدی رکورد
-  # دیتابیس را هم به حالت قبلی برگرداند؛ بعد پنل دوباره ری‌استارت و
-  # جواب‌دادنش بررسی می‌شود تا برگشت هم الکی اعلام نشود.
+  # و مارکر حالت واقعی قبلی (ثبت‌شده پیش از تغییر) نوشته می‌شود تا
+  # بوت بعدی رکورد دیتابیس را هم به همان حالت برگرداند؛ بعد پنل
+  # دوباره ری‌استارت و جواب‌دادنش بررسی می‌شود تا برگشت هم الکی
+  # اعلام نشود.
   rollback_domain_mode() { # rollback_domain_mode <علت>
-    local why="$1" prev_marker
-    prev_marker=$(tls_marker_for_config "$backup")
+    local why="$1" prev_marker="$PREV_TLS_MARKER" prev_source="$PREV_TLS_SOURCE"
     restore_config_backup "$backup"
     if [ -n "$prev_marker" ]; then
       write_tls_mode_marker "$prev_marker" || rm -f "$TLS_MODE_MARKER"
@@ -938,9 +1064,11 @@ PYEOF
       if [ -n "$prev_marker" ] && [ -e "$TLS_MODE_MARKER" ]; then
         echo "$why کانفیگ قبلی برگشت و پنل جواب می‌دهد، ولی مارکر حالت قبلی هنوز مصرف نشده است (باینری قدیمی یا خطای نوشتن دیتابیس)؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
       elif [ -z "$prev_marker" ]; then
-        echo "$why کانفیگ قبلی برگشت و پنل جواب می‌دهد؛ حالت قبلی نه دامنه بود نه حالت IP، پس برای برگرداندن رکورد دیتابیس مارکری نیست و ممکن است دیتابیس روی حالت تازه مانده باشد؛ وضعیت را با rmd show-info بررسی کنید." >&2
+        echo "$why کانفیگ قبلی برگشت و پنل جواب می‌دهد؛ حالت واقعی قبلی از دیتابیس/گواهی قابل‌استخراج نبود، پس برای برگرداندن رکورد دیتابیس مارکری نوشته نشد و ممکن است دیتابیس روی حالت تازه مانده باشد؛ وضعیت را با rmd show-info بررسی و در صورت نیاز صریح تنظیم کنید (rmd domain <دامنه> یا rmd ip)." >&2
+      elif [ "$prev_source" = "config" ]; then
+        echo "$why کانفیگ قبلی برگشت و پنل جواب می‌دهد؛ حالت قبلی از دیتابیس قابل‌خواندن نبود و از روی کانفیگ قبلی حدس زده شد، پس ممکن است رکورد دیتابیس دقیقاً حالت قبلی نباشد؛ وضعیت را با rmd show-info بررسی کنید." >&2
       else
-        echo "$why کانفیگ و حالت قبلی برگشت و پنل روی آن جواب می‌دهد؛ تغییر انجام نشد." >&2
+        echo "$why کانفیگ و حالت واقعی قبلی برگشت و پنل روی آن جواب می‌دهد؛ تغییر انجام نشد." >&2
       fi
     else
       echo "$why کانفیگ قبلی برگشت ولی پنل روی آن هم در مهلت بررسی جواب نداد؛ لاگ را ببینید: journalctl -u rmd-panel -n 80 --no-pager" >&2
@@ -1015,6 +1143,7 @@ backup() {
   # them atomically and removes stale ones absent here).
   for part in data.db-wal data.db-shm version.json admin-path.txt \
               .update-state.json default-node.desired tls-mode.desired \
+              tls-mode.current \
               rmd-panel.prev; do
     if [ -f "$PANEL_DIR/$part" ] && [ ! -L "$PANEL_DIR/$part" ]; then
       parts+=("$part")
@@ -1201,6 +1330,16 @@ uninstall() {
         case " $units " in *" $u "*) : ;; *) units="$units $u" ;; esac ;;
     esac
   done
+  # The transient rollback unit (systemd-run, no unit file)
+  # races uninstall (round 15): it can swap the panel binary
+  # and restart the service while files are being deleted.
+  # Stop it first and prove it inactive before anything goes.
+  systemctl stop rmd-panel-rollback.service 2>/dev/null || true
+  if systemctl is-active --quiet rmd-panel-rollback.service 2>/dev/null; then
+    echo "حذف متوقف شد: سرویس برگشت خودکار (rmd-panel-rollback) متوقف نشد؛ چیزی حذف نشد. وضعیت: systemctl status rmd-panel-rollback" >&2
+    return 1
+  fi
+  systemctl reset-failed rmd-panel-rollback.service 2>/dev/null || true
   # Stop watchers/updaters first, then node services, then the
   # panel; prove every service stopped before deleting any unit
   # file (a running process must not hold ports with its unit
@@ -1239,8 +1378,16 @@ uninstall() {
     "$ETC_DIR/rmd-panel/rmd-panel.prev.pin" \
     "$ETC_DIR/rmd-panel/.update-request.processing" \
     "$ETC_DIR/rmd-panel/.update-request.failed" \
+    "$ETC_DIR/rmd-panel/.update-request.queued" \
     "$PANEL_DIR/.update-request.json" \
     "$PANEL_DIR/.update-operation.json"
+  # Spilled queued requests (round 15): left behind, a later
+  # reinstall's helper would promote and replay them against
+  # the fresh install.
+  for f in "$ETC_DIR"/rmd-panel/.update-request.queued.*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    rm -f "$f"
+  done
   # Node root helpers: the staged-update applier and its pinned
   # binary copy must not outlive the units that ran them.
   for f in "$ETC_DIR"/rmd-node-*; do

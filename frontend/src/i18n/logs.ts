@@ -42,7 +42,7 @@ export const logsFa: typeof logsEn = {
   shown: '{{shown}} از {{total}} نمایش داده شد',
   missed: '{{n}} مورد در زمان نگه‌داشتن از دست رفت',
   col: { time: 'زمان', domain: 'دامنه', client: 'کلاینت', protocol: 'پروتکل', rule: 'قانون', decision: 'تصمیم', latency: 'تأخیر' },
-  tag: { PROXY: 'PROXY', DIRECT: 'DIRECT', BLOCK: 'BLOCK', CACHED: 'CACHED', REFUSED: 'REFUSED', CUSTOM: 'CUSTOM' },
+  tag: { PROXY: 'PROXY · پراکسی', DIRECT: 'DIRECT · مستقیم', BLOCK: 'BLOCK · مسدود', CACHED: 'CACHED · کش', REFUSED: 'REFUSED · ردشده', CUSTOM: 'CUSTOM · دستی' },
   tip: {
     PROXY: 'با آدرس رله پاسخ داده شد؛ ترافیک از پراکسی SNI می‌گذرد.',
     DIRECT: 'به آدرس واقعی حل شد.',

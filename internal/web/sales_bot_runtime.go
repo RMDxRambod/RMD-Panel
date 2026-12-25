@@ -441,6 +441,10 @@ type salesBotSession struct {
 	UserID      int64  `json:"user_id,omitempty"`
 	PayMethod   string `json:"pay_method,omitempty"`
 	WalletShare int64  `json:"wallet_share,omitempty"`
+	// PanelProductID is the panel product the buyer picked on
+	// the panel screen (payg or manual), carried through the
+	// pay-choice / receipt steps into the order snapshot.
+	PanelProductID string `json:"panel_product_id,omitempty"`
 }
 
 type salesBotUser struct {
@@ -542,6 +546,21 @@ type salesBotOrder struct {
 	// one. Zero on legacy orders (verify falls back to the
 	// configured rate, the only rate those orders ever had).
 	GatewayRate float64 `json:"gateway_rate,omitempty"`
+	// Panel offer snapshot (kind "panel" only): the duration/user
+	// caps the buyer saw at order creation. An admin edit between
+	// creation and approval must not change what was bought.
+	// PanelOfferSnapshot=false on legacy orders = caps untouched,
+	// exactly the pre-feature behaviour.
+	PanelOfferSnapshot bool `json:"panel_offer_snapshot,omitempty"`
+	PanelDurationDays  int  `json:"panel_duration_days,omitempty"`
+	PanelMaxUsers      int  `json:"panel_max_users,omitempty"`
+	// Panel product snapshot: which product/model was bought
+	// and, for manual («دستی»), its traffic cap. Empty mode on
+	// a legacy snapshot order reads as payg (the only model
+	// that existed when it was created).
+	PanelProductID    string  `json:"panel_product_id,omitempty"`
+	PanelBillingMode  string  `json:"panel_billing_mode,omitempty"`
+	PanelTrafficCapGB float64 `json:"panel_traffic_cap_gb,omitempty"`
 }
 
 type salesBotSubscription struct {
@@ -1064,6 +1083,13 @@ type salesBotRuntime struct {
 	// and a crash between emit and save lost the movement the
 	// event described.
 	pendingPublicEvents []pendingPublicEvent
+	// walletTxnSeen indexes (user|kind|order) ledger entries for
+	// walletMove idempotency (round 15), built once per runtime:
+	// the old linear scan per credit made a bulk charge O(n^2)
+	// in the ledger size. Entries trimmed from the capped ledger
+	// stay in the index for this pass, which only strengthens
+	// idempotency.
+	walletTxnSeen map[string]bool
 	// sendQueue collects Telegram sends to flush outside
 	// salesBotMu (round 9); nil means send inline.
 	sendQueue *[]telegramSendJob
@@ -1122,9 +1148,8 @@ func (rt *salesBotRuntime) saveState() error {
 	}
 	pending := rt.pendingPublicEvents
 	rt.pendingPublicEvents = nil
-	for _, ev := range pending {
-		rt.ws.emitPublicEvent(ev.event, ev.data)
-	}
+	// One batched outbox write for the whole flush (round 15).
+	rt.ws.emitPublicEvents(pending)
 	return nil
 }
 
@@ -3939,6 +3964,14 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		if raw.NodeID == "" {
 			raw.NodeID = in.NodeID
 		}
+		// Expiry cap, exactly like createResellerClient: the user
+		// never outlives the panel's purchased duration.
+		if capAt := rt.ws.resellerClientExpiryCap(reseller, rt.now); capAt > 0 {
+			capTime := time.Unix(capAt, 0)
+			if raw.ExpiresAt.IsZero() || raw.ExpiresAt.After(capTime) {
+				raw.ExpiresAt = capTime
+			}
+		}
 		if err := rt.ws.db.SaveClient(*raw); err != nil {
 			return compensate(err)
 		}
@@ -4165,10 +4198,9 @@ func (rt *salesBotRuntime) finishTrial(chatID int64, lang string, tg *tgUser) {
 			if raw.NodeID == "" {
 				raw.NodeID = in.NodeID
 			}
-			// Legacy expiry cap, exactly like createResellerClient.
-			wallet, _ := rt.ws.resellerWalletState(reseller, rt.now, false)
-			if reseller.ExpiresAt > 0 && (wallet == nil || wallet.BillingMode == database.BillingLegacy) {
-				capTime := time.Unix(reseller.ExpiresAt, 0)
+			// Expiry cap, exactly like createResellerClient.
+			if capAt := rt.ws.resellerClientExpiryCap(reseller, rt.now); capAt > 0 {
+				capTime := time.Unix(capAt, 0)
 				if raw.ExpiresAt.IsZero() || raw.ExpiresAt.After(capTime) {
 					raw.ExpiresAt = capTime
 				}

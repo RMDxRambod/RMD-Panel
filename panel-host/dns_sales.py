@@ -589,6 +589,11 @@ def main_settings(app, conn):
             conn, "dns_sales_panel_trial_days", 1, 0, 30),
         "panel_sales_cap": master.get_int_setting(
             conn, "dns_sales_panel_sales_cap", 0, 0, 1000000),
+        # User cap stamped on panels created from the PAYG
+        # card (0 = unlimited, the historical default: existing
+        # panels keep whatever cap they already have).
+        "panel_max_users": master.get_int_setting(
+            conn, "dns_sales_panel_max_users", 0, 0, 1000000),
         # Invite codes were removed; legacy setting is ignored.
         "panel_invite_required": False,
         "panel_min_balance": master.get_int_setting(
@@ -660,6 +665,7 @@ def reseller_settings(app, conn, reseller):
         "pause_panel": True,
         "panel_trial_days": 0,
         "panel_trial_max_users": 0,
+        "panel_max_users": 0,
         "webhook_status": reseller["bot_webhook_status"]
         if "bot_webhook_status" in reseller.keys() else "",
         "config": bot_config(conn, reseller["id"]),
@@ -2430,6 +2436,9 @@ def panel_offer_price(conn, offer):
     price = per_user_month x max_users x months, minus the
     duration discount (3/6/12 months) and quantity discount.
     Falls back to the offer's fixed price when unset."""
+    if offer["kind"] == "reseller" and \
+            offer_billing_mode(offer) == "manual":
+        return int(offer["price"] or 0)  # fixed دستی price
     per = master.get_int_setting(
         conn, "dns_sales_panel_price_per_user_month", 0, 0, 10 ** 12)
     if per <= 0 or offer["kind"] != "reseller":
@@ -2508,6 +2517,65 @@ def panel_cap_state(conn):
     return count, cap, (max(0, cap - count) if cap else None)
 
 
+def panel_max_users(conn):
+    """User cap for a panel created from the PAYG card.
+
+    0 = unlimited. Only NEW panels get this cap; existing
+    panels keep their own reseller.max_users untouched.
+    """
+    return master.get_int_setting(
+        conn, "dns_sales_panel_max_users", 0, 0, 1000000)
+
+
+def user_cap_text(cap, lang="fa"):
+    """Buyer-facing user-cap label: 'سقف کاربر: ۱۰ کاربر' style
+    (plain digits, matching the rest of the bot copy)."""
+    cap = int(cap or 0)
+    if lang == "fa":
+        return ("سقف کاربر: %d کاربر" % cap) if cap else \
+            "سقف کاربر: نامحدود"
+    return ("User cap: %d users" % cap) if cap else \
+        "User cap: unlimited"
+
+
+def _offer_max_users(offer):
+    """Validated user cap carried by a reseller offer (row or
+    snapshot dict); 0 = unlimited, clamped to the panel range."""
+    try:
+        raw = offer.get("max_users") if isinstance(offer, dict) \
+            else offer["max_users"]
+        return max(0, min(1000000, int(raw or 0)))
+    except (TypeError, ValueError, KeyError, IndexError):
+        return 0
+
+
+def offer_billing_mode(offer):
+    """Panel product model: 'payg' | 'manual' (دستی).
+
+    A pre-model reseller offer ('' / missing) is the legacy PAYG
+    product it always was; new products name their model
+    explicitly at creation — there is no default on the add form."""
+    try:
+        raw = offer.get("billing_mode") if isinstance(offer, dict) \
+            else offer["billing_mode"]
+    except Exception:
+        raw = ""
+    return "manual" if raw == "manual" else "payg"
+
+
+def panel_product_label(offer, lang="fa"):
+    return master.panel_mode_label(offer_billing_mode(offer), lang)
+
+
+def traffic_cap_text(cap_bytes, lang="fa"):
+    cap = int(cap_bytes or 0)
+    if lang == "fa":
+        return ("سقف حجم: %s" % format_traffic_cap(cap, lang)) \
+            if cap else "سقف حجم: نامحدود"
+    return ("Traffic cap: %s" % format_traffic_cap(cap, lang)) \
+        if cap else "Traffic cap: unlimited"
+
+
 def panel_min_balance(conn):
     return master.get_int_setting(
         conn, "dns_sales_panel_min_balance",
@@ -2552,7 +2620,8 @@ def create_panel_with_min_balance(app, conn, telegram_user_id,
                 "{:,}".format(amount), "{:,}".format(balance)))
     offer = {"duration_months": 0, "duration_days": 0,
              "allowed_plans": '["gaming"]', "plan": "gaming",
-             "max_users": 0, "traffic_cap_bytes": 0}
+             "max_users": panel_max_users(conn),
+             "traffic_cap_bytes": 0}
     conn.execute("SAVEPOINT panel_create")
     try:
         reseller, username, password = provision_reseller(
@@ -2818,6 +2887,14 @@ def buyer_error_text(error, lang="fa"):
                 "Charge the bot wallet first."
                 % match.groups())
     match = re.fullmatch(
+        r"سقف کاربر پنل شما پر شده است \(حداکثر (\d+) کاربر\)؛ "
+        r"برای ساخت کاربر تازه اول یک کاربر را حذف کنید یا "
+        r"سقف پنل را ارتقا دهید\.", text)
+    if match:
+        return ("Your panel user cap is reached (max %s users); "
+                "delete a user or upgrade the panel cap before "
+                "creating a new user." % match.group(1))
+    match = re.fullmatch(
         r"حداقل شارژ کیف پول پنل ([\d,]+) تومان است\.", text)
     if match:
         return ("Minimum panel wallet charge is %s Toman."
@@ -2921,17 +2998,19 @@ def offer_summary(offer, lang="fa", price=None):
         cap = int(offer["traffic_cap_bytes"] or 0)
         parts.append(format_traffic_cap(cap, lang))
     else:
-        if offer["max_users"]:
-            parts.append(("%d کاربر" % offer["max_users"])
-                         if lang == "fa" else
-                         ("%d users" % offer["max_users"]))
-        cap = int(offer["traffic_cap_bytes"] or 0)
-        if cap:
-            parts.append(format_traffic_cap(cap, lang))
+        # Model first, then duration (already a part), user cap
+        # and traffic cap — the buyer sees the type and every cap
+        # before buying, unlimited included.
+        parts.insert(1, panel_product_label(offer, lang))
+        parts.append(user_cap_text(
+            _offer_max_users(offer), lang))
+        parts.append(traffic_cap_text(
+            offer["traffic_cap_bytes"], lang))
         plans = master.normalize_allowed_plans(
             offer["allowed_plans"], fallback=offer["plan"])
         parts.append(master.plan_labels(plans, lang))
-        if int(offer["max_users"] or 0) > 0:
+        if offer_billing_mode(offer) != "manual" and \
+                int(offer["max_users"] or 0) > 0:
             shown = int(offer["price"] or 0) if price is None \
                 else int(price)
             per = shown // int(offer["max_users"])
@@ -2971,19 +3050,36 @@ def parse_offer_form(form, owner, kind, conn=None):
     allowed = master.normalize_allowed_plans(
         form.get("allowed_plans") or "", fallback=plan) \
         if kind == "reseller" else [plan]
+    # Panel product model, chosen first with no default: the add
+    # form marker makes a missing choice an error; a legacy post
+    # without the marker keeps the old PAYG product.
+    billing_mode = ""
+    if kind == "reseller":
+        billing_mode = (form.get("billing_mode") or "").strip()
+        if billing_mode not in ("payg", "manual"):
+            if form.get("billing_mode_ui") or billing_mode:
+                return None, "billing_mode"
+            billing_mode = "payg"
     months = _int("duration_months", 120)
     days = _int("duration_days", 3650)
     if months < 0 or days < 0:
         return None, "duration"
     if months == 0 and days == 0:
-        return None, "duration"
+        # PAYG may have no fixed duration (balance-driven);
+        # manual (دستی) and DNS plans need a fixed term.
+        if not (kind == "reseller" and billing_mode == "payg"):
+            return None, "duration"
     price = _int("price")
     if price <= 0:
         return None, "price"
+    # Unlimited only via its switch: switch on -> 0, switch off
+    # with an empty/zero number -> error, never silent unlimited.
+    _cap_value, _cap_error = master.parse_cap_field(
+        form, "traffic_cap_gb", allow_float=True)
+    if _cap_error:
+        return None, "traffic_cap"
     try:
-        cap_gb = decimal.Decimal(
-            _norm(form.get("traffic_cap_gb")).replace(",", "")
-            or "0")
+        cap_gb = decimal.Decimal(str(_cap_value))
     except decimal.InvalidOperation:
         return None, "traffic_cap"
     if not cap_gb.is_finite() or cap_gb < 0 or cap_gb > 10 ** 9:
@@ -2998,18 +3094,44 @@ def parse_offer_form(form, owner, kind, conn=None):
     max_clients = int(raw_clients)
     if max_clients < 1 or max_clients > 10 ** 6:
         return None, "max_clients"
+    # User cap (reseller plans): hard numeric validation.
+    # Empty means 0 = unlimited; anything non-numeric,
+    # fractional, negative or over the panel range is an
+    # error, never silently clamped to a different cap.
+    raw_users = _norm(form.get("max_users"))
+    if form.get("max_users_unlimited"):
+        max_users = 0
+    elif raw_users and not raw_users.isdigit():
+        return None, "max_users"
+    elif not raw_users or raw_users == "0":
+        if form.get("max_users_cap_ui"):
+            return None, "max_users"
+        max_users = 0
+    else:
+        max_users = int(raw_users)
+    if max_users > 10 ** 6:
+        return None, "max_users"
+    if kind == "reseller" and billing_mode == "payg":
+        # A PAYG product has no traffic cap: its price is the
+        # starting wallet balance.
+        cap_bytes = 0
+    _stock_value, _stock_error = master.parse_cap_field(
+        form, "stock_limit")
+    if _stock_error:
+        return None, "stock_limit"
     return {
         "owner": owner, "kind": kind,
         "title_fa": title_fa, "title_en": title_en,
         "plan": plan, "allowed_plans": json.dumps(allowed),
         "duration_months": months, "duration_days": days,
         "traffic_cap_bytes": cap_bytes,
-        "max_users": max(0, _int("max_users", 10 ** 6)),
+        "max_users": max_users,
         "max_clients": max_clients,
         "price": price,
         "enabled": 1 if form.get("enabled") else 0,
         "sort": _int("sort", 100000),
-        "stock_limit": max(0, _int("stock_limit", 10 ** 6)),
+        "billing_mode": billing_mode,
+        "stock_limit": max(0, min(10 ** 6, _stock_value or 0)),
         "category": ("گیمینگ" if (form.get("category") or "")
                      .strip() == "عمده" else
                      (form.get("category") or "").strip()[:40]),
@@ -3023,7 +3145,8 @@ def save_offer(conn, values, offer_id=None, now=None):
             "UPDATE sales_offers SET title_fa=?,title_en=?,plan=?,"
             "allowed_plans=?,duration_months=?,duration_days=?,"
             "traffic_cap_bytes=?,max_users=?,max_clients=?,price=?,"
-            "enabled=?,sort=?,stock_limit=?,category=?,updated_at=? "
+            "enabled=?,sort=?,stock_limit=?,category=?,"
+            "billing_mode=?,updated_at=? "
             "WHERE id=? AND owner=?",
             (values["title_fa"], values["title_en"], values["plan"],
              values["allowed_plans"], values["duration_months"],
@@ -3031,7 +3154,8 @@ def save_offer(conn, values, offer_id=None, now=None):
              values["max_users"], values["max_clients"],
              values["price"], values["enabled"], values["sort"],
              int(values.get("stock_limit") or 0),
-             values.get("category") or "", now,
+             values.get("category") or "",
+             values.get("billing_mode") or "", now,
              offer_id, values["owner"]))
         return offer_id
     offer_id = uuid.uuid4().hex
@@ -3039,8 +3163,8 @@ def save_offer(conn, values, offer_id=None, now=None):
         "INSERT INTO sales_offers(id,owner,kind,title_fa,title_en,"
         "plan,allowed_plans,duration_months,duration_days,"
         "traffic_cap_bytes,max_users,max_clients,price,enabled,sort,"
-        "stock_limit,category,created_at,updated_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "stock_limit,category,billing_mode,created_at,updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (offer_id, values["owner"], values["kind"],
          values["title_fa"], values["title_en"], values["plan"],
          values["allowed_plans"], values["duration_months"],
@@ -3048,7 +3172,8 @@ def save_offer(conn, values, offer_id=None, now=None):
          values["max_users"], values["max_clients"], values["price"],
          values["enabled"], values["sort"],
          int(values.get("stock_limit") or 0),
-         values.get("category") or "", now, now))
+         values.get("category") or "",
+         values.get("billing_mode") or "", now, now))
     return offer_id
 
 
@@ -3162,6 +3287,9 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
             conn, reseller, now)
         if not _active:
             raise ProvisionError(
+                "مدت یا حجم پنل دستی تمام شده است."
+                if _wallet is not None and
+                _wallet["billing_mode"] == "manual" else
                 "موجودی کیف پول پنل تمام شده است.")
         max_clients = max(1, min(5, int(max_clients or 1)))
         if plan not in master.reseller_allowed_plans(reseller):
@@ -3257,46 +3385,127 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
     raise last_err or ProvisionError("فعلاً سروری برای ساخت اشتراک در دسترس نیست؛ کمی بعد دوباره تلاش کنید.")
 
 
+def _apply_panel_product(conn, reseller_id, offer, now,
+                         order_id=""):
+    """Land a purchased panel product on the SAME panel.
+
+    Manual (دستی) renewal/conversion: term extends from
+    max(now, current end), caps follow the new product, the
+    volume accumulator resets with unconsumed volume carried
+    over (remaining + new cap), users above a lowered cap are
+    kept. PAYG renewal/conversion: traffic cap lifts, wallet
+    model takes over, duration (if any) extends the product
+    term, zero duration clears it. Idempotent per order id.
+    Caller commits."""
+    mode = offer_billing_mode(offer)
+    months = int(offer["duration_months"] or 0) \
+        if not isinstance(offer, dict) or \
+        offer.get("duration_months") is not None else 0
+    days = int(offer["duration_days"] or 0)
+    reseller = master.get_reseller(conn, reseller_id)
+    if reseller is None:
+        raise ProvisionError("حساب پنل پیدا نشد.")
+    if order_id and master._row_value(
+            reseller, "panel_offer_order_id") == order_id:
+        return reseller
+    wallet = master.bill_reseller_wallet(conn, reseller_id, now)
+    was_manual = wallet is not None and \
+        wallet["billing_mode"] == "manual"
+    current_end = master._row_value(
+        reseller, "panel_offer_expires_at")
+    if months or days:
+        base = max(now, int(current_end or 0))
+        new_end = master.add_duration(base, months, days)
+    else:
+        new_end = None
+    allowed = master.normalize_allowed_plans(
+        offer["allowed_plans"], fallback=offer["plan"])
+    if mode == "manual":
+        new_cap = int(offer["traffic_cap_bytes"] or 0)
+        effective_cap = new_cap
+        if was_manual and int(
+                reseller["traffic_cap_bytes"] or 0) > 0 and \
+                new_cap > 0:
+            remaining = max(0, int(
+                reseller["traffic_cap_bytes"]) - int(
+                master._row_value(
+                    wallet, "manual_traffic_used_bytes") or 0))
+            effective_cap = remaining + new_cap
+        conn.execute(
+            "UPDATE resellers SET max_users=?,traffic_cap_bytes=?,"
+            "allowed_plans=?,expires_at=NULL,"
+            "panel_offer_expires_at=?,panel_offer_order_id=?,"
+            "enabled=1,updated_at=? WHERE id=?",
+            (_offer_max_users(offer), effective_cap,
+             json.dumps(allowed), new_end, order_id or
+             master._row_value(
+                 reseller, "panel_offer_order_id") or "",
+             now, reseller_id))
+        master.ensure_reseller_wallet(
+            conn, reseller_id, mode="manual", now=now)
+        conn.execute(
+            "UPDATE reseller_wallets SET billing_mode='manual',"
+            "trial_ends_at=NULL,last_billed_at=?,suspended=0,"
+            "manual_traffic_used_bytes=0,manual_traffic_seen=?,"
+            "manual_order_id=?,updated_at=? WHERE reseller_id=?",
+            (now, json.dumps(master.manual_traffic_baseline(
+                conn, reseller_id)), order_id, now, reseller_id))
+    else:
+        conn.execute(
+            "UPDATE resellers SET max_users=?,"
+            "traffic_cap_bytes=0,allowed_plans=?,expires_at=NULL,"
+            "panel_offer_expires_at=?,panel_offer_order_id=?,"
+            "enabled=1,updated_at=? WHERE id=?",
+            (_offer_max_users(offer), json.dumps(allowed),
+             new_end, order_id or master._row_value(
+                 reseller, "panel_offer_order_id") or "",
+             now, reseller_id))
+        master.ensure_reseller_wallet(
+            conn, reseller_id, mode="payg", now=now)
+        conn.execute(
+            "UPDATE reseller_wallets SET billing_mode='payg',"
+            "trial_ends_at=NULL,last_billed_at=?,updated_at=? "
+            "WHERE reseller_id=?",
+            (now, now, reseller_id))
+        wallet = master.get_reseller_wallet(conn, reseller_id)
+        if wallet is not None and int(
+                wallet["balance_micro"] or 0) <= 0:
+            master._set_wallet_suspended(conn, wallet, True, now)
+    master._bump_all_gateway_configs(conn, now)
+    # Flip suspension under the renewed term/caps at once.
+    master.bill_reseller_wallet(conn, reseller_id, now)
+    return master.get_reseller(conn, reseller_id)
+
+
 def provision_reseller(app, conn, offer, telegram_user_id,
                        telegram_username="", renew_reseller_id="",
-                       now=None):
+                       now=None, order_id=""):
     """Create or renew a reseller account from a main-bot order.
 
-    Returns (reseller_row, username, password_or_None). The password
-    is only returned for a fresh account (or a reset when the old
-    account was disabled/expired and has no usable login). Caller
-    commits.
-    """
+    The product model decides: Pay as you go (wallet; the order
+    amount credits the panel wallet at approval) or دستی/manual
+    (fixed duration/user/traffic caps for a fixed price, no
+    wallet credit). A repeat purchase renews/converts the SAME
+    panel, never a second one. Returns (reseller_row, username,
+    password_or_None). Caller commits."""
     now = int(now or app.now())
     months = int(offer["duration_months"] or 0)
     days = int(offer["duration_days"] or 0)
     allowed = master.normalize_allowed_plans(
         offer["allowed_plans"], fallback=offer["plan"])
+    is_trial = bool(isinstance(offer, dict) and
+                    offer.get("panel_trial"))
     if renew_reseller_id:
         reseller = master.get_reseller(conn, renew_reseller_id)
         if reseller is None or str(
                 reseller["telegram_user_id"] or "") != \
                 str(telegram_user_id):
             raise ProvisionError("حساب پنل پیدا نشد.")
-        # PAYG: renewing a panel no longer extends an expiry; the
-        # account becomes/stays balance-based with no user cap.
-        # Settle first: a disabled panel's off period is not billed
-        # when this renewal switches it back on.
-        master.settle_reseller_billing(conn, reseller["id"], now)
-        conn.execute(
-            "UPDATE resellers SET max_users=0,"
-            "traffic_cap_bytes=0,allowed_plans=?,expires_at=NULL,"
-            "enabled=1,updated_at=? WHERE id=?",
-            (json.dumps(allowed), now, reseller["id"]))
-        wallet = master.ensure_reseller_wallet(
-            conn, reseller["id"], mode="payg", now=now)
-        if wallet["billing_mode"] == "legacy":
-            conn.execute(
-                "UPDATE reseller_wallets SET billing_mode='payg',"
-                "last_billed_at=?,updated_at=? WHERE reseller_id=?",
-                (now, now, reseller["id"]))
-        return master.get_reseller(conn, reseller["id"]), \
-            reseller["username"], None
+        if is_trial:
+            raise ProvisionError("تست رایگان پنل قبلاً استفاده شده است.")
+        reseller = _apply_panel_product(
+            conn, reseller["id"], offer, now, order_id=order_id)
+        return reseller, reseller["username"], None
     existing = conn.execute(
         "SELECT * FROM resellers WHERE telegram_user_id=? AND "
         "telegram_user_id<>'' ORDER BY created_at LIMIT 1",
@@ -3305,9 +3514,8 @@ def provision_reseller(app, conn, offer, telegram_user_id,
         # One account per buyer: a second purchase renews it.
         return provision_reseller(
             app, conn, offer, telegram_user_id, telegram_username,
-            renew_reseller_id=existing["id"], now=now)
-    # The buyer never chooses the node mode; the master admin sets
-    # the default for new panels and can change it per reseller.
+            renew_reseller_id=existing["id"], now=now,
+            order_id=order_id)
     node_mode = master.default_panel_node_mode(conn)
     username = "rs-" + secrets.token_hex(4)
     while conn.execute("SELECT 1 FROM resellers WHERE username=?",
@@ -3315,40 +3523,44 @@ def provision_reseller(app, conn, offer, telegram_user_id,
         username = "rs-" + secrets.token_hex(4)
     password = secrets.token_urlsafe(12)
     reseller_id = uuid.uuid4().hex
-    is_trial = bool(isinstance(offer, dict) and
-                    offer.get("panel_trial"))
+    mode = "trial" if is_trial else offer_billing_mode(offer)
     expires = master.add_duration(now, 0, days) if is_trial \
         else None
+    offer_end = None
+    if not is_trial and (months or days):
+        offer_end = master.add_duration(now, months, days)
     conn.execute(
         "INSERT INTO resellers(id,username,password_hash,name,"
         "brand_name,enabled,max_users,traffic_cap_bytes,expires_at,"
+        "panel_offer_expires_at,panel_offer_order_id,"
         "allowed_plans,node_mode,telegram_user_id,created_at,"
-        "updated_at) VALUES(?,?,?,?,?,1,?,?,?,?,?,?,?,?)",
+        "updated_at) VALUES(?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?)",
         (reseller_id, username, master.hash_password(password),
          ("@" + telegram_username) if telegram_username else "",
-         "", int(offer["max_users"] or 0) if is_trial else 0,
-         0, expires,
+         "", _offer_max_users(offer),
+         int(offer["traffic_cap_bytes"] or 0)
+         if mode == "manual" else 0,
+         expires, offer_end, order_id,
          json.dumps(allowed), node_mode, str(telegram_user_id),
          now, now))
     master.ensure_reseller_wallet(
-        conn, reseller_id,
-        mode="trial" if is_trial else "payg", now=now,
+        conn, reseller_id, mode=mode, now=now,
         trial_ends_at=expires if is_trial else None)
-    if is_trial:
-        conn.execute(
-            "UPDATE reseller_wallets SET billing_mode='trial',"
-            "trial_ends_at=?,last_billed_at=?,suspended=0,"
-            "updated_at=? WHERE reseller_id=?",
-            (expires, now, now, reseller_id))
-    # A bought reseller must be able to sell immediately: assign all
-    # currently enabled logical nodes (admin can narrow later).
+    conn.execute(
+        "UPDATE reseller_wallets SET billing_mode=?,"
+        "trial_ends_at=?,last_billed_at=?,suspended=?,"
+        "manual_order_id=?,updated_at=? WHERE reseller_id=?",
+        (mode, expires if is_trial else None, now,
+         1 if mode == "payg" else 0,
+         order_id if mode == "manual" else "", now, reseller_id))
     if node_mode == "master":
         conn.execute(
             "INSERT OR IGNORE INTO reseller_nodes(reseller_id,"
             "node_id) SELECT ?, n.id FROM nodes n JOIN gateways g "
             "ON g.id=n.gateway_id WHERE n.enabled=1 AND "
             "g.enabled=1 AND g.approval_status='approved' "
-            "AND g.owner_reseller_id=''", (reseller_id,))
+            "AND g.owner_reseller_id=''",
+            (reseller_id,))
     fresh = master.get_reseller(conn, reseller_id)
     master.emit_webhook_event(conn, "reseller.created", {
         "reseller": {"id": fresh["id"],
@@ -3434,8 +3646,9 @@ def reseller_delivery_text(app, conn, reseller, username, password,
                            lang="fa"):
     """Approved panel-delivery template, identical in bot/miniapp/web.
 
-    Password is shown only at delivery/reset; otherwise masked.
-    """
+    Shows the panel type (Pay as you go / دستی), its duration and
+    caps. Password is shown only at delivery/reset; otherwise
+    masked."""
     url = master.reseller_login_url(app, conn)
     wallet = master.get_reseller_wallet(conn, reseller["id"])
     prices = master.payg_prices(conn)
@@ -3443,8 +3656,15 @@ def reseller_delivery_text(app, conn, reseller, username, password,
         if wallet is not None else "0"
     _wallet, active = master.reseller_wallet_state(
         conn, reseller, app.now())
-    expires = fmt_jalali_ts(reseller["expires_at"], lang) \
-        if reseller["expires_at"] else "—"
+    conn.commit()
+    reseller = master.get_reseller(conn, reseller["id"]) or reseller
+    wallet = master.get_reseller_wallet(conn, reseller["id"])
+    mode = wallet["billing_mode"] if wallet is not None else "legacy"
+    offer_end = master._row_value(
+        reseller, "panel_offer_expires_at")
+    term_end = offer_end or reseller["expires_at"]
+    expires = fmt_jalali_ts(term_end, lang) if term_end else "—"
+    mode_label = master.panel_mode_label(mode, lang)
     if lang == "fa":
         lines = ["👑 <b>پنل شما آماده است</b>",
                  "اطلاعات ورود پنل نمایندگی شما", "",
@@ -3456,22 +3676,42 @@ def reseller_delivery_text(app, conn, reseller, username, password,
         else:
             lines.append("رمز عبور: •••••••••• "
                          "(رمز قبلی شما بدون تغییر است)")
-        lines += [
-            "موجودی کیف پول پنل: %s تومان" % esc(balance),
-            "وضعیت: %s" % ("✅ فعال" if active else "⛔ متوقف"),
-            "حداقل شارژ: %s تومان" % "{:,}".format(
-                prices["min_charge"])]
-        if wallet is not None and wallet["billing_mode"] == "trial":
-            lines.append("تست رایگان تا: %s · سقف کاربر تست: %d"
-                         % (esc(expires),
-                            reseller["max_users"] or 5))
-        elif wallet is not None and \
-                wallet["billing_mode"] == "legacy":
-            lines.append("انقضا: %s" % esc(expires))
+        lines.append("نوع پنل: %s" % esc(mode_label))
+        if mode == "manual":
+            lines += [
+                "مدت پنل تا: %s" % esc(
+                    expires if term_end else "نامحدود"),
+                user_cap_text(reseller["max_users"], "fa"),
+                traffic_cap_text(
+                    reseller["traffic_cap_bytes"], "fa"),
+                "وضعیت: %s" % ("✅ فعال" if active else "⛔ متوقف"),
+            ]
+        elif mode == "trial":
+            lines += [
+                "مدت تست رایگان تا: %s · %s"
+                % (esc(expires), user_cap_text(
+                    reseller["max_users"] or 5, "fa")),
+                "وضعیت: %s" % ("✅ فعال" if active else "⛔ متوقف"),
+            ]
+        else:
+            lines += [
+                "موجودی کیف پول پنل: %s تومان" % esc(balance),
+                "وضعیت: %s" % ("✅ فعال" if active else "⛔ متوقف"),
+                "حداقل شارژ: %s تومان" % "{:,}".format(
+                    prices["min_charge"]),
+                ("مدت پنل تا: %s" % esc(expires)) if term_end
+                else "اعتبار پنل: نامحدود تا وقتی موجودی تمام نشده",
+                user_cap_text(reseller["max_users"], "fa"),
+                traffic_cap_text(
+                    reseller["traffic_cap_bytes"], "fa"),
+            ]
         lines += ["", "<b>قدم بعدی:</b>",
                   "۱. وارد پنل شوید و رمز را عوض کنید.",
-                  "۲. کیف پول پنل را شارژ نگه دارید تا کاربران "
-                  "فعال بمانند.",
+                  ("۲. بعد از تمام‌شدن مدت یا حجم، پنل را با محصول "
+                   "دستی تمدید کنید تا کاربران فعال بمانند."
+                   if mode == "manual" else
+                   "۲. کیف پول پنل را شارژ نگه دارید تا کاربران "
+                   "فعال بمانند."),
                   "۳. ربات فروش و پلن‌ها را از داخل پنل تنظیم کنید.",
                   "",
                   "📋 کپی اطلاعات ورود: روی نام کاربری و رمز "
@@ -3485,14 +3725,40 @@ def reseller_delivery_text(app, conn, reseller, username, password,
                  "Username: <code>%s</code>" % esc(username),
                  ("Password: <code>%s</code>" % esc(password))
                  if password else "Password: ••••••••••",
-                 "Panel wallet: %s Toman" % esc(balance),
-                 "Status: %s" % ("✅ Active" if active
+                 "Panel type: %s" % esc(mode_label)]
+        if mode == "manual":
+            lines += [
+                "Panel term until: %s" % esc(
+                    expires if term_end else "unlimited"),
+                user_cap_text(reseller["max_users"], "en"),
+                traffic_cap_text(
+                    reseller["traffic_cap_bytes"], "en"),
+                "Status: %s" % ("✅ Active" if active
                                  else "⛔ Stopped"),
-                 "Minimum charge: %s Toman" % "{:,}".format(
-                     prices["min_charge"]), "",
-                 "Next: log in, change the password, keep the "
-                 "panel wallet charged, then set up your sales bot."]
+            ]
+        else:
+            lines += [
+                "Panel wallet: %s Toman" % esc(balance),
+                "Status: %s" % ("✅ Active" if active
+                                 else "⛔ Stopped"),
+                "Minimum charge: %s Toman" % "{:,}".format(
+                    prices["min_charge"]),
+                ("Panel term until: %s" % esc(expires))
+                if term_end else
+                "Panel validity: unlimited while balance remains",
+                user_cap_text(reseller["max_users"], "en"),
+                traffic_cap_text(
+                    reseller["traffic_cap_bytes"], "en"),
+            ]
+        lines += ["",
+                  "Next: log in, change the password, " +
+                  ("renew with a Manual product when the term or "
+                   "volume ends, then set up your sales bot."
+                   if mode == "manual" else
+                   "keep the panel wallet charged, then set up "
+                   "your sales bot.")]
     return "\n".join(lines) + _delivery_footer(conn, MAIN)
+
 
 def effective_charge_amounts(amounts, min_charge, max_charge=None):
     """Preset charge suggestions that respect the configured minimum.
@@ -4012,6 +4278,11 @@ def create_panel_wallet_order(conn, amount, telegram_user_id,
     reseller = master.get_reseller(conn, reseller_id)
     if reseller is None:
         raise ProvisionError("پنل پیدا نشد.")
+    _w = master.get_reseller_wallet(conn, reseller_id)
+    if _w is not None and _w["billing_mode"] == "manual":
+        raise ProvisionError(
+            "این پنل دستی است و کیف پول ندارد؛ برای تمدید "
+            "محصول دستی بخرید.")
     offer = {"id": "", "kind": "panel_wallet", "plan": "gaming",
              "allowed_plans": '["gaming"]', "price": int(amount),
              "title_fa": "شارژ کیف پول پنل",
@@ -4224,6 +4495,11 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
             conn, order["renew_reseller_id"])
         if reseller is None:
             raise ProvisionError("پنل پیدا نشد.")
+        _w = master.get_reseller_wallet(conn, reseller["id"])
+        if _w is not None and _w["billing_mode"] == "manual":
+            raise ProvisionError(
+                "این پنل دستی است و کیف پول ندارد؛ برای تمدید "
+                "محصول دستی بخرید.")
         conn.execute(
             "UPDATE sales_orders SET status='approved',"
             "wallet_reserved=0,"
@@ -4257,16 +4533,19 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
         reseller, username, password = provision_reseller(
             app, conn, offer, order["telegram_user_id"],
             order["telegram_username"],
-            renew_reseller_id=order["renew_reseller_id"], now=now)
+            renew_reseller_id=order["renew_reseller_id"], now=now,
+            order_id=order_id)
         conn.execute(
             "UPDATE sales_orders SET status='approved',"
             "wallet_reserved=0,"
             "provisioned_reseller_id=?,decided_by=?,decided_at=?,"
             "updated_at=? WHERE id=? AND status='pending'",
             (reseller["id"], decided_by, now, now, order_id))
-        # A paid legacy panel order becomes wallet balance under
-        # PAYG (idempotent by order id).
-        if int(order["price"] or 0) > 0:
+        # A paid PAYG panel order becomes wallet balance
+        # (idempotent by order id). A manual (دستی) order's fixed
+        # price bought term+caps — no wallet credit.
+        if offer_billing_mode(offer) != "manual" and \
+                int(order["price"] or 0) > 0:
             master.credit_reseller_wallet(
                 conn, reseller["id"], int(order["price"]),
                 kind="charge", order_id=order_id, now=now)
@@ -5053,11 +5332,12 @@ class DnsSalesBot:
     def payg_card_text(self, conn, settings, lang="fa"):
         prices = master.payg_prices(conn)
         monthly = prices["user_hourly"] * 24 * 30
+        cap = panel_max_users(conn)
         if lang != "fa":
             return (
                 "🛒 🎮 Gaming { user DNS %s Toman }\n\n"
                 "🌐 Traffic: unlimited ♾\n"
-                "👤 Users: unlimited\n"
+                "👤 %s\n"
                 "📱 Devices per user: 1 to 5, selectable\n"
                 "⏳ Panel validity: unlimited while balance remains\n"
                 "💵 Each active user: %s Toman/hour\n"
@@ -5069,6 +5349,7 @@ class DnsSalesBot:
                 "🔋 Minimum panel balance: %s Toman — moved from "
                 "your bot wallet to your panel wallet."
                 % ("{:,}".format(prices["display_dns_price"]),
+                   user_cap_text(cap, "en"),
                    "{:,}".format(prices["user_hourly"]),
                    "{:,}".format(prices["fixed_hourly"]),
                    "{:,}".format(monthly),
@@ -5076,7 +5357,7 @@ class DnsSalesBot:
         return (
             "🛒 🎮 گیمینگ { دی‌ان‌اس کاربری %s تومان }\n\n"
             "🌐 ترافیک: نامحدود ♾\n"
-            "👤 تعداد کاربر: نامحدود\n"
+            "%s"
             "📱 دستگاه هر کاربر: ۱ تا ۵ قابل انتخاب\n"
             "⏳ اعتبار پنل: نامحدود تا وقتی موجودی تمام نشده\n"
             "💵 هر کاربر فعال: %s تومان در ساعت\n"
@@ -5088,6 +5369,8 @@ class DnsSalesBot:
             "🔋 حداقل موجودی ساخت پنل: %s تومان — از کیف پول "
             "رباتت کم و به کیف پول پنلت اضافه می‌شه."
             % ("{:,}".format(prices["display_dns_price"]),
+               ("👤 تعداد کاربر: نامحدود\n" if not cap else
+                "👤 سقف کاربر: حداکثر %d کاربر\n" % cap),
                "{:,}".format(prices["user_hourly"]),
                "{:,}".format(prices["fixed_hourly"]),
                "{:,}".format(monthly),
@@ -5119,32 +5402,94 @@ class DnsSalesBot:
                 conn, existing, self.app.now())
             conn.commit()
             text += (("\n\n👑 پنل شما: <code>%s</code>\n"
-                      "موجودی کیف پول پنل: %s تومان\nوضعیت: %s"
+                      "موجودی کیف پول پنل: %s تومان\nوضعیت: %s\n%s"
                       % (esc(existing["username"]),
                          esc(master.fmt_micro(
                              wallet["balance_micro"])),
                          "فعال" if active else
-                         "متوقف — کیف پول پنل را شارژ کنید"))
+                         "متوقف — کیف پول پنل را شارژ کنید",
+                         user_cap_text(existing["max_users"],
+                                       "fa")))
                      if lang == "fa" else
                      ("\n\n👑 Your panel: <code>%s</code>\n"
-                      "Panel wallet balance: %s Toman\nStatus: %s"
+                      "Panel wallet balance: %s Toman\n"
+                      "Status: %s\n%s"
                       % (esc(existing["username"]),
                          esc(master.fmt_micro(
                              wallet["balance_micro"])),
                          "Active" if active else
-                         "Stopped — charge the panel wallet")))
-            rows.append([btn(
-                "➕ شارژ کیف پول پنل" if lang == "fa"
-                else "➕ Charge panel wallet", "ds:panelcharge")])
+                         "Stopped — charge the panel wallet",
+                         user_cap_text(existing["max_users"],
+                                       "en"))))
+            if wallet["billing_mode"] == "manual":
+                _end = master._row_value(
+                    existing, "panel_offer_expires_at") or \
+                    existing["expires_at"]
+                text += (("\n\nنوع پنل: دستی\nمدت پنل تا: %s\n"
+                          "%s\n%s" % (
+                              esc(fmt_jalali_ts(_end, lang))
+                              if _end else "نامحدود",
+                              user_cap_text(
+                                  existing["max_users"], "fa"),
+                              traffic_cap_text(
+                                  existing["traffic_cap_bytes"],
+                                  "fa")))
+                         if lang == "fa" else
+                         ("\n\nPanel type: Manual\nTerm until: "
+                          "%s\n%s\n%s" % (
+                              esc(fmt_jalali_ts(_end, lang))
+                              if _end else "unlimited",
+                              user_cap_text(
+                                  existing["max_users"], "en"),
+                              traffic_cap_text(
+                                  existing["traffic_cap_bytes"],
+                                  "en"))))
+                rows.append([btn(
+                    "🔁 تمدید پنل دستی" if lang == "fa"
+                    else "🔁 Renew Manual panel",
+                    "ds:offers:reseller")])
+            else:
+                rows.append([btn(
+                    "➕ شارژ کیف پول پنل" if lang == "fa"
+                    else "➕ Charge panel wallet",
+                    "ds:panelcharge")])
+                rows.append([btn(
+                    "🔁 تمدید / تغییر نوع پنل" if lang == "fa"
+                    else "🔁 Renew / change panel type",
+                    "ds:offers:reseller")])
         elif panel_sales_cap_reached(conn):
             text += ("\n\nسقف فروش پنل تکمیل شده است."
                      if lang == "fa" else
                      "\n\nPanel sales cap reached.")
         else:
             rows.append([btn(
-                "👑 ساخت پنل" if lang == "fa" else "👑 Create panel",
+                "👑 ساخت پنل Pay as you go" if lang == "fa"
+                else "👑 Create Pay as you go panel",
                 "ds:panelcreate")])
+            if any(offer_sellable(conn, MAIN, o)
+                   for o in list_offers(
+                       conn, MAIN, "reseller", enabled_only=True)):
+                rows.append([btn(
+                    "🖥 محصول‌های پنل (Pay as you go / دستی)"
+                    if lang == "fa" else
+                    "🖥 Panel products (Pay as you go / Manual)",
+                    "ds:offers:reseller")])
             if int(settings.get("panel_trial_days") or 0) > 0:
+                text += (("\n\n🎁 تست رایگان پنل: مدت %d روز · %s"
+                          % (int(settings.get(
+                              "panel_trial_days") or 0),
+                             user_cap_text(
+                                 settings.get(
+                                     "panel_trial_max_users")
+                                 or 5, "fa")))
+                         if lang == "fa" else
+                         ("\n\n🎁 Free panel trial: %d days · %s"
+                          % (int(settings.get(
+                              "panel_trial_days") or 0),
+                             user_cap_text(
+                                 settings.get(
+                                     "panel_trial_max_users")
+                                 or 5, "en"))))
                 rows.append([btn(
                     "🎁 تست رایگان پنل" if lang == "fa"
                     else "🎁 Free panel trial", "ds:paneltrial")])
@@ -5207,6 +5552,15 @@ class DnsSalesBot:
     def start_panel_charge(self, conn, settings, token, chat_id,
                            lang, user_id, message_id=None):
         reseller = self._my_panel(conn, user_id)
+        if reseller is not None:
+            _w = master.get_reseller_wallet(conn, reseller["id"])
+            if _w is not None and _w["billing_mode"] == "manual":
+                self.show_offers(
+                    conn, settings, token, chat_id, lang,
+                    "reseller", message_id,
+                    renew_reseller_id=reseller["id"],
+                    user_id=user_id)
+                return
         if reseller is None:
             self.show_panel_payg(conn, settings, token, chat_id,
                                  lang, message_id, user_id)
@@ -5282,11 +5636,17 @@ class DnsSalesBot:
                     kind, message_id=None, renew_user_id="",
                     renew_reseller_id="", user_id=None, page=0):
         if kind == "reseller" and self.scope == MAIN:
-            # Panel sale is Pay as you go now; legacy reseller
-            # offers are no longer listed or sold.
-            self.show_panel_payg(conn, settings, token, chat_id,
-                                 lang, message_id, user_id)
-            return
+            # Panel products of both models (Pay as you go /
+            # دستی) list here with type+duration+caps; with no
+            # product defined the PAYG card is the whole shop.
+            _products = [o for o in list_offers(
+                conn, MAIN, "reseller", enabled_only=True)
+                if offer_sellable(conn, MAIN, o)]
+            if not _products and not renew_reseller_id:
+                self.show_panel_payg(
+                    conn, settings, token, chat_id, lang,
+                    message_id, user_id)
+                return
         offers = [o for o in list_offers(conn, self.scope, kind,
                                          enabled_only=True)
                   if offer_sellable(conn, self.scope, o)]
@@ -5341,6 +5701,13 @@ class DnsSalesBot:
                 self.clear_session(conn, user_id)
                 conn.commit()
         rows = []
+        if kind == "reseller" and self.scope == MAIN and \
+                not renew_reseller_id and \
+                self._my_panel(conn, user_id) is None:
+            rows.append([btn(
+                "👑 ساخت پنل Pay as you go" if lang == "fa"
+                else "👑 Create Pay as you go panel",
+                "ds:panel")])
         if kind == "reseller" and self.scope == MAIN and \
                 int(settings.get("panel_trial_days") or 0) > 0:
             rows.append([btn(
@@ -6475,6 +6842,7 @@ class DnsSalesBot:
             "panel_trial_max_users":
                 "dns_sales_panel_trial_max_users",
             "panel_sales_cap": "dns_sales_panel_sales_cap",
+            "panel_max_users": "dns_sales_panel_max_users",
             "panel_min_balance": "dns_sales_panel_min_balance",
             "panel_price_per_user_month":
                 "dns_sales_panel_price_per_user_month",
@@ -7205,6 +7573,14 @@ class DnsSalesBot:
                              "ds:adm:set:cap_alert")])
             rows.append([btn("🔋 حداقل موجودی ساخت پنل",
                              "ds:adm:set:panel_min_balance")])
+            _pcap = int(settings.get("panel_max_users") or 0)
+            lines.append(
+                "سقف کاربر پنل‌های تازه: %s (۰=نامحدود؛ "
+                "پنل‌های موجود سقف فعلی‌شان را نگه می‌دارند و "
+                "برای هر نماینده جدا از پنل مستر قابل تغییر است)"
+                % ("%d کاربر" % _pcap if _pcap else "نامحدود"))
+            rows.append([btn("👥 سقف کاربر پنل تازه",
+                             "ds:adm:set:panel_max_users")])
             _dnm = settings.get("panel_default_node_mode") or "own"
             lines.append(
                 "سرور پنل‌های تازه: %s (خریدار انتخاب نمی‌کند؛ "
@@ -7489,6 +7865,7 @@ class DnsSalesBot:
         "payg_fixed": "panel", "payg_user": "panel",
         "payg_min": "panel", "panel_cap": "panel",
         "cap_alert": "panel", "panel_min_balance": "panel",
+        "panel_max_users": "panel",
         "campaign_percent": "discount", "campaign_days": "discount",
         "campaign_title": "discount", "first_buy": "discount",
         "referral_percent": "referral", "wallet_user": "wallet",
@@ -7946,6 +8323,7 @@ class DnsSalesBot:
                 "stats_date": "تاریخ جلالی آمار را بفرستید، مثل 1405/10/04:",
                 "cap_alert": "وقتی چند جای خالی برای پنل تازه ماند هشدار بدهم؟ (۰=فقط وقتی سقف پر شد):",
                 "panel_min_balance": "حداقل موجودی کیف پول ربات برای ساخت پنل (تومان؛ از کیف پول ربات کم و به کیف پول پنل اضافه می‌شود):",
+                "panel_max_users": "سقف تعداد کاربر پنل‌های تازه را بفرستید (۰=نامحدود؛ پنل‌های موجود تغییر نمی‌کنند):",
                 "campaign_percent": "درصد کمپین تخفیف:",
                 "campaign_days": "کمپین چند روز از الان فعال باشد؟",
                 "campaign_title": "عنوان کمپین را بفرستید:",
@@ -8041,10 +8419,31 @@ class DnsSalesBot:
             if kind == "reseller" and self.scope != MAIN:
                 done("plans", "پلن پنل فقط در ربات اصلی است.")
                 return
+            if kind == "reseller" and len(parts) <= 4:
+                # Panel product type first, no default: the admin
+                # picks Pay as you go or دستی, then that form.
+                self.present(
+                    token, chat_id,
+                    esc("نوع محصول پنل را انتخاب کنید:"),
+                    kb([btn("Pay as you go",
+                            "ds:adm:offernew:reseller:payg")],
+                       [btn("دستی",
+                            "ds:adm:offernew:reseller:manual")],
+                       [btn("⬅️ پلن‌ها", "ds:adm:sec:plans")]),
+                    message_id)
+                return
+            billing_mode = parts[4] if len(parts) > 4 else ""
+            if kind == "reseller" and billing_mode not in (
+                    "payg", "manual"):
+                done("plans", "نوع محصول پنل را انتخاب کنید: "
+                              "Pay as you go یا دستی.")
+                return
             self._adm_prompt(conn, token, chat_id, user_id,
                              "offer_new_title",
                              "عنوان پلن را بفرستید:",
-                             {"kind": kind}, message_id)
+                             {"kind": kind,
+                              "billing_mode": billing_mode},
+                             message_id)
             return
         if sub == "disc" and len(parts) > 4:
             row = conn.execute(
@@ -8743,33 +9142,90 @@ class DnsSalesBot:
         if field == "offer_new_title":
             if not text:
                 return fail("عنوان پلن را بفرستید:")
-            self._adm_prompt(conn, token, chat_id, user_id,
-                             "offer_new_price",
-                             "قیمت پلن (تومان):",
-                             dict(data, title=text[:80]))
+            self._adm_prompt(
+                conn, token, chat_id, user_id, "offer_new_price",
+                ("قیمت ثابت محصول دستی (تومان):"
+                 if data.get("billing_mode") == "manual" else
+                 "مبلغ شروع کیف پول پنل Pay as you go (تومان):"
+                 if data.get("billing_mode") == "payg" else
+                 "قیمت پلن (تومان):"),
+                dict(data, title=text[:80]))
             return True
         if field == "offer_new_price":
             price = num()
             if not price or price <= 0:
                 return fail("قیمت درست بفرستید:")
-            self._adm_prompt(conn, token, chat_id, user_id,
-                             "offer_new_months",
-                             "مدت پلن چند ماه؟",
-                             dict(data, price=price))
+            self._adm_prompt(
+                conn, token, chat_id, user_id, "offer_new_months",
+                ("مدت محصول دستی چند ماه؟"
+                 if data.get("billing_mode") == "manual" else
+                 "مدت محصول Pay as you go چند ماه؟ "
+                 "(۰=بدون محدودیت زمان، تا وقتی موجودی هست)"
+                 if data.get("billing_mode") == "payg" else
+                 "مدت پلن چند ماه؟"),
+                dict(data, price=price))
             return True
-        if field == "offer_new_months":
-            months = num()
-            if not months or months < 1 or months > 120:
-                return fail("مدت باید ۱ تا ۱۲۰ ماه باشد:")
+        if field in ("offer_new_months", "offer_new_max_users",
+                     "offer_new_traffic"):
             kind = data.get("kind", "dns")
             if kind == "reseller" and self.scope != MAIN:
                 return finish("plans",
                               "پلن پنل فقط در ربات اصلی است.")
+            billing_mode = data.get("billing_mode") or ""
+            if field == "offer_new_months":
+                months = num()
+                _min_months = 0 if (
+                    kind == "reseller" and
+                    billing_mode == "payg") else 1
+                if months is None or months < _min_months or \
+                        months > 120:
+                    return fail(
+                        "مدت باید %d تا ۱۲۰ ماه باشد:"
+                        % _min_months)
+                if kind == "reseller":
+                    self._adm_prompt(
+                        conn, token, chat_id, user_id,
+                        "offer_new_max_users",
+                        "سقف تعداد کاربر این محصول پنل "
+                        "چند نفر باشد؟ (۰=نامحدود):",
+                        dict(data, months=months))
+                    return True
+                max_users = 0
+            elif field == "offer_new_max_users":
+                months = int(data.get("months") or 0)
+                max_users = num()
+                if max_users is None or max_users < 0 or \
+                        max_users > 1000000:
+                    return fail(
+                        "سقف کاربر باید عدد صحیح ۰ تا ۱۰۰۰۰۰۰ "
+                        "باشد (۰=نامحدود):")
+                if kind == "reseller" and \
+                        billing_mode == "manual":
+                    self._adm_prompt(
+                        conn, token, chat_id, user_id,
+                        "offer_new_traffic",
+                        "سقف حجم محصول دستی چند گیگ باشد؟ "
+                        "(۰=نامحدود):",
+                        dict(data, max_users=max_users))
+                    return True
+            else:  # offer_new_traffic (manual only)
+                months = int(data.get("months") or 0)
+                max_users = int(data.get("max_users") or 0)
+                traffic_gb = num()
+                if traffic_gb is None or traffic_gb < 0:
+                    return fail(
+                        "سقف حجم باید عدد نامنفی باشد "
+                        "(۰=نامحدود):")
+                data = dict(data, traffic_gb=traffic_gb)
             values, error = parse_offer_form({
                 "title_fa": data.get("title", ""), "plan": "gaming",
                 "price": str(data.get("price") or 0),
                 "duration_months": str(months), "enabled": "1",
-                "max_users": "10" if kind == "reseller" else "0",
+                "max_users": str(max_users),
+                "traffic_cap_gb": str(data.get("traffic_gb") or 0),
+                "billing_mode": data.get("billing_mode") or "",
+                "billing_mode_ui": "1" if kind == "reseller"
+                else "",
                 "allowed_plans": "gaming",
             }, self.scope, kind, conn=conn)
             if error:
@@ -9112,6 +9568,8 @@ class DnsSalesBot:
             "panel_cap": ("panel_sales_cap", 0, 1000000, "panel"),
             "panel_min_balance": ("panel_min_balance", 0,
                                   10 ** 12, "panel"),
+            "panel_max_users": ("panel_max_users", 0,
+                                1000000, "panel"),
             "referral_percent": ("referral_percent", 0, 100,
                                  "referral"),
         }
@@ -10792,6 +11250,11 @@ class DnsSalesBot:
                     kb([btn(tr(lang, "menu"), "ds:menu")]),
                     message_id)
             else:
+                if offer["kind"] == "reseller" and \
+                        not renew_reseller:
+                    _mine = self._my_panel(conn, user_id)
+                    if _mine is not None:
+                        renew_reseller = _mine["id"]
                 self.show_payment(conn, settings, token, chat_id,
                                   lang, offer, renew_user,
                                   renew_reseller, message_id, user_id=user_id)
@@ -10830,9 +11293,20 @@ class DnsSalesBot:
                                  renew_user_id=parts[3], user_id=user_id)
             elif len(parts) > 3 and parts[2] == "r" and \
                     kind_allowed(conn, self.scope, "reseller"):
-                self.start_panel_charge(
-                    conn, settings, token, chat_id, lang, user_id,
-                    message_id)
+                _panel = self._my_panel(conn, user_id)
+                _w = master.get_reseller_wallet(
+                    conn, _panel["id"]) if _panel else None
+                if _w is not None and \
+                        _w["billing_mode"] == "manual":
+                    self.show_offers(
+                        conn, settings, token, chat_id, lang,
+                        "reseller", message_id,
+                        renew_reseller_id=_panel["id"],
+                        user_id=user_id)
+                else:
+                    self.start_panel_charge(
+                        conn, settings, token, chat_id, lang,
+                        user_id, message_id)
             else:
                 self.show_my_subs(conn, settings, token, chat_id,
                                   lang, user_id, message_id)
@@ -11706,7 +12180,7 @@ def export_bot_settings(app, conn, scope):
             key: settings.get(key) for key in (
                 "sell_mode", "pause_panel", "panel_trial_days",
                 "panel_trial_max_users", "panel_sales_cap",
-                "panel_min_balance",
+                "panel_max_users", "panel_min_balance",
                 "panel_price_per_user_month", "panel_discount_3m",
                 "panel_discount_6m", "panel_discount_12m",
                 "panel_qty_threshold", "panel_qty_discount",
@@ -11819,6 +12293,7 @@ def import_bot_settings(app, conn, scope, payload):
             "panel_trial_days": "panel_trial_days",
             "panel_trial_max_users": "panel_trial_max_users",
             "panel_sales_cap": "panel_sales_cap",
+            "panel_max_users": "panel_max_users",
             "panel_min_balance": "panel_min_balance",
             "panel_price_per_user_month":
                 "panel_price_per_user_month",
@@ -12735,9 +13210,16 @@ def _stat(label, value):
 def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
     en = lang == "en"
     v = dict(offer) if offer else {}
+    creating = offer is None
+
     def val(key, default=""):
         return esc(v.get(key, default))
+
     cap_gb = format_gb_value(v.get("traffic_cap_bytes"))
+    try:
+        cap_gb_num = float(cap_gb or 0)
+    except (TypeError, ValueError):
+        cap_gb_num = 0
     plans = list(master.PLANS) if allowed_plans is None else \
         master.normalize_allowed_plans(allowed_plans, allow_empty=True)
     plan = master.normalize_plan(v.get("plan")) or \
@@ -12753,6 +13235,7 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
     allowed = master.normalize_allowed_plans(
         v.get("allowed_plans") or "", fallback=plan)
     allowed_checks = ""
+    type_html = ""
     if kind == "reseller":
         allowed_checks = (
             '<label>%s</label><div>%s</div>' % (
@@ -12764,8 +13247,73 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
                         p, " checked" if p in allowed else "",
                         esc(master.plan_label(p, lang)))
                     for p in master.PLANS)))
+        # Panel product type first, neither model pre-selected on
+        # add: Pay as you go or دستی (Manual), then that form.
+        mode = offer_billing_mode(v) if not creating else ""
+        type_html = (
+            '<div class="card" style="margin:0 0 14px;'
+            'padding:14px" data-panel-type-picker>'
+            '<input type="hidden" name="billing_mode_ui" value="1">'
+            '<h3>%s</h3>%s</div>'
+            "<script>(function(){"
+            "var picker=document.currentScript.previousElementSibling;"
+            "if(!picker)return;var form=picker.closest('form');"
+            "if(!form)return;"
+            "function sync(){var sel=form.querySelector("
+            "'[data-panel-type]:checked');"
+            "form.querySelectorAll('[data-panel-model]').forEach("
+            "function(el){el.hidden=!sel||"
+            "el.getAttribute('data-panel-model')!==sel.value;});"
+            "var rest=form.querySelector('[data-panel-rest]');"
+            "if(rest)rest.hidden=!sel;}"
+            "form.querySelectorAll('[data-panel-type]').forEach("
+            "function(r){r.addEventListener('change',sync);});"
+            "sync();})();</script>"
+            % ("Choose the panel product type" if en else
+               "نوع محصول پنل را انتخاب کنید",
+               "".join(
+                   '<label class="check"><input type="radio" '
+                   'name="billing_mode" value="%s" '
+                   'data-panel-type%s><span><b>%s</b>'
+                   '<span class="sub" style="display:block">'
+                   '%s</span></span></label>'
+                   % (value,
+                      " checked" if mode == value else "",
+                      esc(label), esc(desc))
+                   for value, label, desc in (
+                       ("payg", "Pay as you go",
+                        "Wallet model: the price becomes the "
+                        "starting panel-wallet balance; fixed fee "
+                        "+ per active user, minimum charge. No "
+                        "traffic cap." if en else
+                        "مدل کیف پولی: قیمت، موجودی شروع کیف پول "
+                        "پنل می‌شود؛ هزینهٔ ثابت + هر کاربر فعال و "
+                        "حداقل شارژ. سقف حجم ندارد."),
+                       ("manual",
+                        "Manual" if en else "دستی",
+                        "Fixed duration, user cap, traffic cap "
+                        "and a fixed price." if en else
+                        "مدت ثابت، سقف کاربر، سقف حجم و قیمت "
+                        "ثابت.")))))
+    rest_open = ('<div data-panel-rest%s>'
+                 % (" hidden" if kind == "reseller" and creating
+                    else ""))
+    traffic_field = (
+        '<div data-panel-model="manual"%s><label>%s</label>%s</div>'
+        % ("" if kind != "reseller" or
+           (not creating and offer_billing_mode(v) == "manual")
+           else " hidden",
+           "Traffic cap (GB)" if en else "سقف حجم (گیگ)",
+           master.cap_field_html(
+               "traffic_cap_gb", cap_gb_num, lang, step="any")))
+    if kind == "dns":
+        traffic_field = (
+            '<div><label>%s</label>%s</div>'
+            % ("Traffic cap (GB)" if en else "سقف حجم (گیگ)",
+               master.cap_field_html(
+                   "traffic_cap_gb", cap_gb_num, lang, step="any")))
     return (
-        '<input type="hidden" name="kind" value="%s">'
+        '<input type="hidden" name="kind" value="%s">%s%s'
         '<div class="grid2"><div><label>%s</label>'
         '<input type="text" name="title_fa" maxlength="80" '
         'value="%s"></div>'
@@ -12784,12 +13332,8 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
         '<div><label>%s</label>'
         '<input type="number" name="duration_days" min="0" '
         'max="3650" dir="ltr" value="%s"></div></div>'
-        '<div class="grid2"><div><label>%s</label>'
-        '<input type="number" name="traffic_cap_gb" min="0" '
-        'step="any" dir="ltr" value="%s"></div>'
-        '<div><label>%s</label>'
-        '<input type="number" name="max_users" min="0" dir="ltr" '
-        'value="%s"></div></div>'
+        '<div class="grid2">%s'
+        '<div><label>%s</label>%s</div></div>'
         '<div class="grid2"><div><label>%s</label>'
         '<input type="number" name="max_clients" min="1" '
         'max="1000000" step="1" required dir="ltr" '
@@ -12800,34 +13344,35 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
         '<div><label class="check"><input type="checkbox" '
         'name="enabled" value="1"%s><span>%s</span></label></div>'
         '</div>'
-        '<div class="grid2"><div><label>%s</label>'
-        '<input type="number" name="stock_limit" min="0" '
-        'dir="ltr" value="%s"></div>'
+        '<div class="grid2"><div><label>%s</label>%s</div>'
         '<div><label>%s</label>'
         '<input type="text" name="category" maxlength="40" '
-        'value="%s" placeholder="%s"></div></div>'
-        % (kind,
+        'value="%s" placeholder="%s"></div></div></div>'
+        % (kind, type_html, rest_open,
            "Title (FA)" if en else "عنوان فارسی", val("title_fa"),
            "Title (EN)" if en else "عنوان انگلیسی", val("title_en"),
            "Plan" if en else "پلن", plan_opts,
-           "Price (Toman)" if en else "قیمت (تومان)",
+           ("Price (Toman)" if en else "قیمت (تومان)"),
            val("price", ""), allowed_checks,
            "Duration (months)" if en else "مدت (ماه)",
            val("duration_months", 1),
            "Duration (days)" if en else "مدت (روز)",
            val("duration_days", 0),
-           "Traffic cap GB (0=unlimited)" if en else
-           "سقف حجم گیگ (۰=نامحدود)", cap_gb,
-           "Max users (reseller plans)" if en else
-           "سقف کاربر (پلن نمایندگی)", val("max_users", 0),
+           traffic_field,
+           "User cap" if en else "سقف کاربر",
+           master.cap_field_html(
+               "max_users", v.get("max_users") or 0, lang,
+               max_value=1000000),
            "Number of clients (number of IPs that can be registered)" if en else
            "تعداد کلاینت (تعداد IP های قابل ثبت)",
            val("max_clients", 1) if int(v.get("max_clients") or 0) >= 1 else 1,
            "Sort" if en else "ترتیب", val("sort", 0),
            " checked" if v.get("enabled", 1) else "",
            "Enabled" if en else "فعال",
-           "Stock limit (0=unlimited)" if en else
-           "ظرفیت فروش (۰=نامحدود)", val("stock_limit", 0),
+           "Stock limit" if en else "ظرفیت فروش",
+           master.cap_field_html(
+               "stock_limit", v.get("stock_limit") or 0, lang,
+               max_value=1000000),
            "Category" if en else "دسته‌بندی پلن",
            val("category", ""), "Gaming" if en else "گیمینگ"))
 
@@ -13128,10 +13673,24 @@ def handle_offer_action(app, req, conn, owner, base, offer_id,
             form["allowed_plans"] = ",".join(multi["allowed_plans"])
         values, error = parse_offer_form(form, owner, kind, conn=conn)
         if error:
-            return _sales_error(req, owner, base,
-                                "Plan price/duration is invalid."
-                                if en else
-                                "قیمت یا مدت پلن نامعتبر است.")
+            return _sales_error(
+                req, owner, base,
+                ("Choose the panel product type first: "
+                 "Pay as you go or Manual."
+                 if error == "billing_mode" else
+                 "Type a cap or turn Unlimited on; an empty "
+                 "cap is not unlimited."
+                 if error in ("max_users", "traffic_cap",
+                              "stock_limit") else
+                 "Plan price/duration is invalid.") if en else
+                ("اول نوع محصول پنل را انتخاب کنید: "
+                 "Pay as you go یا دستی."
+                 if error == "billing_mode" else
+                 "عدد سقف را وارد کنید یا «نامحدود» را روشن "
+                 "کنید؛ خالی یعنی نامحدود نیست."
+                 if error in ("max_users", "traffic_cap",
+                              "stock_limit") else
+                 "قیمت یا مدت پلن نامعتبر است."))
         save_offer(conn, values, now=app.now())
         log_admin(conn, owner, "panel", "offer_create", kind,
                   now=app.now())
@@ -13154,10 +13713,24 @@ def handle_offer_action(app, req, conn, owner, base, offer_id,
             form["allowed_plans"] = ",".join(multi["allowed_plans"])
         values, error = parse_offer_form(form, owner, offer["kind"], conn=conn)
         if error:
-            return _sales_error(req, owner, base,
-                                "Plan price/duration is invalid."
-                                if en else
-                                "قیمت یا مدت پلن نامعتبر است.")
+            return _sales_error(
+                req, owner, base,
+                ("Choose the panel product type first: "
+                 "Pay as you go or Manual."
+                 if error == "billing_mode" else
+                 "Type a cap or turn Unlimited on; an empty "
+                 "cap is not unlimited."
+                 if error in ("max_users", "traffic_cap",
+                              "stock_limit") else
+                 "Plan price/duration is invalid.") if en else
+                ("اول نوع محصول پنل را انتخاب کنید: "
+                 "Pay as you go یا دستی."
+                 if error == "billing_mode" else
+                 "عدد سقف را وارد کنید یا «نامحدود» را روشن "
+                 "کنید؛ خالی یعنی نامحدود نیست."
+                 if error in ("max_users", "traffic_cap",
+                              "stock_limit") else
+                 "قیمت یا مدت پلن نامعتبر است."))
         save_offer(conn, values, offer_id=offer_id, now=app.now())
     elif action == "toggle":
         if not offer["enabled"] and owner != MAIN and \
@@ -14758,9 +15331,32 @@ def _handle_sales_section_post(app, req, conn, scope, base,
     if section == "panel":
         if scope != MAIN:
             return back("sales", err="این بخش فقط در ربات اصلی است.")
+        # Hard validation for the new-panel user cap: an
+        # invalid value is an error, never a silent clamp to
+        # a different cap (0 = unlimited).
+        _cap = None
+        if "panel_max_users" in form or \
+                form.get("panel_max_users_unlimited"):
+            _cap, _cap_err = master.parse_cap_field(
+                form, "panel_max_users")
+            if _cap_err or _cap is None or _cap > 1000000:
+                return back(
+                    "panel",
+                    err="عدد سقف کاربر پنل تازه را وارد کنید یا "
+                        "«نامحدود» را روشن کنید؛ خالی یعنی "
+                        "نامحدود نیست.")
+        _sales_cap, _sales_err = master.parse_cap_field(
+            form, "panel_sales_cap")
+        if _sales_err or (_sales_cap or 0) > 1000000:
+            return back(
+                "panel",
+                err="عدد سقف فروش پنل را وارد کنید یا "
+                    "«نامحدود» را روشن کنید؛ خالی یعنی "
+                    "نامحدود نیست.")
         master.bill_all_reseller_wallets(conn, app.now())
+        bot._save_seller(conn, "panel_sales_cap",
+                         _sales_cap or 0)
         for field, key, hi in (
-                ("panel_sales_cap", "panel_sales_cap", 1000000),
                 ("payg_display_dns_price",
                  "payg_display_dns_price", 10 ** 12),
                 ("payg_fixed_hourly", "payg_fixed_hourly",
@@ -14776,6 +15372,8 @@ def _handle_sales_section_post(app, req, conn, scope, base,
         bot._save_seller(
             conn, "panel_min_balance",
             _fint(form, "panel_min_balance", 0, 0, 10 ** 12))
+        if _cap is not None:
+            bot._save_seller(conn, "panel_max_users", _cap)
         bot._save_seller(
             conn, "panel_default_node_mode",
             "master" if form.get("panel_default_node_mode")
@@ -16415,10 +17013,11 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                  _active, _cap if _cap else "نامحدود",
                  _left if _left is not None else "—")),
             "%d active panels." % _active))
-        inner += ('<div class="grid2">%s%s</div>' % (
-            _field(L("سقف فروش پنل (۰=نامحدود)",
-                     "Panel sales cap (0=unlimited)"),
-                   "panel_sales_cap", cap),
+        inner += ('<div class="grid2"><div><label>%s</label>%s</div>'
+                  '%s</div>' % (
+            L("سقف فروش پنل", "Panel sales cap"),
+            master.cap_field_html(
+                "panel_sales_cap", cap, lang, max_value=1000000),
             _field(L("وقتی چند جای خالی ماند هشدار بدهم؟ "
                      "(۰=فقط وقتی سقف پر شد)",
                      "Alert when this many slots remain "
@@ -16426,6 +17025,15 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
                    "cap_alert_remaining",
                    cfg.get("cap_alert_remaining", 5),
                    attrs='min="0"')))
+        inner += ('<div><label>%s</label>%s</div>' % (
+            L("سقف تعداد کاربر پنل‌های تازه (پنل‌های موجود "
+              "سقف فعلی‌شان را نگه می‌دارند)",
+              "User cap for new panels (existing panels keep "
+              "their current cap)"),
+            master.cap_field_html(
+                "panel_max_users",
+                int(settings.get("panel_max_users") or 0), lang,
+                max_value=1000000)))
         inner += _field(
             L("حداقل موجودی کیف پول ربات برای ساخت پنل "
               "(تومان؛ هنگام ساخت از کیف پول ربات کم و به "
@@ -16435,13 +17043,19 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None):
             "panel_min_balance", panel_min_balance(conn))
         _payg = master.payg_prices(conn)
         inner += ('<p class="muted small">%s</p>' % L(
-            "مدل فروش پنل: Pay as you go — هزینهٔ ثابت و هر "
-            "کاربر فعال دقیقه‌ای از کیف پول پنل کم می‌شود؛ "
-            "تعداد کاربر نامحدود و دستگاه هر کاربر ۱ تا ۵ است.",
-            "Panel sales model: Pay as you go — the fixed fee "
-            "and each active user are charged per minute from "
-            "the panel wallet; users are unlimited and each "
-            "user can have 1 to 5 devices."))
+            "مدل‌های فروش پنل: Pay as you go (هزینهٔ ثابت و هر "
+            "کاربر فعال دقیقه‌ای از کیف پول پنل کم می‌شود) و "
+            "دستی (مدت/سقف کاربر/سقف حجم/قیمت ثابت). محصول‌ها "
+            "از «پلن‌ها» با انتخاب نوع اضافه می‌شوند؛ سقف کاربر "
+            "پنل تازهٔ Pay as you go از فیلد بالا تنظیم می‌شود و "
+            "دستگاه هر کاربر ۱ تا ۵ است.",
+            "Panel sales models: Pay as you go (fixed fee + per "
+            "active user per minute from the panel wallet) and "
+            "Manual (fixed duration/user/traffic caps and "
+            "price). Products are added from Plans by picking "
+            "the type first; the new Pay-as-you-go panel user "
+            "cap is set above and each user can have 1 to 5 "
+            "devices."))
         inner += ('<div class="grid2">%s%s</div>' % (
             _field(L("قیمت نمایشی دی‌ان‌اس کاربری (تومان)",
                      "Display DNS price (Toman)"),

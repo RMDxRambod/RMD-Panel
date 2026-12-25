@@ -638,6 +638,10 @@ type portalData struct {
 	TrafficRemaining string
 	// TrafficPercent is a plain decimal because it lands in a CSS length.
 	TrafficPercent string
+	// TrafficUnlimited: no quota, so the meter is an indeterminate
+	// progressbar — a numeric aria-valuenow of 0 would read as
+	// "0% used" for an unlimited plan.
+	TrafficUnlimited bool
 
 	ExpiresAt string
 	Days      int
@@ -1002,6 +1006,7 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 	percent := 0.0
 	data.TrafficDisplay = fmt.Sprintf("%s / %s", formatBytesUnit(view.TrafficUsedBytes), t.Unlimited)
 	data.TrafficRemaining = t.Unlimited
+	data.TrafficUnlimited = limitGB <= 0
 
 	if limitGB > 0 {
 		percent = (usedGB / limitGB) * 100.0
@@ -1318,9 +1323,15 @@ const portalPageHTML = `<!DOCTYPE html>
              "width: N.N%", with the percent sign outside the action, is what
              html/template's CSS filter accepts; a value that carries its own '%'
              is rejected and the bar renders at zero width for every subscriber. -->
+        {{- if .TrafficUnlimited}}
+        <div class="meter" id="traffic-meter" role="progressbar" aria-label="{{.T.CardTraffic}}" aria-valuetext="{{.T.Unlimited}}">
+          <div class="meter-fill" id="traffic-fill" style="width: {{.TrafficPercent}}%"></div>
+        </div>
+        {{- else}}
         <div class="meter" id="traffic-meter" role="progressbar" aria-label="{{.T.CardTraffic}}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{.TrafficPercent}}">
           <div class="meter-fill" id="traffic-fill" style="width: {{.TrafficPercent}}%"></div>
         </div>
+        {{- end}}
 
         <div class="split">
           <span>{{.T.LabelRemaining}}</span>

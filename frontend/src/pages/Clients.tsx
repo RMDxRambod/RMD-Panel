@@ -14,7 +14,7 @@ import {
 } from '@ant-design/icons'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Alert, App, Button, Card, Descriptions, Dropdown, Empty, Form, Grid, Input, Modal, Pagination, Progress, Select, Space, Table, Typography } from 'antd'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { getToken, post, request } from '../api/client'
@@ -313,6 +313,16 @@ export default function Clients() {
   const [detailsFor, setDetailsFor] = useState<ClientRow | null>(null)
   const [created, setCreated] = useState<ClientRow | null>(null)
   const [mobilePage, setMobilePage] = useState(1)
+  const mobileListRef = useRef<HTMLDivElement>(null)
+  // A page change swaps the cards under the pager at the bottom:
+  // bring view and keyboard focus back to the top of the list.
+  const changeMobilePage = (page: number) => {
+    setMobilePage(page)
+    requestAnimationFrame(() => {
+      mobileListRef.current?.scrollIntoView({ block: 'start' })
+      mobileListRef.current?.focus({ preventScroll: true })
+    })
+  }
   const [secretShown, setSecretShown] = useState(false)
   const [params, setParams] = useSearchParams()
   useEffect(() => {
@@ -506,6 +516,7 @@ export default function Clients() {
       </div>
 
       {mobile ? (
+        <div ref={mobileListRef} tabIndex={-1} aria-label={t('clients.title')} style={{ scrollMarginTop: 72, outline: 'none' }}>
         <Space orientation="vertical" size={10} style={{ width: '100%' }}>
           {!data && <Card loading />}
           {data && filtered.length === 0 && <Card>{empty}</Card>}
@@ -523,11 +534,12 @@ export default function Clients() {
               pageSize={20}
               total={filtered.length}
               showSizeChanger={false}
-              onChange={setMobilePage}
+              onChange={changeMobilePage}
               style={{ textAlign: 'center' }}
             />
           )}
         </Space>
+        </div>
       ) : (
         <Card styles={{ body: { padding: '4px 6px 8px' } }}>
           <Table<ClientRow>

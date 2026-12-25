@@ -323,11 +323,15 @@ class DedupeBulkUserTest(PanelUxTest):
         # Renewal only inside subs view.
         subs = html[html.index("function vSubs"):]
         subs = subs[:subs.index("function vWallet")]
-        self.assertIn("🔁 تمدید", subs)
+        self.assertIn('t("renew")', subs)
+        self.assertIn('renew:"🔁 تمدید"', html)
+        self.assertIn('renew:"🔁 Renew"', html)
         wallet = html[html.index("function vWallet"):]
         wallet = wallet[:wallet.index("function vPanel")]
-        self.assertIn("زیرمجموعه‌گیری", wallet)
-        self.assertIn("سفارش‌های من", wallet)
+        self.assertIn('t("referral")', wallet)
+        self.assertIn('referral:"👥 زیرمجموعه‌گیری"', html)
+        self.assertIn('t("myOrders")', wallet)
+        self.assertIn('myOrders:"🧾 سفارش‌های من"', html)
 
 
     def test_master_panel_update(self):

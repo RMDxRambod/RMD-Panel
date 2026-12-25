@@ -309,9 +309,10 @@ class DnsSalesTest(unittest.TestCase):
         resellers = self.db("SELECT * FROM resellers")
         self.assertEqual(len(resellers), 1)
         self.assertEqual(resellers[0]["telegram_user_id"], "222")
-        # PAYG: no user cap; the paid amount became panel-wallet
-        # balance instead of a fixed-duration panel.
-        self.assertEqual(resellers[0]["max_users"], 0)
+        # PAYG: the paid amount became panel-wallet balance
+        # instead of a fixed-duration panel, and the plan's
+        # user cap (20) is stamped on the panel.
+        self.assertEqual(resellers[0]["max_users"], 20)
         wallet = self.db("SELECT * FROM reseller_wallets")[0]
         self.assertEqual(wallet["billing_mode"], "payg")
         self.assertEqual(wallet["balance_micro"], 100000 * 1000000)

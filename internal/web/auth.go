@@ -148,6 +148,47 @@ func (ws *WebServer) reauthTracker() *service.LoginAttemptTracker {
 	return ws.reauthLimiter
 }
 
+// reauthAttemptKey is the one tracker key every re-authentication
+// surface shares (round 15): password and TOTP guesses against the
+// same account from the same address accumulate in ONE budget, so
+// rotating between endpoints (password change, 2FA setup/enable/
+// disable, LDAP settings, sensitive actions) cannot reset or dodge
+// the lockout.
+func reauthAttemptKey(r *http.Request, username string) string {
+	return "reauth:" + netutil.ClientIP(r) + ":" + username
+}
+
+// reauthBlocked answers 429 when the shared reauth budget for this
+// address+account is exhausted. Every primary-admin reauth surface
+// checks it BEFORE running the password KDF or spending a TOTP
+// code (round 15: the password-change, 2FA and LDAP paths used to
+// verify with no tracker at all, so a hijacked session could guess
+// the current password / 6-digit code without limit).
+func (ws *WebServer) reauthBlocked(w http.ResponseWriter, r *http.Request, username string) bool {
+	if ws.reauthTracker().IsBlocked(reauthAttemptKey(r, username)) {
+		httpx.WriteJSONError(w, http.StatusTooManyRequests,
+			"Too many failed re-authentication attempts; try again later")
+		return true
+	}
+	return false
+}
+
+// recordReauthFailure spends one guess from the shared budget. An
+// empty submission is a missing credential, not a guess, and never
+// spends budget (the requireSensitiveReauth rule): a UI prompt the
+// operator dismisses must not lock the real admin out.
+func (ws *WebServer) recordReauthFailure(r *http.Request, username, submitted string) {
+	if strings.TrimSpace(submitted) != "" {
+		ws.reauthTracker().RecordFailure(reauthAttemptKey(r, username))
+	}
+}
+
+// recordReauthSuccess clears the shared budget after a fully
+// successful re-authentication (all factors that apply passed).
+func (ws *WebServer) recordReauthSuccess(r *http.Request, username string) {
+	ws.reauthTracker().RecordSuccess(reauthAttemptKey(r, username))
+}
+
 // requireSensitiveReauth gates a sensitive action (backup
 // export/restore, admin-path regeneration, admin management,
 // backup-bot changes) behind the caller's OWN current password
@@ -156,7 +197,7 @@ func (ws *WebServer) reauthTracker() *service.LoginAttemptTracker {
 // address+account. Returns false after writing the refusal.
 func (ws *WebServer) requireSensitiveReauth(w http.ResponseWriter, r *http.Request, password, code string) bool {
 	identity := ws.sessionIdentity(r)
-	key := "reauth:" + netutil.ClientIP(r) + ":" + identity.Username
+	key := reauthAttemptKey(r, identity.Username)
 	tracker := ws.reauthTracker()
 	if tracker.IsBlocked(key) {
 		httpx.WriteJSONError(w, http.StatusTooManyRequests,
@@ -594,12 +635,6 @@ func (ws *WebServer) handleConfigServer(w http.ResponseWriter, r *http.Request) 
 		httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 		return
 	}
-	// Second factor, checked before the re-auth KDF so a wrong code costs the
-	// attacker nothing but the request itself.
-	if !ws.totpGate(w, r, req.Code) {
-		return
-	}
-
 	// The credentials are read once, up front. This handler used to hold a write
 	// lock across its whole body — including the deliberately slow re-auth KDF —
 	// which meant every dashboard login stalled behind a password change. The lock
@@ -622,7 +657,17 @@ func (ws *WebServer) handleConfigServer(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Re-authenticate before touching anything.
+	// Re-authenticate before touching anything, under the shared
+	// reauth tracker (round 15): this path used to verify the
+	// current password with no lockout at all, so a hijacked
+	// session could guess it without limit. Password first, then
+	// the second factor: totpGate clears the budget on success,
+	// so checking the code first would erase the record of every
+	// wrong-password guess that carried a fresh valid code.
+	identity := ws.sessionIdentity(r)
+	if ws.reauthBlocked(w, r, identity.Username) {
+		return
+	}
 	release, acquired := ws.acquireKDF(r.Context())
 	if !acquired {
 		httpx.WriteJSONError(w, http.StatusServiceUnavailable, "Too many authentication attempts; try again shortly")
@@ -631,10 +676,21 @@ func (ws *WebServer) handleConfigServer(w http.ResponseWriter, r *http.Request) 
 	reauth := crypto.VerifyPassword(currentVerifier, req.CurrentPassword)
 	release()
 	if !reauth {
+		ws.recordReauthFailure(r, identity.Username, req.CurrentPassword)
 		clientIP := netutil.ClientIP(r)
 		log.Printf("[Web] Rejected credential change from %s: current password did not match", clientIP)
 		httpx.WriteJSONError(w, http.StatusForbidden, "Current password is incorrect")
 		return
+	}
+	// Second factor when 2FA is in force (totpGate records a wrong
+	// code and clears the budget on a right one). With 2FA off the
+	// password success itself clears the budget.
+	if ws.authSettings.TOTPEnabledNow() {
+		if !ws.totpGate(w, r, req.Code) {
+			return
+		}
+	} else {
+		ws.recordReauthSuccess(r, identity.Username)
 	}
 
 	newUser := currentUser

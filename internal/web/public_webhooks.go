@@ -158,11 +158,13 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 			pubOK(w, http.StatusOK, map[string]any{"items": items, "events": PublicWebhookEvents})
 		case http.MethodPost:
 			var in struct {
-				Name    string   `json:"name"`
-				URL     string   `json:"url"`
-				Events  []string `json:"events"`
-				Secret  string   `json:"secret"`
-				Enabled *bool    `json:"enabled"`
+				Name            string   `json:"name"`
+				URL             string   `json:"url"`
+				Events          []string `json:"events"`
+				Secret          string   `json:"secret"`
+				Enabled         *bool    `json:"enabled"`
+				CurrentPassword string   `json:"current_password"`
+				Code            string   `json:"code"`
 			}
 			if !pubDecode(w, r, &in) {
 				return
@@ -193,6 +195,14 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 			enabled := true
 			if in.Enabled != nil {
 				enabled = *in.Enabled
+			}
+			// Round 15: webhook management from a dashboard session
+			// needs sensitive reauth (like API-key minting, round
+			// 13) — a stolen session must not point signed money
+			// events at an attacker receiver. API-key callers with
+			// the webhooks scope skip; their contract is unchanged.
+			if !ws.requireSessionReauth(w, r, ident, in.CurrentPassword, in.Code, "manage webhooks") {
+				return
 			}
 			wh := database.PublicWebhook{
 				ID: sbRandomHex(8), Name: strings.TrimSpace(in.Name),
@@ -232,13 +242,20 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 		}
 		limit, offset := pubPagination(r)
 		page, total := pubPage(items, limit, offset)
-		pubOK(w, http.StatusOK, map[string]any{"items": page, "total": total, "limit": limit, "offset": offset})
+		pubOK(w, http.StatusOK, map[string]any{
+			"items": page, "total": total, "limit": limit, "offset": offset,
+			"money_overflow_total": st.MoneyOverflowTotal,
+		})
 		return
 	}
 	id := parts[1]
 	if len(parts) == 3 && parts[2] == "rotate-secret" {
 		if r.Method != http.MethodPost {
 			methodNotAllowed(w, "POST")
+			return
+		}
+		password, code := parseReauthBody(w, r)
+		if !ws.requireSessionReauth(w, r, ident, password, code, "manage webhooks") {
 			return
 		}
 		secret := publicapi.GenerateSecret()
@@ -319,11 +336,13 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 		pubErr(w, http.StatusNotFound, "not_found", "webhook not found")
 	case http.MethodPatch, http.MethodPut:
 		var in struct {
-			Name    *string   `json:"name"`
-			URL     *string   `json:"url"`
-			Events  *[]string `json:"events"`
-			Secret  *string   `json:"secret"`
-			Enabled *bool     `json:"enabled"`
+			Name            *string   `json:"name"`
+			URL             *string   `json:"url"`
+			Events          *[]string `json:"events"`
+			Secret          *string   `json:"secret"`
+			Enabled         *bool     `json:"enabled"`
+			CurrentPassword string    `json:"current_password"`
+			Code            string    `json:"code"`
 		}
 		if !pubDecode(w, r, &in) {
 			return
@@ -353,6 +372,9 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 				return
 			}
+		}
+		if !ws.requireSessionReauth(w, r, ident, in.CurrentPassword, in.Code, "manage webhooks") {
+			return
 		}
 		var found *database.PublicWebhook
 		err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
@@ -391,6 +413,10 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 		}
 		pubOK(w, http.StatusOK, webhookView(*found))
 	case http.MethodDelete:
+		password, code := parseReauthBody(w, r)
+		if !ws.requireSessionReauth(w, r, ident, password, code, "manage webhooks") {
+			return
+		}
 		var found bool
 		err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
 			out := st.Webhooks[:0]
@@ -479,48 +505,58 @@ func signWebhook(secret string, ts int64, body []byte) string {
 // outage no longer loses it, and a burst of events cannot spawn
 // unbounded goroutines. Async and panic-safe.
 func (ws *WebServer) emitPublicEvent(event string, data map[string]any) {
-	if ws == nil || ws.db == nil {
+	ws.emitPublicEvents([]pendingPublicEvent{{event: event, data: data}})
+}
+
+// emitPublicEvents is emitPublicEvent for a burst (round 15): the
+// subscriptions are read once and every entry lands in ONE
+// outbox-record write. The old per-event emit rewrote the whole
+// queue per event, so flushing a bulk charge's queued
+// wallet.charged events was O(n^2) bytes under publicAPIMu.
+// Callers must emit after their money/state commit and outside
+// paygMu (creditResellerWallet and saveState both do).
+func (ws *WebServer) emitPublicEvents(events []pendingPublicEvent) {
+	if ws == nil || ws.db == nil || len(events) == 0 {
 		return
 	}
 	defer func() { _ = recover() }()
-	st, err := ws.db.LoadPublicAPIStateErr()
+	webhooks, err := ws.db.LoadPublicWebhooks()
 	if err != nil {
-		log.Printf("[WEBHOOK] event %s dropped: state unreadable: %v", event, err)
+		log.Printf("[WEBHOOK] %d event(s) dropped: subscriptions unreadable: %v", len(events), err)
 		return
 	}
 	now := time.Now().Unix()
 	var entries []database.PublicWebhookOutbox
-	for _, wh := range st.Webhooks {
-		if !wh.Enabled {
-			continue
-		}
-		subscribed := false
-		for _, e := range wh.Events {
-			if e == event {
-				subscribed = true
+	for _, ev := range events {
+		for _, wh := range webhooks {
+			if !wh.Enabled {
+				continue
 			}
+			subscribed := false
+			for _, e := range wh.Events {
+				if e == ev.event {
+					subscribed = true
+				}
+			}
+			if !subscribed {
+				continue
+			}
+			deliveryID := sbRandomHex(8)
+			payload := map[string]any{
+				"id": deliveryID, "event": ev.event, "created_at": now, "data": ev.data,
+			}
+			body, _ := json.Marshal(payload)
+			entries = append(entries, database.PublicWebhookOutbox{
+				ID: deliveryID, WebhookID: wh.ID, Event: ev.event,
+				Body: string(body), NextAt: now, CreatedAt: now,
+			})
 		}
-		if !subscribed {
-			continue
-		}
-		deliveryID := sbRandomHex(8)
-		payload := map[string]any{
-			"id": deliveryID, "event": event, "created_at": now, "data": data,
-		}
-		body, _ := json.Marshal(payload)
-		entries = append(entries, database.PublicWebhookOutbox{
-			ID: deliveryID, WebhookID: wh.ID, Event: event,
-			Body: string(body), NextAt: now, CreatedAt: now,
-		})
 	}
 	if len(entries) == 0 {
 		return
 	}
-	if err := ws.db.MutatePublicWebhookQueue(func(st *database.PublicAPIState) error {
-		st.Outbox = append(st.Outbox, entries...)
-		return nil
-	}); err != nil {
-		log.Printf("[WEBHOOK] event %s outbox persist failed: %v", event, err)
+	if err := ws.db.AppendPublicWebhookOutbox(entries); err != nil {
+		log.Printf("[WEBHOOK] %d event(s) outbox persist failed: %v", len(events), err)
 		return
 	}
 	ws.kickWebhookWorker()

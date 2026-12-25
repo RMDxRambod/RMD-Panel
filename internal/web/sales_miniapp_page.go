@@ -12,12 +12,12 @@ const miniAppHTML = `<!DOCTYPE html>
 <title>فروشگاه</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{--bg:#0b0b0f;--card:#16161e;--line:#262633;--text:#f2f2f5;--muted:#9a9aad;--accent:#6d4aff;--on-accent:#fff;--ok:#2ecc71;--bad:#ff5c5c}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Tahoma,system-ui,sans-serif;padding:calc(14px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) calc(84px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left))}
+:root{--bg:#0b0b0f;--card:#16161e;--line:#262633;--text:#f2f2f5;--muted:#9a9aad;--accent:#6d4aff;--on-accent:#fff;--accent-line:#9d85ff;--ok:#2ecc71;--bad:#ff5c5c;--tabs-h:84px}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Tahoma,system-ui,sans-serif;padding:calc(14px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) calc(14px + var(--tabs-h)) calc(14px + env(safe-area-inset-left))}
 h1{font-size:19px;margin:4px 0 2px;overflow-wrap:anywhere}.muted{color:var(--muted);font-size:13px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:10px 0}
 .plan{display:flex;justify-content:space-between;align-items:center;gap:8px;cursor:pointer}
-.plan.sel{border-color:var(--accent)}
+.plan.sel{border-color:var(--accent-line)}
 button{background:var(--accent);color:var(--on-accent);overflow-wrap:anywhere;border:0;border-radius:10px;padding:11px 14px;font-size:15px;cursor:pointer;width:100%;margin:6px 0}
 button.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
 button:disabled{opacity:.45}
@@ -29,16 +29,16 @@ input,textarea,select{width:100%;background:#0f0f16;border:1px solid var(--line)
 .plan>*{min-width:0}input,textarea,select{min-width:0}
 .tabs{position:fixed;bottom:0;right:0;left:0;background:#101018;border-top:1px solid var(--line);display:flex;padding:8px calc(8px + env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) calc(8px + env(safe-area-inset-left))}
 .tabs.hide{display:none}
-.tabs button{background:transparent;color:var(--muted);margin:0;border-radius:8px}
+.tabs button{background:transparent;color:var(--muted);margin:0;border-radius:8px;flex:1;min-width:0;font-size:13px;line-height:1.25;padding:8px 4px}
 .tabs button.on{color:#fff;background:#1e1e2a}
 #msg{white-space:pre-wrap;font-size:14px;margin:10px 0}
 .big{font-size:22px;font-weight:bold}
 code{direction:ltr;unicode-bidi:embed;word-break:break-all}
 .hide{display:none}
 .plan{width:100%;text-align:start;color:var(--text);font:inherit}
-.plan:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.plan:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent-line);outline-offset:2px}
 label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
-.banner{border:1px solid var(--accent);border-radius:14px;padding:12px;margin:10px 0;background:#1b1830}
+.banner{border:1px solid var(--accent-line);border-radius:14px;padding:12px;margin:10px 0;background:#1b1830}
 .notice{border:1px solid var(--bad);border-radius:10px;padding:10px;margin:8px 0;color:var(--text)}
 .tag{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:1px 8px;font-size:12px}
 .tag.on{color:var(--ok)}.tag.off{color:var(--bad)}
@@ -67,6 +67,8 @@ label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
     <div class="card hide" id="panelCard">
       <div><b data-i18n="panelSale"></b></div>
       <div class="muted" id="panelInfo"></div>
+      <div class="muted" id="panelCaps"></div>
+      <div id="panelProducts" role="radiogroup" aria-label="panel products"></div>
       <label for="panelAmount" data-i18n="panelAmount"></label><input id="panelAmount" inputmode="numeric" class="hide" placeholder="مبلغ شارژ پنل به تومان">
       <div id="panelError" role="alert"></div>
       <div id="panelButtons"></div>
@@ -81,6 +83,7 @@ label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
       </div>
       <!-- Label set in renderPanel from backend trial_days (no data-i18n: the string is a {days} template). -->
       <button class="ghost hide" id="panelTrial">🧪 تست پنل</button>
+      <button class="ghost hide" id="panelRenewToggle">🔄 تمدید پنل</button>
     </div>
     <div class="card" id="dnsCard">
       <label for="coupon" data-i18n="coupon"></label><input id="coupon" placeholder="🎟 کد تخفیف (اختیاری)">
@@ -206,6 +209,9 @@ submitTopup:"ثبت شارژ با رسید",giftTitle:"🎁 کد هدیه",redee
 copyReferral:"📋 کپی لینک دعوت",txns:"تراکنش‌ها",orders:"سفارش‌ها",newTicket:"🎫 تیکت جدید",sendTicket:"ارسال تیکت",buy:"🛒 خرید",wallet:"👛 کیف پول",subs:"📦 اشتراک‌ها",tickets:"🎫 تیکت",
 panelUser:"نام کاربری پنل: {name} · موجودی پنل: {balance} · حداقل شارژ: {min}",
 panelCost:"هزینه: ثابت {fixed}/ساعت + هر کاربر فعال {user}/ساعت · حداقل موجودی شروع: {min}",
+panelCaps:"مدت: {duration} · سقف کاربر: {cap}",panelCapsCurrent:"سقف‌های فعلی پنل شما: ",panelCapsRenew:"تمدید پنل: ",panelCapsTrial:"تست رایگان: ",
+panelDurationDays:"{n} روز",panelNoDuration:"بدون محدودیت زمان (تا وقتی موجودی هست)",panelCapUsers:"{n} کاربر",
+panelRenewBtn:"🔄 تمدید پنل",panelChargeBtn:"➕ شارژ پنل",panelManual:"دستی",panelTraffic:"سقف حجم: {cap}",panelPrice:"قیمت: {price}",panelSelectProduct:"اول یک محصول پنل انتخاب کنید.",panelType:"نوع پنل: {type}",panelUsed:"مصرف‌شده: {used} گیگ",panelNoProduct:"فعلاً محصول پنلی برای فروش فعال نیست.",
 trustChannel:"✅ کانال اعتماد",
 referralPercent:"پورسانت هر خرید زیرمجموعه: {percent}٪ · ",referralInvited:"زیرمجموعه: {n}",referralEarned:"پورسانت گرفته‌شده: {amount}",
 noTxns:"تراکنشی نیست.",noOrders:"سفارشی نیست.",
@@ -241,6 +247,9 @@ submitTopup:"Submit top-up with receipt",giftTitle:"🎁 Gift code",redeemGift:"
 copyReferral:"📋 Copy invite link",txns:"Transactions",orders:"Orders",newTicket:"🎫 New ticket",sendTicket:"Send ticket",buy:"🛒 Buy",wallet:"👛 Wallet",subs:"📦 Subscriptions",tickets:"🎫 Tickets",
 panelUser:"Panel username: {name} · Panel balance: {balance} · Minimum charge: {min}",
 panelCost:"Cost: fixed {fixed}/hour + {user}/hour per active user · Minimum starting balance: {min}",
+panelCaps:"Duration: {duration} · User cap: {cap}",panelCapsCurrent:"Your current panel caps: ",panelCapsRenew:"Panel renewal: ",panelCapsTrial:"Free trial: ",
+panelDurationDays:"{n} day(s)",panelNoDuration:"no fixed duration (while balance remains)",panelCapUsers:"{n} user(s)",
+panelRenewBtn:"🔄 Renew panel",panelChargeBtn:"➕ Charge panel",panelManual:"Manual",panelTraffic:"Traffic cap: {cap}",panelPrice:"Price: {price}",panelSelectProduct:"Select a panel product first.",panelType:"Panel type: {type}",panelUsed:"Used: {used} GB",panelNoProduct:"No panel product is on sale right now.",
 trustChannel:"✅ Trust channel",
 referralPercent:"Referral commission per purchase: {percent}% · ",referralInvited:"Invited: {n}",referralEarned:"Commission earned: {amount}",
 noTxns:"No transactions.",noOrders:"No orders.",
@@ -399,7 +408,9 @@ function payButtonsHTML(prefix){
   const splitLine = amount => '<div class="muted">'+esc(t("split",{a:fmt(S.balance),b:fmt(amount-S.balance)}))+'</div>';
   if (prefix === "panel"){
     const P = S.panel||{}, amount = panelDue();
-    const split = !P.has_panel && S.wallet_enabled && amount !== null &&
+    if ((!P.has_panel || panelRenewMode) && !selectedPanelProductObj())
+      return '<div class="muted">'+esc(t("panelSelectProduct"))+'</div>';
+    const split = (!P.has_panel || panelRenewMode) && S.wallet_enabled && amount !== null &&
       S.balance > 0 && S.balance < amount;
     if (S.wallet_enabled && amount !== null && S.balance >= amount)
       h += '<button data-pay="panel:wallet">'+esc(t("walletPay"))+' ('+fmt(S.balance)+')</button>';
@@ -441,14 +452,67 @@ function payButtonsHTML(prefix){
   return h || noPay;
 }
 
+let panelRenewMode = false;
+let selectedPanelProduct = "";
+function panelProductList(){ return ((S.panel||{}).products)||[]; }
+function selectedPanelProductObj(){
+  const list = panelProductList();
+  const found = list.find(p=>p.id===selectedPanelProduct);
+  if (found) return found;
+  return list.length===1 ? list[0] : null;
+}
+function panelModeText(mode){
+  if (mode==="manual") return t("panelManual");
+  if (mode==="trial") return LANG==="en" ? "Trial" : "تست";
+  if (mode==="legacy") return LANG==="en" ? "Legacy" : "قدیمی";
+  return "Pay as you go";
+}
+function panelCapsText(days, cap){
+  const num = n => Number(n||0).toLocaleString(LANG==="en"?"en-US":"fa-IR");
+  return t("panelCaps",{
+    duration: days > 0 ? t("panelDurationDays",{n:num(days)}) : t("panelNoDuration"),
+    cap: cap > 0 ? t("panelCapUsers",{n:num(cap)}) : t("unlimited")});
+}
+function panelProductText(p){
+  const P = S.panel||{};
+  let line = (p.name ? p.name+" ("+panelModeText(p.billing_mode)+")" : panelModeText(p.billing_mode))
+    + " · " + panelCapsText(p.duration_days, p.max_users);
+  if (p.billing_mode==="manual"){
+    line += " · " + t("panelTraffic",{cap:p.traffic_cap_gb>0 ? p.traffic_cap_gb+" "+t("gb") : t("unlimited")});
+    line += " · " + t("panelPrice",{price:fmt(p.price)});
+  } else {
+    line += " · " + t("panelCost",{fixed:fmt(P.fixed_hourly),user:fmt(P.user_hourly),min:fmt(P.min_balance)});
+  }
+  return line;
+}
 function panelDue(){
   const P = S.panel||{};
   if (!P.enabled) return null;
-  if (P.has_panel){
+  if (P.has_panel && !panelRenewMode){
     const v = parseAmountFa($("panelAmount").value);
     return v > 0 ? v : null;
   }
-  return P.min_balance || null;
+  const product = selectedPanelProductObj();
+  if (!product) return null;
+  return product.billing_mode==="manual" ? (product.price||null) : (P.min_balance||null);
+}
+function renderPanelProducts(){
+  const P = S.panel||{};
+  const buying = !P.has_panel || panelRenewMode;
+  const list = panelProductList();
+  if (!buying || !list.length){
+    $("panelProducts").innerHTML = buying && P.enabled && !list.length
+      ? '<div class="muted">'+esc(t("panelNoProduct"))+'</div>' : "";
+    return;
+  }
+  const sel = selectedPanelProductObj();
+  $("panelProducts").innerHTML = list.map(p =>
+    '<button type="button" role="radio" aria-checked="'+(sel&&sel.id===p.id)+'" class="card plan'+
+    (sel&&sel.id===p.id?" sel":"")+'" data-panel-product="'+esc(p.id)+'"><span>'+
+    esc(panelProductText(p))+'</span></button>').join("");
+  document.querySelectorAll("[data-panel-product]").forEach(el=>{
+    el.onclick=()=>{ selectedPanelProduct = el.dataset.panelProduct; hideCardBoxes(); renderPanel(); bindPay(); };
+  });
 }
 
 function renderPanel(){
@@ -456,18 +520,33 @@ function renderPanel(){
   $("panelCard").classList.toggle("hide", !P.enabled);
   if (!P.enabled) return;
   if (P.has_panel){
-    $("panelInfo").textContent = t("panelUser",{name:P.username||"",balance:fmt(P.balance),min:fmt(P.min_charge)});
-    $("panelAmount").classList.remove("hide");
+    const manual = P.billing_mode==="manual";
+    if (manual) panelRenewMode = true;
+    $("panelInfo").textContent = manual
+      ? t("panelType",{type:panelModeText(P.billing_mode)})+" · "+(P.username||"")
+      : t("panelUser",{name:P.username||"",balance:fmt(P.balance),min:fmt(P.min_charge)})
+        +" · "+t("panelType",{type:panelModeText(P.billing_mode)});
+    let caps = t("panelCapsCurrent") + panelCapsText(P.current_duration_days, P.current_max_users);
+    if (manual){
+      caps += " · " + t("panelTraffic",{cap:P.traffic_cap_gb>0 ? P.traffic_cap_gb+" "+t("gb") : t("unlimited")})
+        + " · " + t("panelUsed",{used:P.traffic_used_gb||0});
+    }
+    $("panelCaps").textContent = caps;
+    $("panelAmount").classList.toggle("hide", panelRenewMode || manual);
     $("panelTrial").classList.add("hide");
+    $("panelRenewToggle").classList.toggle("hide", manual);
+    $("panelRenewToggle").textContent = panelRenewMode ? t("panelChargeBtn") : t("panelRenewBtn");
   } else {
-    $("panelInfo").textContent = t("panelCost",{fixed:fmt(P.fixed_hourly),user:fmt(P.user_hourly),min:fmt(P.min_balance)});
+    panelRenewMode = false;
+    $("panelInfo").textContent = "";
+    $("panelCaps").textContent = t("panelCapsTrial") + panelCapsText(P.trial_days, P.trial_max_users);
     $("panelAmount").classList.add("hide");
     $("panelTrial").classList.remove("hide");
-    // Trial length is the shop setting from the backend state,
-    // never a hardcoded day count on the button.
+    $("panelRenewToggle").classList.add("hide");
     const trialDays = P.trial_days > 0 ? P.trial_days : 1;
     $("panelTrial").textContent = t("panelTrial",{days:trialDays.toLocaleString(LANG==="en"?"en-US":"fa-IR")});
   }
+  renderPanelProducts();
   $("panelButtons").innerHTML = payButtonsHTML("panel");
   validatePanel();
   $("panelCardNumber").textContent = S.card_number||"";
@@ -483,6 +562,15 @@ function hideCardBoxes(){
   ["cardBox","panelCardBox","topupCardBox"].forEach(id=>$(id).classList.add("hide"));
   ["cardAmount","panelCardAmount","topupCardAmount"].forEach(id=>{ $(id).textContent=""; });
 }
+// The fixed tab bar grows when a long label wraps (narrow phone,
+// English "Subscriptions"): body bottom padding follows its real
+// height so the last card/button is never under the bar.
+function syncTabsPad(){
+  const tabs = $("tabs");
+  if (!tabs || tabs.classList.contains("hide")) return;
+  document.documentElement.style.setProperty("--tabs-h", tabs.offsetHeight+"px");
+}
+window.addEventListener("resize", syncTabsPad);
 function render(){
   if (!S) return;
   const focusSel = focusIdentity(document.activeElement);
@@ -506,6 +594,19 @@ function render(){
       const lum = 0.2126*lin[0]+0.7152*lin[1]+0.0722*lin[2];
       document.documentElement.style.setProperty("--on-accent",
         (lum+0.05)/0.054 >= 1.05/(lum+0.05) ? "#0b0b0f" : "#ffffff");
+      // A dark accent as a border/outline/link on the dark page is
+      // invisible: derive a lightened variant for those roles
+      // (focus outline, selected plan, banner, pay link) until it
+      // clears 3:1 against the page background. The accent itself
+      // still fills buttons, with --on-accent text.
+      let rgb = [16,8,0].map(sh=>(n>>sh)&255);
+      const lumOf = c => { const l=c.map(v=>{ const x=v/255;
+        return x<=0.03928 ? x/12.92 : Math.pow((x+0.055)/1.055,2.4); });
+        return 0.2126*l[0]+0.7152*l[1]+0.0722*l[2]; };
+      for (let i=0;i<24 && (lumOf(rgb)+0.05)/0.054 < 3;i++)
+        rgb = rgb.map(v=>Math.round(v+(255-v)*0.12));
+      document.documentElement.style.setProperty("--accent-line",
+        "#"+rgb.map(v=>v.toString(16).padStart(2,"0")).join(""));
     }
   }
   if (S.logo) { const lg = $("logo"); lg.src = S.logo; lg.style.display = "block"; }
@@ -651,6 +752,7 @@ function render(){
     if (el && !clearDrafts[id]) el.value=drafts[id];
   });
   clearDrafts={};
+  syncTabsPad();
   restoreFocus(focusSel);
 }
 
@@ -695,7 +797,7 @@ function bindPay(){
 function validatePanel(){
   if (!S) return true;
   const P = S.panel||{};
-  if (!P.enabled || !P.has_panel){
+  if (!P.enabled || !P.has_panel || panelRenewMode || P.billing_mode==="manual"){
     $("panelAmount").setAttribute("aria-invalid","false");
     $("panelError").textContent = "";
     return true;
@@ -738,13 +840,16 @@ async function doPay(scope, method, gw, receipt){
       expected_wallet_share: method.indexOf("wallet_")===0 ? S.balance : undefined});
   } else if (scope==="panel"){
     const P = S.panel||{};
+    const buying = !P.has_panel || panelRenewMode;
+    const product = buying ? selectedPanelProductObj() : null;
+    if (buying && !product){ msg(t("panelSelectProduct")); return; }
     const amount = panelDue();
-    if (!amount){ msg(P.has_panel ? t("enterPanelAmount") : t("panelAmountUnknown")); return; }
-    if (P.has_panel && P.min_charge && amount < P.min_charge){
+    if (!amount){ msg(P.has_panel && !panelRenewMode ? t("enterPanelAmount") : t("panelAmountUnknown")); return; }
+    if (P.has_panel && !panelRenewMode && P.min_charge && amount < P.min_charge){
       msg(t("panelBad",{min:fmt(P.min_charge)})); $("panelAmount").setAttribute("aria-invalid","true"); $("panelAmount").focus(); return;
     }
-    r = await api(P.has_panel ? "panel_charge" : "panel_buy", {
-      amount:amount, pay_method:method, online_id:gw, receipt:receipt,
+    r = await api(P.has_panel && !panelRenewMode ? "panel_charge" : "panel_buy", {
+      product_id: product ? product.id : "", amount:amount, pay_method:method, online_id:gw, receipt:receipt,
       expected_wallet_share: method.indexOf("wallet_")===0 ? S.balance : undefined});
   } else {
     if (!validateTopup()){ msg(t("topupBad",{min:fmt(S.topup_min),max:fmt(S.topup_max)})); return; }
@@ -769,7 +874,7 @@ async function doPay(scope, method, gw, receipt){
       const a = document.createElement("a");
       a.href = r.pay_url;
       a.textContent = t("payLink");
-      a.style.color = "var(--accent)";
+      a.style.color = "var(--accent-line)";
       a.onclick = e => { if (tg && tg.openLink){ e.preventDefault(); tg.openLink(r.pay_url); } };
       m.appendChild(a);
     }
@@ -859,7 +964,16 @@ $("couponCheck").onclick = async()=>{
     $("payButtons").innerHTML = payButtonsHTML("buy"); bindPay();
     msg(t("couponValid"), true);
   }
-  else msg(serverMsg(r)||t("couponInvalid"));
+  else {
+    // A rejected re-check must not keep the previous discount:
+    // due, discount line and pay buttons return to the
+    // no-coupon (full price) state.
+    currentDue = null;
+    $("dueLine").textContent = "";
+    $("coupon").setAttribute("aria-invalid","true");
+    $("payButtons").innerHTML = payButtonsHTML("buy"); bindPay();
+    msg(serverMsg(r)||t("couponInvalid"));
+  }
 };
 $("coupon").addEventListener("input", ()=>{
   $("coupon").removeAttribute("aria-invalid");
@@ -880,6 +994,7 @@ $("panelAmount").addEventListener("input", ()=>{
   $("panelCardBox").classList.add("hide"); renderPanel(); bindPay();
 });
 $("topupAmount").addEventListener("input", ()=>{ $("topupCardBox").classList.add("hide"); validateTopup(); });
+$("panelRenewToggle").onclick = ()=>{ panelRenewMode = !panelRenewMode; renderPanel(); };
 $("panelTrial").onclick = async()=>{
   const r = await api("panel_trial", {});
   if (!r.ok){ msg(serverMsg(r)||t("panelTrialFailed")); return; }

@@ -58,5 +58,5 @@ test('miniapp api: servers expose only any_online', () => {
   const api = readGo('internal/web/sales_miniapp.go')
   assert.match(api, /return map\[string\]any\{"any_online": anyOnline\}/)
   assert.doesNotMatch(api, /"online": online, "total": total/)
-  assert.match(api, /panel\["trial_days"\] = trialDays/)
+  assert.match(api, /panel\["trial_days"\] = rt\.panelTrialDays\(\)/)
 })

@@ -360,20 +360,32 @@ func (rt *salesBotRuntime) walletUser(userID int64) *salesBotUser {
 	return u
 }
 
+func walletTxnKey(userID int64, kind, orderID string) string {
+	return strconv.FormatInt(userID, 10) + "|" + kind + "|" + orderID
+}
+
 // walletMove applies one ledger movement. A debit that would take
 // the balance negative is refused whole (ok=false, nothing moves).
 // The caller saves state; balance + ledger entry commit together.
 func (rt *salesBotRuntime) walletMove(userID, delta int64, kind, orderID string) (int64, bool) {
 	u := rt.walletUser(userID)
 	// Idempotent credits: a settle retry after a save failure must
-	// not credit the same order twice.
+	// not credit the same order twice. Indexed lookup (round 15):
+	// the old scan of the whole ledger per credit was O(n^2) in a
+	// bulk charge.
 	if delta > 0 && orderID != "" {
 		switch kind {
 		case "topup_card", "topup_online", "cashback", "commission", "gift", "admin_adjust":
-			for _, txn := range rt.state.WalletTxns {
-				if txn.TelegramUser == userID && txn.Kind == kind && txn.OrderID == orderID {
-					return u.WalletBalance, true
+			if rt.walletTxnSeen == nil {
+				rt.walletTxnSeen = make(map[string]bool, len(rt.state.WalletTxns))
+				for _, txn := range rt.state.WalletTxns {
+					if txn.OrderID != "" {
+						rt.walletTxnSeen[walletTxnKey(txn.TelegramUser, txn.Kind, txn.OrderID)] = true
+					}
 				}
+			}
+			if rt.walletTxnSeen[walletTxnKey(userID, kind, orderID)] {
+				return u.WalletBalance, true
 			}
 		}
 	}
@@ -392,6 +404,9 @@ func (rt *salesBotRuntime) walletMove(userID, delta int64, kind, orderID string)
 	})
 	if len(rt.state.WalletTxns) > shopWalletTxnCap {
 		rt.state.WalletTxns = rt.state.WalletTxns[len(rt.state.WalletTxns)-shopWalletTxnCap:]
+	}
+	if rt.walletTxnSeen != nil && orderID != "" {
+		rt.walletTxnSeen[walletTxnKey(userID, kind, orderID)] = true
 	}
 	if delta > 0 && !rt.suppressWalletEvent {
 		switch kind {
@@ -1235,6 +1250,8 @@ func checkoutErrText(lang, code string) string {
 		return shopText(lang, "رسید پرداخت را وارد کنید.", "Enter the payment receipt.")
 	case code == "card_missing":
 		return sbTr(lang, "card_missing")
+	case code == "panel_manual":
+		return shopText(lang, "پنل شما دستی است و کیف پول ندارد؛ برای ادامهٔ سرویس از بخش پنل آن را تمدید کنید. مبلغی از شما گرفته نشده است.", "Your panel is Manual and has no wallet; renew it from the panel section to continue service. No money was taken.")
 	case code == "panel_disabled":
 		return shopText(lang, "پنل شما غیرفعال است؛ خرید یا شارژ پنل ممکن نیست. برای فعال‌سازی با پشتیبانی همین ربات در تماس باشید؛ مبلغی از شما گرفته نشده است.", "Your panel is disabled; buying or charging it is not possible. Contact this bot's support to re-enable it; no money was taken.")
 	case code == "no_sub":

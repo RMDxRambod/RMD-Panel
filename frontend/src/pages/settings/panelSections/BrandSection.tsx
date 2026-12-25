@@ -45,7 +45,13 @@ export default function BrandSection() {
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{L('Neon colour', 'رنگ نئون')}</Typography.Text>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 6, flexWrap: 'wrap' }}>
             <ColorPicker value={neon} disabled={!brand.data || saveBrand.isPending} onChange={(c) => setNeon(c.toHexString())} showText />
-            <Button type="text" size="small" loading={saveBrand.isPending} disabled={!brand.data || saveBrand.isPending} onClick={() => saveBrand.mutate({ neon_color: '' })}>
+            <Button type="text" size="small" loading={saveBrand.isPending} disabled={!brand.data || saveBrand.isPending} onClick={() => saveBrand.mutate({ neon_color: '' }, {
+                // The seed hook preserves unsaved typing, so after a
+                // reset it would keep the picker (and the contrast
+                // warning) on the unsaved colour. Land the form on
+                // the colour the server now reports as active.
+                onSuccess: (b) => setNeon(b.customer_neon_color || b.neon_color || b.default_neon_color),
+              })}>
               {L('Use default colour', 'رنگ پیش‌فرض')}
             </Button>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>

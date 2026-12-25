@@ -411,8 +411,12 @@ func restoreBackupArchiveLocked(db *database.DB, archive []byte, passphrase stri
 	fallback := masterFallback{}
 	if !present.resellers {
 		if list, err := db.ListResellers(); err == nil {
+			fallback.caps = map[string]int{}
 			for _, r := range list {
 				fallback.resellers = append(fallback.resellers, r.ID)
+				if r.UserCapEnforced && r.MaxUsers > 0 {
+					fallback.caps[r.ID] = r.MaxUsers
+				}
 			}
 		}
 	}
@@ -931,6 +935,9 @@ func (m masterPresence) all() bool {
 
 type masterFallback struct {
 	resellers, gateways, nodes []string
+	// caps: enforced user cap per surviving reseller (archives
+	// that do not carry a resellers section).
+	caps map[string]int
 }
 
 // validHexHash reports a hex SHA-256 digest (credential/join/update
@@ -995,7 +1002,8 @@ func validateMasterRefs(payload *backupPayload, present masterPresence, fallback
 		default:
 			return fmt.Errorf("backup reseller %q has invalid node_mode %q", r.ID, r.NodeMode)
 		}
-		if r.MaxUsers < 0 || r.TrafficCapBytes < 0 || r.ExpiresAt < 0 ||
+		if r.MaxUsers < 0 || r.MaxUsers > 1000000 || r.TrafficCapBytes < 0 || r.ExpiresAt < 0 ||
+			r.PanelOfferExpiresAt < 0 ||
 			r.BotTrialDays < 0 || r.BotReferralPercent < 0 || r.BotReferralPercent > 100 {
 			return fmt.Errorf("backup reseller %q has negative or out-of-range caps", r.ID)
 		}
@@ -1023,11 +1031,11 @@ func validateMasterRefs(payload *backupPayload, present masterPresence, fallback
 		}
 		wallets[w.ResellerID] = true
 		switch w.BillingMode {
-		case database.BillingLegacy, database.BillingTrial, database.BillingPayg, "":
+		case database.BillingLegacy, database.BillingTrial, database.BillingPayg, database.BillingManual, "":
 		default:
 			return fmt.Errorf("backup contains an invalid billing mode")
 		}
-		if w.TrialEndsAt < 0 || w.LastBilledAt < 0 {
+		if w.TrialEndsAt < 0 || w.LastBilledAt < 0 || w.ManualTrafficUsedBytes < 0 {
 			return fmt.Errorf("backup wallet for %q has negative timestamps", w.ResellerID)
 		}
 	}
@@ -1156,6 +1164,36 @@ func validateMasterRefs(payload *backupPayload, present masterPresence, fallback
 		}
 		if c.NodeID != "" && !nodes[c.NodeID] && !database.IsDefaultInternalNode(c.NodeID) {
 			return fmt.Errorf("backup subscriber references unknown node %q", c.NodeID)
+		}
+	}
+	// Enforced user cap: an archive whose reseller users exceed
+	// the enforced cap (panel-offer/admin cap) is refused whole,
+	// before any write — restore never lands an over-cap panel
+	// and never silently drops users to fit. Legacy grandfathered
+	// over-cap state (cap not enforced) restores as before; new
+	// creates stay blocked until under the cap.
+	enforcedCaps := map[string]int{}
+	for id, capUsers := range fallback.caps {
+		enforcedCaps[id] = capUsers
+	}
+	for _, r := range payload.Resellers {
+		if r.UserCapEnforced && r.MaxUsers > 0 {
+			enforcedCaps[r.ID] = r.MaxUsers
+		} else {
+			delete(enforcedCaps, r.ID)
+		}
+	}
+	if len(enforcedCaps) > 0 {
+		counts := map[string]int{}
+		for _, c := range payload.Clients {
+			if c.OwnerResellerID != "" {
+				counts[c.OwnerResellerID]++
+			}
+		}
+		for id, capUsers := range enforcedCaps {
+			if counts[id] > capUsers {
+				return fmt.Errorf("backup refused: reseller %q has %d users, over its enforced user cap of %d (بازیابی رد شد: تعداد کاربر نماینده از سقف %d بیشتر است)", id, counts[id], capUsers, capUsers)
+			}
 		}
 	}
 	// Reseller node assignments must name nodes that will exist.

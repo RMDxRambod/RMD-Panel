@@ -746,7 +746,62 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			shop.BulkRuns[in.IdempotencyKey] = run
 			return save()
 		}
+		// Round 15: the journal persists in BATCHES, not after
+		// every user/sub. The old per-user persistRun rewrote the
+		// whole bot state (users, orders, tickets, ledger) under
+		// salesBotMu for every single user — O(n^2) bytes and a
+		// frozen bot for the whole charge. Crash safety does not
+		// need per-user saves:
+		//   - bot-wallet moves and the done-list live in the same
+		//     state record, so an unsaved batch is simply redone
+		//     on resume (balance and journal roll back together);
+		//   - panel credits commit immediately and are idempotent
+		//     by the deterministic order id, so redoing a batch
+		//     never double-credits;
+		//   - renewals stamp the batch marker on each client
+		//     record (RenewClientsBulkOnce), so a resume never
+		//     extends the same batch twice.
+		const bulkPersistBatch = 50
+		sincePersist := 0
+		// Panel-credit webhook events batch with the journal
+		// (round 15): emitting per credit rewrote the whole
+		// outbox queue per user while the delivery worker lagged
+		// behind the loop. Events flush at each batch boundary,
+		// before the journal save, so a save failure cannot strand
+		// a committed credit's event in memory.
+		var panelEvents []pendingPublicEvent
+		flushPanelEvents := func() {
+			if len(panelEvents) > 0 {
+				ws.emitPublicEvents(panelEvents)
+				panelEvents = nil
+			}
+		}
+		maybePersist := func() error {
+			sincePersist++
+			if sincePersist < bulkPersistBatch {
+				return nil
+			}
+			sincePersist = 0
+			flushPanelEvents()
+			return persistRun()
+		}
 		if in.Amount > 0 {
+			// Panel-owner lookup built once (the old helper listed
+			// every reseller per user).
+			var panelByTelegram map[string]string
+			if in.Mode == "panel" || in.Mode == "smart" {
+				panelByTelegram = map[string]string{}
+				if resellers, err := ws.db.ListResellers(); err == nil {
+					for _, r := range resellers {
+						if r.TelegramUserID == "" {
+							continue
+						}
+						if _, seen := panelByTelegram[r.TelegramUserID]; !seen {
+							panelByTelegram[r.TelegramUserID] = r.ID
+						}
+					}
+				}
+			}
 			for _, u := range st.Users {
 				if u == nil || st.BlockedUsers[strconv.FormatInt(u.ID, 10)] || doneUsers[u.ID] {
 					continue
@@ -754,12 +809,18 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 				orderID := "bulk:" + in.IdempotencyKey + ":" + strconv.FormatInt(u.ID, 10)
 				chargedUser := false
 				if in.Mode == "panel" || in.Mode == "smart" {
-					if ws.creditPanelWalletByTelegram(u.ID, in.Amount, orderID) {
-						chargedUser = true
-					} else if in.Mode == "panel" {
+					if resellerID, ok := panelByTelegram[strconv.FormatInt(u.ID, 10)]; ok {
+						_, _, event, err := ws.creditResellerWalletPending(resellerID, in.Amount,
+							"admin_adjust", orderID, time.Now().Unix(), "شارژ همگانی")
+						chargedUser = err == nil
+						if event != nil {
+							panelEvents = append(panelEvents, *event)
+						}
+					}
+					if !chargedUser && in.Mode == "panel" {
 						run.DoneUsers = append(run.DoneUsers, u.ID)
 						doneUsers[u.ID] = true
-						if err := persistRun(); err != nil {
+						if err := maybePersist(); err != nil {
 							return nil, err
 						}
 						continue
@@ -775,27 +836,58 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 				}
 				run.DoneUsers = append(run.DoneUsers, u.ID)
 				doneUsers[u.ID] = true
-				// Journal after EVERY user: state (bot wallet) and
-				// the done-list commit in the same save; panel
-				// credits are idempotent by the deterministic
-				// order id even if this save is the crash point.
-				if err := persistRun(); err != nil {
+				if err := maybePersist(); err != nil {
 					return nil, err
 				}
 			}
+			flushPanelEvents()
+			if err := persistRun(); err != nil {
+				return nil, err
+			}
+			sincePersist = 0
 		}
 		if in.Days > 0 && ws.clients != nil {
 			seenSub := map[string]bool{}
+			var subIDs []string
 			for _, sub := range st.Subscriptions {
-				if seenSub[sub.PanelClientID] || doneSubs[sub.PanelClientID] {
+				if sub.PanelClientID == "" || seenSub[sub.PanelClientID] || doneSubs[sub.PanelClientID] {
 					continue
 				}
 				seenSub[sub.PanelClientID] = true
-				if err := ws.clients.RenewClient(sub.PanelClientID, in.Days); err == nil {
-					run.Extended++
+				subIDs = append(subIDs, sub.PanelClientID)
+			}
+			bulkSum := sha256.Sum256([]byte(in.IdempotencyKey))
+			bulkID := hex.EncodeToString(bulkSum[:8])
+			for start := 0; start < len(subIDs); start += bulkPersistBatch {
+				chunk := subIDs[start:min(start+bulkPersistBatch, len(subIDs))]
+				renewed, _ := ws.clients.RenewClientsBulkOnce(chunk, in.Days, in.IdempotencyKey)
+				run.Extended += len(renewed)
+				for _, id := range chunk {
+					run.DoneSubs = append(run.DoneSubs, id)
+					doneSubs[id] = true
 				}
-				run.DoneSubs = append(run.DoneSubs, sub.PanelClientID)
-				doneSubs[sub.PanelClientID] = true
+				// Announce before the journal save: a crash in
+				// between replays this chunk on resume (markers
+				// prevent a double extension) and re-emits with
+				// the same bulk_id, so receivers can dedupe.
+				if len(renewed) > 0 {
+					events := make([]pendingPublicEvent, 0, len(renewed))
+					for _, c := range renewed {
+						var expires int64
+						if !c.ExpiresAt.IsZero() {
+							expires = c.ExpiresAt.Unix()
+						}
+						events = append(events, pendingPublicEvent{
+							event: "client.renewed",
+							data: map[string]any{
+								"id": c.ID, "name": c.Name, "days": in.Days,
+								"enabled": c.Enabled, "owner_reseller_id": c.OwnerResellerID,
+								"expires_at": expires, "bulk_id": bulkID,
+							},
+						})
+					}
+					ws.emitPublicEvents(events)
+				}
 				if err := persistRun(); err != nil {
 					return nil, err
 				}
@@ -1138,26 +1230,4 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}, nil
 	}
 	return nil, fmt.Errorf("unknown action %q", req.Action)
-}
-
-// creditPanelWalletByTelegram tops up the PAYG panel wallet of the
-// reseller this Telegram user bought (bulk charge smart/panel modes).
-func (ws *WebServer) creditPanelWalletByTelegram(telegramID, amount int64, orderID string) bool {
-	if ws.db == nil || amount <= 0 {
-		return false
-	}
-	resellers, err := ws.db.ListResellers()
-	if err != nil {
-		return false
-	}
-	for _, r := range resellers {
-		// Owner identity, not the bot admin: charging by admin id
-		// could credit a panel the user merely operates.
-		if r.TelegramUserID != strconv.FormatInt(telegramID, 10) {
-			continue
-		}
-		_, _, err := ws.creditResellerWallet(r.ID, amount, "admin_adjust", orderID, time.Now().Unix(), "شارژ همگانی")
-		return err == nil
-	}
-	return false
 }

@@ -224,7 +224,7 @@ func readCertLeaf(path string) (*x509.Certificate, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("no certificate path configured")
 	}
-	data, err := os.ReadFile(path)
+	data, err := readStateFileBounded(path, 1<<20)
 	if err != nil {
 		return nil, err
 	}

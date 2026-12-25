@@ -63,11 +63,11 @@ body {
   color: #00ff41;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   display: flex;
-  align-items: center;
-  justify-content: center;
   min-height: 100vh;
   min-height: 100dvh;
-  overflow: hidden;
+  /* A long brand on a narrow/short screen must scroll, never clip:
+     only the horizontal axis is locked (canvas is fixed anyway). */
+  overflow-x: hidden;
 }
 #matrix {
   position: fixed;
@@ -79,7 +79,11 @@ body {
 .brand {
   position: relative;
   text-align: center;
-  padding: 0 1.5rem;
+  /* margin:auto centres when it fits and lets the page scroll
+     when it does not (align-items:center clips the top). */
+  margin: auto;
+  max-width: 100%;
+  padding: 1.5rem;
 }
 .brand h1 {
   margin: 0;
@@ -277,6 +281,11 @@ func (ws *WebServer) landingPageForHost(host string) string {
 				`<html lang="en">`, `<html lang="fa" dir="rtl">`,
 				"letter-spacing: .35em;", "letter-spacing: normal;",
 				"text-indent: .35em;", "text-indent: 0;",
+				// The reduced-motion fallback carries the brand
+				// itself for a reseller: its tracking and
+				// break-all would disconnect Persian letters.
+				"letter-spacing: .2em;", "letter-spacing: normal;",
+				"word-break: break-all;", "word-break: normal; overflow-wrap: anywhere;",
 			).Replace(page)
 			break
 		}

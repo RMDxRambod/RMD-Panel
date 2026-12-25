@@ -211,7 +211,7 @@ flowchart TB
 - Admin can lock/reset a reseller's theme and domain, and revoke their session.
 
 ### Sales
-- Main Telegram bot: sells DNS subscriptions **and** reseller accounts; reseller panels are created with no upfront fee and charged per minute from their panel wallet (fixed panel fee + per active user, unlimited users, 1–5 devices per user).
+- Main Telegram bot: sells DNS subscriptions **and** reseller accounts; reseller panels are created with no upfront fee and charged per minute from their panel wallet (fixed panel fee + per active user, an optional per-panel user cap — 0 = unlimited — and 1–5 devices per user).
 - Per-reseller Telegram bot for their own users.
 - Card-to-card by default (receipt upload, manual approval), optional seller-configured online gateways, wallet and split wallet+online/card payments with the shares shown before paying, order codes, rejection reasons, re-upload, trials, renewals, expiry reminders, FAQ, rules acceptance.
 - No buyer name or phone number is collected. Webhooks register themselves — no manual cron.
@@ -284,6 +284,20 @@ When creating a reseller, the admin picks one of two modes:
 
 Either way the reseller only ever sees their own users, orders and revenue —
 never the admin's or another reseller's data.
+
+**User cap per reseller panel.** Besides the panel duration/expiry, every
+reseller panel can have a maximum number of users (`max_users`, **0 =
+unlimited**). The cap also applies to Pay-as-you-go panels. Set the default
+for panels sold from the bot under **Bot web panel → Panel sales → "User cap
+per sold panel (0 = unlimited)"** (also in **Resellers → Pay-as-you-go panel
+sales**), and override it per reseller in **Resellers → Edit reseller →
+"User cap (0 = unlimited)"**; the reseller list shows current usage against
+the cap (for example "3 of 10 users"). On the host panel, each reseller sale
+offer carries its own `max_users` next to its duration. The free panel trial
+is **1 day / 5 users** by default (duration and user cap are configurable
+next to each other in the bot web panel). Renewing or re-buying a panel
+updates the cap to the newly purchased offer's cap, and deleting a user
+frees a slot immediately.
 
 ---
 

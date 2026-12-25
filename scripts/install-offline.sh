@@ -30,13 +30,66 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="/opt/whiteprivatedns"
 
+# secure_lock_open <fd> <path> [root|any]: open the lock file
+# on <fd> without following a symlink and without truncating
+# anything (round 15). The lock path is predictable in a
+# world-writable /run/lock: a planted symlink used to redirect
+# a root `exec 9>...` onto another file, and a swapped inode
+# split the lock so two operations both believed they held it.
+# `<>` never truncates; after opening, the fd must be the same
+# regular-file inode the path names (not a link), owned by
+# root/this user (policy root) and not group/other-writable.
+# Returns non-zero on any doubt; callers must not continue
+# without the lock.
+secure_lock_open() {
+    local _fd="$1" _path="$2" _policy="${3:-root}"
+    case "${_fd}" in ''|*[!0-9]*) return 1 ;; esac
+    mkdir -p "$(dirname "${_path}")" 2>/dev/null || return 1
+    [ -L "${_path}" ] && return 2
+    eval "exec ${_fd}<>\"\$2\"" || return 1
+    local _fd_inode _path_inode _owner _mode _perm
+    _fd_inode="$(stat -L -c %i "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _path_inode="$(stat -c %i "${_path}" 2>/dev/null || true)"
+    _owner="$(stat -L -c %u "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    _mode="$(stat -L -c %a "/proc/self/fd/${_fd}" 2>/dev/null || true)"
+    if [ -L "${_path}" ] || [ ! -f "/proc/self/fd/${_fd}" ] \
+        || [ -z "${_fd_inode}" ] || [ "${_fd_inode}" != "${_path_inode}" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 2
+    fi
+    if [ "${_policy}" = "root" ] \
+        && [ "${_owner}" != "0" ] && [ "${_owner}" != "$(id -u)" ]; then
+        eval "exec ${_fd}>&-" || true
+        return 3
+    fi
+    case "${_mode}" in ''|*[!0-9]*) _perm=0 ;; *) _perm=$((8#${_mode})) ;; esac
+    if [ $((_perm & 022)) -ne 0 ]; then
+        if [ "${_owner}" = "$(id -u)" ] && [ ! -L "${_path}" ]; then
+            chmod 0644 "${_path}" 2>/dev/null || {
+                eval "exec ${_fd}>&-" || true
+                return 3
+            }
+        elif [ "${_policy}" = "root" ]; then
+            eval "exec ${_fd}>&-" || true
+            return 3
+        fi
+    fi
+    return 0
+}
+
 # Shared per-install lock with update.sh/uninstall/restore/migrate:
 # fragmented locks let two operations interleave stop/replace/
 # rollback on this install. migrate-from-v1 holds it and passes
 # RMD_LEGACY_LOCK_HELD=1 when exec'ing this installer.
-if [ "${RMD_LEGACY_LOCK_HELD:-0}" != "1" ] && command -v flock >/dev/null 2>&1; then
-    mkdir -p /run/lock 2>/dev/null || true
-    exec 9>/run/lock/whiteprivatedns-install.lock
+if [ "${RMD_LEGACY_LOCK_HELD:-0}" != "1" ]; then
+    if ! command -v flock >/dev/null 2>&1; then
+        echo -e "${RED}[Error] flock is unavailable and the install lock cannot be taken; nothing was changed. Install util-linux and re-run.${NC}" >&2
+        exit 1
+    fi
+    if ! secure_lock_open 9 /run/lock/whiteprivatedns-install.lock root; then
+        echo -e "${RED}[Error] The install lock file is unsafe (symlink, wrong owner/permissions or unwritable); refusing to continue without a lock. Nothing was changed.${NC}" >&2
+        exit 1
+    fi
     if ! flock -n 9; then
         echo -e "${RED}[Error] Another install/update/uninstall operation is already running; nothing was changed.${NC}" >&2
         exit 1
@@ -184,14 +237,41 @@ fi
 # with a slash or ampersand in it corrupts the expression instead of failing;
 # it is also what the certificate is issued for. Anything that is not
 # a bare hostname is rejected before any of that happens.
+normalize_domain() {
+    # Trim, lowercase, strip one trailing dot.
+    local d="$1"
+    d="$(printf '%s' "$d" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+    printf '%s' "${d%.}"
+}
 validate_domain() {
-    case "$1" in
-        *[!a-zA-Z0-9.-]* | .* | *. | *..* | -* | "" ) return 1 ;;
+    # Same bar as the RMD panel CLI (round 15): example/IP/
+    # local/test placeholders and malformed labels are
+    # rejected in preflight, before anything is wiped --
+    # the old charset-only check accepted dns.example.com
+    # and 1.2.3.4 and failed only at certificate issuance,
+    # after the install had already replaced the old one.
+    local d="$1" label
+    case "$d" in
+        ""|.*|*.|*..*|*[!a-z0-9.-]*) return 1 ;;
+        *.*) : ;;
+        *) return 1 ;;
     esac
-    case "$1" in
-        *.*) return 0 ;;
-        *)   return 1 ;;
+    case "$d" in
+        example.*|*.example.*|*.example|*example.com*|*example.net*|*example.org*|\
+        yourdomain*|*.yourdomain*|your-domain*|*.your-domain*|mydomain*|*.mydomain*|\
+        placeholder*|*.placeholder*|localhost|*.localhost|*.local|*.test|*.invalid)
+            return 1 ;;
     esac
+    # An IP literal is not a domain.
+    case "$d" in *[!0-9.]*) : ;; *) return 1 ;; esac
+    local IFS=.
+    for label in $d; do
+        case "$label" in ""|-*|*-) return 1 ;; esac
+        [ "${#label}" -le 63 ] || return 1
+    done
+    # The TLD must not be all-numeric.
+    case "${d##*.}" in *[!0-9]*) : ;; *) return 1 ;; esac
+    [ "${#d}" -le 253 ]
 }
 
 # --- Round 9 preflight: domain/email/panel-port are collected
@@ -260,6 +340,8 @@ preflight_domain_email_port() {
     EXISTING_DOMAIN=""
     if [ -f "${INSTALL_DIR}/config.json" ]; then
         EXISTING_DOMAIN=$(sed -n 's/.*"domain":[[:space:]]*"\([^"]*\)".*/\1/p' "${INSTALL_DIR}/config.json" | head -1)
+        EXISTING_DOMAIN="$(normalize_domain "${EXISTING_DOMAIN}")"
+        validate_domain "${EXISTING_DOMAIN}" || EXISTING_DOMAIN=""
     fi
     echo ""
     echo -e "${BOLD}${YELLOW}Panel domain + HTTPS is REQUIRED.${NC}"
@@ -267,8 +349,8 @@ preflight_domain_email_port() {
     echo -e "${YELLOW}Point an A record at ${PUBLIC_IP} first, then enter the domain.${NC}"
     echo ""
     if [ -n "${WHITEPRIVATEDNS_DOMAIN:-}" ]; then
-        if validate_domain "${WHITEPRIVATEDNS_DOMAIN}"; then
-            USER_DOMAIN="${WHITEPRIVATEDNS_DOMAIN}"
+        if validate_domain "$(normalize_domain "${WHITEPRIVATEDNS_DOMAIN}")"; then
+            USER_DOMAIN="$(normalize_domain "${WHITEPRIVATEDNS_DOMAIN}")"
             echo -e "  ${GREEN}✓ Using domain from WHITEPRIVATEDNS_DOMAIN: ${USER_DOMAIN}${NC}"
         else
             echo -e "${RED}[Error] WHITEPRIVATEDNS_DOMAIN='${WHITEPRIVATEDNS_DOMAIN}' is not a valid hostname. Nothing was changed.${NC}" >&2
@@ -284,7 +366,8 @@ preflight_domain_email_port() {
             fi
             _default=""
             [ -n "${EXISTING_DOMAIN}" ] && _default="${EXISTING_DOMAIN}"
-            USER_DOMAIN=$(ask_user " ${BOLD}${CYAN}? Panel domain (A record -> ${PUBLIC_IP}) e.g. dns.example.com${_default:+ [$_default]}: ${NC}" "${_default}")
+            USER_DOMAIN=$(ask_user " ${BOLD}${CYAN}? Panel domain (A record -> ${PUBLIC_IP})${_default:+ [$_default]}: ${NC}" "${_default}")
+            USER_DOMAIN="$(normalize_domain "${USER_DOMAIN}")"
             if [ -z "$USER_DOMAIN" ]; then
                 echo -e "${RED}  A domain is required to continue. The panel cannot run on HTTP/IP.${NC}"
             elif ! validate_domain "$USER_DOMAIN"; then
