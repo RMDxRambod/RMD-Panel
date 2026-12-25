@@ -503,6 +503,30 @@ class StaticSafetyTest(unittest.TestCase):
             self.assertIsNotNone(panel_val, var)
             self.assertEqual(node_val.group(1), panel_val.group(1), var)
 
+    def test_panel_reinstall_helper_contract(self):
+        # نصب مجدد از داخل پنل: the root helper watches the agent's
+        # reinstall request file beside the staged-update metadata,
+        # runs the verified binary's apply-reinstall-request (never
+        # the request file as code), and the token can be scoped to
+        # the requesting connection. Lorena's initial install
+        # command stays byte-identical.
+        for needle in (
+            "reinstall-request.json",
+            "reinstall-request.json.processing",
+            "apply-reinstall-request",
+            "--new-token-panel",
+            "RMD_NODE_INSTALLER_LOCK_HELD",
+            "RMD_NODE_SKIP_UPDATE_WATCHER_START",
+            "TimeoutStartSec=1800s",
+            "curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install",
+        ):
+            self.assertIn(needle, self.text, needle)
+        resp = subprocess.run(
+            ["bash", str(SCRIPT), "reinstall", "--new-token-panel", "x"],
+            capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(resp.returncode, 0)
+        self.assertIn("--new-token-panel", resp.stderr)
+
     def test_unknown_option_rejected(self):
         resp = subprocess.run(["bash", str(SCRIPT), "install", "--sha256", "0" * 64],
                               capture_output=True, text=True, timeout=30)
@@ -636,6 +660,24 @@ class InstallTest(InstallerTestCase):
         self.assertNotIn("bin/rmd-node node apply-staged-update", update_unit)
         self.assertTrue((self.srv.root /
                          "etc/rmd-node-node1/apply-staged-update.sh").exists())
+        # Panel reinstall rides the same root helper/path unit: the
+        # watcher sees the agent's request file, the helper runs
+        # the verified binary's apply-reinstall-request, and the
+        # oneshot budget covers a full installer run.
+        self.assertIn("TimeoutStartSec=1800s", update_unit)
+        path_unit = (self.srv.root /
+                     "etc/systemd/system/rmd-node-node1-update.path"
+                     ).read_text(encoding="utf-8")
+        self.assertIn(
+            "PathExists=/opt/rmd-node-node1/data/reinstall-request.json",
+            path_unit)
+        helper = (self.srv.root /
+                  "etc/rmd-node-node1/apply-staged-update.sh"
+                  ).read_text(encoding="utf-8")
+        self.assertIn("apply-reinstall-request", helper)
+        self.assertIn(
+            'REINSTALL_REQ=/opt/rmd-node-node1/data/reinstall-request.json',
+            helper)
         env_file = self.srv.root / "etc/rmd-node-node1/node.env"
         self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
         # One-time code was spent outbound and scrubbed from its own

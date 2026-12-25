@@ -65,6 +65,13 @@ NODE_HEARTBEAT_INTERVAL_SECONDS = 30
 # after it they are refused and cleared.
 NODE_STALE_CREDENTIAL_TTL_SECONDS = 7 * 24 * 3600
 NODE_ONLINE_WINDOW_SECONDS = 120
+# Panel-requested node reinstall: the directive rides the node's
+# heartbeat answer and must be picked up (and finished) within
+# this window; after it the panel reports the outcome as unknown
+# instead of pretending success, and a fresh request may be made.
+NODE_REINSTALL_TTL_SECONDS = 30 * 60
+NODE_REINSTALL_STATES = ("running", "succeeded", "failed",
+                         "rolled_back")
 # Standard end-user service ports on a gateway. A random port is never
 # presented as the standard DNS service: consoles/routers only accept
 # DNS on 53, HTTPS/SNI on 443 and HTTP on 80. Gateway management is
@@ -1463,6 +1470,18 @@ CREATE TABLE IF NOT EXISTS gateways (
     -- When the update directive was issued; a newer issued_at tells
     -- the agent to retry a version it previously rolled back.
     update_issued_at INTEGER NOT NULL DEFAULT 0,
+    -- Panel-requested reinstall directive + node-reported status
+    -- (heartbeat contract: reinstall / reinstall_status). State:
+    -- '' | pending | running | succeeded | failed | rolled_back;
+    -- pending/running past reinstall_expires_at reads as expired
+    -- (unknown outcome), never as success. No token value here.
+    reinstall_id TEXT NOT NULL DEFAULT '',
+    reinstall_new_token INTEGER NOT NULL DEFAULT 0,
+    reinstall_requested_at INTEGER,
+    reinstall_expires_at INTEGER,
+    reinstall_state TEXT NOT NULL DEFAULT '',
+    reinstall_message TEXT NOT NULL DEFAULT '',
+    reinstall_status_updated_at INTEGER,
     arch TEXT NOT NULL DEFAULT '',
     uptime_seconds INTEGER,
     last_applied_config_version INTEGER,
@@ -2633,6 +2652,14 @@ def _migrate_db_inner(conn):
             ("update_sha256", "TEXT NOT NULL DEFAULT ''"),
             ("update_status", "TEXT NOT NULL DEFAULT ''"),
             ("update_issued_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("reinstall_id", "TEXT NOT NULL DEFAULT ''"),
+            ("reinstall_new_token",
+             "INTEGER NOT NULL DEFAULT 0"),
+            ("reinstall_requested_at", "INTEGER"),
+            ("reinstall_expires_at", "INTEGER"),
+            ("reinstall_state", "TEXT NOT NULL DEFAULT ''"),
+            ("reinstall_message", "TEXT NOT NULL DEFAULT ''"),
+            ("reinstall_status_updated_at", "INTEGER"),
             ("arch", "TEXT NOT NULL DEFAULT ''"),
             ("stats_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("guide_primary", "TEXT NOT NULL DEFAULT ''"),
@@ -7001,6 +7028,7 @@ MSG_FA = {
     "reseller_disabled": "نماینده غیرفعال شد؛ کاربرانش در تنظیمات بعدی "
                          "غیرفعال می‌شوند.",
     "reseller_deleted": "نماینده حذف شد؛ کاربرانش به مدیر منتقل شدند.",
+    "node_reinstall_requested": "درخواست نصب مجدد نود ثبت شد؛ در اتصال خودکار بعدی به نود می‌رسد و نتیجه فقط وقتی موفق است که خود نود گزارش کند.",
     "gateway_credential_rotated": "تعویض کلید اتصال شروع شد؛ کلید اتصالٔ جدید در اتصال خودکار بعدی تحویل و قدیمی بعد از اولین استفاده از جدید باطل می‌شود.",
     "advanced_saved": "تنظیمات پیشرفته ذخیره شد؛ در اتصال خودکار بعدی نودها اعمال می‌شود.",
     "cache_cleared": "درخواست خالی‌کردن کش ثبت شد؛ در اتصال خودکار بعدی (heartbeat) روی نودها اعمال می‌شود.",
@@ -7064,6 +7092,7 @@ MSG_EN = {
                          "in the next config.",
     "reseller_deleted": "Reseller deleted; its users moved to the "
                         "admin.",
+    "node_reinstall_requested": "Node reinstall requested; it reaches the node on its next heartbeat and only counts as successful when the node itself reports success.",
     "gateway_credential_rotated": "Credential rotation started; the new credential is delivered on the next heartbeat and the old one dies when the new one is first used.",
     "advanced_saved": "Advanced settings saved; they apply on the nodes' next heartbeat.",
     "cache_cleared": "Cache clear requested; it applies on the nodes' next heartbeat.",
@@ -15980,10 +16009,364 @@ def _node_token_status_text(gateway, now, lang):
         ago_text(_row_value(gateway, "last_heartbeat_at"), now, lang))
 
 
+def _reinstall_effective_state(gateway, now):
+    """Stored reinstall state as the panel must honestly show it.
+
+    '' = never requested. A pending/running request past its
+    expiry is 'expired' (outcome unknown / not confirmed) — it
+    is never upgraded to success without the node's own report.
+    """
+    if gateway is None or not _row_value(gateway, "reinstall_id"):
+        return ""
+    state = _row_value(gateway, "reinstall_state") or "pending"
+    expires = _row_value(gateway, "reinstall_expires_at")
+    if state in ("pending", "running") and expires and \
+            now > int(expires):
+        return "expired"
+    return state
+
+
+def _reinstall_directive(gateway, now):
+    """Heartbeat-answer `reinstall` field, or None.
+
+    Delivered to this gateway only, while the request is pending
+    or running and unexpired; the id lets the node dedupe a
+    directive it already picked up (a lost heartbeat answer is
+    simply re-delivered on the next heartbeat). Terminal or
+    expired requests are never sent again.
+    """
+    if gateway is None:
+        return None
+    if _reinstall_effective_state(gateway, now) not in (
+            "pending", "running"):
+        return None
+    return {
+        "id": _row_value(gateway, "reinstall_id"),
+        "new_token": bool(_row_value(gateway,
+                                     "reinstall_new_token")),
+        "requested_at": int(
+            _row_value(gateway, "reinstall_requested_at") or 0),
+        "expires_at": int(
+            _row_value(gateway, "reinstall_expires_at") or 0),
+    }
+
+
+def _sanitize_reinstall_message(message):
+    """Node-reported reinstall message, safe to store and show:
+    control characters dropped, any token-shaped value redacted,
+    capped short. The raw token must never reach UI or logs."""
+    text = "".join(ch for ch in str(message or "")
+                   if ch == "\n" or ord(ch) >= 32)
+    text = re.sub(r"rmd_(?:node|join)_[A-Za-z0-9_-]+",
+                  "[redacted]", text)
+    text = re.sub(r"(?i)bearer\s+\S+", "Bearer [redacted]", text)
+    return text.strip()[:200]
+
+
+def _record_reinstall_status(conn, gateway, fields, now, ip=""):
+    """Store the node's `reinstall_status` heartbeat report.
+
+    Only a report carrying the currently stored request id
+    counts (a superseded request's late report is ignored), and
+    a terminal state never regresses. A late terminal report
+    after expiry still lands: expiry means "unknown until the
+    node says otherwise", not a fabricated failure.
+    """
+    report = fields.get("reinstall_status")
+    if not report or gateway is None:
+        return
+    if not _row_value(gateway, "reinstall_id") or \
+            report["id"] != _row_value(gateway, "reinstall_id"):
+        return
+    stored = _row_value(gateway, "reinstall_state") or "pending"
+    if stored in ("succeeded", "failed", "rolled_back"):
+        return
+    state = report["state"]
+    message = _sanitize_reinstall_message(report.get("message"))
+    reported_at = int(report.get("updated_at") or 0)
+    requested_at = int(
+        _row_value(gateway, "reinstall_requested_at") or 0)
+    # Node clocks skew: keep the reported time only inside the
+    # plausible window, else stamp the panel's receipt time.
+    updated_at = reported_at if requested_at <= reported_at \
+        <= now + 300 else now
+    conn.execute(
+        "UPDATE gateways SET reinstall_state=?,"
+        "reinstall_message=?,reinstall_status_updated_at=?,"
+        "updated_at=? WHERE id=? AND reinstall_id=?",
+        (state, message, updated_at, now, gateway["id"],
+         report["id"]))
+    if state != stored or message != (
+            _row_value(gateway, "reinstall_message") or ""):
+        log_node_event(conn, gateway["id"],
+                       "node_reinstall_" + state, message, ip, now)
+
+
+def _start_node_reinstall(conn, gateway, now, new_token,
+                          owner_reseller_id, ip="", actor=""):
+    """Create a reinstall request; None on success, else an
+    error key: not_ready | rotation_pending | duplicate | lost.
+
+    The conditional UPDATE re-checks ownership and the
+    no-simultaneous-request rule atomically, so a stale owner or
+    a double submit can never queue a second reinstall.
+    """
+    if gateway["approval_status"] != "approved" or \
+            not gateway["credential_hash"]:
+        return "not_ready"
+    if gateway["pending_credential_enc"]:
+        return "rotation_pending"
+    if _reinstall_effective_state(gateway, now) in (
+            "pending", "running"):
+        return "duplicate"
+    request_id = str(uuid.uuid4())
+    cur = conn.execute(
+        "UPDATE gateways SET reinstall_id=?,"
+        "reinstall_new_token=?,reinstall_requested_at=?,"
+        "reinstall_expires_at=?,reinstall_state='pending',"
+        "reinstall_message='',reinstall_status_updated_at=NULL,"
+        "updated_at=? WHERE id=? AND owner_reseller_id=? "
+        "AND approval_status='approved' AND credential_hash<>'' "
+        "AND pending_credential_enc='' AND ("
+        "reinstall_id='' OR reinstall_state IN "
+        "('','succeeded','failed','rolled_back') "
+        "OR reinstall_expires_at IS NULL "
+        "OR reinstall_expires_at<?)",
+        (request_id, 1 if new_token else 0, now,
+         now + NODE_REINSTALL_TTL_SECONDS, now, gateway["id"],
+         owner_reseller_id, now))
+    if cur.rowcount == 0:
+        conn.rollback()
+        fresh = get_gateway(conn, gateway["id"])
+        if fresh is None or \
+                fresh["owner_reseller_id"] != owner_reseller_id:
+            return "lost"
+        if _reinstall_effective_state(fresh, now) in (
+                "pending", "running"):
+            return "duplicate"
+        if fresh["pending_credential_enc"]:
+            return "rotation_pending"
+        return "not_ready"
+    log_node_event(
+        conn, gateway["id"], "node_reinstall_requested",
+        "new_token=%d actor=%s" % (1 if new_token else 0, actor),
+        ip, now)
+    return None
+
+
+def _reinstall_error_text(error, lang):
+    en = lang == "en"
+    texts = {
+        "confirm": (
+            "Tick the confirmation box to start the reinstall."
+            if en else
+            "برای شروع نصب مجدد، تیک تأیید را بزنید."),
+        "mode": (
+            "Choose the same token or a new token." if en else
+            "همان توکن قبلی یا توکن جدید را انتخاب کنید."),
+        "not_ready": (
+            "This node is not approved/connected yet, so a panel "
+            "reinstall cannot reach it. Approve it first (or "
+            "issue a new join code if its token was revoked)."
+            if en else
+            "این نود هنوز تأیید/وصل نشده است و نصب مجدد از پنل "
+            "به آن نمی‌رسد؛ اول تأییدش کنید (اگر توکنش باطل شده، "
+            "کد اتصال جدید بسازید)."),
+        "rotation_pending": (
+            "A token rotation is still waiting for this node to "
+            "connect; wait for it before requesting a reinstall."
+            if en else
+            "چرخش توکن قبلی هنوز منتظر اتصال این نود است؛ قبل "
+            "از درخواست نصب مجدد صبر کنید نود وصل شود."),
+        "duplicate": (
+            "A reinstall request for this node is already "
+            "pending/running; a second one was not queued. Wait "
+            "for its result or its expiry."
+            if en else
+            "درخواست نصب مجدد این نود از قبل در انتظار/در حال "
+            "انجام است و درخواست دومی ثبت نشد؛ منتظر نتیجه یا "
+            "پایان مهلتش بمانید."),
+        "lost": (
+            "Node not found." if en else "نود پیدا نشد."),
+        "not_owner": (
+            "Only this node's owner can request its reinstall."
+            if en else
+            "فقط صاحب همین نود می‌تواند نصب مجددش را درخواست کند."),
+    }
+    return texts.get(error, texts["mode"])
+
+
+def _parse_reinstall_form(req):
+    """(new_token, error_key|None) from the reinstall form."""
+    mode = (req.form.get("reinstall_token_mode") or "").strip()
+    if mode not in ("same", "new"):
+        return False, "mode"
+    if (req.form.get("reinstall_confirm") or "").strip() not in (
+            "1", "on", "yes", "true"):
+        return False, "confirm"
+    return mode == "new", None
+
+
+def _node_reinstall_panel_html(lang, gateway, now, csrf,
+                               action_url, can_request=True):
+    """In-panel «نصب مجدد نود» for the node's owner (admin for a
+    master node, the owning reseller for their own node), with
+    the stored request status next to the node. Manual commands
+    stay below as a fallback; nothing here shows a raw token."""
+    en = lang == "en"
+    state = _reinstall_effective_state(gateway, now)
+    labels = {
+        "pending": ("Pending — waiting for the node to connect"
+                    if en else
+                    "در انتظار — منتظر اتصال نود"),
+        "running": ("Reinstalling now" if en else
+                    "در حال نصب مجدد"),
+        "succeeded": ("Succeeded (reported by the node)" if en
+                      else "موفق (گزارش خود نود)"),
+        "failed": ("Failed (reported by the node)" if en else
+                   "ناموفق (گزارش خود نود)"),
+        "rolled_back": (
+            "Rolled back to the previous version (reported by "
+            "the node)" if en else
+            "برگشت به نسخهٔ قبلی / rollback (گزارش خود نود)"),
+        "expired": (
+            "Unknown / not confirmed — the deadline passed with "
+            "no result from the node; success is NOT confirmed"
+            if en else
+            "نامشخص/ناموفق — مهلت گذشت و نتیجه‌ای از نود نرسید؛ "
+            "موفقیت تأیید نشده است"),
+    }
+    css = {"pending": "b-pending", "running": "b-pending",
+           "succeeded": "b-active", "failed": "b-expired",
+           "rolled_back": "b-expired",
+           "expired": "b-expired"}.get(state, "b-pending")
+    status_html = ""
+    if state:
+        mode_text = (
+            "new token" if _row_value(
+                gateway, "reinstall_new_token") else
+            "same token as before") if en else (
+            "توکن جدید" if _row_value(
+                gateway, "reinstall_new_token") else
+            "همان توکن قبلی")
+        bits = [
+            '<span class="badge %s">%s</span>' % (
+                css, esc(labels.get(state, state))),
+            esc(mode_text),
+        ]
+        requested = _row_value(gateway, "reinstall_requested_at")
+        expires = _row_value(gateway, "reinstall_expires_at")
+        updated = _row_value(
+            gateway, "reinstall_status_updated_at")
+        if requested:
+            bits.append(esc(
+                ("requested %s" if en else "درخواست %s")
+                % fmt_ts(requested, lang)))
+        if expires and state in ("pending", "running",
+                                 "expired"):
+            bits.append(esc(
+                ("deadline %s" if en else "مهلت تا %s")
+                % fmt_ts(expires, lang)))
+        if updated:
+            bits.append(esc(
+                ("last node report %s" if en else
+                 "آخرین گزارش نود %s") % fmt_ts(updated, lang)))
+        message = _sanitize_reinstall_message(
+            _row_value(gateway, "reinstall_message"))
+        status_html = (
+            '<p>%s: %s</p>%s'
+            % ("Reinstall status" if en else "وضعیت نصب مجدد",
+               " · ".join(bits),
+               ('<p class="muted small">%s</p>' % esc(message))
+               if message else ""))
+    head = (
+        '<h3>%s</h3><p class="muted small">%s</p>%s'
+        % ("Reinstall node from this panel" if en else
+           "نصب مجدد نود از داخل پنل",
+           "The request reaches the node on its next heartbeat "
+           "(about 30 seconds while online) and the node "
+           "reinstalls itself; it may disconnect briefly. "
+           "Either way the node identity, users, usage and "
+           "remaining time are preserved, and success is only "
+           "shown when the node itself reports it."
+           if en else
+           "درخواست در اتصال خودکار بعدی نود (وقتی آنلاین است "
+           "حدود ۳۰ ثانیه) به آن می‌رسد و نود خودش را دوباره "
+           "نصب می‌کند؛ ممکن است مدت کوتاهی قطع شود. در هر دو "
+           "حالت هویت نود، کاربران، مصرف و زمان باقی‌مانده حفظ "
+           "می‌شود و موفقیت فقط وقتی نشان داده می‌شود که خود "
+           "نود گزارش کند.",
+           status_html))
+    if not can_request:
+        return head + '<p class="muted small">%s</p>' % esc(
+            "Only this node's owner (the reseller) can request "
+            "its reinstall from the panel." if en else
+            "نصب مجدد از داخل پنل فقط توسط صاحب همین نود "
+            "(نماینده) انجام می‌شود.")
+    if state in ("pending", "running"):
+        return head + '<p class="muted small">%s</p>' % esc(
+            "A reinstall is already pending/running for this "
+            "node, so a second request cannot be made until it "
+            "reports a result or its 30-minute deadline passes."
+            if en else
+            "نصب مجدد این نود از قبل در انتظار/در حال انجام "
+            "است؛ تا وقتی نتیجه گزارش شود یا مهلت ۳۰ دقیقه‌ای‌اش "
+            "بگذرد، درخواست دومی نمی‌شود ثبت کرد.")
+    if gateway["approval_status"] != "approved" or \
+            not gateway["credential_hash"]:
+        return head + '<p class="muted small">%s</p>' % esc(
+            _reinstall_error_text("not_ready", lang))
+    if gateway["pending_credential_enc"]:
+        return head + '<p class="muted small">%s</p>' % esc(
+            _reinstall_error_text("rotation_pending", lang))
+    confirm_body = (
+        "Reinstall this node now? It may disconnect briefly. "
+        "Its identity, users, usage and remaining time are "
+        "preserved." if en else
+        "همین نود الان نصب مجدد شود؟ ممکن است مدت کوتاهی قطع "
+        "شود. هویت، کاربران، مصرف و زمان باقی‌مانده‌اش حفظ "
+        "می‌شود.")
+    return head + (
+        '<form method="post" action="%s">%s'
+        '<label><input type="radio" name="reinstall_token_mode" '
+        'value="same" checked> <b>%s</b> — %s</label>'
+        '<label><input type="radio" name="reinstall_token_mode" '
+        'value="new"> <b>%s</b> — %s</label>'
+        '<label><input type="checkbox" name="reinstall_confirm" '
+        'value="1" required> %s</label>'
+        '<div class="form-foot">'
+        '<button class="btn" type="submit"%s>%s</button>'
+        '</div></form>'
+        % (esc(action_url), csrf_field(csrf),
+           "Same token as before" if en else "همان توکن قبلی",
+           "the current token is kept; no new join code and no "
+           "re-approval are needed" if en else
+           "توکن فعلی نگه داشته می‌شود؛ کد اتصال تازه و تأیید "
+           "دوباره لازم نیست",
+           "New token" if en else "توکن جدید",
+           "a fresh token is issued and the old token is "
+           "revoked; the same identity, remaining time and data "
+           "are preserved and no re-approval is needed" if en
+           else
+           "توکن تازه صادر و توکن قبلی باطل می‌شود؛ همان هویت "
+           "و تایم و داده حفظ می‌شود و تأیید دوباره لازم نیست",
+           "I confirm reinstalling this node; its identity, "
+           "users, usage and remaining time are preserved."
+           if en else
+           "تأیید می‌کنم نصب مجدد همین نود شروع شود؛ هویت، "
+           "کاربران، مصرف و زمان باقی‌مانده‌اش حفظ می‌شود.",
+           confirm_attrs(
+               confirm_body,
+               "Reinstall node" if en else "نصب مجدد نود",
+               "Start reinstall" if en else "شروع نصب مجدد"),
+           "Reinstall node" if en else "نصب مجدد نود"))
+
+
 def _node_reinstall_html(lang, gateway=None, now=None):
     """Both reinstall token modes, shown wherever node install /
-    reinstall commands appear (admin + reseller). Copyable text
-    only — no button starts anything from the panel."""
+    reinstall commands appear (admin + reseller). Copyable
+    manual fallback; the in-panel button lives in
+    _node_reinstall_panel_html on the node-management cards."""
     en = lang == "en"
     same_cmd, new_cmd, placeholder = _node_reinstall_commands(
         _row_value(gateway, "name") if gateway is not None else None)
@@ -16945,7 +17328,11 @@ def handle_nodes(app, req, conn):
                "Config version" if en else "نسخهٔ تنظیمات",
                int(gw["config_version"]),
                "applied" if en else "اعمال‌شده", esc(applied_text),
-               _node_reinstall_html(lang, gw, now)
+               (_node_reinstall_panel_html(
+                   lang, gw, now, csrf,
+                   "/admin/nodes/gateways/%s/reinstall" % gid,
+                   can_request=not gw["owner_reseller_id"])
+                + _node_reinstall_html(lang, gw, now))
                if _is_admin_role(req) else "",
                "Logical nodes" if en else "نودها", len(nodes),
                ('<div class="table-wrap">'
@@ -18840,6 +19227,28 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
                        req.ip, now)
         conn.commit()
         return redirect(req, "/admin/nodes?msg=gateway_join_code_revoked")
+    if action == "reinstall":
+        # Only the node's owner: the admin owns master gateways;
+        # a reseller-owned gateway is reinstalled by that
+        # reseller from their own panel, never by the admin.
+        if gateway["owner_reseller_id"]:
+            return _nodes_error(
+                req, _reinstall_error_text("not_owner", lang),
+                status=403)
+        new_token, error = _parse_reinstall_form(req)
+        if error:
+            return _nodes_error(
+                req, _reinstall_error_text(error, lang))
+        error = _start_node_reinstall(
+            conn, gateway, now, new_token, "", req.ip,
+            actor="admin")
+        if error:
+            return _nodes_error(
+                req, _reinstall_error_text(error, lang),
+                status=404 if error == "lost" else 400)
+        conn.commit()
+        return redirect(
+            req, "/admin/nodes?msg=node_reinstall_requested")
     if action == "rotate-credential":
         if gateway["approval_status"] != "approved" or \
                 not gateway["credential_hash"]:
@@ -22827,7 +23236,10 @@ def handle_reseller_nodes(app, req, conn, reseller):
                esc(gateway["instance_id"] or "—"),
                "Usage" if en else "مصرف",
                esc(human_bytes(gateway["usage_bytes"])),
-               _node_reinstall_html(lang, gateway, now),
+               _node_reinstall_panel_html(
+                   lang, gateway, now, csrf,
+                   "/reseller/nodes/gateways/%s/reinstall" % gid)
+               + _node_reinstall_html(lang, gateway, now),
                "".join(actions), "".join(node_rows),
                csrf_field(csrf), gid,
                "New logical node name" if en else
@@ -22944,6 +23356,25 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
             (now, gateway_id, reseller["id"]))
         return cur.rowcount > 0
 
+    if action == "reinstall":
+        # _own_gateway_or_none above already proved this
+        # reseller owns the gateway; the conditional UPDATE in
+        # _start_node_reinstall re-checks it atomically.
+        new_token, error = _parse_reinstall_form(req)
+        if error:
+            return _reseller_nodes_error(
+                req, reseller, _reinstall_error_text(error, lang))
+        error = _start_node_reinstall(
+            conn, gateway, now, new_token, reseller["id"],
+            req.ip, actor="reseller=%s" % reseller["username"])
+        if error:
+            return _reseller_nodes_error(
+                req, reseller,
+                _reinstall_error_text(error, lang),
+                status=404 if error == "lost" else 400)
+        conn.commit()
+        return redirect(
+            req, "/reseller/nodes?msg=node_reinstall_requested")
     if action == "join-code":
         if not _claim_owner():
             return _lost()
@@ -27580,6 +28011,35 @@ def parse_node_fields(req):
             len(update_status) > 128:
         return None
     fields["update_status"] = update_status.strip()[:128]
+    # Panel-requested reinstall report (fixed contract):
+    # reinstall_status {id, state, message, updated_at}. Strictly
+    # shaped like every other heartbeat field; unknown keys are
+    # ignored, a malformed report rejects the heartbeat.
+    fields["reinstall_status"] = None
+    raw_reinstall = data.get("reinstall_status")
+    if raw_reinstall is not None:
+        if not isinstance(raw_reinstall, dict):
+            return None
+        rid = raw_reinstall.get("id")
+        rstate = raw_reinstall.get("state")
+        rmessage = raw_reinstall.get("message", "")
+        if rmessage is None:
+            rmessage = ""
+        rupdated = _node_int_field(raw_reinstall, "updated_at")
+        if not isinstance(rid, str) or not re.fullmatch(
+                r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", rid.strip()) \
+                or rstate not in NODE_REINSTALL_STATES \
+                or not isinstance(rmessage, str) \
+                or len(rmessage) > 512 \
+                or rupdated == "invalid":
+            return None
+        fields["reinstall_status"] = {
+            "id": rid.strip(),
+            "state": rstate,
+            "message": rmessage.strip()[:512],
+            "updated_at": rupdated or 0,
+        }
     # 1.0.38: recent query batch for the admin live log. Strictly
     # shaped and capped; a malformed batch rejects the heartbeat
     # like every other malformed field.
@@ -28289,6 +28749,10 @@ def handle_api_node_heartbeat(app, req, conn):
         conn.rollback()
         return api_error(req, 401, "invalid_gateway_credential",
                          app=app)
+    # Node-reported reinstall outcome for the stored request id
+    # (ignored for a superseded id; never regresses a terminal
+    # state). Committed with the rest of this heartbeat.
+    _record_reinstall_status(conn, gateway, fields, now, req.ip)
     if credential_kind == "previous":
         # Rotation in flight: the old credential may only fetch the
         # new one; it dies when the new one is first used.
@@ -28456,6 +28920,9 @@ def handle_api_node_heartbeat(app, req, conn):
                 gateway["update_issued_at"] or 0)
             if "update_issued_at" in gateway.keys() else 0,
         }
+    reinstall = _reinstall_directive(gateway, now)
+    if reinstall is not None:
+        body["reinstall"] = reinstall
     if fields.get("usage_truncated"):
         body["usage_truncated"] = True
     if delivered_credential:
@@ -32623,7 +33090,7 @@ def _dispatch_inner(app, req):
             match = re.match(
                 r"^/reseller/nodes/gateways/([A-Za-z0-9-]+)/"
                 r"(join-code|revoke-join-code|revoke-credential|"
-                r"approve|reject|enable|disable)$", path)
+                r"reinstall|approve|reject|enable|disable)$", path)
             if match and method == "POST":
                 return handle_reseller_gateway_action(
                     app, req, conn, reseller, match.group(1),
@@ -32899,7 +33366,7 @@ def _dispatch_inner(app, req):
                 return handle_gateway_create(app, req, conn)
             match = re.match(
                 r"^/admin/nodes/gateways/([A-Za-z0-9-]+)/"
-                r"(join-code|revoke-join-code|revoke-credential|rotate-credential|update-directive|update-latest|approve|reject|enable|"
+                r"(join-code|revoke-join-code|revoke-credential|rotate-credential|reinstall|update-directive|update-latest|approve|reject|enable|"
                 r"disable|delete|doh-enable|doh-disable|dot-enable|dot-disable|acme-set)$", path)
             if match and method == "POST":
                 return handle_gateway_action(app, req, conn,

@@ -254,6 +254,26 @@ type Gateway struct {
 	// only the exact issuance it failed.
 	UpdateIssuedAt int64 `json:"update_issued_at,omitempty"`
 
+	// Panel-requested reinstall (نصب مجدد نود از داخل پنل): the
+	// owner (master admin or the owning reseller) asks from the
+	// panel, the directive rides the next heartbeat
+	// ({"reinstall":{id,new_token,requested_at,expires_at}}) and
+	// the node reports back in its heartbeat request
+	// ({"reinstall_status":{id,state,message,updated_at}} with
+	// state running|succeeded|failed|rolled_back). Stored state
+	// is pending until the node itself reports; pending past
+	// ReinstallExpiresAt reads expired and running with no
+	// report for too long reads unknown — never a false success.
+	// No token material is stored here: new_token only selects
+	// the existing rotate-credential flow on the node.
+	ReinstallID          string `json:"reinstall_id,omitempty"`
+	ReinstallNewToken    bool   `json:"reinstall_new_token,omitempty"`
+	ReinstallRequestedAt int64  `json:"reinstall_requested_at,omitempty"`
+	ReinstallExpiresAt   int64  `json:"reinstall_expires_at,omitempty"`
+	ReinstallState       string `json:"reinstall_state,omitempty"` // pending|running|succeeded|failed|rolled_back
+	ReinstallMessage     string `json:"reinstall_message,omitempty"`
+	ReinstallUpdatedAt   int64  `json:"reinstall_updated_at,omitempty"`
+
 	// DoH/DoT transport management (1.0.38): desired state set by the
 	// admin (nil = default on), reported state from the node's last
 	// heartbeat, and the node-side ACME request for its DoH/DoT

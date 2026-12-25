@@ -176,6 +176,9 @@ REINSTALL_DATA_SNAPSHOT_DIR=""
 # یعنی توکن جدید سمت پنل نهایی شده و برگرداندن اسنپ‌شات داده (توکن
 # قبلی) دیگر مجاز نیست، وگرنه نود قفل می‌شود.
 NEW_TOKEN=0
+# --new-token-panel <name>: صدور توکن جدید فقط برای همان اتصال (نصب
+# مجدد از داخل پنل روی gateway مشترک؛ توکن مشتری‌های دیگر دست نمی‌خورد).
+NEW_TOKEN_PANEL=""
 ROTATION_DONE=0
 ROTATION_UNVERIFIED=0
 REINSTALL_ROTATION_STARTED=0
@@ -389,6 +392,11 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
                         همان توکن قبلی نگه داشته می‌شود. اگر صدور
                         توکن جدید شکست بخورد، توکن قبلی و نود قبلی
                         کامل برمی‌گردند و کد خروج غیرصفر است.
+  --new-token-panel <نام>
+                        فقط همراه reinstall --new-token: توکن جدید
+                        فقط برای همان اتصال صادر شود (نصب مجدد از
+                        داخل پنل روی gateway مشترک)؛ توکن اتصال‌های
+                        دیگر دست نمی‌خورد.
   --yes                 کاملاً غیرتعاملی: هیچ پرسش/تأییدی خوانده
                         نمی‌شود (برای اجرای ربات روی سرور نود)؛ اگر
                         ورودی لازم باشد خطای روشن با کد خروج غیرصفر
@@ -1313,6 +1321,14 @@ require_root() {
 # different instances stay independent. Read-only commands
 # (preflight/status/usage/logs/list) never lock.
 INSTALLER_LOCK_HELD=0
+# Panel reinstall: the root helper ancestor already holds the
+# instance flock and says so; this process must neither flock
+# against itself nor unlock the helper's lock on release.
+INSTALLER_LOCK_EXTERNAL=0
+if [ "${RMD_NODE_INSTALLER_LOCK_HELD:-}" = "1" ]; then
+    INSTALLER_LOCK_HELD=1
+    INSTALLER_LOCK_EXTERNAL=1
+fi
 
 # secure_lock_open <fd> <path> [root|any]: open the lock file
 # on <fd> without following a symlink and without truncating
@@ -1388,6 +1404,10 @@ acquire_installer_lock() {
 # instead of queueing behind this process for its whole
 # 240s wait and losing the staged update.
 release_installer_lock() {
+    # The helper ancestor owns the lock (panel reinstall): never
+    # unlock it from here, or a queued helper could interleave
+    # with the applier still writing the reinstall result.
+    [ "${INSTALLER_LOCK_EXTERNAL}" = "1" ] && return 0
     [ "${INSTALLER_LOCK_HELD}" = "1" ] || return 0
     INSTALLER_LOCK_HELD=0
     if command -v flock >/dev/null 2>&1; then
@@ -2662,15 +2682,20 @@ EOF
     chmod 0644 "${path}"
 }
 
-# آپدیت خودکار از پنل: agent باینری را با checksum در data آماده می‌کند؛
-# path unit همان نمونه تغییر متادیتا را می‌بیند و oneshot root یک helper
-# ریشه‌مالک (نه باینری نمونه) را اجرا می‌کند تا باینری staged هرگز با
-# دسترسی root اجرا نشود؛ helper فقط همین نمونه را با health check و
-# rollback آپدیت می‌کند. نصاب لازم نیست.
+# آپدیت خودکار از پنل و نصب مجدد از داخل پنل: agent باینری staged را با
+# checksum یا فایل درخواست نصب مجدد (reinstall-request.json) را در data
+# آماده می‌کند؛ path unit همان نمونه تغییرشان را می‌بیند و oneshot root
+# یک helper ریشه‌مالک (نه باینری نمونه) را اجرا می‌کند تا باینری staged
+# هرگز با دسترسی root اجرا نشود؛ helper فقط همین نمونه را با health
+# check و rollback آپدیت/نصب مجدد می‌کند. سرویس نود کاربر محدود است و
+# خودش را با root جعلی نصب نمی‌کند؛ نصب مجدد واقعی را همین helper با
+# نصاب رسمی اجرا می‌کند. نصاب دستی لازم نیست.
 write_update_units() {
-    local data_dir_real meta_real
+    local data_dir_real meta_real reinstall_req_real reinstall_proc_real
     data_dir_real="$(instance_data_dir_real)"
     meta_real="${data_dir_real}/update-staged.json"
+    reinstall_req_real="${data_dir_real}/reinstall-request.json"
+    reinstall_proc_real="${data_dir_real}/reinstall-request.json.processing"
     if [ -L "${INST_ETC}" ] || { [ -e "${INST_ETC}" ] && [ ! -d "${INST_ETC}" ]; }; then
         die "پوشهٔ etc نمونه symlink یا فایل است و استفاده نمی‌شود؛ چیزی تغییر نکرد."
     fi
@@ -2712,19 +2737,24 @@ write_update_units() {
         || die "helper آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
     cat > "${helper_tmp}" <<'HELPER'
 #!/bin/bash
-# Root-owned staged-update applier for one RMD node instance.
-# All update logic (expiry, anti-downgrade, checksum, ELF,
-# health, rollback, failed-issuance record) lives in the Go
-# binary's apply-staged-update command — this helper only
-# verifies the CURRENT installed binary against the root-owned
-# checksum record, copies it into this root-only directory and
-# executes the copy as root. The staged binary itself only ever
-# runs as the instance service user after the swap+restart.
+# Root-owned staged-update / panel-reinstall applier for one RMD
+# node instance. All logic (update expiry, anti-downgrade,
+# checksum, ELF, health, rollback; reinstall request claim,
+# official-installer download, outcome record) lives in the Go
+# binary's apply-staged-update / apply-reinstall-request
+# commands — this helper only verifies the CURRENT installed
+# binary against the root-owned checksum record, copies it into
+# this root-only directory and executes the copy as root. The
+# staged binary itself only ever runs as the instance service
+# user after the swap+restart, and a panel reinstall request
+# file is data for the verified binary, never code root runs.
 set -u
 DIR=__DIR__
 ETC=__ETC__
 UNIT=__UNIT__
 META=__META__
+REINSTALL_REQ=__REINSTALL_REQ__
+REINSTALL_PROC=__REINSTALL_PROC__
 BIN="${DIR}/bin/rmd-node"
 RECORD="${ETC}/binary.sha256"
 # secure_lock_open <fd> <path> [root|any]: open the lock file
@@ -2778,7 +2808,16 @@ secure_lock_open 9 "/run/lock/rmd-node-__NAME__.lock" root || {
     exit 1
 }
 flock -w 240 9 || exit 1
-[ -f "${META}" ] || exit 0
+# Panel reinstall wins over a staged update when both wait: the
+# reinstall installs the latest binary anyway, and its applier
+# queues the update unit afterwards for anything still staged.
+MODE=update
+if { [ -f "${REINSTALL_REQ}" ] && [ ! -L "${REINSTALL_REQ}" ]; } \
+    || { [ -f "${REINSTALL_PROC}" ] && [ ! -L "${REINSTALL_PROC}" ]; }; then
+    MODE=reinstall
+elif [ ! -f "${META}" ]; then
+    exit 0
+fi
 # Round 13: root executes a copy of BIN only when the whole
 # path is proven root-owned (instance root, bin/, file; no
 # symlinks). The daemon user owns data/ but must never be
@@ -2822,6 +2861,13 @@ if [ "${got}" != "${want}" ] && [ "${got}" != "${pending}" ]; then
 fi
 mv -f "${tmp}" "${ETC}/.apply-bin"
 trap - EXIT
+if [ "${MODE}" = "reinstall" ]; then
+    exec env RMD_NODE_LOCK_HELD=1 \
+        RMD_NODE_BINARY_PATH="${BIN}" \
+        RMD_NODE_BINARY_SHA_RECORD="${RECORD}" \
+        "${ETC}/.apply-bin" node apply-reinstall-request \
+        -config "${DIR}/node.json" -unit "${UNIT}"
+fi
 exec env RMD_NODE_LOCK_HELD=1 \
     RMD_NODE_BINARY_PATH="${BIN}" \
     RMD_NODE_BINARY_SHA_RECORD="${RECORD}" \
@@ -2839,6 +2885,8 @@ HELPER
     # data_dir containing __DIR__/__NAME__ had its META path
     # rewritten by the later substitutions.
     replace_placeholders "${helper_tmp}" \
+        "__REINSTALL_REQ__" "$(printf '%q' "${reinstall_req_real}")" \
+        "__REINSTALL_PROC__" "$(printf '%q' "${reinstall_proc_real}")" \
         "__META__" "$(printf '%q' "${meta_real}")" \
         "__DIR__" "$(printf '%q' "${INST_DIR_REAL}")" \
         "__ETC__" "$(printf '%q' "${INST_ETC_REAL}")" \
@@ -2853,21 +2901,24 @@ HELPER
     # /run/lock in ReadWritePaths (round 15): the helper takes
     # the shared per-instance flock there; under
     # ProtectSystem=strict without it the lock open failed and
-    # every staged update exited before applying anything.
+    # every staged update exited before applying anything. The
+    # extra paths are exactly what the official installer child
+    # of a panel reinstall writes (this instance's units, the rmd
+    # CLI, the instance system user); nothing else is writable.
     unit_tmp="$(mktemp "$(dirname "${INST_UPDATE_UNIT_FILE}")/.unit.XXXXXX")" \
         || die "یونیت آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
     cat > "${unit_tmp}" <<EOF
 [Unit]
-Description=RMD NODE ${INST_NAME} automatic staged update
+Description=RMD NODE ${INST_NAME} automatic staged update / panel reinstall
 After=network.target
 
 [Service]
 Type=oneshot
 ExecStart=/bin/bash $(systemd_escape_path "${INST_UPDATE_HELPER_REAL}")
-TimeoutStartSec=300s
+TimeoutStartSec=1800s
 SyslogIdentifier=rmd-node-${INST_NAME}-update
 ProtectSystem=strict
-ReadWritePaths=$(systemd_escape_path "${INST_DIR_REAL}") $(systemd_escape_path "${INST_ETC_REAL}") /run/lock
+ReadWritePaths=$(systemd_escape_path "${INST_DIR_REAL}") $(systemd_escape_path "${INST_ETC_REAL}") /run/lock /etc/systemd/system -/usr/local/bin -/etc/passwd -/etc/group -/etc/shadow -/etc/gshadow
 ProtectHome=true
 PrivateTmp=true
 
@@ -2887,11 +2938,14 @@ EOF
         || die "یونیت watcher آپدیت نود ساخته نشد؛ چیزی تغییر نکرد."
     cat > "${path_tmp}" <<EOF
 [Unit]
-Description=RMD NODE ${INST_NAME} staged update watcher
+Description=RMD NODE ${INST_NAME} staged update / panel reinstall watcher
 
 [Path]
 PathExists=$(systemd_escape_path "${meta_real}")
 PathChanged=$(systemd_escape_path "${meta_real}")
+PathExists=$(systemd_escape_path "${reinstall_req_real}")
+PathChanged=$(systemd_escape_path "${reinstall_req_real}")
+PathExists=$(systemd_escape_path "${reinstall_proc_real}")
 Unit=${INST_UPDATE_UNIT}
 
 [Install]
@@ -4666,7 +4720,10 @@ EOF_REINSTALL_DISK
     if [ "${KEPT_DATA}" = "1" ]; then
         rm -f "$(instance_data_fs_dir)/rmd-node.update" \
               "$(instance_data_fs_dir)/update-staged.json" \
-              "$(instance_data_fs_dir)/update-staged.json.failed"
+              "$(instance_data_fs_dir)/update-staged.json.failed" \
+              "$(instance_data_fs_dir)/reinstall-request.json" \
+              "$(instance_data_fs_dir)/reinstall-request.json.processing" \
+              "$(instance_data_fs_dir)/reinstall-result.json"
     fi
     enable_or_warn "${INST_UPDATE_PATH_UNIT}"
     enable_or_warn "${INST_UPDATE_UNIT}"
@@ -4750,8 +4807,14 @@ EOF_REINSTALL_DISK
         fi
         REINSTALL_ROTATION_STARTED=1
         local rotate_rc=0
-        run_instance_binary_timeout 300 node rotate-credential \
-            -config "${INST_CONFIG}" || rotate_rc=$?
+        if [ -n "${NEW_TOKEN_PANEL}" ]; then
+            run_instance_binary_timeout 300 node rotate-credential \
+                -config "${INST_CONFIG}" -panel "${NEW_TOKEN_PANEL}" \
+                || rotate_rc=$?
+        else
+            run_instance_binary_timeout 300 node rotate-credential \
+                -config "${INST_CONFIG}" || rotate_rc=$?
+        fi
         case "${rotate_rc}" in
             0)
                 ROTATION_DONE=1
@@ -4830,8 +4893,13 @@ EOF_REINSTALL_DISK
     # staged update left from before (power cut, failed
     # helper) right now (round 13 ordering).
     release_installer_lock
-    systemctl start "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
-    if staged_update_ready; then
+    # Panel reinstall: the helper ancestor still holds the lock
+    # and queues the update unit itself after writing the result;
+    # starting it here would block on that lock for its whole wait.
+    if [ "${RMD_NODE_SKIP_UPDATE_WATCHER_START:-}" != "1" ]; then
+        systemctl start "${INST_UPDATE_PATH_UNIT}" >/dev/null 2>&1 || true
+    fi
+    if [ "${RMD_NODE_SKIP_UPDATE_WATCHER_START:-}" != "1" ] && staged_update_ready; then
         if ! systemctl start "${INST_UPDATE_UNIT}" >/dev/null 2>&1; then
             warn "آپدیت آمادهٔ قبلی اعمال نشد و به نسخهٔ سالم برگشت؛ جزئیات: journalctl -u ${INST_UPDATE_UNIT} -n 50 --no-pager"
         fi
@@ -5026,9 +5094,11 @@ cmd_update() {
 # کد/آدرس پنل تازه‌ای گرفته و هیچ اتصال/join تازه‌ای ساخته نمی‌شود، و
 # حفظ هویت بعد از restart صریحاً بررسی می‌شود. چون ثبت تازه‌ای سمت پنل
 # ساخته نمی‌شود، زمان باقی‌مانده و حجم و مصرف و کاربران خریدار دست
-# نمی‌خورد. دکمه/ API پنل برای reinstall عمداً ساخته نشده است: شروع آن
-# از راه دور یعنی restart و جایگزینی باینری روی سرور خریدار بدون حضور
-# خودش و بدون امکان دیدن تعارض پورت/خطای محلی؛ فقط CLI روی همان سرور.
+# نمی‌خورد. همین مسیر از دکمهٔ «نصب مجدد نود» داخل پنل هم شروع می‌شود:
+# درخواست با heartbeat به نود می‌رسد، agent کاربرمحدود آن را با dedupe
+# به helper ریشه‌ای همین نمونه می‌دهد و helper نصاب رسمی را با همین
+# reinstall اجرا می‌کند؛ تعارض پورت/خطای محلی در preflight همین مسیر
+# دیده و نتیجهٔ صادقانه (موفق/ناموفق/برگشت) به پنل گزارش می‌شود.
 # ------------------------------------------------------------------------------
 REINSTALL_INSTALL_COMMAND='curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install'
 
@@ -5491,7 +5561,18 @@ EOF_REINSTALL_CANDIDATES
     fi
     reinstall_capture_identity
     REINSTALL=1
-    if [ "${NEW_TOKEN}" = "1" ]; then
+    if [ "${NEW_TOKEN}" = "1" ] && [ -n "${NEW_TOKEN_PANEL}" ]; then
+        # صدور محدود به یک اتصال (نصب مجدد از داخل پنل همان مشتری):
+        # همان اتصال باید باشد و وصل شده باشد؛ اتصال‌های دیگر
+        # نه بررسی می‌شوند نه توکنشان عوض می‌شود.
+        if ! panel_index "${NEW_TOKEN_PANEL}" >/dev/null; then
+            die "اتصال «${NEW_TOKEN_PANEL}» روی این نمونه پیدا نشد و چیزی تغییر نکرد؛ توکن جدید فقط برای اتصال موجود همان نمونه صادر می‌شود."
+        fi
+        if ! panel_joined "${NEW_TOKEN_PANEL}"; then
+            die "توکن جدید فقط برای نودی صادر می‌شود که به پنل خودش وصل و در آن تأیید شده باشد؛ اتصال «${NEW_TOKEN_PANEL}» هنوز وصل نشده است و چیزی تغییر نکرد."
+        fi
+    fi
+    if [ "${NEW_TOKEN}" = "1" ] && [ -z "${NEW_TOKEN_PANEL}" ]; then
         # توکن جدید فقط برای اتصال تأییدشده صادر می‌شود؛ اگر هیچ
         # اتصالی credential ندارد، قبل از هر تغییری متوقف می‌شویم تا
         # نصب مجدد بی‌دلیل انجام و برگردانده نشود.
@@ -5504,7 +5585,9 @@ EOF_REINSTALL_CANDIDATES
         fi
     fi
     info "نصب مجدد نمونهٔ «${NAME}»: باینری و سرویس و فایل‌ها از نو و سالم نصب می‌شوند؛ هویت نود و اتصال به همان پنل(ها) و کاربران و مصرف و زمان باقی‌مانده حفظ می‌شود."
-    if [ "${NEW_TOKEN}" = "1" ]; then
+    if [ "${NEW_TOKEN}" = "1" ] && [ -n "${NEW_TOKEN_PANEL}" ]; then
+        info "حالت توکن جدید: فقط برای اتصال «${NEW_TOKEN_PANEL}» از پنل خودش توکن تازه صادر و توکن قبلی همان اتصال باطل می‌شود؛ توکن اتصال‌های دیگر دست نمی‌خورد و کد اتصال و تأیید دوباره لازم نیست. اگر صدور توکن جدید شکست بخورد، توکن قبلی و نود قبلی کامل برمی‌گردند."
+    elif [ "${NEW_TOKEN}" = "1" ]; then
         info "حالت توکن جدید: برای هر اتصال تأییدشدهٔ نمونه از پنل خودش توکن تازه صادر و توکن قبلی باطل می‌شود؛ کد اتصال و تأیید دوباره لازم نیست و دورهٔ تازه‌ای شروع نمی‌شود. اگر صدور توکن جدید شکست بخورد، توکن قبلی و نود قبلی کامل برمی‌گردند."
     else
         info "حالت پیش‌فرض: همان توکن قبلی نگه داشته می‌شود؛ کد اتصال تازه لازم نیست، ثبت یا تأیید تازه‌ای در پنل ساخته نمی‌شود و دورهٔ تازه‌ای شروع نمی‌شود."
@@ -6477,7 +6560,10 @@ cmd_uninstall() {
         # already-failed binary. It is not data worth keeping.
         rm -f "$(instance_data_fs_dir)/rmd-node.update" \
               "$(instance_data_fs_dir)/update-staged.json" \
-              "$(instance_data_fs_dir)/update-staged.json.failed"
+              "$(instance_data_fs_dir)/update-staged.json.failed" \
+              "$(instance_data_fs_dir)/reinstall-request.json" \
+              "$(instance_data_fs_dir)/reinstall-request.json.processing" \
+              "$(instance_data_fs_dir)/reinstall-result.json"
         for i in "${!PANEL_NAMES[@]}"; do
             scrub_panel_join_code "${PANEL_NAMES[$i]}"
         done
@@ -6554,6 +6640,7 @@ main() {
             --keep-data) KEEP_DATA=1; shift ;;
             --purge)   PURGE=1; shift ;;
             --new-token) NEW_TOKEN=1; shift ;;
+            --new-token-panel) [ $# -ge 2 ] || die "برای --new-token-panel مقدار بدهید."; NEW_TOKEN_PANEL="$2"; shift 2 ;;
             --yes)     ASSUME_YES=1; shift ;;
             -h|--help) usage; exit 0 ;;
             *) die "گزینهٔ ناشناخته: $1 (راهنما: --help)" ;;
@@ -6562,6 +6649,12 @@ main() {
 
     if [ "${NEW_TOKEN}" = "1" ] && [ "${COMMAND}" != "reinstall" ]; then
         die "--new-token فقط در نصب مجدد (reinstall) است و چیزی تغییر نکرد؛ برای توکن جدید بزنید: sudo bash install-rmd-node.sh reinstall --name <نام-نود> --yes --new-token — بدون آن همان توکن قبلی نگه داشته می‌شود."
+    fi
+    if [ -n "${NEW_TOKEN_PANEL}" ] && { [ "${COMMAND}" != "reinstall" ] || [ "${NEW_TOKEN}" != "1" ]; }; then
+        die "--new-token-panel فقط همراه reinstall --new-token است و چیزی تغییر نکرد."
+    fi
+    if [ -n "${NEW_TOKEN_PANEL}" ] && ! valid_name "${NEW_TOKEN_PANEL}"; then
+        die "نام اتصال --new-token-panel معتبر نیست و چیزی تغییر نکرد."
     fi
 
     # Mutating commands take the per-instance lock inside,

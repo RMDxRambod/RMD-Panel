@@ -1,0 +1,279 @@
+package web
+
+import (
+	"crypto/rand"
+	"fmt"
+	"strings"
+
+	"whiteprivatedns/internal/database"
+)
+
+// Panel-requested node reinstall (نصب مجدد نود از داخل پنل).
+//
+// The owner of a node — the master admin, or the reseller who owns
+// that gateway — presses «نصب مجدد نود» in node management and
+// chooses the current token or a fresh one. The request is stored
+// on the gateway with a unique id and an expiry, delivered to that
+// node (and only that node) in its next heartbeat response, and
+// the node reports the outcome back in its heartbeat requests:
+//
+//	panel -> node (heartbeat response):
+//	  "reinstall": {"id":"<uuid>","new_token":true|false,
+//	                "requested_at":<unix>,"expires_at":<unix>}
+//	node -> panel (heartbeat request):
+//	  "reinstall_status": {"id":"<same id>",
+//	                       "state":"running|succeeded|failed|rolled_back",
+//	                       "message":"<short Persian>","updated_at":<unix>}
+//
+// Honesty rules: until the node itself reports, the state is
+// pending (در انتظار) and then running (در حال نصب مجدد) — never
+// success. A pending request past its expiry reads expired, and a
+// running request with no report for reinstallRunningDeadline
+// reads unknown (نامشخص); both may be replaced by a fresh request.
+// A second request while one is genuinely in flight is refused,
+// not queued silently. The internal default node has no reinstall
+// button or action at all.
+
+const (
+	// reinstallRequestTTLSeconds bounds how long a stored request
+	// may wait for the node to pick it up (node offline, old node
+	// binary that does not know the directive yet).
+	reinstallRequestTTLSeconds = 30 * 60
+	// reinstallRunningDeadlineSeconds bounds a running reinstall
+	// with no terminal report (installer download + health checks
+	// on a slow link included) before it reads unknown.
+	reinstallRunningDeadlineSeconds = 45 * 60
+)
+
+// reinstallView is the frontend contract on every gateway object:
+// "can_reinstall" says whether the button may be shown at all
+// (false for the internal default node and for a node that has not
+// joined/been approved yet), "reinstall" is null until the first
+// request and then carries the latest request and its honest
+// state: pending|running|succeeded|failed|rolled_back|expired|
+// unknown, with a short Persian message for display.
+type reinstallView struct {
+	ID          string `json:"id"`
+	NewToken    bool   `json:"new_token"`
+	RequestedAt int64  `json:"requested_at"`
+	ExpiresAt   int64  `json:"expires_at"`
+	State       string `json:"state"`
+	Message     string `json:"message"`
+	UpdatedAt   int64  `json:"updated_at"`
+}
+
+// reinstallDerivedState resolves the stored state against the
+// clock: expiry/unknown are read-time verdicts, never written over
+// a state the node actually reported.
+func reinstallDerivedState(g *database.Gateway, now int64) string {
+	switch g.ReinstallState {
+	case "pending":
+		if g.ReinstallExpiresAt > 0 && now > g.ReinstallExpiresAt {
+			return "expired"
+		}
+		return "pending"
+	case "running":
+		if g.ReinstallUpdatedAt > 0 &&
+			now-g.ReinstallUpdatedAt > reinstallRunningDeadlineSeconds {
+			return "unknown"
+		}
+		return "running"
+	default:
+		return g.ReinstallState
+	}
+}
+
+func reinstallMessageFor(g *database.Gateway, state string) string {
+	switch state {
+	case "pending":
+		return "در انتظار رسیدن درخواست به نود در heartbeat بعدی است؛ هنوز شروع نشده است."
+	case "running":
+		if g.ReinstallMessage != "" {
+			return g.ReinstallMessage
+		}
+		return "نصب مجدد روی سرور نود در حال انجام است."
+	case "expired":
+		return "مهلت این درخواست گذشت و نود آن را شروع نکرد؛ نتیجه‌ای ثبت نشد. می‌توانید دوباره درخواست بدهید."
+	case "unknown":
+		return "از نود گزارش پایانی نصب مجدد نیامد و نتیجه نامشخص است؛ وضعیت نود را بررسی کنید و در صورت نیاز دوباره درخواست بدهید."
+	default:
+		return g.ReinstallMessage
+	}
+}
+
+// canReinstallGateway: only a real, joined, approved external node
+// can be reinstalled from the panel. The internal default node
+// runs inside this panel process — it has no button and no action.
+func canReinstallGateway(g *database.Gateway) bool {
+	return g != nil && !isInternalGateway(g) &&
+		g.ApprovalStatus == database.GatewayApproved &&
+		g.CredentialHash != ""
+}
+
+func reinstallViewFor(g *database.Gateway, now int64) *reinstallView {
+	if g == nil || g.ReinstallID == "" {
+		return nil
+	}
+	state := reinstallDerivedState(g, now)
+	return &reinstallView{
+		ID:          g.ReinstallID,
+		NewToken:    g.ReinstallNewToken,
+		RequestedAt: g.ReinstallRequestedAt,
+		ExpiresAt:   g.ReinstallExpiresAt,
+		State:       state,
+		Message:     reinstallMessageFor(g, state),
+		UpdatedAt:   g.ReinstallUpdatedAt,
+	}
+}
+
+// reinstallActive reports whether a request is genuinely in flight
+// (a duplicate must be refused, not queued over it).
+func reinstallActive(g *database.Gateway, now int64) bool {
+	switch reinstallDerivedState(g, now) {
+	case "pending", "running":
+		return true
+	}
+	return false
+}
+
+func newReinstallID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		// crypto/rand failure must not mint a guessable id; the
+		// caller treats "" as an internal error.
+		return ""
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant 10
+	return fmt.Sprintf("%x-%x-%x-%x-%x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// requestGatewayReinstall stores a fresh reinstall request on the
+// gateway. Caller holds gatewayMu and has authorised ownership
+// (admin, or the owning reseller — the routes enforce that).
+func (ws *WebServer) requestGatewayReinstall(g *database.Gateway, newToken bool, now int64) error {
+	if isInternalGateway(g) {
+		return fmt.Errorf("نود پیش‌فرض داخلی روی همین سرور پنل اجرا می‌شود و نصب مجدد ندارد؛ برای آن دکمه یا عملیات نصب مجدد وجود ندارد")
+	}
+	if g.ApprovalStatus != database.GatewayApproved || g.CredentialHash == "" {
+		return fmt.Errorf("نصب مجدد فقط برای نودی است که وصل و در پنل تأیید شده باشد؛ این نود هنوز تأیید نشده است و چیزی تغییر نکرد")
+	}
+	if reinstallActive(g, now) {
+		return fmt.Errorf("نصب مجدد این نود همین حالا در حال انجام است؛ درخواست تازه‌ای ثبت نشد. تا گزارش پایانی نود صبر کنید")
+	}
+	id := newReinstallID()
+	if id == "" {
+		return internalOpErr(fmt.Errorf("reinstall id generation failed"))
+	}
+	g.ReinstallID = id
+	g.ReinstallNewToken = newToken
+	g.ReinstallRequestedAt = now
+	g.ReinstallExpiresAt = now + reinstallRequestTTLSeconds
+	g.ReinstallState = "pending"
+	g.ReinstallMessage = ""
+	g.ReinstallUpdatedAt = now
+	g.UpdatedAt = now
+	return internalOpErr(ws.db.SaveGateway(*g))
+}
+
+// reinstallDirective is the heartbeat-response field for a request
+// the node has not finished yet. It is re-delivered on every
+// heartbeat until a terminal report lands: the node dedupes by id,
+// so a lost response can never reinstall twice, and a node that
+// only comes back after the expiry reports the honest failure
+// itself. Terminal requests are never re-delivered.
+func reinstallDirective(g *database.Gateway) map[string]any {
+	if g == nil || g.ReinstallID == "" {
+		return nil
+	}
+	switch g.ReinstallState {
+	case "pending", "running":
+		return map[string]any{
+			"id":           g.ReinstallID,
+			"new_token":    g.ReinstallNewToken,
+			"requested_at": g.ReinstallRequestedAt,
+			"expires_at":   g.ReinstallExpiresAt,
+		}
+	}
+	return nil
+}
+
+// nodeReinstallReport is the heartbeat-request field the node
+// sends back. Only the exact current request id is believed, only
+// forward transitions land, and the first terminal state wins — a
+// stale or replayed report can never rewrite history.
+type nodeReinstallReport struct {
+	ID        string `json:"id"`
+	State     string `json:"state"`
+	Message   string `json:"message"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+func sanitizeReinstallMessage(raw string) string {
+	msg := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, raw)
+	msg = strings.Join(strings.Fields(msg), " ")
+	if runes := []rune(msg); len(runes) > 300 {
+		msg = string(runes[:300])
+	}
+	return msg
+}
+
+// applyReinstallReport folds one node report into the gateway.
+// Returns true when stored state changed. Caller holds gatewayMu
+// (recordGatewayReportLocked) and saves on material change.
+func applyReinstallReport(g *database.Gateway, rep *nodeReinstallReport, now int64) bool {
+	if g == nil || rep == nil || rep.ID == "" || rep.ID != g.ReinstallID {
+		return false
+	}
+	state := strings.ToLower(strings.TrimSpace(rep.State))
+	switch state {
+	case "running", "succeeded", "failed", "rolled_back":
+	default:
+		return false
+	}
+	// Forward only: pending -> running -> terminal. The first
+	// terminal report is final.
+	switch g.ReinstallState {
+	case "pending":
+		// any reported state may land (a fast failure may skip
+		// the running report entirely)
+	case "running":
+		if state == "running" {
+			// Still running: refresh the deadline only when the
+			// message actually changed, so identical heartbeats
+			// do not force a save every 30s.
+			msg := sanitizeReinstallMessage(rep.Message)
+			if msg == "" || msg == g.ReinstallMessage {
+				return false
+			}
+			g.ReinstallMessage = msg
+			g.ReinstallUpdatedAt = now
+			return true
+		}
+	default:
+		return false // terminal (or none): history is not rewritten
+	}
+	g.ReinstallState = state
+	if msg := sanitizeReinstallMessage(rep.Message); msg != "" {
+		g.ReinstallMessage = msg
+	} else {
+		switch state {
+		case "running":
+			g.ReinstallMessage = "نصب مجدد روی سرور نود در حال انجام است."
+		case "succeeded":
+			g.ReinstallMessage = "نصب مجدد نود با موفقیت تمام شد."
+		case "failed":
+			g.ReinstallMessage = "نصب مجدد نود ناموفق بود."
+		case "rolled_back":
+			g.ReinstallMessage = "نصب مجدد ناموفق بود و نود به وضعیت قبلی برگشت."
+		}
+	}
+	g.ReinstallUpdatedAt = now
+	return true
+}

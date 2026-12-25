@@ -43,7 +43,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	sub := "run"
 	if len(args) > 0 {
 		switch strings.ToLower(args[0]) {
-		case "run", "check", "status", "usage", "apply-staged-update", "rotate-credential", "help", "-h", "--help":
+		case "run", "check", "status", "usage", "apply-staged-update", "apply-reinstall-request", "rotate-credential", "help", "-h", "--help":
 			sub = strings.ToLower(args[0])
 			args = args[1:]
 		}
@@ -55,7 +55,8 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  whiteprivatedns node status -config <node.json>                     print the node's status file")
 		fmt.Fprintln(stdout, "  whiteprivatedns node usage  -config <node.json> [-tenant <name>]    per-node usage (today/month/total), no subscriber data")
 		fmt.Fprintln(stdout, "  whiteprivatedns node apply-staged-update -config <node.json> -unit <rmd-node-x.service>   apply a staged update (systemd oneshot)")
-		fmt.Fprintln(stdout, "  whiteprivatedns node rotate-credential -config <node.json>   reinstall --new-token: fresh credential per approved panel connection, same identity (service must be stopped; restart it after)")
+		fmt.Fprintln(stdout, "  whiteprivatedns node apply-reinstall-request -config <node.json> -unit <rmd-node-x.service>   run a panel-requested reinstall (root helper oneshot)")
+		fmt.Fprintln(stdout, "  whiteprivatedns node rotate-credential -config <node.json> [-panel <name>]   reinstall --new-token: fresh credential per approved panel connection (or only -panel), same identity (service must be stopped; restart it after)")
 		fmt.Fprintln(stdout, "Management is outbound only (join + heartbeat); inbound is DNS 53, HTTP 80, HTTPS/SNI 443 on bind_ip.")
 		return 0
 	}
@@ -67,6 +68,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	joinCodeFile := fs.String("join-code-file", "", "file containing the one-time join code")
 	unitFlag := fs.String("unit", "", "this instance's systemd unit (apply-staged-update)")
 	tenantFlag := fs.String("tenant", "", "only this logical node (usage; tenant_id or display name)")
+	panelFlag := fs.String("panel", "", "only this panel connection (rotate-credential)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -104,8 +106,19 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintln(stdout, "staged update applied or none staged")
 		return 0
+	case "apply-reinstall-request":
+		if *unitFlag == "" {
+			fmt.Fprintln(stderr, "node apply-reinstall-request: -unit is required")
+			return 2
+		}
+		if err := ApplyReinstallRequest(cfg, *unitFlag); err != nil {
+			fmt.Fprintln(stderr, "node apply-reinstall-request:", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "panel reinstall request applied or none pending")
+		return 0
 	case "rotate-credential":
-		return RotateCredentialsCLI(cfg, stdout, stderr)
+		return RotateCredentialsCLI(cfg, stdout, stderr, *panelFlag)
 	case "status":
 		st, err := LoadStatus(cfg)
 		if err != nil {

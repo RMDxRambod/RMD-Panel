@@ -130,6 +130,9 @@ type HeartbeatRequest struct {
 	Tenants      []TenantUsage `json:"tenants,omitempty"`
 	Alerts       []string      `json:"alerts,omitempty"`
 	UpdateStatus string        `json:"update_status,omitempty"`
+	// ReinstallStatus reports a panel-requested reinstall back to
+	// the panel that asked (contract in reinstall.go).
+	ReinstallStatus *ReinstallStatus `json:"reinstall_status,omitempty"`
 	// RecentQueries: last query-log batch for the panel admin's live
 	// log (this connection's tenants only). Transports: real
 	// DoH/DoT listener state + certificate expiry + ACME status.
@@ -263,6 +266,9 @@ type HeartbeatResponse struct {
 	NodeCertificate string           `json:"node_certificate,omitempty"`
 	ExpiresAt       int64            `json:"expires_at,omitempty"`
 	Update          *UpdateDirective `json:"update,omitempty"`
+	// Reinstall is a panel-requested reinstall directive for this
+	// connection (contract in reinstall.go).
+	Reinstall *ReinstallDirective `json:"reinstall,omitempty"`
 }
 
 // heartbeatIntervalSec accepts both field-name variants.

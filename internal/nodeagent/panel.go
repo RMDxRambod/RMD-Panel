@@ -84,6 +84,10 @@ type panelConnection struct {
 	// updateStatus is this connection's update note (multi-panel:
 	// panel-pushed updates are ignored, see heartbeat).
 	updateStatus string
+	// reinstallTransient is a one-shot reinstall_status report for
+	// a directive that was refused without replacing the stored
+	// state of the request still in flight (see reinstall.go).
+	reinstallTransient *ReinstallStatus
 	// defaultTenantKey is this panel's default tenant (internal key)
 	// for unknown source addresses, or "".
 	defaultTenantKey string

@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Alert, App, Button, Card, Form, Input, InputNumber, Modal, Popconfirm,
-  Select, Space, Switch, Table, Tag, Typography,
+  Radio, Select, Space, Switch, Table, Tag, Typography,
 } from 'antd'
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -10,7 +10,10 @@ import { LoadError } from '../components/ui'
 import CapInput from '../components/CapInput'
 import { panelModelLabel, type PanelBillingMode } from '../lib/panelModels'
 import { copyText, useRole, useSeedOnStoredChange } from '../lib/panel'
-import { nodeReinstallCommand, nodeTokenState } from '../lib/nodeReinstall'
+import {
+  isReinstallActive, nodeReinstallCommand, nodeReinstallRequest, nodeReinstallView,
+  nodeTokenState, type NodeReinstallFields, type NodeReinstallPhase,
+} from '../lib/nodeReinstall'
 import { fmtDate, fmtNum, fmtUnixDateTime } from '../lib/locale'
 
 // Master pages: resellers (multi-tenant panels + PAYG wallet) and
@@ -99,7 +102,7 @@ interface RecentQuery {
   latency_ms?: number
   cached?: boolean
 }
-interface GatewayRow {
+interface GatewayRow extends NodeReinstallFields {
   id: string
   name: string
   owner_reseller_id?: string
@@ -219,7 +222,12 @@ export function Servers() {
   const gateways = useQuery({
     queryKey: ['gateways'],
     queryFn: () => request<{ gateways: GatewayRow[] }>('/api/nodes/gateways'),
-    refetchInterval: 15000,
+    // Live reinstall status: poll every 3s while one is pending or
+    // running, otherwise the usual 15s heartbeat cadence.
+    refetchInterval: (query) =>
+      (query.state.data?.gateways ?? []).some((g) => isReinstallActive(nodeReinstallView(g).phase))
+        ? 3000
+        : 15000,
   })
   const invalidate = () => qc.invalidateQueries({ queryKey: ['gateways'] })
   const act = useMutation({
@@ -315,6 +323,146 @@ export function Servers() {
     if (await copyText(cmd)) message.success(L(f, 'دستور کپی شد', 'Command copied'))
     else message.error(L(f, 'کپی نشد؛ دستی انتخاب و کپی کنید', 'Copy failed; select and copy manually'))
   }
+
+  // Panel-initiated reinstall ("نصب مجدد نود"): the owner picks the
+  // token mode in a modal, confirms, and the backend records the
+  // request; the node applies it and reports status back on the
+  // gateway row. A backend that does not support the action yet
+  // fails the call and the error is shown in the modal as-is.
+  const [reinstallFor, setReinstallFor] = useState<GatewayRow | null>(null)
+  const [reinstallStep, setReinstallStep] = useState<'choose' | 'confirm' | 'status'>('choose')
+  const [reinstallNewToken, setReinstallNewToken] = useState(false)
+  const [reinstallError, setReinstallError] = useState('')
+  const reinstallChoiceRef = useRef<HTMLDivElement | null>(null)
+  // The modal reads the freshest polled row, not the click-time copy.
+  const reinstallLive = reinstallFor
+    ? (gateways.data?.gateways.find((g) => g.id === reinstallFor.id) ?? reinstallFor)
+    : null
+  const reinstall = useMutation({
+    mutationFn: ({ id, newToken }: { id: string; newToken: boolean }) =>
+      post<Record<string, unknown>>(`/api/nodes/gateways/${id}/action`, nodeReinstallRequest(newToken)),
+    onSuccess: () => {
+      setReinstallError('')
+      setReinstallStep('status')
+      invalidate()
+      // Recorded is not succeeded: the node still has to apply it.
+      message.info(L(f,
+        'درخواست نصب مجدد ثبت شد؛ هنوز موفق نشده است — وضعیت زنده‌اش را در همین پنجره و فهرست نودها دنبال کنید.',
+        'Reinstall request recorded; it has not succeeded yet — follow its live status in this dialog and the node list.'))
+    },
+    onError: (e: Error) => setReinstallError(e.message),
+  })
+  const openReinstall = (g: GatewayRow) => {
+    setReinstallFor(g)
+    setReinstallStep('choose')
+    setReinstallNewToken(false)
+    setReinstallError('')
+  }
+  const closeReinstall = () => {
+    if (reinstall.isPending) return
+    setReinstallFor(null)
+    setReinstallError('')
+  }
+  const submitReinstall = () => {
+    if (!reinstallFor) return
+    setReinstallError('')
+    void withBusy(reinstallFor.id, () =>
+      reinstall.mutateAsync({ id: reinstallFor.id, newToken: reinstallNewToken }))
+  }
+  // Keyboard focus lands on the selected token option when the modal
+  // opens (and back on it when returning from the confirm step).
+  useEffect(() => {
+    if (!reinstallFor || reinstallStep !== 'choose') return
+    const t = setTimeout(() => {
+      const el = reinstallChoiceRef.current?.querySelector<HTMLInputElement>(
+        'input[type="radio"]:checked')
+        ?? reinstallChoiceRef.current?.querySelector<HTMLInputElement>('input[type="radio"]')
+      el?.focus()
+    }, 60)
+    return () => clearTimeout(t)
+  }, [reinstallFor, reinstallStep])
+
+  const reinstallPhaseTag = (phase: NodeReinstallPhase, rawStatus = '') => {
+    switch (phase) {
+      case 'pending':
+        return <Tag color="gold">{L(f, 'در انتظار نصب مجدد', 'Reinstall pending')}</Tag>
+      case 'running':
+        return <Tag color="processing">{L(f, 'در حال نصب مجدد', 'Reinstalling')}</Tag>
+      case 'succeeded':
+        return <Tag color="green">{L(f, 'نصب مجدد موفق', 'Reinstall succeeded')}</Tag>
+      case 'failed':
+        return <Tag color="red">{L(f, 'نصب مجدد ناموفق', 'Reinstall failed')}</Tag>
+      case 'rolled-back':
+        return <Tag color="orange">{L(f, 'برگشت به نصب قبلی (rollback)', 'Rolled back to previous install')}</Tag>
+      case 'unknown':
+        return <Tag>{L(f, 'وضعیت نصب مجدد', 'Reinstall status')}: <span dir="ltr">{rawStatus || '—'}</span></Tag>
+      default:
+        return null
+    }
+  }
+  // Live reinstall status line (list detail + modal). Idle with no
+  // backend message renders nothing; the modal's status step passes
+  // showIdle so a silent backend is stated honestly, not as success.
+  const reinstallStatusLine = (g: GatewayRow, showIdle = false) => {
+    const view = nodeReinstallView(g)
+    if (view.phase === 'idle' && !view.message && !showIdle) return null
+    return (
+      <Space direction="vertical" size={4} style={{ width: '100%' }} aria-live="polite">
+        <Space wrap>
+          <span>{L(f, 'وضعیت نصب مجدد:', 'Reinstall status:')}</span>
+          {view.phase === 'idle'
+            ? <Tag>{L(f, 'هنوز وضعیتی از سرور گزارش نشده است', 'No status reported by the server yet')}</Tag>
+            : reinstallPhaseTag(view.phase, view.rawStatus)}
+          {view.newToken !== undefined && (
+            <Typography.Text type="secondary">
+              {view.newToken
+                ? L(f, 'با توکن جدید', 'With a new token')
+                : L(f, 'با همان توکن قبلی', 'Keeping the current token')}
+            </Typography.Text>
+          )}
+          {view.requestedAt ? (
+            <Typography.Text type="secondary">
+              {L(f, 'درخواست:', 'Requested:')} {fmtUnixDateTime(f, view.requestedAt)}
+            </Typography.Text>
+          ) : null}
+          {view.updatedAt ? (
+            <Typography.Text type="secondary">
+              {L(f, 'آخرین تغییر:', 'Last change:')} {fmtUnixDateTime(f, view.updatedAt)}
+            </Typography.Text>
+          ) : null}
+        </Space>
+        {view.message && (
+          <Typography.Text type={view.phase === 'failed' || view.phase === 'rolled-back' ? 'danger' : 'secondary'}>
+            {view.message}
+          </Typography.Text>
+        )}
+      </Space>
+    )
+  }
+  // Owner-only in practice: the server panel is the owner's panel,
+  // read-only roles are disabled here and the backend re-checks
+  // ownership. The internal default node never gets the button.
+  const reinstallButton = (g: GatewayRow) => {
+    if (g.is_internal) return null
+    const view = nodeReinstallView(g)
+    const active = isReinstallActive(view.phase)
+    const approved = g.approval_status === 'approved'
+    const title = !approved
+      ? L(f, 'نصب مجدد از پنل فقط برای نود تأییدشده ممکن است', 'Panel reinstall is only available for an approved node')
+      : active
+        ? L(f, 'نصب مجدد این نود در جریان است', 'A reinstall of this node is already in progress')
+        : undefined
+    return (
+      <Button size="small" title={title}
+        aria-label={`${L(f, 'نصب مجدد نود', 'Reinstall node')}: ${g.name}`}
+        loading={reinstall.isPending && reinstall.variables?.id === g.id}
+        disabled={readOnly || rowBusy(g.id) || active || !approved}
+        onClick={() => openReinstall(g)}>
+        {L(f, 'نصب مجدد نود', 'Reinstall node')}
+      </Button>
+    )
+  }
+
   // Reinstall/update commands for an external node, with the token
   // choice explicit: keep the current token (default) or rotate to a
   // new one (--new-token). Shown in the expanded row and in the
@@ -345,6 +493,7 @@ export function Servers() {
         <Typography.Text strong>
           {L(f, 'نصب مجدد / آپدیت روی سرور نود', 'Reinstall / update on the node server')}
         </Typography.Text>
+        {reinstallStatusLine(g)}
         <Space wrap>
           <span>{L(f, 'وضعیت اتصال:', 'Connection:')}</span>
           {statusTag(g)}
@@ -504,6 +653,7 @@ export function Servers() {
                       <Button size="small" disabled={readOnly || rowBusy(g.id)} aria-label={`${L(f, 'به‌روزرسانی نود', 'Update node')}: ${g.name}`} onClick={() => openUpdate(g)}>
                         {L(f, 'آپدیت نود', 'Update node')}
                       </Button>
+                      {reinstallButton(g)}
                       {rotateAction(g)}
                       <Popconfirm
                         title={L(f, 'کدهای اتصال استفاده‌نشدهٔ این نود لغو شوند؟ با آن کدها دیگر نمی‌شود نود را وصل کرد.', 'Revoke this node’s unused join codes? They will no longer connect the node.')}
@@ -542,6 +692,11 @@ export function Servers() {
                         ? (g.engine_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'فعال ولی موتور بالا نیست (پورت اشغال؟)', 'Enabled but engine down (busy port?)'))
                         : L(f, 'غیرفعال — پورت‌های 53/80/443 آزادند و پنل بالا می‌ماند', 'Disabled — 53/80/443 free, panel stays up')}
                       {' · '}{g.active_users ?? 0} {L(f, 'کاربر فعال روی این نود', 'active users on this node')}
+                    </Typography.Text>
+                    <Typography.Text type="secondary">
+                      {L(f,
+                        'نصب مجدد برای نود پیش‌فرض داخلی معنا ندارد؛ این نود موتور خود همین پنل است و با آپدیت پنل به‌روز می‌شود. دکمهٔ «نصب مجدد نود» فقط برای نودهای جداست.',
+                        'Reinstall does not apply to the built-in default node; it is this panel’s own engine and updates with the panel. The “Reinstall node” button is only for separate nodes.')}
                     </Typography.Text>
                     <Typography.Text type="secondary">
                       {L(f, 'کوئری DNS', 'DNS queries')}: {String(g.stats?.dns_queries ?? 0)} · QPS: {Number(g.stats?.qps ?? 0).toFixed(1)}
@@ -655,6 +810,7 @@ export function Servers() {
               render: (_, g) => (
                 <Space direction="vertical" size={4}>
                   {statusTag(g)}
+                  {!g.is_internal && reinstallPhaseTag(nodeReinstallView(g).phase, nodeReinstallView(g).rawStatus)}
                   {!g.is_internal && g.approval_status !== 'pending_approval' && g.approval_status !== 'rejected' && (
                     g.online ? (
                       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -690,6 +846,7 @@ export function Servers() {
                   {!g.is_internal && (
                     <Button size="small" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)} onClick={() => void gatewayAction(g, 'join-code')}>{L(f, 'کد اتصال', 'Join code')}</Button>
                   )}
+                  {!g.is_internal && reinstallButton(g)}
                   {!g.is_internal && rotateAction(g)}
                   <Button size="small" loading={rowBusy(g.id)} disabled={readOnly || rowBusy(g.id)} onClick={() => void gatewayAction(g, 'cache-flush')}>{L(f, 'پاک‌کردن کش', 'Flush cache')}</Button>
                   {g.is_internal && g.enabled ? (
@@ -832,6 +989,97 @@ export function Servers() {
               <Input dir="ltr" placeholder={'a'.repeat(64)} />
             </Form.Item>
           </Form>
+        </Space>
+      </Modal>
+      <Modal open={!!reinstallFor} width="min(560px, calc(100vw - 32px))"
+        title={L(f, `نصب مجدد نود «${reinstallLive?.name ?? ''}»`, `Reinstall node “${reinstallLive?.name ?? ''}”`)}
+        closable={!reinstall.isPending} maskClosable={!reinstall.isPending} keyboard={!reinstall.isPending}
+        onCancel={closeReinstall} destroyOnHidden
+        footer={reinstallStep === 'choose' ? [
+          <Button key="cancel" onClick={closeReinstall}>{L(f, 'انصراف', 'Cancel')}</Button>,
+          <Button key="next" type="primary" onClick={() => setReinstallStep('confirm')}>
+            {L(f, 'ادامه', 'Continue')}
+          </Button>,
+        ] : reinstallStep === 'confirm' ? [
+          <Button key="back" disabled={reinstall.isPending} onClick={() => setReinstallStep('choose')}>
+            {L(f, 'برگرد', 'Back')}
+          </Button>,
+          <Button key="cancel" disabled={reinstall.isPending} onClick={closeReinstall}>{L(f, 'انصراف', 'Cancel')}</Button>,
+          <Button key="confirm" type="primary" danger autoFocus
+            loading={reinstall.isPending} disabled={reinstall.isPending}
+            onClick={submitReinstall}>
+            {L(f, 'بله، نصب مجدد را شروع کن', 'Yes, start the reinstall')}
+          </Button>,
+        ] : [
+          <Button key="close" type="primary" autoFocus onClick={closeReinstall}>
+            {L(f, 'بستن', 'Close')}
+          </Button>,
+        ]}>
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          {reinstallError && (
+            <Alert type="error" showIcon
+              message={L(f, 'درخواست نصب مجدد ثبت نشد', 'The reinstall request was not recorded')}
+              description={reinstallError} />
+          )}
+          {reinstallStep === 'choose' && <>
+            <Typography.Text>
+              {L(f,
+                'نصب مجدد از همین پنل روی سرور نود انجام می‌شود؛ لازم نیست کسی روی سرور نود دستوری اجرا کند. توکن چطور باشد؟',
+                'The reinstall runs on the node server, driven from this panel; nobody has to run a command on the node server. Which token should it use?')}
+            </Typography.Text>
+            <div ref={reinstallChoiceRef}>
+              <Radio.Group value={reinstallNewToken}
+                onChange={(e) => setReinstallNewToken(e.target.value as boolean)}
+                style={{ width: '100%' }}>
+                <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                  <Radio value={false}>
+                    <Space direction="vertical" size={2}>
+                      <Typography.Text strong>{L(f, 'همان توکن قبلی (پیش‌فرض)', 'Keep the current token (default)')}</Typography.Text>
+                      <Typography.Text type="secondary">
+                        {L(f,
+                          'بدون کد اتصال و بدون تأیید تازه؛ نود با همان توکن فعلی دوباره نصب می‌شود و هویت، کاربران، مصرف و زمان باقی‌مانده‌اش حفظ می‌شود.',
+                          'No join code and no fresh approval; the node reinstalls with its current token, keeping its identity, users, usage and remaining time.')}
+                      </Typography.Text>
+                    </Space>
+                  </Radio>
+                  <Radio value={true}>
+                    <Space direction="vertical" size={2}>
+                      <Typography.Text strong>{L(f, 'توکن جدید', 'New token')}</Typography.Text>
+                      <Typography.Text type="secondary">
+                        {L(f,
+                          'توکن تازه صادر و توکن قبلی باطل می‌شود؛ هویت، کاربران، مصرف و زمان باقی‌مانده حفظ می‌شود و تأیید دوباره لازم نیست. اگر وسط کار شکست بخورد، نصب و توکن قبلی برمی‌گردند (rollback) و نود قفل نمی‌شود.',
+                          'A fresh token is issued and the old one is revoked; identity, users, usage and remaining time are preserved and no fresh approval is needed. If it fails midway, the previous install and token are restored (rollback) and the node is not locked out.')}
+                      </Typography.Text>
+                    </Space>
+                  </Radio>
+                </Space>
+              </Radio.Group>
+            </div>
+            <Typography.Text type="secondary">
+              {L(f,
+                'توکن خام هیچ‌وقت در پنل نشان داده نمی‌شود. هنگام نصب مجدد، سرویس نود برای مدت کوتاهی قطع و وصل می‌شود.',
+                'The raw token is never shown in the panel. The node service briefly restarts during the reinstall.')}
+            </Typography.Text>
+          </>}
+          {reinstallStep === 'confirm' && (
+            <Alert type="warning" showIcon
+              message={L(f, 'تأیید نهایی نصب مجدد', 'Final reinstall confirmation')}
+              description={reinstallNewToken
+                ? L(f,
+                    `نود «${reinstallLive?.name ?? ''}» با توکن جدید دوباره نصب شود؟ توکن قبلی باطل می‌شود، ولی هویت، کاربران، مصرف و زمان باقی‌مانده حفظ می‌شود و تأیید دوباره لازم نیست.`,
+                    `Reinstall node “${reinstallLive?.name ?? ''}” with a new token? The old token is revoked, while identity, users, usage and remaining time are preserved and no fresh approval is needed.`)
+                : L(f,
+                    `نود «${reinstallLive?.name ?? ''}» با همان توکن قبلی دوباره نصب شود؟ کد اتصال و تأیید تازه لازم نیست و هویت، کاربران، مصرف و زمان باقی‌مانده حفظ می‌شود.`,
+                    `Reinstall node “${reinstallLive?.name ?? ''}” keeping its current token? No join code or fresh approval is needed, and identity, users, usage and remaining time are preserved.`)} />
+          )}
+          {reinstallStep === 'status' && reinstallLive && <>
+            {reinstallStatusLine(reinstallLive, true)}
+            <Typography.Text type="secondary">
+              {L(f,
+                'وضعیت هر چند ثانیه از سرور تازه می‌شود: در انتظار، در حال نصب مجدد، موفق، ناموفق یا برگشت به نصب قبلی (rollback). بستن این پنجره نصب مجدد را متوقف نمی‌کند و وضعیت در فهرست نودها می‌ماند.',
+                'Status refreshes from the server every few seconds: pending, reinstalling, succeeded, failed, or rolled back to the previous install. Closing this dialog does not stop the reinstall, and the status stays in the node list.')}
+            </Typography.Text>
+          </>}
         </Space>
       </Modal>
     </Space>

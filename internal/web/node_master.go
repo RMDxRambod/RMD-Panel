@@ -420,6 +420,12 @@ type gatewayView struct {
 	EngineRunning bool             `json:"engine_running,omitempty"`
 	Stats         map[string]any   `json:"stats,omitempty"`
 	RecentQueries []map[string]any `json:"recent_queries,omitempty"`
+	// Panel-requested reinstall (see node_reinstall.go):
+	// can_reinstall gates the «نصب مجدد نود» button (false for
+	// the internal default node), reinstall carries the latest
+	// request and its honest state, null before the first one.
+	CanReinstall bool           `json:"can_reinstall"`
+	Reinstall    *reinstallView `json:"reinstall"`
 }
 
 // viewGatewayForRole is viewGateway with the operator redaction:
@@ -433,6 +439,9 @@ func (ws *WebServer) viewGatewayForRole(g *database.Gateway, now int64, role str
 		v.StatsJSON = ""
 		v.PublicKey, v.KeyFingerprint, v.InstanceID = "", "", ""
 		v.UpdateURL, v.UpdateSHA256, v.ACMEEmail = "", "", ""
+		// Read-only operators watch the state; the button is not
+		// theirs to press.
+		v.CanReinstall = false
 	}
 	return v
 }
@@ -486,6 +495,15 @@ func (ws *WebServer) viewGateway(g *database.Gateway, now int64) gatewayView {
 		nodes = []database.LogicalNode{}
 	}
 	v.Nodes = nodes
+	v.CanReinstall = canReinstallGateway(g)
+	v.Reinstall = reinstallViewFor(g, now)
+	if v.Reinstall != nil {
+		// Flat fields mirror the derived verdict too, so a reader
+		// of reinstall_state/reinstall_message never sees a stale
+		// pending/running past its deadline.
+		v.ReinstallState = v.Reinstall.State
+		v.ReinstallMessage = v.Reinstall.Message
+	}
 	return v
 }
 
@@ -859,6 +877,9 @@ type nodeReport struct {
 		} `json:"client_usage"`
 	} `json:"tenants"`
 	UpdateStatus string `json:"update_status"`
+	// ReinstallStatus is the node's report on a panel-requested
+	// reinstall (see node_reinstall.go for the contract).
+	ReinstallStatus *nodeReinstallReport `json:"reinstall_status"`
 	// RecentQueries is the node's last query-log batch for the
 	// admin live log (1.0.38). Stored verbatim (capped) on the
 	// gateway; never exposed to resellers/buyers.
@@ -961,6 +982,10 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	if rep.UpdateStatus != "" {
 		g.UpdateStatus = rep.UpdateStatus
 	}
+	// Panel-requested reinstall report: only the current request
+	// id, forward transitions only (applyReinstallReport). A
+	// changed state is material, so it saves immediately below.
+	applyReinstallReport(g, rep.ReinstallStatus, now)
 	g.DoHRunning = rep.Transports.DoHRunning
 	g.DoTRunning = rep.Transports.DoTRunning
 	g.TransportsAvail = rep.Transports.Available
@@ -1724,6 +1749,12 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			"sha256": gateway.UpdateSHA256, "issued_at": gateway.UpdateIssuedAt,
 		}
 	}
+	// Panel-requested reinstall directive for THIS node only,
+	// re-delivered until its terminal report lands (the node
+	// dedupes by id). Rides light responses too.
+	if directive := reinstallDirective(gateway); directive != nil {
+		body["reinstall"] = directive
+	}
 	if credentialCleanupErr != "" {
 		body["credential_cleanup_error"] = credentialCleanupErr
 	}
@@ -2087,6 +2118,8 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 				ws.cache.Flush()
 			}
 			return map[string]any{"gateway": ws.viewGateway(g, now)}, nil
+		case "reinstall":
+			return nil, fmt.Errorf("نود پیش‌فرض داخلی روی همین سرور پنل اجرا می‌شود و نصب مجدد ندارد؛ برای آن دکمه یا عملیات نصب مجدد وجود ندارد")
 		default:
 			return nil, fmt.Errorf("نود پیش‌فرض داخلی کد اتصال و کلید ندارد؛ فقط فعال/غیرفعال و پاک‌کردن کش روی آن انجام می‌شود")
 		}
@@ -2208,6 +2241,12 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		g.CredentialHash, g.PrevCredentialHash = "", ""
 		g.ProvisionalCredentialHash, g.ProvisionalCredential, g.PendingCredential = "", "", ""
 		g.ProvisionalExpiresAt, g.PrevExpiresAt = 0, 0
+		// A pending reinstall directive can never be delivered
+		// to a revoked credential; drop it instead of leaving a
+		// request that reads pending forever.
+		g.ReinstallID, g.ReinstallState, g.ReinstallMessage = "", "", ""
+		g.ReinstallRequestedAt, g.ReinstallExpiresAt, g.ReinstallUpdatedAt = 0, 0, 0
+		g.ReinstallNewToken = false
 		g.ApprovalStatus = database.GatewayAwaitingJoin
 		if err := saveBump(); err != nil {
 			return nil, err
@@ -2220,6 +2259,17 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 	case "cache-flush":
 		g.CacheFlushSeq++
 		if err := saveBump(); err != nil {
+			return nil, err
+		}
+	case "reinstall":
+		// «نصب مجدد نود» from the panel: same token by default,
+		// fresh token (old one revoked by the node's existing
+		// rotate flow) with new_token=true. The request is only
+		// stored here; it rides the node's next heartbeat and the
+		// state stays pending until the node itself reports —
+		// this action never claims the reinstall happened.
+		newToken, _ := in["new_token"].(bool)
+		if err := ws.requestGatewayReinstall(g, newToken, now); err != nil {
 			return nil, err
 		}
 	case "update-directive":

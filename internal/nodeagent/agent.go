@@ -108,6 +108,10 @@ type Agent struct {
 	updateKey    string
 	updateStatus string
 	updateMu     sync.Mutex // serializes staging so two directives cannot interleave binary/meta
+	// reinstallMu serialises panel-reinstall directive handling
+	// across connections: one instance-wide request file, one
+	// reinstall at a time (see reinstall.go).
+	reinstallMu sync.Mutex
 	// legacyJoinCodeFile is the -join-code-file of the single-panel
 	// CLI shape; deleted after a successful join like a panel's.
 	legacyJoinCodeFile string
@@ -1705,6 +1709,14 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 			a.maybeStageUpdate(resp.Update)
 		}
 	}
+	if resp.Reinstall != nil {
+		// Panel-requested reinstall for THIS connection. Unlike a
+		// panel-pushed binary update it also runs on a multi-panel
+		// gateway (the node seller's customers share one instance):
+		// the reinstall preserves every connection, and a fresh
+		// token is minted for the requesting connection only.
+		a.handleReinstallDirective(ctx, conn, cred, resp.Reinstall)
+	}
 	// Retry listener start if a previous bind failure left the
 	// gateway degraded while some tenant is servable (e.g. the
 	// conflicting process went away), and clear the offline mark
@@ -1863,12 +1875,13 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 			UptimeSec:     int64(time.Since(a.startedAt).Seconds()),
 			Tenants:       tenantStatuses,
 		},
-		Usage:         usage,
-		Tenants:       tenantUsages,
-		Alerts:        alerts,
-		UpdateStatus:  updateStatus,
-		RecentQueries: recentQueries,
-		Transports:    transports,
+		Usage:           usage,
+		Tenants:         tenantUsages,
+		Alerts:          alerts,
+		UpdateStatus:    updateStatus,
+		ReinstallStatus: a.reinstallStatusFor(conn),
+		RecentQueries:   recentQueries,
+		Transports:      transports,
 	}
 }
 

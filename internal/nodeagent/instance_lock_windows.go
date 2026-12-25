@@ -42,3 +42,7 @@ func unlockFile(f *os.File) {
 	var overlapped windows.Overlapped
 	_ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &overlapped)
 }
+
+// ownedByRoot: no uid ownership on Windows; the panel-reinstall
+// applier is a Linux/systemd path and never runs there.
+func ownedByRoot(info os.FileInfo) bool { return false }

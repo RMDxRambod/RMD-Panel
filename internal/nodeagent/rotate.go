@@ -99,18 +99,32 @@ func loadExistingInstanceID(cfg *InstanceConfig) (string, error) {
 	return id.InstanceID, nil
 }
 
-func prepareRotateTargets(cfg *InstanceConfig) ([]*rotateTarget, []string, error) {
+// prepareRotateTargets collects the connections to rotate.
+// onlyPanel scopes the rotation to one named connection (panel-
+// requested reinstall on a multi-panel gateway: the requesting
+// customer's token rotates, every other customer's connection is
+// left exactly as it is). "" rotates every approved connection
+// (the manual reinstall --new-token CLI shape).
+func prepareRotateTargets(cfg *InstanceConfig, onlyPanel string) ([]*rotateTarget, []string, error) {
 	agent := &Agent{cfg: cfg}
 	conns := buildConnections(agent, cfg, newCentralClient(cfg.PanelURL))
 	var targets []*rotateTarget
 	var skipped []string
+	found := onlyPanel == ""
 	for _, conn := range conns {
+		if onlyPanel != "" && conn.name != onlyPanel {
+			continue
+		}
+		found = true
 		label := conn.label()
 		cred, err := loadCredential(conn.cfg.CredentialFile)
 		if err != nil {
 			return nil, nil, fmt.Errorf("اتصال «%s»: credential خوانده نشد (%v)؛ توکن جدید صادر نشد و چیزی تغییر نکرد", label, err)
 		}
 		if cred == nil || !cred.IsApproved() {
+			if onlyPanel != "" {
+				return nil, nil, fmt.Errorf("اتصال «%s» هنوز وصل و در پنل خودش تأیید نشده است؛ توکن جدید صادر نشد و چیزی تغییر نکرد", label)
+			}
 			skipped = append(skipped, label)
 			continue
 		}
@@ -152,6 +166,9 @@ func prepareRotateTargets(cfg *InstanceConfig) ([]*rotateTarget, []string, error
 			},
 		})
 	}
+	if !found {
+		return nil, nil, fmt.Errorf("اتصال «%s» روی این نود پیدا نشد؛ توکن جدید صادر نشد و چیزی تغییر نکرد", onlyPanel)
+	}
 	return targets, skipped, nil
 }
 
@@ -171,10 +188,20 @@ func abortPrepared(ctx context.Context, targets []*rotateTarget) {
 
 // RotateCredentials runs the whole rotation for one instance config.
 func RotateCredentials(ctx context.Context, cfg *InstanceConfig, stdout io.Writer) (*RotateResult, error) {
+	return rotateCredentials(ctx, cfg, stdout, "")
+}
+
+// RotateCredentialsForPanel rotates only the named connection
+// (panel-requested reinstall --new-token on a shared gateway).
+func RotateCredentialsForPanel(ctx context.Context, cfg *InstanceConfig, stdout io.Writer, panel string) (*RotateResult, error) {
+	return rotateCredentials(ctx, cfg, stdout, panel)
+}
+
+func rotateCredentials(ctx context.Context, cfg *InstanceConfig, stdout io.Writer, onlyPanel string) (*RotateResult, error) {
 	if stdout == nil {
 		stdout = io.Discard
 	}
-	targets, skipped, err := prepareRotateTargets(cfg)
+	targets, skipped, err := prepareRotateTargets(cfg, onlyPanel)
 	if err != nil {
 		return nil, err
 	}
@@ -303,10 +330,10 @@ func RotateCredentials(ctx context.Context, cfg *InstanceConfig, stdout io.Write
 // exit 1 = nothing changed (old token valid), exit 3 = rotation
 // committed panel-side but not fully verified (new token file is
 // the valid one; never restore the old credential over it).
-func RotateCredentialsCLI(cfg *InstanceConfig, stdout, stderr io.Writer) int {
+func RotateCredentialsCLI(cfg *InstanceConfig, stdout, stderr io.Writer, onlyPanel string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 	defer cancel()
-	_, err := RotateCredentials(ctx, cfg, stdout)
+	_, err := rotateCredentials(ctx, cfg, stdout, onlyPanel)
 	if err == nil {
 		return 0
 	}

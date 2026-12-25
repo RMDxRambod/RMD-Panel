@@ -59,3 +59,11 @@ func tryLockFile(f *os.File) error {
 func unlockFile(f *os.File) {
 	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 }
+
+// ownedByRoot reports whether info is owned by uid 0 (the
+// panel-reinstall applier downloads the installer root executes
+// only into a proven root-owned directory).
+func ownedByRoot(info os.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == 0
+}
