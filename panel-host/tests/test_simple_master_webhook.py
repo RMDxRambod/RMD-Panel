@@ -4,6 +4,7 @@
 import os
 import sqlite3
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(
@@ -147,9 +148,23 @@ class SimpleMasterWebhookTest(unittest.TestCase):
         self.client.telegram_transport.calls.clear()
         resp = self.client.get("/admin/dashboard")
         self.assertEqual(resp["status"], 200)
-        methods = [m for m, _ in self.client.telegram_transport.calls]
+        # Auto-connect runs off the request path (an admin page
+        # load must never wait for Telegram -- the 503 fix), so
+        # poll briefly for the background sync to land, then a
+        # fresh page load shows the connected state.
+        deadline = time.time() + 10
+        methods = []
+        while time.time() < deadline:
+            methods = [m for m, _
+                       in self.client.telegram_transport.calls]
+            if "setWebhook" in methods and \
+                    self.setting("bot_webhook_status") == "connected":
+                break
+            time.sleep(0.05)
         self.assertIn("setWebhook", methods)
         self.assertEqual(self.setting("bot_webhook_status"), "connected")
+        resp = self.client.get("/admin/dashboard")
+        self.assertEqual(resp["status"], 200)
         self.assertIn("متصل", resp["body"])
 
     def test_test_connection_repairs_webhook(self):

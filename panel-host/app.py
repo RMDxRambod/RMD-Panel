@@ -10380,11 +10380,16 @@ def current_admin(app, req, conn):
                 (token_hash,))
             return None
         slide = int(row["expires_at"]) - now < ttl // 2
-        # Refresh last_seen at most once a minute (idle
-        # enforcement keeps 60s granularity): touching on every
-        # request made each admin GET a write+fsync that queued
-        # behind -- and could 503 on -- any busy writer.
-        touch = not last_seen or now - int(last_seen) >= 60
+        # Refresh last_seen at most once a minute (touching on
+        # every request made each admin GET a write+fsync that
+        # queued behind -- and could 503 on -- any busy writer),
+        # but always well inside the idle timeout: with a
+        # 1-minute idle limit a flat 60s throttle let activity
+        # at +50s go unrecorded and logged the admin out at
+        # +100s despite being active 50s earlier.
+        touch_after = min(60, idle * 30) if idle else 60
+        touch = not last_seen or \
+            now - int(last_seen) >= touch_after
         if slide or touch:
             new_expiry = min(now + ttl, absolute_end) if slide \
                 else min(int(row["expires_at"]), absolute_end)
@@ -24408,7 +24413,8 @@ def handle_resellers(app, req, conn, form_error="", form_values=None,
         _wallet = get_reseller_wallet(conn, reseller["id"])
         _mode = _wallet["billing_mode"] if _wallet else "legacy"
         active = reseller_service_active(reseller, _wallet, now)
-        status = ('<span class="badge">%s</span> ' % esc(
+        # Not `status`: that is the HTTP status parameter.
+        status_badge = ('<span class="badge">%s</span> ' % esc(
             panel_mode_label(_mode, lang))) + \
             ('<span class="badge b-active">%s</span>'
                   % ("Active" if en else "فعال")) if active else \
@@ -24479,7 +24485,7 @@ def handle_resellers(app, req, conn, form_error="", form_values=None,
                esc(reseller["brand_name"] or reseller["name"]
                    or reseller["username"]),
                esc(reseller["username"]), esc(reseller["name"] or "—"),
-               "Status" if en else "وضعیت", status,
+               "Status" if en else "وضعیت", status_badge,
                "Caps (users · traffic)" if en else "سقف (کاربر · حجم)",
                esc(cap_users), esc(cap_traffic),
                "Usage" if en else "مصرف",
@@ -25621,7 +25627,8 @@ def current_reseller(app, req, conn):
             "DELETE FROM reseller_sessions WHERE token_hash=?",
             (token_hash,))
         return None
-    if not last_seen or now - int(last_seen) >= 60:
+    touch_after = min(60, idle * 30) if idle else 60
+    if not last_seen or now - int(last_seen) >= touch_after:
         # Best-effort with no lock queueing (see current_admin).
         _best_effort_write(
             conn,

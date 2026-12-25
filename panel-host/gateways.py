@@ -153,7 +153,7 @@ GATEWAYS = {
         ("base_url", "آدرس پایه درگاه (https)", "Gateway base URL",
          False),
         ("api_key", "کلید API", "API key", True)]),
-    "custom_api": ("درگاه سفارشی (API امن)",
+    "custom_api": ("درگاه سفارشی API امن",
                    "Custom gateway (secure API)", [
         ("label_optional", "برچسب نمایشی برای خریدار (اختیاری)",
          "Buyer-facing label (optional)", False),

@@ -348,6 +348,13 @@ class Round16Test(unittest.TestCase):
                     "traffic_cap_gb_unlimited": "1",
                     "traffic_cap_gb_cap_ui": "1",
                     "manual_duration_days": "",
+                    # A trial always has an end (server parity):
+                    # conversion to trial supplies the expiry the
+                    # form shows; without it the form is rejected
+                    # instead of minting an unlimited free trial.
+                    "expires_at_input": (
+                        "2027-02-01T00:00" if mode == "trial"
+                        else ""),
                     "initial_balance": "0"}
             values, error = master.parse_reseller_form(
                 self.panel_app, self.req(form), conn,
@@ -359,6 +366,9 @@ class Round16Test(unittest.TestCase):
             conn.close()
             self.assertIsNone(self.reseller_row(rid)[
                 "panel_offer_expires_at"], mode)
+            if mode == "trial":
+                self.assertTrue(
+                    self.reseller_row(rid)["expires_at"])
             self.assertEqual(
                 self.wallet(rid)["billing_mode"], mode)
 

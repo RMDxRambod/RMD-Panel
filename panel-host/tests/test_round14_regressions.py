@@ -373,7 +373,7 @@ class ResellerReauthTest(Round14Base):
 
 
 class ApiKeyExpiryTest(Round14Base):
-    def test_past_create_rejected_expired_status_rotate_fresh(self):
+    def test_past_create_rejected_expired_status_rotate_keeps_expiry(self):
         resp = self.api("POST", "/api/v1/api-keys", {
             "name": "past", "scopes": ["read"],
             "expires_at": NOW - 10})
@@ -397,9 +397,12 @@ class ApiKeyExpiryTest(Round14Base):
         self.assertEqual(resp["status"], 200, resp["body"][:300])
         payload = json.loads(resp["body"])
         record = (payload.get("data") or payload)["key"]
-        self.assertGreater(record["expires_at"], self.clock[0])
-        self.assertTrue(record["enabled"])
-        self.assertFalse(record["expired"])
+        # Server parity: rotation never resurrects a key. The
+        # fresh secret keeps the old expiry and stays expired
+        # until an admin explicitly extends it.
+        self.assertEqual(record["expires_at"], NOW + 3600)
+        self.assertFalse(record["enabled"])
+        self.assertTrue(record["expired"])
 
 
 class NumericApiTest(Round14Base):
