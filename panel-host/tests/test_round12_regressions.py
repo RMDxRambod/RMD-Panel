@@ -291,7 +291,15 @@ const registry=new Set();const children=new Map();
 class El{
  constructor(tag){this.tagName=tag;this.style={};this.attrs={};
   this.className="";this.textContent="";this.value="";
-  this.dataset={};this._html="";}
+  this.dataset={};this._html="";
+  this.classList={contains:c=>this.className.split(/\s+/)
+   .includes(c),
+   add:c=>{if(!this.classList.contains(c))
+    this.className=(this.className+" "+c).trim();},
+   remove:c=>{this.className=this.className.split(/\s+/)
+    .filter(x=>x&&x!==c).join(" ");},
+   toggle:c=>{this.classList.contains(c)?
+    this.classList.remove(c):this.classList.add(c);}};}
  getAttribute(k){return k in this.attrs?this.attrs[k]:null;}
  setAttribute(k,v){this.attrs[k]=String(v);}
  addEventListener(){}

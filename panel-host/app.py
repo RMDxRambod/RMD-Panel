@@ -10098,11 +10098,22 @@ def parse_cap_field(form, name, allow_float=False):
         raw = raw.replace(fa_digit, en_digit)
     for ar_digit, en_digit in zip("٠١٢٣٤٥٦٧٨٩", "0123456789"):
         raw = raw.replace(ar_digit, en_digit)
-    raw = raw.replace(",", "").replace("٬", "").replace(" ", "")
+    raw = raw.replace("٬", "").replace("٫", ".") \
+        .replace(" ", "")
+    # Thousands commas only: a comma between digit groups.
+    # A decimal comma is not accepted silently as thousands.
+    if "," in raw:
+        if not re.fullmatch(r"\d{1,3}(,\d{3})+(\.\d+)?", raw):
+            return None, name
+        raw = raw.replace(",", "")
     if not raw:
         if form.get(name + "_cap_ui"):
             return None, name
         return 0.0 if allow_float else 0, None
+    if not re.fullmatch(
+            r"\d+(\.\d+)?|\.\d+" if allow_float else r"\d+",
+            raw):
+        return None, name
     try:
         value = float(raw) if allow_float else int(raw)
     except ValueError:

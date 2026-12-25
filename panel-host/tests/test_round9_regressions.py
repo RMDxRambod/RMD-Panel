@@ -419,7 +419,7 @@ class MiniAppPageA11yCopyTest(unittest.TestCase):
     def test_empty_copy_and_nav_a11y(self):
         page = miniapp.page_html("main")
         self.assertIn("متنی برای کپی نیست", page)
-        self.assertIn('if(!t){toast(', page)
+        self.assertIn('if(!text){toast(t("copyNone")', page)
         self.assertIn(":focus-visible", page)
         self.assertIn('aria-current="page"', page)
 
