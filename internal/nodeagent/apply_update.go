@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -509,14 +508,13 @@ func acquireInstanceLock(unit string) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("instance lock %s: %w", path, err)
 	}
-	if err := syscall.Flock(int(f.Fd()),
-		syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockFile(f); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf(
 			"another installer/update operation is running for instance %s", name)
 	}
 	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		unlockFile(f)
 		_ = f.Close()
 	}, nil
 }

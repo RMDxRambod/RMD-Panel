@@ -228,10 +228,23 @@ def run():
                  + "; a restore may have been interrupted mid-swap. "
                  "Inspect the journal and the pre-restore backup it names, "
                  "finish or undo that restore by hand, then remove the journal.")
-        # Shared per-install lock with installer/helper/CLI/
-        # update/uninstall for this layout, so a restore cannot
-        # interleave with an update on the same install. Data-only
-        # restores lock beside the target directory.
+        # Lock the destination directory itself first (the
+        # pre-round-7 restore lock): a directory another restore
+        # or operator process has flocked must not be restored
+        # into, in every mode (legacy, RMD and data-only).
+        dir_lock_fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(dir_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(dir_lock_fd)
+            fail('Another restore is already using this directory.')
+        # Then the shared per-install lock with installer/helper/
+        # CLI/update/uninstall for this layout, so a restore
+        # cannot interleave with an update on the same install.
+        # Data-only restores lock beside the target directory.
+        # Both locks are non-blocking and held until this process
+        # exits, so taking them in this fixed order cannot
+        # deadlock against an operation holding only one of them.
         if data_only:
             lock_path = target.parent / ('.' + target.name + '-install.lock')
         elif use_rmd:
@@ -246,6 +259,7 @@ def run():
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(lock_fd)
+            os.close(dir_lock_fd)
             fail('Another install/update/restore operation is already '
                  'running for this install; nothing was changed.')
         for name in NAMES:
