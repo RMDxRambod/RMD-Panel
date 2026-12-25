@@ -361,6 +361,15 @@ func TestAUDPReplyIsCappedAt4096HoweverMuchTheClientAdvertises(t *testing.T) {
 			"caller until the compressed length exceeds the ceiling too", n)
 	}
 	c.Put(q, seed)
+	// The seed has to actually be in the cache, asserted like the lengths above:
+	// when the cache's byte budget refused this 14 KB answer, the query fell
+	// through to the dead upstream and came back an empty REFUSED, which read as
+	// "Truncate dropped everything and left TC clear" — the opposite of the bug
+	// this test exists to pin.
+	if c.Get(q) == nil {
+		t.Fatal("the seeded answer was not stored, so serve() would never see it; " +
+			"the cache admission line, not the UDP ceiling, is what changed")
+	}
 
 	req := new(dns.Msg)
 	req.SetQuestion(name, dns.TypeA)

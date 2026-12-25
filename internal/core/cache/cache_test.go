@@ -395,6 +395,80 @@ func TestEvictionKeepsCountWithinBudget(t *testing.T) {
 	}
 }
 
+// largeAnswer is a 400-record A answer: ~14 KB uncompressed, ~6.4 KB on the
+// wire once the repeated owner name compresses to a pointer. That is a
+// legitimate answer a client can be sent over TCP, and the shape a large
+// round-robin set actually has.
+func largeAnswer(t *testing.T, name string) (dns.Question, *dns.Msg) {
+	t.Helper()
+	q := dns.Question{Name: name, Qtype: dns.TypeA, Qclass: dns.ClassINET}
+	m := new(dns.Msg)
+	m.Question = []dns.Question{q}
+	m.Response = true
+	for i := range 400 {
+		rr, err := dns.NewRR(fmt.Sprintf("%s 300 IN A 198.51.100.%d", name, i%254+1))
+		if err != nil {
+			t.Fatalf("NewRR: %v", err)
+		}
+		m.Answer = append(m.Answer, rr)
+	}
+	return q, m
+}
+
+// The byte budget bounds total stored bytes; it must not refuse a single
+// legitimate large answer just because the configured entry count is small.
+// Admission used to be a quarter of a shard's byte cap, which in a
+// 1,000-entry cache is 8 KB — under this answer — so it was re-fetched from
+// upstream on every query while the budget sat empty, and the DNS truncation
+// test that seeds through the cache silently tested a dead upstream instead.
+func TestLargeAnswerIsStoredAndByteBudgetStillBounds(t *testing.T) {
+	c := NewCache(1000, 60, 3600)
+	defer c.Close()
+
+	q, msg := largeAnswer(t, "flood.internal.test.")
+	if msg.Len() <= c.shardByteCap()/4 {
+		t.Fatalf("fixture is %d bytes, already inside the old quarter-shard line %d; "+
+			"it would prove nothing", msg.Len(), c.shardByteCap()/4)
+	}
+	c.Put(q, msg)
+	if got := c.Get(q); got == nil || len(got.Answer) != 400 {
+		t.Fatalf("large answer not stored whole: got %v", got)
+	}
+
+	// Many distinct large answers: eviction, not refusal, is what keeps the
+	// total inside the byte budget.
+	for i := range 200 {
+		lq, lm := largeAnswer(t, fmt.Sprintf("bulk%d.internal.test.", i))
+		c.Put(lq, lm)
+	}
+	total := 0
+	for _, shard := range c.shards {
+		shard.mu.RLock()
+		if shard.bytes > c.shardByteCap() {
+			t.Errorf("shard holds %d bytes, over its cap %d", shard.bytes, c.shardByteCap())
+		}
+		total += shard.bytes
+		shard.mu.RUnlock()
+	}
+	if limit := numShards * c.shardByteCap(); total > limit {
+		t.Errorf("stored %d bytes in total, want at most %d", total, limit)
+	}
+	if c.Count() == 0 {
+		t.Error("byte eviction emptied the cache instead of bounding it")
+	}
+
+	// An answer larger than a whole shard's byte cap is still refused: served
+	// to the client that asked, just not stored.
+	tiny := NewCache(16, 60, 3600)
+	defer tiny.Close()
+	tq, tm := largeAnswer(t, "flood.internal.test.")
+	tiny.Put(tq, tm)
+	if got := tiny.Get(tq); got != nil {
+		t.Errorf("an answer over the shard byte cap was stored in a tiny cache (%d records)",
+			len(got.Answer))
+	}
+}
+
 // A cache configured smaller than its shard count must still answer from cache.
 // With an integer division and no floor, shardCap reached zero and every Put
 // evicted the entry it had just made room for.

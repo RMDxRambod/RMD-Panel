@@ -332,9 +332,9 @@ func (c *Cache) PutVariant(q dns.Question, v Variant, msg *dns.Msg) {
 		authenticated: authenticated,
 		size:          stored.Len() + len(key) + 128,
 	}
-	// One answer may not take more than a quarter of a shard's
-	// byte budget; oversized answers are served, just not stored.
-	if entry.size > c.shardByteCap()/4 {
+	// Oversized answers are served, just not stored — see
+	// maxEntrySize for where the line sits and why.
+	if entry.size > c.maxEntrySize() {
 		return
 	}
 
@@ -464,6 +464,24 @@ func (c *Cache) shardCap() int {
 
 func (c *Cache) shardByteCap() int {
 	return max(c.maxBytes/numShards, 4096)
+}
+
+// maxEntrySize is the largest single answer the cache will store.
+//
+// The quarter-of-a-shard term keeps one answer from evicting a whole shard's
+// worth of ordinary entries in a large cache. On its own it also scaled the
+// admission line with the configured entry count, which is the wrong axis: in
+// a 1,000-entry cache it sat at 8 KB, so a legitimate 14 KB answer (400 A
+// records, ~6.4 KB compressed on the wire) was refused storage on every query
+// and re-fetched from upstream forever, while the cache's total byte budget
+// sat almost empty. A single answer up to the largest message DNS can carry
+// (dns.MaxMsgSize) is therefore always admissible, bounded by the shard's own
+// byte cap so eviction can still honour that cap exactly: the total stored
+// bytes stay within numShards * shardByteCap either way, and the cost of a
+// large answer is evicting its shard-mates, not unbounded memory.
+func (c *Cache) maxEntrySize() int {
+	shard := c.shardByteCap()
+	return max(shard/4, min(dns.MaxMsgSize, shard))
 }
 
 func (shard *cacheShard) deleteLocked(key string) {
