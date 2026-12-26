@@ -176,6 +176,7 @@ REINSTALL_DATA_SNAPSHOT_DIR=""
 # یعنی توکن جدید سمت پنل نهایی شده و برگرداندن اسنپ‌شات داده (توکن
 # قبلی) دیگر مجاز نیست، وگرنه نود قفل می‌شود.
 NEW_TOKEN=0
+NEW_TOKEN_GIVEN=0
 # --new-token-panel <name>: صدور توکن جدید فقط برای همان اتصال (نصب
 # مجدد از داخل پنل روی gateway مشترک؛ توکن مشتری‌های دیگر دست نمی‌خورد).
 NEW_TOKEN_PANEL=""
@@ -304,6 +305,8 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
   تأیید دوباره لازم نیست):
   curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- reinstall --name <نام-نود> --yes --new-token
   sudo bash install-rmd-node.sh reinstall
+در اجرای تعاملی reinstall اول دو گزینه می‌آید: ۱) نصب مجدد با همان
+توکن قبلی ۲) نصب مجدد با توکن جدید؛ شمارهٔ گزینه را وارد کنید.
 بدون --name نمونهٔ نصب‌شده خودکار پیدا می‌شود؛ اگر چند نمونه روی سرور
 هست، لیست و انتخاب روشن داده می‌شود و همهٔ اتصال‌های نمونهٔ انتخاب‌شده
 حفظ می‌شوند (در حالت توکن جدید، توکن همهٔ اتصال‌های تأییدشدهٔ نمونه
@@ -1346,6 +1349,33 @@ confirm() { # confirm <پیام>
     [ "${ASSUME_YES}" = "1" ] && return 0
     ask "$1 [y/N] " 0
     case "${ASK_VALUE}" in y|Y|yes|YES|بله) return 0 ;; *) return 1 ;; esac
+}
+
+# prompt_reinstall_token_mode: اجرای تعاملی reinstall (همان دکمه و دستور
+# فعلی ربات فروشنده، بدون هیچ تغییری در ربات) اول دو گزینهٔ توکن را
+# نشان می‌دهد تا خود کاربر انتخاب کند. حالت غیرتعاملی ربات با --yes
+# هرگز پرسش ندارد: بدون --new-token همان توکن قبلی و با --new-token
+# توکن جدید، دقیقاً مثل قبل. انتخاب صریح --new-token هم پرسش ندارد.
+# بدون ترمینال واقعی هم پرسش و انتظار ورودی نیست و پیش‌فرض امن همان
+# توکن قبلی می‌ماند. ورودی نامعتبر یا EOF نصب مجدد را قبل از هر
+# تغییری متوقف می‌کند و نود قبلی سالم می‌ماند.
+prompt_reinstall_token_mode() {
+    [ "${ASSUME_YES}" = "1" ] && return 0
+    [ "${NEW_TOKEN_GIVEN}" = "1" ] && return 0
+    { [ -t 0 ] || [ -p /dev/stdin ]; } || return 0
+    (exec 3<>/dev/tty) 2>/dev/null || return 0
+    info "نصب مجدد نود — توکن چطور باشد؟"
+    info "  1) نصب مجدد با همان توکن قبلی"
+    info "  2) نصب مجدد با توکن جدید"
+    ask "شمارهٔ گزینه را وارد کنید (1 یا 2): " 0
+    local choice
+    choice="$(printf '%s' "${ASK_VALUE}" | normalize_digits | tr -d '[:space:]')"
+    ASK_VALUE=""
+    case "${choice}" in
+        1) NEW_TOKEN=0 ;;
+        2) NEW_TOKEN=1 ;;
+        *) die "گزینهٔ معتبری انتخاب نشد و نصب مجدد انجام نشد؛ نود قبلی سالم ماند و هیچ توکنی صادر یا باطل نشد. دوباره اجرا کنید و 1 (همان توکن قبلی) یا 2 (توکن جدید) را وارد کنید." ;;
+    esac
 }
 
 # رقم‌های فارسی/عربی انتخاب شماره‌ای به رقم انگلیسی. جایگزینی جدا جدا
@@ -5845,6 +5875,7 @@ ambiguous_name_gateways() {
 
 cmd_reinstall() {
     require_root
+    prompt_reinstall_token_mode
     # نصب مجدد تنظیمات نمونه را عوض نمی‌کند؛ گزینه‌ای که هویت/IP/حالت/
     # سقف‌ها را تغییر می‌دهد اینجا رد می‌شود تا خریدار با دستور آماده
     # چیزی را ناخواسته عوض نکند. --disable-extra-ports استثناست: اگر
@@ -7102,7 +7133,7 @@ main() {
             --disable-extra-ports) DISABLE_EXTRA=1; DISABLE_EXTRA_GIVEN=1; shift ;;
             --keep-data) KEEP_DATA=1; shift ;;
             --purge)   PURGE=1; shift ;;
-            --new-token) NEW_TOKEN=1; shift ;;
+            --new-token) NEW_TOKEN=1; NEW_TOKEN_GIVEN=1; shift ;;
             --new-token-panel) [ $# -ge 2 ] || die "برای --new-token-panel مقدار بدهید."; NEW_TOKEN_PANEL="$2"; shift 2 ;;
             --yes)     ASSUME_YES=1; shift ;;
             -h|--help) usage; exit 0 ;;

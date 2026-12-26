@@ -9622,12 +9622,9 @@ def page(req, title, body, authed=False, csrf="", brand=None):
                     active["policies"])
         + ("" if operator else
            side_link("/admin/logs", "logs",
-                     "Logs" if en else "لاگ‌ها", active["logs"]))
+                     "Live queries" if en else "کوئری‌های زنده", active["logs"]))
         + side_link("/admin/guide", "guide",
-                    "Guide" if en else "راهنما", active["guide"])
-        + ("" if operator else
-           side_link("/admin/api", "api",
-                     "API" if en else "API", active["api"]))
+                    "Connect guide" if en else "راهنمای اتصال", active["guide"])
         + side_collapsible(
             "theme",
             "Subscription themes" if en else "تم‌های اشتراک",
@@ -9643,6 +9640,9 @@ def page(req, title, body, authed=False, csrf="", brand=None):
                 and tab == "import"),
             open_=path.startswith("/admin/themes"),
             active=path.startswith("/admin/themes"))
+        + ("" if operator else
+           side_link("/admin/api", "api",
+                     "API gateway" if en else "درگاه API", active["api"]))
         + sales_item)
     username = getattr(req, "admin_name", "") or "admin"
     search_ph = ("Search users…" if lang == "en"
@@ -15498,9 +15498,9 @@ def handle_backup_restore(app, req, conn):
 
 ADVANCED_SECTION_PAGES = {
     "/admin/policies": ("policies", "Policies", "سیاست‌ها"),
-    "/admin/logs": ("logs", "Logs", "لاگ‌ها"),
-    "/admin/guide": ("guide", "Guide", "راهنما"),
-    "/admin/api": ("api", "API", "API"),
+    "/admin/logs": ("logs", "Live queries", "کوئری‌های زنده"),
+    "/admin/guide": ("guide", "Connect guide", "راهنمای اتصال"),
+    "/admin/api": ("api", "API gateway", "درگاه API"),
 }
 
 
@@ -19284,9 +19284,9 @@ def _node_reinstall_panel_html(lang, gateway, now, csrf,
                ('<p class="muted small">%s</p>' % esc(message))
                if message else ""))
     head = (
-        '<h3>%s</h3><p class="muted small">%s</p>%s'
-        % ("Reinstall node from this panel" if en else
-           "نصب مجدد نود از داخل پنل",
+        '<h3>%s</h3><h3>%s</h3><p class="muted small">%s</p>%s'
+        % ("Actions" if en else "عملیات",
+           "Reinstall node" if en else "نصب مجدد نود",
            "The request reaches the node on its next heartbeat "
            "(about 30 seconds while online) and the node "
            "reinstalls itself; it may disconnect briefly. "
@@ -19346,7 +19346,7 @@ def _node_reinstall_panel_html(lang, gateway, now, csrf,
         '<button class="btn" type="submit"%s>%s</button>'
         '</div></form>'
         % (esc(action_url), csrf_field(csrf),
-           "Same token as before" if en else "همان توکن قبلی",
+           "Keep the current token (default)" if en else "همان توکن قبلی (پیش‌فرض)",
            "the current token is kept; no new join code and no "
            "re-approval are needed" if en else
            "توکن فعلی نگه داشته می‌شود؛ کد اتصال تازه و تأیید "
@@ -20518,7 +20518,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.62"
+PANEL_VERSION = "1.0.63"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -26181,7 +26181,7 @@ def reseller_page(req, reseller, title, body, csrf=""):
                     "Panel wallet" if en else "کیف پول پنل",
                     path.startswith("/reseller/wallet"))
         + side_link("/reseller/nodes", "nodes",
-                    "My node" if en else "نود من",
+                    "Nodes" if en else "نودها",
                     path.startswith("/reseller/nodes"))
         + side_section("Configuration" if en else "پیکربندی")
         + side_collapsible(
@@ -26401,9 +26401,9 @@ def _reseller_nodes_error(req, reseller, message, status=400):
     lang = getattr(req, "lang", "en")
     body = form_error_html(
         req, message, "/reseller/nodes",
-        "Back to my node" if lang == "en" else "بازگشت به نود من")
+        "Back to nodes" if lang == "en" else "بازگشت به نودها")
     return respond(req, status, reseller_page(
-        req, reseller, "My node" if lang == "en" else "نود من",
+        req, reseller, "Nodes" if lang == "en" else "نودها",
         body, csrf=req.csrf_token()))
 
 
@@ -26454,7 +26454,7 @@ def _reseller_join_code_page(req, reseller, gateway, raw_code):
         '<h3>%s</h3><div class="keybox">%s</div>'
         '<ol><li>%s</li><li>%s</li><li>%s</li></ol>%s'
         '<p><a class="btn" href="/reseller/nodes">%s</a></p></div>'
-        % ("Connect my node" if en else "اتصال نود من",
+        % ("Connect node" if en else "اتصال نود",
            esc(gateway["name"]),
            "One-time join code (shown once, expires in 30 minutes):"
            if en else
@@ -26481,9 +26481,9 @@ def _reseller_join_code_page(req, reseller, gateway, raw_code):
            "برگردید همین‌جا و سرور در انتظار تأیید را تأیید کنید. "
            "تا قبل از تأیید، سرویس و تنظیمات کاربر فعال نیست.",
            _node_reinstall_html(lang, gateway, int(time.time())),
-           "Back to my node" if en else "بازگشت به نود من"))
+           "Back to nodes" if en else "بازگشت به نودها"))
     return respond(req, 200, reseller_page(
-        req, reseller, "Connect my node" if en else "اتصال نود من",
+        req, reseller, "Connect node" if en else "اتصال نود",
         body, csrf=req.csrf_token()))
 
 
@@ -26511,7 +26511,7 @@ def handle_reseller_nodes(app, req, conn, reseller):
             '<div class="page-head"><div><h1>%s</h1>'
             '<div class="sub">%s</div></div></div>'
             '<div class="card"><h2>%s</h2><p>%s</p></div>%s'
-            % ("My node" if en else "نود من",
+            % ("Nodes" if en else "نودها",
                "Master panel nodes" if en else "نود پنل مستر",
                "You use master panel nodes" if en else
                "شما از نود پنل مستر استفاده می‌کنید",
@@ -26527,7 +26527,7 @@ def handle_reseller_nodes(app, req, conn, reseller):
                % ("No master node assigned yet." if en else
                   "هنوز نود مستری اختصاص داده نشده است.")))
         return respond(req, 200, reseller_page(
-            req, reseller, "My node" if en else "نود من", body,
+            req, reseller, "Nodes" if en else "نودها", body,
             csrf=csrf))
     gateways = reseller_gateway_rows(conn, reseller["id"])
     cards = []
@@ -26659,7 +26659,7 @@ def handle_reseller_nodes(app, req, conn, reseller):
         + _nodes_msg_html(req, gateways, lang)
         + '<div class="page-head"><div><h1>%s</h1>'
         '<div class="sub">%s</div></div></div>'
-        % ("My node" if en else "نود من",
+        % ("Nodes" if en else "نودها",
            "Your own server, bound only to your account. New users "
            "and bot sales use only these nodes." if en else
            "سرور خودتان، فقط متصل به حساب شما. کاربران جدید و فروش "
@@ -26688,7 +26688,7 @@ def handle_reseller_nodes(app, req, conn, reseller):
            % ("No own node yet." if en else
               "هنوز نود خودتان را وصل نکرده‌اید.")))
     return respond(req, 200, reseller_page(
-        req, reseller, "My node" if en else "نود من", body,
+        req, reseller, "Nodes" if en else "نودها", body,
         csrf=csrf))
 
 
@@ -27140,9 +27140,9 @@ def handle_reseller_dashboard(app, req, conn, reseller):
         + ('<div class="card"><div class="node-list">%s</div></div>'
            % "".join(node_cards) if node_cards else "") + ("" if node_cards else
            '<div class="card"><div class="empty">%s</div></div>' % (
-               ("No node connected yet. Open «My node» to connect "
+               ("No node connected yet. Open «Nodes» to connect "
                 "your server." if en else
-                "هنوز نودی وصل نشده است. از بخش «نود من» سرورتان را "
+                "هنوز نودی وصل نشده است. از بخش «نودها» سرورتان را "
                 "وصل کنید.")
                if reseller_node_mode(reseller) == "own" else
                ("No node assigned yet; ask the admin." if en else
@@ -29229,7 +29229,7 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
             '<div class="tab-panel p-dns">%s</div>'
             '<div class="tab-panel p-guide">%s</div></div>'
             % ("Status" if en else "وضعیت",
-               "Guide" if en else "راهنما",
+               "Connect guide" if en else "راهنمای اتصال",
                hero, ip_card, dns_card, guide))
     elif family == "sidebar":
         nav_links = (
@@ -29237,7 +29237,7 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
             '<a href="#ip">%s</a><a href="#guide">%s</a>'
             % ("Status" if en else "وضعیت",
                "Register IP" if en else "ثبت IP",
-               "Guide" if en else "راهنما"))
+               "Connect guide" if en else "راهنمای اتصال"))
         # Bottom nav on narrow phones: short visible labels so
         # nothing is cut off, full name in aria-label.
         bottom_links = (
@@ -29248,8 +29248,8 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
             % ("Status" if en else "وضعیت",
                "Status" if en else "وضعیت",
                "Register IP" if en else "ثبت IP",
-               "Guide" if en else "راهنما",
-               "Guide" if en else "راهنما"))
+               "Connect guide" if en else "راهنمای اتصال",
+               "Connect guide" if en else "راهنمای اتصال"))
         main = ('<div class="layout"><aside class="side">%s</aside>'
                 '<div>%s%s%s%s</div></div>'
                 '<nav class="bottom-nav">%s</nav>'

@@ -166,9 +166,14 @@ export default function AppLayout() {
               ? `/settings?tab=${settingsTab}`
               : '/overview'
 
-  const configChildren: MenuProps['items'] = isAdmin
-    ? [
-        {
+  // Same sidebar path/order as the host panel: Management =
+  // Nodes, Users, Resellers; Configuration = Settings, Policies,
+  // Live queries, Connect guide, Subscription themes, API gateway,
+  // Bot web panel. Only physical differences (DNS engine/ports,
+  // certificate, update mechanism) may differ between panels.
+  const configChildren: MenuProps['items'] = [
+    ...(isAdmin
+      ? [{
           key: 'settings',
           icon: <SettingOutlined />,
           label: t('nav.settings'),
@@ -177,36 +182,43 @@ export default function AppLayout() {
             icon: s.icon,
             label: t(s.label),
           })),
-        },
-        {
-          key: 'themes',
-          icon: <BgColorsOutlined />,
-          label: t('nav.themes'),
-          children: [
-            { key: '/themes?tab=builtin', icon: <BgColorsOutlined />, label: t('nav.themeTemplates') },
-            { key: '/themes?tab=import', icon: <ImportOutlined />, label: t('nav.themeImport') },
-          ],
-        },
-        {
-          key: '/api',
-          icon: <ApiOutlined />,
-          label: t('nav.api'),
-        },
-        {
-          key: 'sales',
-          icon: <ShopOutlined />,
-          label: t('nav.botWebPanel'),
-          children: SALES_TREE.map((g) => ({
-            type: 'group' as const,
-            label: fa ? g.groupFa : g.groupEn,
-            children: g.items.map((it) => ({
-              key: salesHref(it.key),
-              label: fa ? it.fa : it.en,
+        }]
+      : []),
+    { key: '/policies', icon: <ThunderboltOutlined />, label: t('nav.policies') },
+    { key: '/logs', icon: <GlobalOutlined />, label: t('nav.logs') },
+    { key: '/guide', icon: <SearchOutlined />, label: t('nav.guide') },
+    ...(isAdmin
+      ? [
+          {
+            key: 'themes',
+            icon: <BgColorsOutlined />,
+            label: t('nav.themes'),
+            children: [
+              { key: '/themes?tab=builtin', icon: <BgColorsOutlined />, label: t('nav.themeTemplates') },
+              { key: '/themes?tab=import', icon: <ImportOutlined />, label: t('nav.themeImport') },
+            ],
+          },
+          {
+            key: '/api',
+            icon: <ApiOutlined />,
+            label: t('nav.api'),
+          },
+          {
+            key: 'sales',
+            icon: <ShopOutlined />,
+            label: t('nav.botWebPanel'),
+            children: SALES_TREE.map((g) => ({
+              type: 'group' as const,
+              label: fa ? g.groupFa : g.groupEn,
+              children: g.items.map((it) => ({
+                key: salesHref(it.key),
+                label: fa ? it.fa : it.en,
+              })),
             })),
-          })),
-        },
-      ]
-    : []
+          },
+        ]
+      : []),
+  ]
 
   const items: MenuProps['items'] = [
     {
@@ -220,9 +232,6 @@ export default function AppLayout() {
       children: [
         { key: '/servers', icon: <CloudServerOutlined />, label: t('nav.servers') },
         { key: '/clients', icon: <TeamOutlined />, label: t('nav.users') },
-        { key: '/policies', icon: <ThunderboltOutlined />, label: t('nav.policies') },
-        { key: '/logs', icon: <GlobalOutlined />, label: t('nav.logs') },
-        { key: '/guide', icon: <SearchOutlined />, label: t('nav.guide') },
         ...(isAdmin ? [{ key: '/resellers', icon: <CrownOutlined />, label: t('nav.resellers') }] : []),
       ],
     },

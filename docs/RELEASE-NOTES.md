@@ -1,3 +1,15 @@
+# RMD PANEL v1.0.63
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.63
+
+- **دو گزینهٔ توکن در خود اسکریپت نصب مجدد نود**: اجرای تعاملی `reinstall` اول دو گزینهٔ روشن نشان می‌دهد — «1) نصب مجدد با همان توکن قبلی» و «2) نصب مجدد با توکن جدید» — و خود کاربر انتخاب می‌کند؛ با همان دکمه و دستور فعلی ربات فروشنده کار می‌کند و فروشنده هیچ تغییری در رباتش لازم نیست بدهد. حالت غیرتعاملی ربات با `--yes` دقیقاً مثل قبل است: بدون `--new-token` همان توکن قبلی و با `--new-token` توکن جدید، بدون هیچ پرسشی. ورودی نامعتبر یا EOF نصب مجدد را قبل از هر تغییری متوقف می‌کند و نود قبلی سالم می‌ماند. در هر دو حالت هویت، اتصال، کاربران، IPها، مصرف، حجم، انقضا و زمان باقی‌مانده حفظ می‌شود؛ با توکن جدید credential قبلی باطل می‌شود و شکست وسط کار rollback کامل دارد.
+- **یکدست‌سازی مسیر و نام پنل هاست و سرور**: ترتیب سایدبار هر دو یکی شد (مدیریت: نودها، کاربران، نماینده‌ها؛ پیکربندی: تنظیمات، سیاست‌ها، کوئری‌های زنده، راهنمای اتصال، تم‌های اشتراک، درگاه API، پنل تحت وب ربات) و برچسب‌های «لاگ‌ها/راهنما/API» هاست و «نود من» نماینده به همان نام‌های سرور («کوئری‌های زنده/راهنمای اتصال/درگاه API/نودها») رسید. دکمهٔ نصب مجدد در هر دو پنل دقیقاً یک مسیر و نام دارد — «نودها ← عملیات ← نصب مجدد نود» — و انتخاب «همان توکن قبلی (پیش‌فرض) / توکن جدید» در هر دو یک شکل است. تفاوت فقط فیزیکی ماند: موتور DNS و پورت‌ها روی هاست اشتراکی از راه نود، گواهی cPanel و آپدیت فایلی هاست در برابر باینری سرور.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.63: interactive node reinstall now opens with two clear token choices inside the script itself — keep the previous token, or issue a new token — working with the seller bot's existing button and command, with no change needed in the bot. The non-interactive bot form with `--yes` is unchanged (previous token by default, new token with `--new-token`, no prompt). Invalid input or EOF stops before any change and leaves the old node intact. Identity, connection, users, IPs, usage, quota, expiry and remaining time are preserved in both modes; a new token revokes the old credential and mid-run failure rolls back completely. Host/server panel paths and names are unified: identical sidebar order (Management: Nodes, Users, Resellers; Configuration: Settings, Policies, Live queries, Connect guide, Subscription themes, API gateway, Bot web panel), identical labels, and the reinstall button sits at Nodes -> Actions -> Reinstall node with the same keep-token/new-token choice in both panels. Remaining differences are physical only (DNS engine/ports via node on shared hosting, cPanel certificate, file-based host update vs server binary). The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.62
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

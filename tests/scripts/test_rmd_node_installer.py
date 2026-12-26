@@ -1986,6 +1986,106 @@ class ReinstallNewTokenTest(InstallerTestCase):
         return (self.srv.root / f"opt/rmd-node-{instance}"
                 f"/data/panels/{panel}/node-credential.json").read_bytes()
 
+    def run_pty(self, args, inputs):
+        """Run in a real pseudo-terminal; inputs are raw byte chunks
+        (b"1\n", b"\x04" for EOF) written to the terminal."""
+        import fcntl, pty, select, termios
+        env = dict(os.environ)
+        env["PATH"] = f"{self.srv.bin}:{env['PATH']}"
+        env["RMD_NODE_ROOT"] = str(self.srv.root)
+        env["RMD_NODE_TEST_BINARY"] = str(self.srv.fake_binary)
+        env["RMD_NODE_HEALTH_STABLE"] = "1"
+        env["RMD_NODE_JOIN_WAIT_SECONDS"] = "0"
+        env["TMPDIR"] = str(self.srv.tmpdir)
+        env.pop("RMD_PANEL_URL", None)
+        env.pop("RMD_NODE_JOIN_CODE", None)
+        env.pop("RMD_NODE_JOIN_TOKEN", None)
+        master, slave = pty.openpty()
+        def preexec():
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        proc = subprocess.Popen(
+            ["bash", str(SCRIPT)] + args,
+            stdin=slave, stdout=slave, stderr=slave, env=env,
+            close_fds=True, preexec_fn=preexec)
+        os.close(slave)
+        for chunk in inputs:
+            os.write(master, chunk)
+        out = b""
+        while True:
+            r, _, _ = select.select([master], [], [], 30)
+            if not r:
+                proc.kill(); self.fail("installer prompt timed out")
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+            if proc.poll() is not None:
+                try:
+                    while True:
+                        chunk = os.read(master, 4096)
+                        if not chunk: break
+                        out += chunk
+                except OSError:
+                    pass
+                break
+        proc.wait(timeout=30)
+        os.close(master)
+        return proc.returncode, out.decode("utf-8", "replace")
+
+    def test_interactive_reinstall_choice_one_keeps_old_token(self):
+        self.assertEqual(self.install("alpha", IP1).returncode, 0)
+        before = self.credential("alpha", "alpha")
+        cfg_before = self.config("alpha")
+        rc, out = self.run_pty(
+            ["reinstall", "--name", "alpha"], [b"1\n"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1) نصب مجدد با همان توکن قبلی", out)
+        self.assertIn("2) نصب مجدد با توکن جدید", out)
+        self.assertIn("همان توکن قبلی نگه داشته شد", out)
+        self.assertEqual(self.credential("alpha", "alpha"), before)
+        self.assertEqual(self.config("alpha")["instance_id"],
+                         cfg_before["instance_id"])
+
+    def test_interactive_reinstall_choice_two_new_token(self):
+        self.assertEqual(self.install("alpha", IP1).returncode, 0)
+        cfg_before = self.config("alpha")
+        # Persian digit ۲ must work too.
+        rc, out = self.run_pty(
+            ["reinstall", "--name", "alpha"], ["۲\n".encode()])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1) نصب مجدد با همان توکن قبلی", out)
+        self.assertIn("2) نصب مجدد با توکن جدید", out)
+        self.assertIn("توکن جدید صادر", out)
+        self.assertIn("توکن قبلی باطل شد", out)
+        self.assertIn("زمان باقی‌مانده دست نخورد", out)
+        cred = json.loads(self.credential("alpha", "alpha"))
+        self.assertEqual(cred["credential"], "fake-new-credential-alpha")
+        self.assertEqual(self.config("alpha")["instance_id"],
+                         cfg_before["instance_id"])
+        self.assertEqual(self.config("alpha")["panels"],
+                         cfg_before["panels"])
+
+    def test_interactive_reinstall_invalid_and_eof_untouched(self):
+        self.assertEqual(self.install("alpha", IP1).returncode, 0)
+        before = self.srv.snapshot()
+        credential_before = self.credential("alpha", "alpha")
+        for inputs in ([b"3\n"], [b"\n"], [b"\x04"]):
+            rc, out = self.run_pty(
+                ["reinstall", "--name", "alpha"], inputs)
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn("1) نصب مجدد با همان توکن قبلی", out)
+            self.assertIn("2) نصب مجدد با توکن جدید", out)
+            self.assertIn("گزینهٔ معتبری انتخاب نشد", out)
+            self.assertIn("نصب مجدد انجام نشد", out)
+            self.assertIn("نود قبلی سالم ماند", out)
+            self.assertEqual(before, self.srv.snapshot())
+            self.assertEqual(self.credential("alpha", "alpha"),
+                             credential_before)
+
     def test_default_reinstall_keeps_old_token(self):
         self.assertEqual(self.install("alpha", IP1).returncode, 0)
         before = self.credential("alpha", "alpha")

@@ -151,7 +151,7 @@ class NodeReinstallPanelTest(unittest.TestCase):
 
         page = self.client.get("/admin/nodes")["body"]
         self.assertIn('action="%s"' % action, page)
-        self.assertIn("نصب مجدد نود از داخل پنل", page)
+        self.assertIn("<h3>عملیات</h3><h3>نصب مجدد نود</h3>", page)
         self.assertIn(">نصب مجدد نود</button>", page)
         self.assertIn('name="reinstall_token_mode" value="same"',
                       page)
