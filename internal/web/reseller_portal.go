@@ -142,7 +142,7 @@ termEnd:'پایان مدت پنل',usersCount:'کاربران شما',userCap:'�
 daysLeft:'روز مانده',expired:'منقضی شده',loading:'در حال بارگذاری…',loadFail:'بارگذاری انجام نشد؛ به‌روزرسانی را بزنید.',
 createUser:'ساخت کاربر جدید',name:'نام کاربر',days:'مدت (روز)',gb:'حجم (گیگ؛ ۰ یعنی نامحدود)',devices:'تعداد دستگاه',plan:'پلن',gaming:'گیمینگ',node:'سرور',defaultNode:'پیش‌فرض',note:'یادداشت',
 create:'ساخت کاربر',created:'کاربر ساخته شد؛ لینک اشتراک و رمز ثبت را به خریدار بدهید:',search:'جست‌وجوی کاربر',noUsers:'هنوز کاربری ندارید.',noMatch:'کاربری با این جست‌وجو پیدا نشد.',
-subLink:'لینک اشتراک',regSecret:'رمز ثبت آی‌پی (داخل لینک واردش کنید)',copyLink:'کپی لینک',copySecret:'کپی رمز ثبت',copied:'کپی شد',copyFail:'کپی نشد؛ دستی انتخاب و کپی کنید',
+subLink:'لینک اشتراک',regSecret:'رمز ثبت IP',regIps:'ثبت IP (با کاما جدا کنید؛ خالی یعنی بازنشانی)',ipsList:'IPهای ثبت‌شده',copyLink:'کپی لینک',copySecret:'کپی رمز ثبت',copied:'کپی شد',copyFail:'کپی نشد؛ دستی انتخاب و کپی کنید',
 newSecret:'رمز ثبت تازه',newSecretQ:'رمز ثبت تازه ساخته شود؟ رمز قبلی از کار می‌افتد.',edit:'ویرایش',save:'ذخیره',cancel:'انصراف',del:'حذف',delUserQ:'این کاربر حذف شود؟ لینک اشتراکش از کار می‌افتد و بازگشتی ندارد.',
 renew:'تمدید',renewDays:'تمدید (روز)',enable:'فعال‌سازی',disable:'غیرفعال‌سازی',resetTraffic:'صفرکردن مصرف',resetQ:'مصرف این کاربر صفر شود؟',
 editDays:'مدت از امروز (روز؛ خالی یعنی بدون تغییر)',expiry:'انقضا',used:'مصرف',enabledTag:'فعال',disabledTag:'غیرفعال',quotaTag:'حجم تمام شده',ips:'آی‌پی ثبت‌شده',done:'انجام شد',failed:'انجام نشد؛ دوباره تلاش کنید.',
@@ -182,7 +182,7 @@ termEnd:'Panel term ends',usersCount:'Your users',userCap:'User cap',unlimited:'
 daysLeft:'days left',expired:'Expired',loading:'Loading…',loadFail:'Loading failed; press Refresh.',
 createUser:'Create a new user',name:'User name',days:'Duration (days)',gb:'Volume (GB; 0 = unlimited)',devices:'Devices',plan:'Plan',gaming:'Gaming',node:'Server',defaultNode:'Default',note:'Note',
 create:'Create user',created:'User created; give the subscription link and registration secret to the buyer:',search:'Search users',noUsers:'No users yet.',noMatch:'No user matches this search.',
-subLink:'Subscription link',regSecret:'IP registration secret (enter it inside the link)',copyLink:'Copy link',copySecret:'Copy secret',copied:'Copied',copyFail:'Copy failed; select and copy manually',
+subLink:'Subscription link',regSecret:'IP registration password',regIps:'Register IP (comma-separated; empty resets)',ipsList:'Registered IPs',copyLink:'Copy link',copySecret:'Copy secret',copied:'Copied',copyFail:'Copy failed; select and copy manually',
 newSecret:'New registration secret',newSecretQ:'Create a new registration secret? The old one stops working.',edit:'Edit',save:'Save',cancel:'Cancel',del:'Delete',delUserQ:'Delete this user? Their subscription link stops working; there is no undo.',
 renew:'Renew',renewDays:'Renew (days)',enable:'Enable',disable:'Disable',resetTraffic:'Reset usage',resetQ:'Reset this user usage to zero?',
 editDays:'Duration from today (days; empty = unchanged)',expiry:'Expiry',used:'Used',enabledTag:'Enabled',disabledTag:'Disabled',quotaTag:'Volume exhausted',ips:'registered IPs',done:'Done',failed:'Failed; try again.',
@@ -293,6 +293,7 @@ function clientCard(c){var link=subLink(c);var exp=c.expires_at?new Date(c.expir
   (c.note?' · '+esc(c.note):'')+'</div>'+
   '<div class="muted">'+t('subLink')+':</div><code>'+esc(link)+'</code>'+
   '<button type="button" class="ghost" data-act="copy" data-v="'+esc(link)+'">'+t('copyLink')+'</button>'+
+  ((c.allowed_ips||[]).length?'<div class="muted">'+t('ipsList')+': <span dir="ltr">'+esc((c.allowed_ips||[]).join(', '))+'</span></div>':'')+
   '<div class="muted">'+t('regSecret')+':</div><code>'+esc(c.register_secret||'')+'</code>'+
   '<button type="button" class="ghost" data-act="copy" data-v="'+esc(c.register_secret||'')+'">'+t('copySecret')+'</button>'+
   '<button type="button" class="ghost" data-act="regen" data-id="'+esc(c.id)+'">'+t('newSecret')+'</button>'+
@@ -310,6 +311,7 @@ function clientCard(c){var link=subLink(c);var exp=c.expires_at?new Date(c.expir
     '<span><label for="e-plan">'+t('plan')+'</label><select id="e-plan">'+planOptions(c.profile_plan||'gaming')+'</select></span>'+
     '<span><label for="e-node">'+t('node')+'</label><select id="e-node">'+nodeOptions(c.node_id||'')+'</select></span>'+
     '<span><label for="e-note">'+t('note')+'</label><input id="e-note" value="'+esc(c.note||'')+'"></span></div>'+
+    '<label for="e-ips">'+t('regIps')+'</label><input id="e-ips" dir="ltr" value="'+esc((c.allowed_ips||[]).join(', '))+'" placeholder="203.0.113.10">'+
     '<button type="submit">'+t('save')+'</button> <button type="button" class="ghost" data-act="edit-client" data-id="">'+t('cancel')+'</button></form>';}
   return h+'</div>';}
 function usersHtml(){var cs=(S.clients||[]).filter(function(c){return !S.search||String(c.name||'').toLowerCase().indexOf(S.search.toLowerCase())>=0;});
@@ -573,7 +575,8 @@ document.addEventListener('submit',function(e){var f=e.target;if(!f.getAttribute
     max_clients:Math.min(5,Math.max(1,numVal('c-dev')||1)),profile_plan:val('c-plan')||'gaming',node_id:val('c-node'),note:val('c-note')})}).then(function(r){
     if(r.ok){S.created=r.data;say(t('created'));return loadAll();}say(errText(r),true);render(true);}));}
   else if(kind==='edit-client'){var body={name:val('e-name'),traffic_limit_gb:numVal('e-gb'),max_clients:Math.min(5,Math.max(1,numVal('e-dev')||1)),
-    profile_plan:val('e-plan')||'gaming',node_id:val('e-node'),note:val('e-note')};var d=numVal('e-days');if(d>0)body.days=d;
+    profile_plan:val('e-plan')||'gaming',node_id:val('e-node'),note:val('e-note'),
+    allowed_ips:val('e-ips').split(/[,;\s]+/).filter(Boolean)};var d=numVal('e-days');if(d>0)body.days=d;
     done(api('clients/'+encodeURIComponent(id),{method:'PUT',body:JSON.stringify(body)}).then(function(r){if(r.ok)S.editClient='';return after(r);}));}
   else if(kind==='create-gw'){done(api('nodes/gateways',{method:'POST',body:JSON.stringify({name:val('ng-name'),domain:val('ng-domain'),server_ip:val('ng-ip')})}).then(function(r){
     if(r.ok){S.join={code:r.data.join_code||'',expires:r.data.join_code_expires_at||0};say(t('done'));return loadAll();}say(errText(r),true);render(true);}));}

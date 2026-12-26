@@ -13,6 +13,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1213,6 +1214,7 @@ type resellerClientInput struct {
 	TrafficLimitGB float64  `json:"traffic_limit_gb"`
 	MaxClients     int      `json:"max_clients"`
 	CustomPolicies []string `json:"custom_policies"`
+	AllowedIPs     []string `json:"allowed_ips"`
 	Note           string   `json:"note"`
 	// MaxClientsSet distinguishes an explicit max_clients (must
 	// be 1..5; explicit 0 is refused, never unlimited) from an
@@ -1652,7 +1654,44 @@ func (ws *WebServer) mutateOwnClient(reseller *database.Reseller, id string, fn 
 	})
 }
 
+var errInvalidClientIP = errors.New("IP معتبر نیست یا از سقف تعداد کلاینت بیشتر است")
+
+func normalizeClientIPs(in []string, cap int) ([]string, error) {
+	if cap < 1 {
+		cap = 1
+	}
+	out := []string{}
+	for _, raw := range in {
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\n' || r == '\t'
+		}) {
+			addr, err := netip.ParseAddr(strings.TrimSpace(part))
+			if err != nil {
+				return nil, errInvalidClientIP
+			}
+			v := addr.String()
+			found := false
+			for _, x := range out {
+				if x == v {
+					found = true
+				}
+			}
+			if !found {
+				out = append(out, v)
+			}
+		}
+	}
+	if len(out) > cap {
+		return nil, errInvalidClientIP
+	}
+	return out, nil
+}
+
 func writeMutateClientErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, errInvalidClientIP) {
+		httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if errors.Is(err, database.ErrClientNotFound) {
 		httpx.WriteJSONError(w, http.StatusNotFound, "کاربر پیدا نشد")
 		return
@@ -1936,6 +1975,17 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			}
 			if present("note") {
 				c.Note = in.Note
+			}
+			if present("allowed_ips") {
+				// Round 19 customer report: resellers could not
+				// set an IP for their clients. Edit sets/deletes/
+				// resets the list directly; IPs stay until
+				// manually removed (no daily expiry).
+				ips, err := normalizeClientIPs(in.AllowedIPs, c.MaxClients)
+				if err != nil {
+					return err
+				}
+				c.AllowedIPs = ips
 			}
 			if in.Days > 0 {
 				expiry := now + int64(in.Days)*86400

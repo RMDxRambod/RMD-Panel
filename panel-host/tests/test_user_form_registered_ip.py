@@ -83,7 +83,7 @@ class UserFormRegisteredIpTest(unittest.TestCase):
         self.assertNotIn('name="registered_ip"', body)
         self.assertNotIn("IPهای ثبت‌شده (با کاما)", body)
 
-    def test_create_ignores_submitted_ip_and_edit_preserves_existing(self):
+    def test_create_and_edit_set_submitted_ip(self):
         resp = self.client.post_form("/admin/nodes/users/new", {
             "node_id": "node1", "customer": "Cust",
             "username": "alice", "plan": "gaming",
@@ -92,7 +92,7 @@ class UserFormRegisteredIpTest(unittest.TestCase):
             "expires_at_input": ""})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         alice = self.user("alice")
-        self.assertEqual(alice["registered_ip"], "")
+        self.assertEqual(alice["registered_ip"], "203.0.113.99")
 
         # Existing IPs registered from the subscription link survive
         # an edit, and the edit form shows them read-only.
@@ -103,7 +103,7 @@ class UserFormRegisteredIpTest(unittest.TestCase):
         conn.commit()
         conn.close()
         body = self.client.get("/admin/users")["body"]
-        self.assertNotIn('name="registered_ip"', body)
+        self.assertIn('name="registered_ip"', body)
         self.assertIn("203.0.113.10,198.51.100.7", body)
         resp = self.client.post_form(
             "/admin/nodes/users/%s/edit" % alice["id"], {
@@ -112,10 +112,11 @@ class UserFormRegisteredIpTest(unittest.TestCase):
                 "traffic_cap_gb": "10", "max_clients": "2",
                 "expires_at_input": ""})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
+        # Round 19: edit sets the IP list directly.
         self.assertEqual(self.user("alice")["registered_ip"],
-                         "203.0.113.10,198.51.100.7")
+                         "192.0.2.1")
 
-    def test_reseller_create_and_edit_preserve_registered_ip(self):
+    def test_reseller_create_and_edit_resets_registered_ip(self):
         rc = self.make_reseller()
         resp = rc.post_form("/reseller/users/new", {
             "node_id": "node1", "customer": "Cust",
@@ -125,7 +126,7 @@ class UserFormRegisteredIpTest(unittest.TestCase):
             "expires_at_input": ""})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         bob = self.user("bob")
-        self.assertEqual(bob["registered_ip"], "")
+        self.assertEqual(bob["registered_ip"], "203.0.113.99")
         conn = self.conn()
         conn.execute(
             "UPDATE node_users SET registered_ip='203.0.113.20' "
@@ -133,7 +134,7 @@ class UserFormRegisteredIpTest(unittest.TestCase):
         conn.commit()
         conn.close()
         body = rc.get("/reseller/users")["body"]
-        self.assertNotIn('name="registered_ip"', body)
+        self.assertIn('name="registered_ip"', body)
         self.assertIn("203.0.113.20", body)
         resp = rc.post_form("/reseller/users/%s/edit" % bob["id"], {
             "customer": "Renamed", "username": "bob",
@@ -141,8 +142,8 @@ class UserFormRegisteredIpTest(unittest.TestCase):
             "traffic_cap_gb": "10", "max_clients": "1",
             "expires_at_input": ""})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
-        self.assertEqual(self.user("bob")["registered_ip"],
-                         "203.0.113.20")
+        # Clearing the field resets the IPs.
+        self.assertEqual(self.user("bob")["registered_ip"], "")
 
     def test_subscription_register_ip_still_works_with_cap(self):
         rc = self.make_reseller()

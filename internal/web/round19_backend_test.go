@@ -512,3 +512,20 @@ func TestRound19WalletAdjustContradictions(t *testing.T) {
 		t.Fatalf("agreeing adjust = %d: %s", w.Code, w.Body.String())
 	}
 }
+
+func TestRound19ResellerSetsClientIPs(t *testing.T) {
+	ips, err := normalizeClientIPs([]string{"203.0.113.50, 198.51.100.50"}, 2)
+	if err != nil || len(ips) != 2 {
+		t.Fatalf("normalize = %v, %v", ips, err)
+	}
+	if _, err := normalizeClientIPs([]string{"not-an-ip"}, 2); err == nil {
+		t.Fatal("invalid IP accepted")
+	}
+	if _, err := normalizeClientIPs([]string{"203.0.113.1", "203.0.113.2", "203.0.113.3"}, 2); err == nil {
+		t.Fatal("over-cap IPs accepted")
+	}
+	ips, err = normalizeClientIPs(nil, 2)
+	if err != nil || len(ips) != 0 {
+		t.Fatalf("reset = %v, %v", ips, err)
+	}
+}

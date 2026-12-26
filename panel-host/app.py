@@ -22832,15 +22832,27 @@ def _user_form_fields(lang, values=None, allowed_plans=None,
         ip_cap = 1
     registered_ip_note = ""
     if "registered_ip" in v:
+        # Round 19 customer report: resellers could not set an IP
+        # for their clients at all — the field was read-only and
+        # only the buyer could register from the subscription
+        # link (which is filtered for some buyers). The edit form
+        # now edits the list directly: add, delete one, or clear
+        # all (reset). IPs stay until manually removed.
         registered_ip_note = (
-            '<p class="muted small">%s: <span class="mono" dir="ltr">%s'
-            '</span><br>%s</p>'
-            % ("Registered IP" if en else "IP ثبت‌شده",
-               esc(v.get("registered_ip") or "—"),
-               "The user registers or changes it from the subscription "
-               "link with the registration password." if en else
-               "کاربر خودش از لینک اشتراک با رمز ثبت، IP را ثبت یا "
-               "عوض می‌کند."))
+            '<div><label>%s</label>'
+            '<input type="text" name="registered_ip" dir="ltr" '
+            'value="%s" placeholder="203.0.113.10">'
+            '<p class="muted small">%s</p></div>'
+            % ("Registered IP (comma-separated)" if en else
+               "ثبت IP (با کاما جدا کنید)",
+               esc(v.get("registered_ip") or ""),
+               "Set, delete or clear (reset) the client IPs here. "
+               "They stay until you remove them. The buyer can also "
+               "register from the subscription link with the "
+               "registration password." if en else
+               "IP مشتری را همین‌جا ثبت، حذف یا با خالی‌کردن "
+               "بازنشانی کنید؛ تا حذف دستی می‌ماند. مشتری هم از "
+               "لینک اشتراک با رمز ثبت می‌تواند IP خودش را ثبت کند."))
     # Advanced settings: per-user game download/update routing.
     # Default (and a missing value) is open; only an explicit
     # closed value selects direct.
@@ -23002,10 +23014,25 @@ def parse_node_user_form(req, existing_registered_ip="",
     if plan is None:
         return None, "Invalid plan." if en else "پلن معتبر نیست."
     billing_mode = (form.get("billing_mode") or "").strip().lower()
-    # Registered IPs are owned by the subscription self-service flow.
-    # Ignore any submitted value so create starts empty and edit keeps
-    # the IPs already registered by the user.
-    registered_ip = existing_registered_ip or ""
+    # Create starts empty (no IP field on the create form). Edit
+    # may set/delete/reset the list directly (round 19); an edit
+    # that does not submit the field keeps the registered IPs.
+    if "registered_ip" in form:
+        raw_ips = [x for x in re.split(
+            r"[,;\s]+", str(form.get("registered_ip") or "").strip())
+            if x]
+        ips = []
+        for raw_ip in raw_ips:
+            try:
+                addr = ipaddress.ip_address(raw_ip)
+            except Exception:
+                return None, (("Invalid IP: %s" % raw_ip) if en else
+                              ("IP معتبر نیست: %s" % raw_ip))
+            if addr.compressed not in ips:
+                ips.append(addr.compressed)
+        registered_ip = ",".join(ips)
+    else:
+        registered_ip = existing_registered_ip or ""
     cap_gb, _cap_err = parse_cap_field(
         form, "traffic_cap_gb", allow_float=True)
     if _cap_err:
@@ -23028,6 +23055,11 @@ def parse_node_user_form(req, existing_registered_ip="",
             or max_clients > 1000000:
         return None, ("Cap values are out of range." if en else
                       "مقادیر سقف خارج از محدوده‌اند.")
+    if "registered_ip" in form and \
+            len(parse_registered_ips(registered_ip)) > max_clients:
+        return None, (
+            "Registered IPs exceed the client cap." if en else
+            "تعداد IPهای ثبت‌شده از سقف تعداد کلاینت بیشتر است.")
     try:
         expires_at = parse_expiry_input(form.get("expires_at_input"))
     except ValueError:
