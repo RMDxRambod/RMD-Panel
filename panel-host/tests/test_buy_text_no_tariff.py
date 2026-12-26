@@ -196,8 +196,16 @@ class BuyTextNoTariffTest(unittest.TestCase):
                 "/admin/sales?tab=" + tab)["body"]
             self.assertNotIn("تعرفه", body, tab)
             self.assertNotIn("tariff", body.lower(), tab)
+        # The test client panel is English; the fa guide shows
+        # on the fa panel (round 18 search metadata follows the
+        # panel language instead of leaking fa labels).
         texts = self.client.get("/admin/sales?tab=texts")["body"]
-        self.assertIn("راهنمای خرید", texts)
+        self.assertIn("How to buy", texts)
+        self.client.cookies["wpd_lang"] = "fa"
+        texts_fa = self.client.get(
+            "/admin/sales?tab=texts")["body"]
+        self.assertIn("راهنمای خرید", texts_fa)
+        self.client.cookies["wpd_lang"] = "en"
         page = miniapp.page_html("main")
         self.assertIn("راهنمای خرید", page)
         self.assertIn("How to buy", page)

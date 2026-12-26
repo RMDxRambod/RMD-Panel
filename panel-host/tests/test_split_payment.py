@@ -345,6 +345,9 @@ class SplitPaymentTest(DnsSalesTest):
         conn.rollback()
         # Full balance: wallet button, no split; wallet pay works
         # and records the whole price as the wallet share.
+        # Round 18: cancel the zero-balance buy session first;
+        # a stale offer tap mid-purchase keeps that session.
+        bot.process_update(cb(111, "ds:cancel"))
         self.set_balance(111, PRICE)
         bot.process_update(cb(111, "ds:offer:" + offer_id))
         self.assertIn("ds:pay:wallet", self.callback_datas())

@@ -156,6 +156,9 @@ class Stage2Test(DnsSalesTest):
         self.assertTrue(any("غیرفعال شده" in t
                             for t in self.sent_texts()))
         self.assertEqual(self.db("SELECT * FROM sales_orders"), [])
+        # Round 18: the rejected wallet click keeps the buy
+        # session; cancel it before the wallet-charge scenario.
+        bot.process_update(cb(111, "ds:cancel"))
         # Wallet charge with card off and no gateway: blocked.
         self.set_config("main", pay_wallet=True, pay_card=False)
         bot.process_update(cb(111, "ds:wallet"))

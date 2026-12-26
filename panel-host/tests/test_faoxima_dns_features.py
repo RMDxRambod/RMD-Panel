@@ -62,6 +62,12 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
 
     def test_buyer_menu_dns_names_and_panel_only_on_main(self):
         bot = self.main_bot()
+        # Round 18: the trial button only shows when a trial
+        # is configured.
+        conn = self.conn()
+        master.set_setting(conn, "dns_sales_trial_days", "1")
+        conn.commit()
+        conn.close()
         self.add_offer("main")
         self.add_offer("main", kind="reseller", max_users=5)
         bot.process_update(msg(111, "/start"))
