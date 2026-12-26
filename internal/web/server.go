@@ -1752,6 +1752,7 @@ func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"dns_primary":    dnsPrimary,
 		"dns_secondary":  dnsSecondary,
 		"public_doh_url": ws.publicDoHURL(),
+		"ip_register_no_password": func() bool { var v bool; _ = ws.db.GetSetting("ip_register_no_password", &v); return v }(),
 		// Auth state for the settings panel's 2FA prompts: the snapshot type
 		// structurally cannot carry the TOTP secret or the LDAP bind password.
 		"auth": authView,
@@ -2779,9 +2780,12 @@ func (ws *WebServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if ws.sessions != nil {
 			view.SessionIdleMinutes = int(ws.sessions.IdleTimeout() / time.Minute)
 		}
+		var noPassword bool
+		_ = ws.db.GetSetting("ip_register_no_password", &noPassword)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"server": view,
 			"tls":    ws.tlsSettings.Snapshot(),
+			"ip_register_no_password": noPassword,
 		})
 	case http.MethodPost:
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
@@ -2789,6 +2793,7 @@ func (ws *WebServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 			PublicIP           string `json:"public_ip"`
 			APIBind            string `json:"api_bind"`
 			SessionIdleMinutes *int   `json:"session_idle_minutes"`
+			IPRegisterNoPassword *bool `json:"ip_register_no_password"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			// Swallowing this used to make a malformed body look like a successful
@@ -2861,6 +2866,12 @@ func (ws *WebServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[Web] Could not persist the server settings: %v", err)
 			httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not save settings")
 			return
+		}
+		if req.IPRegisterNoPassword != nil {
+			if err := ws.db.SetSetting("ip_register_no_password", *req.IPRegisterNoPassword); err != nil {
+				httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not save settings")
+				return
+			}
 		}
 		if req.SessionIdleMinutes != nil && ws.sessions != nil {
 			ws.sessions.SetIdleTimeout(time.Duration(idleMinutes) * time.Minute)

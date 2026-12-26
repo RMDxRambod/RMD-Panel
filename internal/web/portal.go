@@ -374,6 +374,16 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 	// the exact instruction, never the ambiguous generic failure
 	// ("check the secret and address") that dead-ended buyers who
 	// were never handed a secret.
+	var ipNoPassword bool
+	_ = ws.db.GetSetting("ip_register_no_password", &ipNoPassword)
+	if ipNoPassword && strings.TrimSpace(req.Secret) == "" {
+		// Master opt-in (Hadis): no password asked. Resolve the
+		// client's own secret internally; cap/ownership checks
+		// in RegisterIP still run.
+		if c, err := ws.clients.FindClientByToken(token); err == nil && c != nil {
+			req.Secret = c.RegisterSecret
+		}
+	}
 	if strings.TrimSpace(req.Secret) == "" {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)

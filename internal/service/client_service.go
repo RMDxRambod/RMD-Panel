@@ -1454,6 +1454,18 @@ func (s *ClientService) FindClientByUUID(uuid string) (*database.Client, error) 
 // indistinguishable from an unknown token from the caller's side (both answer
 // ErrClientNotFound at the HTTP layer), so a prober holding only a leaked link
 // learns nothing by probing secrets against it.
+// FindClientByToken resolves a portal token (used only for the
+// master opt-in no-password IP registration).
+func (s *ClientService) FindClientByToken(token string) (*database.Client, error) {
+	s.mu.RLock()
+	c, ok := s.tokenMap[token]
+	s.mu.RUnlock()
+	if ok && c != nil {
+		return c, nil
+	}
+	return nil, database.ErrClientNotFound
+}
+
 func (s *ClientService) RegisterIP(token, secret, newIP string) (*database.Client, bool, error) {
 	// Resolve through the in-memory token index. The database fallback has to
 	// walk every stored record, so an unauthenticated caller submitting bogus

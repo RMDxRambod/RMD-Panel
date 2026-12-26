@@ -116,6 +116,7 @@ export interface PanelConfig {
   dns_secondary?: string
   doh_url?: string
   public_doh_url?: string
+  ip_register_no_password?: boolean
 }
 
 export interface ClientRow {

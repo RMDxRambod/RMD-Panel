@@ -46,6 +46,11 @@ export default function GeneralTab() {
     onSuccess: () => { void message.success(t('settings.general.dohSaved')); void refresh() },
     onError: onErr,
   })
+  const saveNoPassword = useMutation({
+    mutationFn: (v: boolean) => post('/api/settings', { ip_register_no_password: v }),
+    onSuccess: () => { void message.success(fa ? 'ذخیره شد' : 'Saved'); void refresh() },
+    onError: onErr,
+  })
   const saveIdle = useMutation({
     mutationFn: () => post('/api/settings', { session_idle_minutes: Math.round(idle ?? 15) }),
     onSuccess: () => { void message.success(t('settings.general.idleSaved')); void refresh() },
@@ -98,6 +103,16 @@ export default function GeneralTab() {
               {fa ? 'دسترسی ردشده' : 'Access denied'}: {stats.data ? fmtNum(fa, stats.data.access_denied) : '—'}
             </Typography.Text>
           </Space>
+        </div>
+      </Card>
+
+      <Card loading={!cfg} title={fa ? 'ثبت IP بدون رمز' : 'Register IP without password'}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+          <Typography.Text type="secondary" style={{ fontSize: 12.5, flex: '1 1 220px' }}>
+            {fa ? 'وقتی روشن است مشتری از لینک اشتراک بدون رمز IP خودش را ثبت می‌کند؛ سقف دستگاه و مالکیت همچنان اعمال می‌شود.' : 'When on, the buyer registers their IP from the subscription link with no password. Device cap and ownership still apply.'}
+          </Typography.Text>
+          <Switch checked={!!cfg?.ip_register_no_password} loading={saveNoPassword.isPending}
+            onChange={(v) => saveNoPassword.mutate(v)} aria-label={fa ? 'ثبت IP بدون رمز' : 'Register IP without password'} />
         </div>
       </Card>
 

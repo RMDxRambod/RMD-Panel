@@ -3187,6 +3187,12 @@ def get_setting(conn, key, default=""):
     return row[0] if row else default
 
 
+def ip_register_no_password(conn):
+    """Master opt-in: buyers register IP without the password.
+    Default off (secure); Hadis asked to remove the password."""
+    return get_setting(conn, "ip_register_no_password", "") == "1"
+
+
 def get_settings(conn, keys, default=""):
     """Batch get_setting: one query for many keys -> {key: value}.
 
@@ -15703,6 +15709,9 @@ def handle_system(app, req, conn):
         '<input type="text" name="reseller_domain" dir="ltr" '
         'value="%s" placeholder="%s"></div>'
         '<div><p class="muted small">%s</p></div></div>'
+        '<label class="check"><input type="checkbox" '
+        'name="ip_register_no_password" value="1"%s> %s</label>'
+        '<p class="muted small">%s</p>'
         '<details class="advanced"><summary>%s</summary>'
         '<div class="grid2">'
         '<div><label>%s</label>'
@@ -15746,6 +15755,14 @@ def handle_system(app, req, conn):
             "نماینده‌ها فقط از این دامنه وارد می‌شوند و پنل مدیر روی "
             "دامنه خودش می‌ماند. قبل از ذخیره دامنه تازه، ساب‌دامین "
             "را به همین برنامه وصل کنید."),
+           " checked" if ip_register_no_password(conn) else "",
+           "Register IP without password" if en else
+           "ثبت IP بدون رمز",
+           ("When on, the buyer registers their IP from the "
+            "subscription link with no password. Device cap and "
+            "ownership still apply." if en else
+            "وقتی روشن است مشتری از لینک اشتراک بدون رمز IP خودش "
+            "را ثبت می‌کند؛ سقف دستگاه و مالکیت همچنان اعمال می‌شود."),
            "Security" if en else "امنیت",
            "Login lockout: max failed attempts" if en else
            "قفل ورود: حداکثر تلاش ناموفق",
@@ -16409,6 +16426,9 @@ def handle_general_settings(app, req, conn):
                     "" if domain == _derived_reseller_domain(app)
                     else domain)
     set_setting(conn, "master_lang", master_language)
+    if "ip_register_no_password" in form or True:
+        set_setting(conn, "ip_register_no_password",
+                    "1" if form.get("ip_register_no_password") else "")
     for key, value in values.items():
         set_setting(conn, key, value)
     if "session_idle_minutes" in form:
@@ -20579,7 +20599,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.64"
+PANEL_VERSION = "1.0.65"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -29283,7 +29303,8 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
            esc(req.ip or "—"),
            register_ip_form_html(req, sub_token or "sample", req.ip,
                                  reg_message, reg_ok, user=user,
-                                 accent=accent, bg=style["bg"])))
+                                 accent=accent, bg=style["bg"],
+                                 no_password=ip_register_no_password(conn))))
     # Active games come from the real policy: the plan rules
     # intersected with this user's custom category subset.
     _plan_keys = set(get_plan_definitions(conn).get(
@@ -29962,7 +29983,8 @@ def _reg_password_note(app, conn, user, lang, action_url="",
 
 
 def register_ip_form_html(req, token, current_ip, message="",
-                          ok=False, user=None, accent="", bg=""):
+                          ok=False, user=None, accent="", bg="",
+                          no_password=False):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     accent = normalize_neon_color(accent) or "#22d3ee"
@@ -29983,8 +30005,9 @@ def register_ip_form_html(req, token, current_ip, message="",
                 % ("status" if ok else "alert",
                    msg_color("#22c55e" if ok else "#ef4444"),
                    esc(message)))
-    if user is not None and "reg_password_hash" in user.keys() \
-            and not user["reg_password_hash"]:
+    if not no_password and user is not None and \
+            "reg_password_hash" in user.keys() and \
+            not user["reg_password_hash"]:
         note += ('<p role="alert" style="%s;margin:8px 0">'
                  '%s</p>' % (msg_color("#f59e0b"), esc(
                      "No registration password exists for this "
@@ -30088,7 +30111,7 @@ def register_ip_form_html(req, token, current_ip, message="",
         '%s</label></p>'
         '<input type="password" id="reg-password" '
         'name="reg_password" dir="ltr" '
-        'autocomplete="current-password" required placeholder="%s" '
+        'autocomplete="current-password" placeholder="%s" '
         'style="width:100%%;padding:12px;border-radius:12px;'
         'font-size:16px;border:1px solid currentColor;'
         'background:transparent;color:inherit;'
@@ -30273,7 +30296,8 @@ def subscription_page(req, conn, user, reseller, sample=False,
             user=user,
             accent=(normalize_neon_color(reseller["neon_color"])
                     if reseller else None)
-            or get_customer_neon_color(conn))
+            or get_customer_neon_color(conn),
+            no_password=ip_register_no_password(conn))
         _dns_pair = values.get("dns_servers", "").split("\n")
         wrapped = ('<div style="max-width:520px;margin:16px auto;'
                    'padding:0 16px;font-family:Vazirmatn,Tahoma,'
@@ -30492,7 +30516,8 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
         return json_respond(req, 404, {"status": "not_found"})
     password = req.form.get("reg_password") or ""
     expected = user["reg_password_hash"] or ""
-    if not expected:
+    no_password = ip_register_no_password(conn)
+    if not expected and not no_password:
         # No password was ever minted for this subscription (a
         # legacy/restored row the backfill could not fix). Never
         # call the buyer's input "wrong": tell them exactly where
@@ -30509,14 +30534,14 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
                 "برای این اشتراک هنوز رمز ثبت IP ساخته نشده است؛ "
                 "رمز ثبت IP را از فروشنده بگیرید و همین‌جا ثبت "
                 "کنید. نیازی به ساخت دوبارهٔ اشتراک نیست."))
-    if not password:
+    if not password and not no_password:
         return subscription_page(
             req, conn, user, reseller, sub_token=token, status=403,
             reg_message=(
                 "Enter the IP registration password you received "
                 "from the seller." if en else
                 "رمز ثبت IP را که از فروشنده گرفته‌اید وارد کنید."))
-    if not hmac.compare_digest(
+    if not no_password and not hmac.compare_digest(
             node_secret_hash(password), expected):
         app.record_attempt(conn, "reg_ip", req.ip, False,
                            subject=token_subject)

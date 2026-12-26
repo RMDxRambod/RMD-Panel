@@ -1,3 +1,15 @@
+# RMD PANEL v1.0.65
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.65
+
+- **ثبت IP بدون رمز (اختیاری)**: در تنظیمات پنل مستر هر دو پنل گزینهٔ «ثبت IP بدون رمز» آمد؛ پیش‌فرض خاموش و امن است و وقتی مدیر روشنش کند مشتری از لینک اشتراک بدون رمز IP خودش را ثبت می‌کند. سقف دستگاه و مالکیت کاربر همچنان اعمال می‌شود.
+- نماینده‌ها در هر دو پنل مثل مدیر برای کاربران خودشان از «کاربران ← ویرایش کاربر ← ثبت IP» IP ثبت، حذف و بازنشانی می‌کنند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.65: optional passwordless IP registration — a "Register IP without password" switch in master settings on both panels, off by default; when the admin turns it on, buyers register their IP from the subscription link with no password, with device cap and ownership still enforced. Resellers set, delete and reset client IPs exactly like the admin. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.64
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
