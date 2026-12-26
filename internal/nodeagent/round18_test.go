@@ -121,7 +121,9 @@ func TestRound18BenchmarkSlotHeldAcrossPersist(t *testing.T) {
 	// terminal persist: it runs and succeeds, with the first id
 	// folded into its history -- proof the first persist landed
 	// before the second acceptance instead of overwriting it.
-	benchmarkBeforeTerminalPersist = nil
+	// The hook stays installed (hookOnce makes it inert for
+	// the second run) until the deferred clear: nil-ing it
+	// here would race the second runBenchmark reading it.
 	deadline := time.Now().Add(5 * time.Second)
 	var st *benchmarkState
 	for time.Now().Before(deadline) {
