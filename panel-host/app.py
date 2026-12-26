@@ -4957,6 +4957,26 @@ def _best_effort_write(conn, sql, params=()):
         return False
 
 
+def _commit_idempotent(conn, apply_fn, attempts=6):
+    """Theme activation is idempotent; a busy writer (heartbeat/
+    bot on a fresh host) must not 503 it. Roll back and re-apply
+    the same write a few times before giving up honestly."""
+    for attempt in range(attempts):
+        try:
+            apply_fn()
+            conn.commit()
+            return True
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if not _is_db_locked(exc) or attempt == attempts - 1:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+    return False
+
+
 class PanelApp:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -9945,10 +9965,22 @@ def form_error_html(req, message, back_href, back_label):
         value = str(form.get(key) or "")
         if not value or len(value) > 500:
             continue
+        _labels = {
+            "username": "نام کاربری", "customer": "مشتری",
+            "plan": "پلن", "max_clients": "تعداد کلاینت",
+            "download_enabled": "دانلود و آپدیت بازی",
+            "custom_policies_mode": "دسته‌های گیمینگ",
+            "custom_policy": "دستهٔ گیمینگ",
+            "registered_ip": "ثبت IP",
+            "traffic_cap_gb": "سقف ترافیک (گیگابایت)",
+            "expires_at_input": "انقضا", "note": "یادداشت",
+            "traffic_reset_cycle": "چرخهٔ ریست حجم",
+            "node_id": "نود"}
         rows.append(
-            '<tr><td data-label="%s" class="mono">%s</td>'
+            '<tr><td data-label="%s">%s</td>'
             '<td data-label="%s">%s</td></tr>' % (
-                "Field" if en else "فیلد", esc(key),
+                "Field" if en else "فیلد",
+                esc(key if en else _labels.get(key, "فیلد")),
                 "Your input" if en else "ورودی شما", esc(value)))
         if len(rows) >= 30:
             break
@@ -20599,7 +20631,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.66"
+PANEL_VERSION = "1.0.67"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23025,11 +23057,16 @@ def parse_node_user_form(req, existing_registered_ip="",
     if len(customer) > 80:
         return None, ("Customer name is too long." if en else
                       "نام مشتری بیش از حد بلند است.")
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", username):
-        return None, ("Username must be letters/digits and . _ - "
-                      "(max 64)." if en else
-                      "نام کاربری باید حروف/عدد و . _ - باشد "
-                      "(حداکثر ۶۴ نویسه).")
+    if not re.fullmatch(r"[\w .\-]{1,64}", username, re.UNICODE) \
+            or not any(ch.isalnum() for ch in username):
+        bad = next((ch for ch in username
+                    if not (ch.isalnum() or ch in " _.-")), "")
+        return None, (
+            ("Username has an invalid character: %r (letters, "
+             "digits, space and . _ - only, max 64)." % bad) if en
+            else ("نام کاربری نویسهٔ نامعتبر دارد: «%s»؛ فقط حرف، "
+                  "عدد، فاصله و . _ - مجاز است (حداکثر ۶۴ نویسه)."
+                  % (bad or "خالی")))
     plan = normalize_plan(form.get("plan") or "gaming")
     if plan is None:
         return None, "Invalid plan." if en else "پلن معتبر نیست."
@@ -31237,8 +31274,8 @@ def handle_admin_theme_action(app, req, conn, theme_id, action):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     if theme_id == "revert" and action == "revert":
-        set_setting(conn, "active_sub_theme_id", "")
-        conn.commit()
+        _commit_idempotent(conn, lambda: set_setting(
+            conn, "active_sub_theme_id", ""))
         return redirect(req, "/admin/themes?tab=builtin")
     theme = conn.execute(
         "SELECT * FROM sub_themes WHERE id=? AND owner_type='admin'",
@@ -31262,8 +31299,8 @@ def handle_admin_theme_action(app, req, conn, theme_id, action):
             extra_headers=[("Content-Security-Policy",
                             themed_portal_csp(req))])
     if action == "activate":
-        set_setting(conn, "active_sub_theme_id", theme_id)
-        conn.commit()
+        _commit_idempotent(conn, lambda: set_setting(
+            conn, "active_sub_theme_id", theme_id))
         return redirect(req, "/admin/themes?tab=import")
     if action == "export":
         payload = json.dumps(
@@ -31349,9 +31386,9 @@ def handle_reseller_theme_action(app, req, conn, reseller, theme_id,
             return _reseller_user_error(
                 req, reseller,
                 "Your subscription theme is locked by the admin.")
-        conn.execute("UPDATE resellers SET active_theme_id='' "
-                     "WHERE id=?", (reseller["id"],))
-        conn.commit()
+        _commit_idempotent(conn, lambda: conn.execute(
+            "UPDATE resellers SET active_theme_id='' WHERE id=?",
+            (reseller["id"],)))
         return redirect(req, "/reseller/themes?tab=builtin")
     theme = conn.execute(
         "SELECT * FROM sub_themes WHERE id=? AND owner_type='reseller' "
@@ -31377,9 +31414,9 @@ def handle_reseller_theme_action(app, req, conn, reseller, theme_id,
                 req, reseller,
                 "This theme is not in the allowed list set by "
                 "the admin.")
-        conn.execute("UPDATE resellers SET active_theme_id=? WHERE id=?",
-                     (theme_id, reseller["id"]))
-        conn.commit()
+        _commit_idempotent(conn, lambda: conn.execute(
+            "UPDATE resellers SET active_theme_id=? WHERE id=?",
+            (theme_id, reseller["id"])))
         return redirect(req, "/reseller/themes?tab=import")
     if action == "export":
         payload = json.dumps(
@@ -37038,11 +37075,10 @@ def _dispatch_inner(app, req):
                             req, reseller,
                             "This theme is not in the allowed "
                             "list set by the admin.")
-                    conn.execute(
+                    _commit_idempotent(conn, lambda: conn.execute(
                         "UPDATE resellers SET active_theme_id=? "
                         "WHERE id=?",
-                        ("builtin:" + match.group(1), reseller["id"]))
-                    conn.commit()
+                        ("builtin:" + match.group(1), reseller["id"])))
                     return redirect(req, "/reseller/themes?tab=builtin")
             match = re.match(
                 r"^/reseller/themes/([A-Za-z0-9-]+)/"
@@ -37219,9 +37255,9 @@ def _dispatch_inner(app, req):
                     if builtin_theme(match.group(1)) is None:
                         return _nodes_error(req, "Theme not found.",
                                             status=404)
-                    set_setting(conn, "active_sub_theme_id",
-                                "builtin:" + match.group(1))
-                    conn.commit()
+                    _commit_idempotent(conn, lambda: set_setting(
+                        conn, "active_sub_theme_id",
+                        "builtin:" + match.group(1)))
                     return redirect(req, "/admin/themes?tab=builtin")
             if path == "/admin/themes/assign" and method == "POST":
                 target = get_reseller(
@@ -37403,13 +37439,22 @@ def dispatch(app, req):
     # charges and payments are not idempotent at this layer);
     # they keep the honest 503 + Retry-After below, after the
     # full busy_timeout queueing already happened inside SQLite.
-    attempts = 3 if req.method in ("GET", "HEAD") else 1
+    attempts = 3 if req.method in ("GET", "HEAD") or \
+        req.path in ("/api/node/heartbeat", "/api/node/join") else 1
     for attempt in range(attempts):
         try:
             response = _dispatch_inner(app, req)
             break
-        except sqlite3.OperationalError as exc:
-            if not _is_db_locked(exc):
+        except Exception as exc:
+            if not isinstance(exc, sqlite3.OperationalError) or \
+                    not _is_db_locked(exc):
+                # Node/API callers must always get JSON, never the
+                # host's HTML 500 page (Turkey node went unhealthy
+                # on a non-JSON HTTP 500).
+                logger.exception("dispatch failed on %s", req.path)
+                if req.path.startswith("/api/"):
+                    return api_error(req, 500, "internal_error",
+                                     app=app)
                 raise
             if attempt + 1 < attempts:
                 logger.warning(

@@ -1,3 +1,16 @@
+# RMD PANEL v1.0.67
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.67
+
+- **503 فعال‌سازی تمپلیت ساب بسته شد**: فعال‌سازی تم زیر قفل نوشتن heartbeat و ربات دوباره تلاش می‌کند و موفق می‌شود.
+- **نود ناسالم با HTTP 500 غیرJSON بسته شد**: پاسخ پنل به نود و API همیشه JSON معتبر است، حتی در خطای داخلی و قفل دیتابیس؛ heartbeat زیر قفل دوباره تلاش می‌کند.
+- **تغییر نام کاربر**: نام فارسی و فاصله مجاز است، تغییر نام با حفظ اشتراک و IP و مصرف انجام می‌شود، خطا نویسهٔ نامعتبر را دقیق می‌گوید و فیلد خام داخلی در صفحهٔ خطا دیده نمی‌شود.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.67: theme activation no longer 503s under the heartbeat/bot write lock (idempotent retry); panel answers to nodes/API are always valid JSON, even on internal errors and DB locks, and heartbeat retries under lock; usernames may be Persian with spaces, renames preserve subscription/IP/usage, validation names the invalid character, and raw internal field names never reach the error page. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.66
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

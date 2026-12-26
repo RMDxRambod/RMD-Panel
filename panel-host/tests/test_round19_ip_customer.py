@@ -77,3 +77,65 @@ class NoPasswordRegisterTest(UserFormRegisteredIpTest):
                                      {"reg_password": ""}, csrf=False)
         self.assertEqual(resp["status"], 200, resp["body"][:300])
         self.assertEqual(self.user("erin")["registered_ip"], "198.51.100.7")
+
+class ThemeActivateBusyTest(UserFormRegisteredIpTest):
+    def test_activate_theme_succeeds_and_under_write_lock(self):
+        import sqlite3, threading, time
+        body = self.client.get("/admin/themes")["body"]
+        self.assertIn("فعال‌سازی", body)
+        # Hold the write lock briefly like a heartbeat/bot writer.
+        locker = sqlite3.connect(self.client.db_path, timeout=10, check_same_thread=False)
+        locker.execute("BEGIN IMMEDIATE")
+        locker.execute("UPDATE settings SET value=value WHERE key='x'")
+        def release():
+            time.sleep(1.5)
+            locker.commit(); locker.close()
+        threading.Thread(target=release, daemon=True).start()
+        resp = self.client.post_form(
+            "/admin/themes/builtin/gaming-neon/activate", {})
+        self.assertEqual(resp["status"], 302, resp["body"][:300])
+        conn = self.conn()
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key='active_sub_theme_id'"
+        ).fetchone()
+        conn.close()
+        self.assertEqual(row[0], "builtin:gaming-neon")
+
+class RenameUserTest(UserFormRegisteredIpTest):
+    def test_persian_rename_preserves_data_and_duplicate_refused(self):
+        rc = self.make_reseller()
+        for name in ("frank", "grace"):
+            resp = rc.post_form("/reseller/users/new", {
+                "node_id": "node1", "customer": "C", "username": name,
+                "plan": "gaming", "traffic_cap_gb": "10",
+                "max_clients": "1", "expires_at_input": ""})
+            self.assertEqual(resp["status"], 302)
+        uid = self.user("frank")["id"]
+        conn = self.conn()
+        conn.execute("UPDATE node_users SET registered_ip='203.0.113.7',"
+                     "usage_bytes=12345 WHERE id=?", (uid,))
+        conn.commit(); conn.close()
+        resp = rc.post_form("/reseller/users/%s/edit" % uid, {
+            "customer": "C", "username": "فرانک جدید", "plan": "gaming",
+            "registered_ip": "203.0.113.7", "traffic_cap_gb": "10",
+            "max_clients": "1", "expires_at_input": ""})
+        self.assertEqual(resp["status"], 302, resp["body"][:400])
+        renamed = self.user("فرانک جدید")
+        self.assertIsNotNone(renamed)
+        self.assertEqual(renamed["registered_ip"], "203.0.113.7")
+        self.assertEqual(renamed["usage_bytes"], 12345)
+        # Duplicate and invalid character refused with clear text,
+        # no raw internal field names.
+        resp = rc.post_form("/reseller/users/%s/edit" % uid, {
+            "customer": "C", "username": "grace", "plan": "gaming",
+            "traffic_cap_gb": "10", "max_clients": "1",
+            "expires_at_input": ""})
+        self.assertNotEqual(resp["status"], 302)
+        resp = rc.post_form("/reseller/users/%s/edit" % uid, {
+            "customer": "C", "username": "bad/name", "plan": "gaming",
+            "traffic_cap_gb": "10", "max_clients": "1",
+            "expires_at_input": ""})
+        self.assertNotEqual(resp["status"], 302)
+        self.assertIn("نویسهٔ نامعتبر", resp["body"])
+        self.assertNotIn("custom_policies_mode", resp["body"])
+        self.assertNotIn("download_enabled", resp["body"])
