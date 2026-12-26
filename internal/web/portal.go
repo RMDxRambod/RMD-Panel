@@ -152,16 +152,13 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	// node's address; this is only the master fallback.
 	serverDNS := usableNodeIP(ws.settings.GetPublicIP())
 
-	// The encrypted transports are addressed by name, not by address; see the
-	// ServerHost comment on portalData. A JSON consumer of this endpoint needs the
-	// same distinction the HTML page makes, or it builds a DoT string from an IP
-	// that Android will not accept.
-	serverHost := serverDNS
-	if ws.tlsSettings != nil {
-		if d := ws.tlsSettings.GetDomain(); d != "" {
-			serverHost = d
-		}
-	}
+	// The one Private DNS contract (private_dns.go): the same
+	// hostname/DoH/readiness the HTML page and Guide render.
+	// The hostname is present only with a valid certificate and
+	// a ready DoT listener; dot_domain is respected and a
+	// reseller buyer never sees a master domain.
+	contract := ws.privateDNSForClient(client)
+	serverHost := contract.Hostname
 
 	// RegisterIP hands back the record as it is stored, so its counter is only as
 	// fresh as the last flush — up to a flush interval behind. Quota enforcement
@@ -173,13 +170,6 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	// copy of it in JavaScript.
 	primary, dnsSecondary := ws.dnsPairForClient(client, serverDNS)
 	serverDNS = primary
-	if serverHost == "" || usableNodeIP(serverHost) != "" {
-		// No configured domain: the host mirrors the plain-DNS
-		// address (possibly empty), never a stale fallback.
-		if ws.tlsSettings == nil || ws.tlsSettings.GetDomain() == "" {
-			serverHost = serverDNS
-		}
-	}
 	view := ws.clients.ViewClient(client)
 
 	// The view embeds the whole stored record, and two of its fields are not
@@ -210,10 +200,12 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	// master domain, and the panel says why.
 	subscriptionLink := ws.subscriptionLinkForClient(client)
 	registerLink := ws.registerLinkForClient(client)
-	dohURL := ws.dohURLForClient(client)
+	dohURL := contract.DoHURL
 	if client.OwnerResellerID != "" && ws.resellerSubDomain(client) == "" {
-		subscriptionLink, registerLink, dohURL = "", "", ""
-		serverHost = serverDNS
+		subscriptionLink, registerLink = "", ""
+		// dohURL/serverHost already came from the contract,
+		// which suppresses every master name for this buyer;
+		// an own-node endpoint stays available.
 	}
 
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -224,11 +216,19 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 		"server_dns_secondary": dnsSecondary,
 		// server_host is the DoT/DoH name; server_dns stays the plain-DNS address so
 		// existing consumers keep working.
-		"server_host":        serverHost,
-		"has_domain":         serverHost != serverDNS,
-		"traffic_used_bytes": view.TrafficUsedBytes,
-		"traffic_limit_gb":   view.TrafficLimitGB,
-		"expires_at":         view.ExpiresAt,
+		"server_host": serverHost,
+		"has_domain":  serverHost != "",
+		// Private DNS contract + honest connection test.
+		"private_dns_hostname":        contract.Hostname,
+		"private_dns_ready":           contract.Ready,
+		"private_dns_cert_status":     contract.CertStatus,
+		"private_dns_cert_expires_at": contract.CertExpiresAt,
+		"dot_ready":                   contract.DoTReady,
+		"doh_ready":                   contract.DoHReady,
+		"dns_test":                    ws.dnsTestForClient(client, clientIP, contract),
+		"traffic_used_bytes":          view.TrafficUsedBytes,
+		"traffic_limit_gb":            view.TrafficLimitGB,
+		"expires_at":                  view.ExpiresAt,
 
 		// Flat copies of the computed figures, so a client of this endpoint does not
 		// have to reach into the nested object for them. Absent, not zero, when the
@@ -659,10 +659,25 @@ type portalData struct {
 	// certificate anyway. Rendering ServerDNS in both places, which is what this
 	// page did, handed every Android user an IP that their phone silently refuses.
 	ServerHost string
-	// HasDomain reports whether ServerHost is a real hostname rather than a
-	// fallback IP, so the Private DNS instructions can say so instead of showing
-	// a value that cannot work.
+	// HasDomain reports whether ServerHost is an advertised,
+	// ready Private DNS hostname (valid certificate + ready
+	// listener), so the instructions never show a name that
+	// cannot work.
 	HasDomain bool
+	// Private DNS contract display (private_dns.go).
+	PrivateDNSReady bool
+	CertStatusLabel string
+	DoHURL          string
+	DoTReady        bool
+	DoHReady        bool
+	// DNS connection test first paint; portal.js refreshes it
+	// from /api/sub/<token> dns_test.
+	TestSeen       bool
+	TestLastSeen   string
+	TestProtocol   string
+	TestCurrentIP  string
+	TestRegistered bool
+	TestAPIPath    string
 
 	Name  string
 	ID    string
@@ -1029,23 +1044,36 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 
-	// Prefer the configured domain for the encrypted transports. GetDomain is the
-	// name a certificate was actually issued for, so it is also the only name a
-	// DoT client will accept during the handshake. The dedicated DoH/DoT domain
-	// (v2.2.0) outranks the panel's: it is the name the 853/8443 listeners'
-	// own certificate covers, which is the pair Android's Private DNS and the
-	// DoH URL below actually handshake against.
-	if ws.tlsSettings != nil {
-		if d := safeHostDisplay(ws.tlsSettings.GetDoTDomain()); d != "" {
-			data.ServerHost = d
-			data.HasDomain = true
-		} else if d := safeHostDisplay(ws.tlsSettings.GetDomain()); d != "" {
-			data.ServerHost = d
-			data.HasDomain = true
-		}
+	// The one Private DNS contract: hostname only with a valid
+	// certificate and a ready listener, dot_domain respected,
+	// no master name for a reseller buyer.
+	contract := ws.privateDNSForClient(client)
+	data.ServerHost = safeHostDisplay(contract.Hostname)
+	data.HasDomain = contract.Ready
+	data.PrivateDNSReady = contract.Ready
+	data.DoHURL = contract.DoHURL
+	data.DoTReady = contract.DoTReady
+	data.DoHReady = contract.DoHReady
+	switch contract.CertStatus {
+	case "valid":
+		data.CertStatusLabel = t.CertStatusValid
+	case "expired":
+		data.CertStatusLabel = t.CertStatusExpired
+	case "not_covering", "self_signed":
+		data.CertStatusLabel = t.CertStatusNotCover
+	case "listener_down":
+		data.CertStatusLabel = t.CertStatusListener
+	default:
+		data.CertStatusLabel = t.CertStatusMissing
 	}
-	if data.ServerHost == "" {
-		data.ServerHost = data.ServerDNS
+	if client != nil {
+		test := ws.dnsTestForClient(client, clientIP, contract)
+		data.TestSeen = test.Seen
+		data.TestLastSeen = test.LastSeenAt
+		data.TestProtocol = test.Protocol
+		data.TestCurrentIP = test.CurrentIP
+		data.TestRegistered = test.IPRegistered
+		data.TestAPIPath = "/api/sub/" + client.Token
 	}
 
 	if !status.ok() || client == nil {
@@ -1538,8 +1566,35 @@ const portalPageHTML = `<!DOCTYPE html>
       {{- else}}
       <p class="para">{{.T.EndpointsNotReady}}</p>
       {{- end}}
+      <div class="hd">
+        <h2 class="hd-title">{{.T.CardPrivateDNS}}</h2>
+        {{- if .PrivateDNSReady}}<span class="pill pill-ok">{{.T.PrivateDNSReady}}</span>{{else}}<span class="pill pill-bad">{{.T.PrivateDNSNotReady}}</span>{{end}}
+      </div>
+      {{- if .PrivateDNSReady}}
+      <div class="endpoints">
+        <button type="button" class="copy-card" data-copy="{{.ServerHost}}" data-copied="{{.T.CopiedPrivateDNS}}">
+          <span class="copy-card-top"><span>{{.T.LabelPrivateDNSHost}}:</span><span class="copy-card-tag"><i class="ico ico-clipboard" aria-hidden="true"></i>{{.T.BtnCopy}}</span></span>
+          <span class="copy-card-val">{{.ServerHost}}</span>
+        </button>
+      </div>
+      {{- end}}
+      <p class="para">{{.CertStatusLabel}}</p>
+      {{- if .DoHURL}}<div class="snippet">DoH: <b>{{.DoHURL}}</b></div>{{end}}
     </div>
 
+    <div class="card" id="dns-test-card">
+      <div class="hd">
+        <h2 class="hd-title"><i class="ico ico-activity" aria-hidden="true"></i>{{.T.CardDNSTest}}</h2>
+        <button type="button" class="btn" id="dns-test-btn" data-test="{{.TestAPIPath}}">{{.T.BtnDNSTest}}</button>
+      </div>
+      <p class="para" id="dns-test-seen" data-seen="{{.T.DNSTestSeen}}" data-notseen="{{.T.DNSTestNotSeen}}">{{if .TestSeen}}{{.T.DNSTestSeen}}{{else}}{{.T.DNSTestNotSeen}}{{end}}</p>
+      <div class="split"><span>{{.T.DNSTestLast}}</span><span class="split-strong mono" id="dns-test-last">{{.TestLastSeen}}</span></div>
+      <div class="split"><span>{{.T.DNSTestProtocol}}</span><span class="split-strong mono" id="dns-test-protocol">{{.TestProtocol}}</span></div>
+      <div class="split"><span>{{.T.DNSTestCurrentIP}}</span><span class="split-strong mono" id="dns-test-ip">{{.TestCurrentIP}}</span></div>
+      <p class="para" id="dns-test-registered" data-registered="{{.T.DNSTestRegistered}}" data-unregistered="{{.T.DNSTestUnregistered}}">{{if .TestRegistered}}{{.T.DNSTestRegistered}}{{else}}{{.T.DNSTestUnregistered}}{{end}}</p>
+      <div class="split"><span>{{.T.DNSTestTransports}}</span><span class="split-strong mono" id="dns-test-transports">DoT: {{if .DoTReady}}✓{{else}}—{{end}} · DoH: {{if .DoHReady}}✓{{else}}—{{end}}</span></div>
+      <div class="hint"><i class="ico ico-warn" aria-hidden="true"></i>{{.T.DNSTestScope}}</div>
+    </div>
 
     <div class="card">
       <div class="hd">
@@ -1631,14 +1686,26 @@ const portalPageHTML = `<!DOCTYPE html>
           <summary class="guide-summary"><i class="ico ico-smartphone" aria-hidden="true"></i>{{.T.TabAndroid}}</summary>
           <div class="panel">
             <div class="panel-title">{{.T.AndroidTitle}}</div>
-            <p class="para">{{.T.AndroidPrivate}}</p>
+            <div class="panel-title">{{.T.AndroidMobileTitle}}</div>
+            <ol class="steps">
+              {{- range .T.AndroidMobileSteps}}
+              <li>{{.}}</li>
+              {{- end}}
+            </ol>
             {{- if .HasDomain}}
-            <div class="snippet">Private DNS provider hostname: <b>{{.ServerHost}}</b></div>
+            <div class="snippet">{{.T.LabelPrivateDNSHost}}: <b>{{.ServerHost}}</b></div>
             {{- else}}
-            <div class="snippet">{{.T.AndroidNoDomain}}</div>
+            <div class="snippet">{{.T.AndroidNoDomain}} ({{.CertStatusLabel}})</div>
             {{- end}}
-            <p class="para">{{.T.AndroidStatic}}</p>
+            <div class="panel-title">{{.T.AndroidWifiTitle}}</div>
+            <ol class="steps">
+              {{- range .T.AndroidWifiSteps}}
+              <li>{{.}}</li>
+              {{- end}}
+            </ol>
             {{if .ServerDNS}}<div class="snippet">DNS 1: <b>{{.ServerDNS}}</b><br>DNS 2: <b>{{.ServerDNSSecondary}}</b></div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
+            <p class="para">{{.T.AndroidChangerNote}}</p>
+            <p class="para">{{.T.AndroidLeakNote}}</p>
           </div>
         </details>
 

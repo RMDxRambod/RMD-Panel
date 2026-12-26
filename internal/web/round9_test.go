@@ -25,6 +25,9 @@ func TestRound9OwnerDeliveryLinksExpiredAndPortalOff(t *testing.T) {
 	defer cleanup()
 	ws.tlsSettings.Domain = "panel.master.ir"
 	ws.settings.WebPort = 443
+	// 1.0.69: DoH is advertised only with a valid cert + ready
+	// listener covering the owner's domain.
+	seedReadyTransport(t, ws, "sub.reseller.ir")
 	if err := ws.db.SaveReseller(database.Reseller{
 		ID: "r9-owner", Username: "r9owner", Enabled: true,
 		SubDomain: "sub.reseller.ir",

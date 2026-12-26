@@ -1,0 +1,361 @@
+package web
+
+import (
+	"encoding/json"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"whiteprivatedns/internal/database"
+	"whiteprivatedns/internal/service"
+)
+
+// The one Private DNS / DoT / DoH contract (1.0.69).
+//
+// handleSubDataAPI, the subscription HTML page, dohURL and the
+// Connect Guide all read this single resolution, so they can never
+// disagree about the hostname, the DoH URL or readiness again.
+//
+// Rules:
+//   - dot_domain wins over the panel domain; with dot_domain empty
+//     the panel domain (or, in IP mode, the panel IP for DoH only)
+//     is the transport name.
+//   - The hostname is advertised ONLY with a valid certificate
+//     (in date, covering the name, not self-signed) AND a ready
+//     DoT listener. Expired/non-covering/missing certificates and
+//     a down listener report their status and advertise nothing.
+//   - A reseller's buyer never sees a master domain: only the
+//     reseller's own subscription domain (when it is the transport
+//     name) or their own node's ACME domain may be advertised.
+//   - DoH is https://<host>:8443/dns-query unless a valid public
+//     override (PublicDoHURL / node GuideDoHURL) is configured; a
+//     configured DoH port replaces 8443, 443 is omitted.
+type privateDNSContract struct {
+	Hostname      string `json:"private_dns_hostname"`
+	Ready         bool   `json:"private_dns_ready"`
+	CertStatus    string `json:"private_dns_cert_status"`
+	CertExpiresAt string `json:"private_dns_cert_expires_at,omitempty"`
+	DoTReady      bool   `json:"dot_ready"`
+	DoHReady      bool   `json:"doh_ready"`
+	DoHURL        string `json:"doh_url"`
+}
+
+func (ws *WebServer) dohPort() int {
+	ws.dnsMu.RLock()
+	defer ws.dnsMu.RUnlock()
+	if ws.dnsCfg != nil && ws.dnsCfg.DoHPort >= 1 && ws.dnsCfg.DoHPort <= 65535 {
+		return ws.dnsCfg.DoHPort
+	}
+	return 8443
+}
+
+func dohURLForHost(host string, port int) string {
+	if host == "" {
+		return ""
+	}
+	if strings.Contains(host, ":") && net.ParseIP(host) != nil {
+		host = "[" + host + "]"
+	}
+	if port == 443 {
+		return "https://" + host + "/dns-query"
+	}
+	if port < 1 || port > 65535 {
+		port = 8443
+	}
+	return "https://" + host + ":" + strconv.Itoa(port) + "/dns-query"
+}
+
+// validDoHOverride: a configured public DoH edge URL may replace
+// the direct :8443 address only when it is a clean HTTPS
+// /dns-query URL and not a public resolver / placeholder.
+func validDoHOverride(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !validPublicDoHURL(raw) || isPublicResolver(raw) {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || isExampleHost(u.Hostname()) {
+		return ""
+	}
+	return raw
+}
+
+func (ws *WebServer) publicDoHOverride() string {
+	ws.dnsMu.RLock()
+	defer ws.dnsMu.RUnlock()
+	if ws.dnsCfg == nil {
+		return ""
+	}
+	return validDoHOverride(ws.dnsCfg.PublicDoHURL)
+}
+
+// clientGateway resolves the external gateway serving a client,
+// with the same owner filter dnsPairResolver applies. nil for the
+// internal/default node or an unassigned client.
+func (ws *WebServer) clientGateway(client *database.Client) *database.Gateway {
+	if client == nil || client.NodeID == "" || ws.db == nil {
+		return nil
+	}
+	r := ws.newDNSPairResolver("")
+	node := r.nodes[client.NodeID]
+	if node == nil || !node.Enabled {
+		return nil
+	}
+	g := r.gateways[node.GatewayID]
+	if g == nil || isInternalGateway(g) || !gatewayAdvertisable(g) {
+		return nil
+	}
+	if client.OwnerResellerID != "" {
+		switch r.modes[client.OwnerResellerID] {
+		case database.NodeModeOwn:
+			if g.OwnerResellerID != client.OwnerResellerID {
+				return nil
+			}
+		case database.NodeModeMaster:
+			if g.OwnerResellerID != "" {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	return g
+}
+
+// privateDNSForClient resolves the contract for one subscriber
+// (nil client = the panel's own Guide values).
+func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSContract {
+	out := privateDNSContract{CertStatus: service.CertStatusUnavailable}
+	resellerOwned := client != nil && client.OwnerResellerID != ""
+	master := ws.masterDomains()
+
+	// External node: the node's own ACME domain + its reported
+	// transport state. The node validates expiry/coverage before
+	// reporting available/running (nodeagent/transports.go).
+	if g := ws.clientGateway(client); g != nil {
+		host := realHost(strings.ToLower(strings.TrimSpace(g.ACMEDomain)))
+		if host == "" || isIPLiteral(host) {
+			out.CertStatus = service.CertStatusMissing
+			return out
+		}
+		if resellerOwned && master[host] {
+			return out // never leak a master domain to a reseller buyer
+		}
+		if g.CertNotAfter > 0 {
+			out.CertExpiresAt = time.Unix(g.CertNotAfter, 0).UTC().Format(time.RFC3339)
+		}
+		certValid := g.TransportsAvail && g.CertNotAfter > time.Now().Unix()
+		switch {
+		case g.CertNotAfter > 0 && g.CertNotAfter <= time.Now().Unix():
+			out.CertStatus = service.CertStatusExpired
+		case !certValid:
+			out.CertStatus = service.CertStatusMissing
+		default:
+			out.CertStatus = service.CertStatusValid
+		}
+		out.DoTReady = certValid && g.DoTRunning
+		out.DoHReady = certValid && g.DoHRunning
+		if certValid && !out.DoTReady && !out.DoHReady {
+			out.CertStatus = service.CertStatusListenerDown
+		}
+		if out.DoTReady {
+			out.Hostname = host
+			out.Ready = true
+		}
+		if override := validDoHOverride(g.GuideDoHURL); override != "" &&
+			!(resellerOwned && master[strings.ToLower(mustHostname(override))]) {
+			out.DoHURL = override
+		} else if out.DoHReady {
+			out.DoHURL = dohURLForHost(host, 8443)
+		}
+		return out
+	}
+
+	// Internal/default node (or unassigned master client).
+	// A reseller-owned client with an assigned-but-unusable node
+	// must not fall back to the master transport name.
+	if client != nil && client.NodeID != "" && client.NodeID != database.DefaultInternalNodeID {
+		return out
+	}
+	dotDomain := ""
+	if ws.tlsSettings != nil {
+		dotDomain = realHost(ws.tlsSettings.GetDoTDomain())
+	}
+	host := dotDomain
+	holder := ws.dotCertHolder
+	if host == "" {
+		host = ws.effectivePanelDomain()
+		ws.certHolderMu.Lock()
+		holder = ws.certHolder
+		ws.certHolderMu.Unlock()
+	}
+	ipHost := ""
+	if host == "" {
+		// IP mode: DoH can ride the IP certificate; Android
+		// Private DNS cannot take an IP, so no hostname.
+		ipHost = usableNodeIP(ws.settings.GetPublicIP())
+		host = ipHost
+		ws.certHolderMu.Lock()
+		holder = ws.certHolder
+		ws.certHolderMu.Unlock()
+	}
+	if host == "" {
+		out.CertStatus = service.CertStatusMissing
+		// A valid public DoH override is an external edge the
+		// operator configured; it stands even before a local
+		// certificate exists (but never leaks a master name to a
+		// reseller buyer).
+		if override := ws.publicDoHOverride(); override != "" &&
+			!(resellerOwned && master[strings.ToLower(mustHostname(override))]) {
+			out.DoHURL = override
+		}
+		return out
+	}
+	if resellerOwned {
+		// A reseller buyer only ever sees the reseller's own
+		// domain, and only when the transport certificate
+		// actually covers it (e.g. a multi-SAN pair) and the
+		// listener is ready. The master transport name —
+		// panel domain or dot_domain — never leaks here.
+		own := ws.resellerSubDomain(client)
+		if own == "" {
+			if override := ws.publicDoHOverride(); override != "" &&
+				!master[strings.ToLower(mustHostname(override))] {
+				out.DoHURL = override
+			}
+			return out
+		}
+		host = own
+		ipHost = ""
+	}
+	out.CertStatus = holder.Status(host)
+	if leaf := holder.Leaf(); leaf != nil {
+		out.CertExpiresAt = leaf.NotAfter.UTC().Format(time.RFC3339)
+	}
+	certValid := out.CertStatus == service.CertStatusValid
+	dohRunning, dotRunning, _ := false, false, false
+	if ws.transportState != nil {
+		dohRunning, dotRunning, _ = ws.transportState()
+	}
+	out.DoTReady = certValid && dotRunning && ipHost == ""
+	out.DoHReady = certValid && dohRunning
+	if certValid && !dohRunning && !dotRunning {
+		out.CertStatus = service.CertStatusListenerDown
+	}
+	if out.DoTReady {
+		out.Hostname = host
+		out.Ready = true
+	}
+	if override := ws.publicDoHOverride(); override != "" &&
+		!(resellerOwned && master[strings.ToLower(mustHostname(override))]) {
+		out.DoHURL = override
+	} else if out.DoHReady {
+		out.DoHURL = dohURLForHost(host, ws.dohPort())
+	}
+	return out
+}
+
+func mustHostname(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
+// dnsTestResult is the honest connection-test payload: the last
+// query this resolver actually saw from the subscriber's IP or
+// account, whether the current IP is registered, and whether the
+// encrypted transports are ready. It never claims all device
+// traffic passes here.
+type dnsTestResult struct {
+	Seen            bool   `json:"seen"`
+	LastSeenAt      string `json:"last_seen_at,omitempty"`
+	Protocol        string `json:"protocol,omitempty"`
+	SourceIP        string `json:"source_ip,omitempty"`
+	MatchedBy       string `json:"matched_by,omitempty"`
+	CurrentIP       string `json:"current_ip"`
+	IPRegistered    bool   `json:"ip_registered"`
+	PrivateDNSReady bool   `json:"private_dns_ready"`
+	DoTReady        bool   `json:"dot_ready"`
+	DoHReady        bool   `json:"doh_ready"`
+	CertStatus      string `json:"cert_status"`
+	Scope           string `json:"scope"` // always "last_query_only"
+}
+
+func (ws *WebServer) dnsTestForClient(client *database.Client, currentIP string, contract privateDNSContract) dnsTestResult {
+	out := dnsTestResult{
+		CurrentIP:       currentIP,
+		IPRegistered:    portalIPBound(client.AllowedIPs, currentIP),
+		PrivateDNSReady: contract.Ready,
+		DoTReady:        contract.DoTReady,
+		DoHReady:        contract.DoHReady,
+		CertStatus:      contract.CertStatus,
+		Scope:           "last_query_only",
+	}
+	ips := append([]string{currentIP}, client.AllowedIPs...)
+	var best service.LastSeenQuery
+	found := false
+	if ws.stats != nil {
+		best, found = ws.stats.LastSeenFor(client.Name, ips)
+	}
+	// External node: its heartbeat recent-query batch is the only
+	// sighting the panel has. Same attribution rule: source IP
+	// must be the current/registered address.
+	if g := ws.clientGateway(client); g != nil && g.RecentQueriesJSON != "" {
+		var rows []struct {
+			Timestamp   string `json:"timestamp"`
+			ClientIP    string `json:"client_ip"`
+			AccountName string `json:"account_name"`
+			Protocol    string `json:"protocol"`
+		}
+		if json.Unmarshal([]byte(g.RecentQueriesJSON), &rows) == nil {
+			allowed := map[string]bool{}
+			for _, ip := range ips {
+				if n := normalizeSeenIPWeb(ip); n != "" {
+					allowed[n] = true
+				}
+			}
+			for _, row := range rows {
+				ip := normalizeSeenIPWeb(row.ClientIP)
+				if ip == "" || !allowed[ip] {
+					continue
+				}
+				at, err := time.Parse(time.RFC3339, row.Timestamp)
+				if err != nil {
+					continue
+				}
+				if !found || at.After(best.At) {
+					matched := "ip"
+					if row.AccountName == client.Name {
+						matched = "account"
+					}
+					best = service.LastSeenQuery{ClientIP: ip, AccountName: row.AccountName, Protocol: row.Protocol, At: at, MatchedBy: matched}
+					found = true
+				}
+			}
+		}
+	}
+	if found {
+		out.Seen = true
+		out.LastSeenAt = best.At.UTC().Format(time.RFC3339)
+		out.Protocol = best.Protocol
+		out.SourceIP = best.ClientIP
+		out.MatchedBy = best.MatchedBy
+	}
+	return out
+}
+
+func normalizeSeenIPWeb(ip string) string {
+	ip = strings.TrimSpace(ip)
+	if host, _, err := net.SplitHostPort(ip); err == nil {
+		ip = host
+	}
+	parsed := net.ParseIP(strings.Trim(ip, "[]"))
+	if parsed == nil {
+		return ""
+	}
+	return parsed.String()
+}

@@ -17,7 +17,6 @@ package web
 
 import (
 	"testing"
-	"time"
 
 	"whiteprivatedns/internal/database"
 )
@@ -94,5 +93,8 @@ func TestDotRenewalHotSwapsWithoutRebind(t *testing.T) {
 
 func newDotCertPair(t *testing.T, domain string) (string, string) {
 	t.Helper()
-	return writeTestCertificatePairFor(t, domain, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	// CA-signed: a self-signed pair is refused by the validated
+	// publish path since 1.0.69.
+	certPath, keyPath, _ := writeTestChainPair(t, domain)
+	return certPath, keyPath
 }

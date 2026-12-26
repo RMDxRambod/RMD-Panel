@@ -608,6 +608,7 @@ func TestExampleDomainNeverInUserLinks(t *testing.T) {
 	}
 	ws.tlsSettings.Domain = "panel.rmd.ir"
 	ws.subSettings.Domain = ""
+	seedReadyTransport(t, ws, "panel.rmd.ir")
 	if got := ws.subscriptionLink("tok"); got != "https://panel.rmd.ir:44077/sub/tok" {
 		t.Errorf("domain subscriptionLink = %q", got)
 	}

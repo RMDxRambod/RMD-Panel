@@ -1,3 +1,17 @@
+# RMD PANEL v1.0.69
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.69
+
+- **Private DNS اندروید کامل شد**: نام میزبان Private DNS با دکمهٔ کپی و وضعیت فعال و گواهی در پنل و صفحهٔ اشتراک هر دو پنل آمد؛ راهنمای دیتای سیم‌کارت و Wi-Fi جدا شد و تفاوت Private DNS و DNS Changer و DNS وای‌فای روشن است.
+- **تست اتصال DNS**: صفحهٔ اشتراک ثبت IP فعلی، آماده‌بودن DoT/DoH و آخرین کوئری دیده‌شده از IP یا حساب کاربر را صادقانه نشان می‌دهد؛ ادعای عبور همهٔ ترافیک گوشی نمی‌کند.
+- **گواهی DoT/DoH**: صدور و تمدید گواهی بدون ری‌استارت به پورت‌های 853 و 8443 می‌رسد و گواهی منقضی یا نام‌پوشاننده آماده گزارش نمی‌شود.
+- **503 «پنل شلوغ است» ریشه‌ای کم شد**: بوت تکراری worker و claim دوره‌ای دیگر قفل نوشتن نمی‌گیرند و commitهای کوچک صف دائمی نمی‌سازند؛ تست بار با heartbeat و ربات و درخواست هم‌زمان بدون 503 پاس شد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.69: Android Private DNS hostname with copy and certificate/ready status in both panels and subscription pages, separate mobile-data and Wi-Fi guides, an honest DNS connection test based on the last query seen from the buyer IP/account, live certificate propagation to DoT 853 and DoH 8443 without restart, and a root-cause fix for repeated host-panel 503s under heartbeat/bot load. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.68
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

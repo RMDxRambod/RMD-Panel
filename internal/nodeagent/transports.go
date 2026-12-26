@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -35,7 +36,61 @@ func (a *Agent) acmeCertPaths() (string, string) {
 	return filepath.Join(a.cfg.DataDir, "acme.crt"), filepath.Join(a.cfg.DataDir, "acme.key")
 }
 
-// loadACMETransportCert returns the stored ACME pair if present.
+// transportCertStatus validates a leaf for host: in date,
+// covering host (when known), and not self-signed. Only "valid"
+// may be reported ready or advertised to subscribers.
+func transportCertStatus(leaf *x509.Certificate, host string) string {
+	if leaf == nil {
+		return "missing"
+	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) {
+		return "not_yet_valid"
+	}
+	if now.After(leaf.NotAfter) {
+		return "expired"
+	}
+	if host != "" {
+		if err := leaf.VerifyHostname(host); err != nil {
+			return "not_covering"
+		}
+	}
+	if bytes.Equal(leaf.RawIssuer, leaf.RawSubject) {
+		return "self_signed"
+	}
+	return "valid"
+}
+
+func certLeaf(cert *tls.Certificate) *x509.Certificate {
+	if cert == nil || len(cert.Certificate) == 0 {
+		return nil
+	}
+	if cert.Leaf != nil {
+		return cert.Leaf
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return nil
+	}
+	return leaf
+}
+
+// knownTransportDomain is the name the transport certificate must
+// cover: the persisted ACME domain, else the configured domain.
+func (a *Agent) knownTransportDomain() string {
+	if a.acmeDomain != "" {
+		return a.acmeDomain
+	}
+	if a.cfg != nil {
+		return strings.ToLower(strings.TrimSpace(a.cfg.Domain))
+	}
+	return ""
+}
+
+// loadACMETransportCert returns the stored ACME pair only when it
+// is valid for the known domain. An expired/non-covering pair
+// returns (nil, notAfter) so expiry still reports honestly and
+// the listeners stay deferred until renewal lands.
 func (a *Agent) loadACMETransportCert() (*tls.Config, int64) {
 	crt, key := a.acmeCertPaths()
 	cert, err := tls.LoadX509KeyPair(crt, key)
@@ -49,11 +104,14 @@ func (a *Agent) loadACMETransportCert() (*tls.Config, int64) {
 			return nil, 0
 		}
 	}
+	leaf := certLeaf(&cert)
 	var notAfter int64
-	if len(cert.Certificate) > 0 {
-		if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
-			notAfter = leaf.NotAfter.Unix()
-		}
+	if leaf != nil {
+		notAfter = leaf.NotAfter.Unix()
+	}
+	if status := transportCertStatus(leaf, a.knownTransportDomain()); status != "valid" {
+		log.Printf("[Node] Stored ACME certificate is not valid (%s) — DoT/DoH deferred until renewal", status)
+		return nil, notAfter
 	}
 	return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, notAfter
 }
@@ -149,14 +207,7 @@ func (a *Agent) acmeCertCovers(domain string) bool {
 			return false
 		}
 	}
-	if len(cert.Certificate) == 0 {
-		return false
-	}
-	leaf, err := x509.ParseCertificate(cert.Certificate[0])
-	if err != nil {
-		return false
-	}
-	return leaf.VerifyHostname(domain) == nil
+	return transportCertStatus(certLeaf(&cert), domain) == "valid"
 }
 
 // applyTransportsLocked applies the panel's DoH/DoT desired state.
@@ -197,7 +248,7 @@ func (a *Agent) applyTransportsLocked(t *RemoteTransports) {
 		return
 	}
 	a.loadACMEStateLocked()
-	renewDue := a.certNotAfter > 0 && a.certNotAfter-time.Now().Unix() < 30*24*3600
+	renewDue := (a.certNotAfter > 0 && a.certNotAfter-time.Now().Unix() < 30*24*3600) || !a.acmeCertCovers(domain)
 	explicit := t.ACMESeq > a.acmeSeqApplied
 	// Domain change without a seq bump (round 16): the stored
 	// cert does not cover the new domain, so issuance is due
@@ -352,6 +403,13 @@ func (a *Agent) issueACME(domain, email string, seq int64) {
 		log.Printf("[Node] ACME issuance for %s failed: %v", domain, err)
 		return
 	}
+	// Validate before overwriting the stored pair: a mis-issued
+	// or non-covering certificate must never displace a working
+	// one or be reported ready.
+	if leaf := parseCertPEMLeaf(certPEM); transportCertStatus(leaf, domain) != "valid" {
+		a.setACMEError(fmt.Errorf("issued certificate is not valid for %s (%s)", domain, transportCertStatus(leaf, domain)))
+		return
+	}
 	// Atomic pair: generation directory + one symlink switch,
 	// so a crash never leaves a new cert beside the old key
 	// (the old two WriteFiles could tear exactly there).
@@ -359,6 +417,12 @@ func (a *Agent) issueACME(domain, email string, seq int64) {
 		a.setACMEError(err)
 		return
 	}
+	// The issued domain is the coverage target now; validating
+	// the fresh pair against the previous domain would refuse
+	// every domain change.
+	a.mu.Lock()
+	a.acmeDomain = domain
+	a.mu.Unlock()
 	cfg, notAfter := a.loadACMETransportCert()
 	if cfg == nil {
 		a.setACMEError(fmt.Errorf("issued pair did not load"))
@@ -379,6 +443,7 @@ func (a *Agent) issueACME(domain, email string, seq int64) {
 	a.acmeStatus = "issued:" + domain
 	a.mu.Unlock()
 	if dnsServer != nil {
+		dnsServer.SetTransportHostname(domain)
 		if err := dnsServer.SetTLSConfig(cfg, &dohHandler{gateway: a.gateway}); err != nil {
 			log.Printf("[Node] ACME pair installed but TLS rebind failed: %v", err)
 		}
@@ -583,7 +648,30 @@ func (a *Agent) transportReportLocked() TransportReport {
 	if a.dnsServer != nil {
 		rep.DoHRunning, rep.DoTRunning, rep.Available = a.dnsServer.TransportsState()
 	}
+	// Ready only with a valid, unexpired certificate: an expired
+	// pair still bound to a socket is not ready.
+	if a.certNotAfter <= time.Now().Unix() {
+		rep.DoHRunning, rep.DoTRunning, rep.Available = false, false, false
+	}
 	return rep
+}
+
+func parseCertPEMLeaf(certPEM []byte) *x509.Certificate {
+	for len(certPEM) > 0 {
+		var block *pem.Block
+		block, certPEM = pem.Decode(certPEM)
+		if block == nil {
+			return nil
+		}
+		if block.Type == "CERTIFICATE" {
+			leaf, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				return nil
+			}
+			return leaf
+		}
+	}
+	return nil
 }
 
 // recentQueriesLocked collects the last queries of this connection's

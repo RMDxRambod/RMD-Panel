@@ -210,3 +210,63 @@ func generateSelfSignedCert(certPath, keyPath, customDomain string) error {
 
 	return nil
 }
+
+// Certificate validity statuses shared by the panel, the subscription
+// portal and the node agent. A certificate is only "valid" for
+// advertisement when it is in date, covers the exact hostname/IP it
+// will be presented for, and is not self-signed (Android Private DNS
+// and browsers reject a self-signed pair outright).
+const (
+	CertStatusValid        = "valid"
+	CertStatusMissing      = "missing"
+	CertStatusExpired      = "expired"
+	CertStatusNotYetValid  = "not_yet_valid"
+	CertStatusNotCovering  = "not_covering"
+	CertStatusSelfSigned   = "self_signed"
+	CertStatusListenerDown = "listener_down"
+	CertStatusUnavailable  = "unavailable"
+)
+
+// ValidateCertificateLeaf checks leaf against host at now and returns
+// a machine-readable status. host may be a hostname or an IP literal;
+// an empty host checks dates and self-signed only.
+func ValidateCertificateLeaf(leaf *x509.Certificate, host string, now time.Time) string {
+	if leaf == nil {
+		return CertStatusMissing
+	}
+	if now.Before(leaf.NotBefore) {
+		return CertStatusNotYetValid
+	}
+	if now.After(leaf.NotAfter) {
+		return CertStatusExpired
+	}
+	if host != "" {
+		if err := leaf.VerifyHostname(host); err != nil {
+			return CertStatusNotCovering
+		}
+	}
+	if bytes.Equal(leaf.RawIssuer, leaf.RawSubject) {
+		return CertStatusSelfSigned
+	}
+	return CertStatusValid
+}
+
+// CertificateLeaf parses the leaf of a tls.Certificate, or nil.
+func CertificateLeaf(cert *tls.Certificate) *x509.Certificate {
+	if cert == nil || len(cert.Certificate) == 0 {
+		return nil
+	}
+	if cert.Leaf != nil {
+		return cert.Leaf
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return nil
+	}
+	return leaf
+}
+
+// ValidateTLSCertificate is ValidateCertificateLeaf for a loaded pair.
+func ValidateTLSCertificate(cert *tls.Certificate, host string, now time.Time) string {
+	return ValidateCertificateLeaf(CertificateLeaf(cert), host, now)
+}

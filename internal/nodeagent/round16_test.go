@@ -318,12 +318,12 @@ func TestRound16ACMEStatePersistsAcrossRestart(t *testing.T) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	certPEM, keyPEM := testPair1038(t)
 	var issues atomic.Int64
 	newACMEAgent := func() *Agent {
 		agent := newAgent(cfg, &centralClient{baseURL: "http://127.0.0.1:1"})
 		agent.acmeIssue = func(domain, email string) ([]byte, []byte, error) {
 			issues.Add(1)
+			certPEM, keyPEM := testPair1038For(t, domain)
 			return certPEM, keyPEM, nil
 		}
 		return agent

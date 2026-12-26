@@ -1,8 +1,10 @@
 package dns
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log"
@@ -98,6 +100,11 @@ type Server struct {
 	// dotCertSource is the DoT/DoH listeners' dedicated certificate (the
 	// custom DoH/DoT domain). nil means both ride tlsConfig — the panel pair.
 	dotCertSource CertSource
+
+	// certHostname is the name the transport certificate must
+	// cover (dot_domain, else the panel domain/IP; the node's
+	// ACME/manual domain on a node). Empty = dates only.
+	certHostname string
 
 	// dohWanted/dotWanted are the admin's desired DoH/DoT state
 	// (1.0.38: managed from the panel, synced to nodes). Default on;
@@ -262,12 +269,131 @@ func (s *Server) start(strict bool) error {
 	return nil
 }
 
+// SetTransportHostname records the name the DoT/DoH certificate
+// must cover. Call before Start, or with RebindTLS after a change.
+func (s *Server) SetTransportHostname(host string) {
+	s.tlsMu.Lock()
+	s.certHostname = host
+	s.tlsMu.Unlock()
+}
+
+// transportCertLocked resolves the certificate the listeners would
+// present right now: the dedicated source when wired, else the
+// panel config's holder/static pair. Caller holds tlsMu.
+func (s *Server) transportCertLocked() *tls.Certificate {
+	if s.dotCertSource != nil {
+		if cert, err := s.dotCertSource.GetCertificate(nil); err == nil && cert != nil {
+			return cert
+		}
+		return nil
+	}
+	if s.tlsConfig == nil {
+		return nil
+	}
+	if s.tlsConfig.GetCertificate != nil {
+		if cert, err := s.tlsConfig.GetCertificate(nil); err == nil {
+			return cert
+		}
+		return nil
+	}
+	if len(s.tlsConfig.Certificates) > 0 {
+		return &s.tlsConfig.Certificates[0]
+	}
+	return nil
+}
+
+// transportCertStatusLocked: "valid" only when a certificate is
+// present, in date, and covers certHostname. Self-signed is
+// reported separately: the listener may bind (private-CA manual
+// certs), but advertisement layers must not call it ready for
+// Android/browsers. Caller holds tlsMu.
+func (s *Server) transportCertStatusLocked() string {
+	cert := s.transportCertLocked()
+	if cert == nil || len(cert.Certificate) == 0 {
+		return "missing"
+	}
+	leaf := cert.Leaf
+	if leaf == nil {
+		parsed, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return "missing"
+		}
+		leaf = parsed
+	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) {
+		return "not_yet_valid"
+	}
+	if now.After(leaf.NotAfter) {
+		return "expired"
+	}
+	if s.certHostname != "" {
+		if err := leaf.VerifyHostname(s.certHostname); err != nil {
+			return "not_covering"
+		}
+	}
+	if bytes.Equal(leaf.RawIssuer, leaf.RawSubject) {
+		return "self_signed"
+	}
+	return "valid"
+}
+
+// TransportCertStatus is the exported status for advertisement.
+func (s *Server) TransportCertStatus() string {
+	s.tlsMu.Lock()
+	defer s.tlsMu.Unlock()
+	return s.transportCertStatusLocked()
+}
+
+// certBindableLocked: a listener binds only with an in-date,
+// covering certificate. Missing/expired/non-covering defers the
+// bind until a valid pair is published (EnsureTLSListeners),
+// instead of occupying 853/8443 with a handshake every client
+// rejects. Caller holds tlsMu.
+func (s *Server) certBindableLocked() bool {
+	switch s.transportCertStatusLocked() {
+	case "valid", "self_signed":
+		return true
+	}
+	return false
+}
+
+// EnsureTLSListeners starts any wanted DoT/DoH listener that is
+// not yet bound, without touching ones already serving. This is
+// the publish path for a first/renewed panel or IP certificate
+// when dot_domain is empty: the holder swap alone cannot bind a
+// listener that never started because no valid pair existed at
+// boot, and a full rebind would drop live handshakes for nothing.
+func (s *Server) EnsureTLSListeners() error {
+	s.tlsMu.Lock()
+	defer s.tlsMu.Unlock()
+	if !s.running {
+		return nil
+	}
+	var errs []error
+	if s.dotWanted && s.dotServer == nil {
+		if err := s.startDoT(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.dohWanted && s.dohServer == nil {
+		if err := s.startHTTPS(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // startDoT brings up the optional DNS-over-TLS listener. At boot a failure
 // here is a warning, not an error — the resolver still answers on 53 — so
 // Start discards the return; RebindTLS propagates it, because a rebind that
 // leaves the listener down must not read as success.
 func (s *Server) startDoT() error {
 	if s.tlsConfig == nil || !s.dotWanted {
+		return nil
+	}
+	if !s.certBindableLocked() {
+		log.Printf("[DNS] DoT listener deferred: no valid certificate for %q yet (status %s)", s.certHostname, s.transportCertStatusLocked())
 		return nil
 	}
 	dotAddr := s.addr(s.dotPort)
@@ -370,6 +496,10 @@ func (s *Server) startHTTPS() error {
 	if s.tlsConfig == nil || s.webMux == nil || !s.dohWanted {
 		return nil
 	}
+	if !s.certBindableLocked() {
+		log.Printf("[DNS] DoH listener deferred: no valid certificate for %q yet (status %s)", s.certHostname, s.transportCertStatusLocked())
+		return nil
+	}
 	dohAddr := s.addr(s.dohPort)
 
 	dohLn, err := net.Listen("tcp", dohAddr)
@@ -427,12 +557,16 @@ func (s *Server) Running() bool {
 }
 
 // TransportsState reports (dohRunning, dotRunning, available):
-// available means a certificate is configured so the transports
-// could run; running means the listener is actually bound.
+// available means a valid (in-date, covering, CA-signed)
+// certificate is present; running means the listener is bound
+// AND that certificate is still valid — an expired or
+// non-covering pair is never reported ready, even if the socket
+// is still open waiting for a renewal hot-swap.
 func (s *Server) TransportsState() (bool, bool, bool) {
 	s.tlsMu.Lock()
 	defer s.tlsMu.Unlock()
-	return s.dohServer != nil, s.dotServer != nil, s.tlsConfig != nil
+	valid := s.transportCertStatusLocked() == "valid"
+	return s.dohServer != nil && valid, s.dotServer != nil && valid, valid
 }
 
 // SetTLSConfig installs (or replaces) the DoT/DoH certificate and

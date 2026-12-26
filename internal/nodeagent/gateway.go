@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -360,8 +361,46 @@ type dohHandler struct {
 	gateway *gatewayDNSHandler
 }
 
+// corsOriginAllowed reflects an Origin only when it is this
+// node's own portal hostname over HTTPS. A wildcard would let any
+// website use this resolver through its visitors' browsers; the
+// portal origin is the one browser surface that may test DoH.
+func (h *dohHandler) corsOriginAllowed(origin string) bool {
+	if origin == "" || h.gateway == nil || h.gateway.agent == nil {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return false
+	}
+	return h.gateway.agent.isPortalHostname(strings.ToLower(u.Hostname()))
+}
+
 func (h *dohHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	// Restricted, rate-limited CORS for the node's own portal
+	// origin only (see corsOriginAllowed). Preflight spends the
+	// same pre-route budget as a query, so it cannot be used as
+	// a free amplification/reflection surface.
+	if origin := r.Header.Get("Origin"); origin != "" && h.corsOriginAllowed(origin) {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Add("Vary", "Origin")
+		if r.Method == http.MethodOptions {
+			if !h.gateway.agent.allowPreRoute() {
+				http.Error(w, "Too many requests", http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			w.Header().Set("Access-Control-Max-Age", "600")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	} else if r.Method == http.MethodOptions {
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/sub/") || strings.HasPrefix(r.URL.Path, "/api/sub/") ||
 		strings.HasPrefix(r.URL.Path, "/ip/") {
 		h.gateway.agent.portal().ServeHTTP(w, r)

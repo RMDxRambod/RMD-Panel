@@ -81,6 +81,12 @@ type StatsService struct {
 	stop      chan struct{}
 	closeOnce sync.Once
 
+	// Last-seen query index for the subscription DNS test
+	// (last_seen.go): bounded, domain-free.
+	lastSeenMu        sync.RWMutex
+	lastSeenByIP      map[string]LastSeenQuery
+	lastSeenByAccount map[string]LastSeenQuery
+
 	// Shared-scheduler state (round 8): touched only by the one
 	// telemetry goroutine after registration.
 	teleDue       time.Time
@@ -234,6 +240,7 @@ func (s *StatsService) PushQueryLog(item database.QueryLogItem) {
 	// Fold the reading into the histograms before anything can fail or be dropped:
 	// the SSE fan-out below is deliberately lossy, and the ring buffer only keeps a
 	// hundred entries, so neither is a place percentiles can be computed from.
+	s.recordLastSeen(item)
 	s.latencyAll.observe(item.LatencyMs)
 	if !item.Cached {
 		s.latencyResolve.observe(item.LatencyMs)

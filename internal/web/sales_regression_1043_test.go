@@ -165,6 +165,7 @@ func TestRegressionResellerSubDomainLinks(t *testing.T) {
 	if err := h.ws.db.SaveReseller(r); err != nil {
 		t.Fatal(err)
 	}
+	seedReadyTransport(t, h.ws, "sub.reseller.ir")
 	client := &database.Client{ID: "c1", Token: "tok1", OwnerResellerID: r.ID}
 	if link := h.ws.subscriptionLinkForClient(client); !strings.Contains(link, "sub.reseller.ir") {
 		t.Fatalf("subscription link = %q", link)

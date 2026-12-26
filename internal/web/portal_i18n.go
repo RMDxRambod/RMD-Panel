@@ -176,16 +176,44 @@ type portalText struct {
 	// as paragraphs. Android's first line is the one that matters: Private DNS takes a
 	// hostname and refuses an IP address, and the old markup offered it "<server>:853",
 	// which cannot work on any Android device at all.
-	AppleTitle     string
-	ApplePhone     string
-	AppleMac       string
-	AndroidTitle   string
-	AndroidPrivate string
+	AppleTitle   string
+	ApplePhone   string
+	AppleMac     string
+	AndroidTitle string
 	// AndroidNoDomain replaces the hostname snippet when no domain is configured.
 	// Android's Private DNS field rejects an IP address, so printing one there
 	// would be an instruction that cannot be followed.
 	AndroidNoDomain string
-	AndroidStatic   string
+	// Private DNS card + Android mobile-data/Wi-Fi split +
+	// DNS connection test (1.0.69). Same labels as the panel
+	// Guide and the host panel.
+	CardPrivateDNS      string
+	LabelPrivateDNSHost string
+	PrivateDNSReady     string
+	PrivateDNSNotReady  string
+	CopiedPrivateDNS    string
+	CertStatusValid     string
+	CertStatusExpired   string
+	CertStatusMissing   string
+	CertStatusNotCover  string
+	CertStatusListener  string
+	AndroidMobileTitle  string
+	AndroidMobileSteps  []string
+	AndroidWifiTitle    string
+	AndroidWifiSteps    []string
+	AndroidChangerNote  string
+	AndroidLeakNote     string
+	CardDNSTest         string
+	BtnDNSTest          string
+	DNSTestSeen         string
+	DNSTestNotSeen      string
+	DNSTestLast         string
+	DNSTestProtocol     string
+	DNSTestCurrentIP    string
+	DNSTestRegistered   string
+	DNSTestUnregistered string
+	DNSTestScope        string
+	DNSTestTransports   string
 
 	// The four strings js/portal.js shows. They are bundle fields rather than literals
 	// inside the script for the same reason the rest of this file exists — the script is
@@ -368,14 +396,46 @@ var portalFa = portalText{
 	AppleTitle: "تنظیم DNS روی iOS و macOS",
 	ApplePhone: "آیفون و آیپد: مسیر Settings ➔ Wi-Fi ➔ آیکن (i) کنار نام شبکه ➔ Configure DNS ➔ Manual را باز کنید، " +
 		"همهٔ آدرس‌های قبلی را با Delete پاک کنید و با Add Server آدرس زیر را اضافه کنید.",
-	AppleMac:     "مک: مسیر System Settings ➔ Network ➔ Details ➔ تب DNS را باز کنید، با دکمهٔ (+) آدرس زیر را اضافه کنید و OK را بزنید.",
-	AndroidTitle: "تنظیم DNS روی اندروید",
-	AndroidPrivate: "روش اول: مسیر Settings ➔ Network & internet ➔ Private DNS را باز کنید، " +
-		"گزینهٔ «Private DNS provider hostname» را انتخاب کنید و نام زیر را وارد کنید. " +
-		"اگر این روش کار نکرد، از روش دوم استفاده کنید.",
+	AppleMac:        "مک: مسیر System Settings ➔ Network ➔ Details ➔ تب DNS را باز کنید، با دکمهٔ (+) آدرس زیر را اضافه کنید و OK را بزنید.",
+	AndroidTitle:    "تنظیم DNS روی اندروید",
 	AndroidNoDomain: "برای گوشی شما روش دوم را استفاده کنید.",
-	AndroidStatic: "روش دوم — تنظیم دستی وای‌فای: مسیر Settings ➔ Wi-Fi ➔ نگه‌داشتن نام شبکه ➔ Modify network ➔ Advanced را باز کنید، " +
-		"IP settings را روی Static بگذارید و دو مقدار زیر را در DNS 1 و DNS 2 بنویسید.",
+
+	CardPrivateDNS:      "Private DNS اندروید",
+	LabelPrivateDNSHost: "نام میزبان Private DNS",
+	PrivateDNSReady:     "فعال و آماده",
+	PrivateDNSNotReady:  "هنوز آماده نیست",
+	CopiedPrivateDNS:    "نام میزبان Private DNS کپی شد!",
+	CertStatusValid:     "گواهی معتبر",
+	CertStatusExpired:   "گواهی منقضی شده است",
+	CertStatusMissing:   "گواهی هنوز صادر نشده است",
+	CertStatusNotCover:  "گواهی این نام را پوشش نمی‌دهد",
+	CertStatusListener:  "گواهی معتبر است ولی سرویس هنوز بالا نیامده است",
+	AndroidMobileTitle:  "دیتای سیم‌کارت (اینترنت همراه)",
+	AndroidMobileSteps: []string{
+		"وای‌فای را خاموش کن تا گوشی حتماً روی دیتای سیم‌کارت باشد.",
+		"مسیر Settings ➔ Network & internet ➔ Private DNS را باز کن (در بعضی گوشی‌ها: Connection & sharing ➔ Private DNS).",
+		"گزینهٔ Private DNS provider hostname را انتخاب کن و «نام میزبان Private DNS» بالای همین صفحه را دقیق وارد کن؛ بدون https و بدون پورت.",
+		"ذخیره کن، چند ثانیه صبر کن و بعد «تست اتصال DNS» همین صفحه را بزن.",
+	},
+	AndroidWifiTitle: "وای‌فای",
+	AndroidWifiSteps: []string{
+		"Private DNS بالا روی وای‌فای هم کار می‌کند و لازم نیست برای هر شبکه جدا تنظیمش کنی.",
+		"اگر Private DNS آماده نیست، برای همان شبکهٔ وای‌فای: Settings ➔ Wi-Fi ➔ نگه‌داشتن نام شبکه ➔ Modify network ➔ Advanced، گزینهٔ IP settings را Static کن و DNS 1 و DNS 2 زیر را بنویس.",
+		"تنظیم DNS وای‌فای فقط روی همان شبکه اثر دارد و با عوض‌کردن شبکه یا روشن‌کردن دیتای سیم‌کارت اعمال نمی‌شود.",
+	},
+	AndroidChangerNote:  "تفاوت DNS Changer و DNS وای‌فای: برنامهٔ DNS Changer یک VPN محلی روی گوشی می‌سازد و روی دیتا و وای‌فای هر دو اثر می‌گذارد، ولی باتری و سرعت را تحت‌تأثیر می‌گذارد و با VPN واقعی تداخل دارد. DNS وای‌فای فقط تنظیم همان شبکه است، برنامه‌ای اجرا نمی‌کند و روی دیتای سیم‌کارت اثری ندارد. Private DNS خود اندروید بدون برنامه و روی هر دو اینترنت کار می‌کند.",
+	AndroidLeakNote:     "سرور نمی‌تواند گوشی را مجبور کند همهٔ ترافیکش از این DNS بگذرد: اگر VPN روشن باشد، مرورگر DNS امن (DoH) خودش را داشته باشد، یا شبکه IPv6 بدهد، بخشی از درخواست‌ها ممکن است از جای دیگری بروند. تست این صفحه فقط آخرین کوئری دیده‌شده را نشان می‌دهد، نه عبور همهٔ ترافیک.",
+	CardDNSTest:         "تست اتصال DNS",
+	BtnDNSTest:          "تست دوباره",
+	DNSTestSeen:         "آخرین کوئری شما به این سرور رسیده است.",
+	DNSTestNotSeen:      "هنوز کوئری‌ای از آی‌پی/حساب شما دیده نشده است. تنظیم DNS را انجام بده، یک سایت یا بازی باز کن و دوباره تست کن.",
+	DNSTestLast:         "آخرین کوئری دیده‌شده:",
+	DNSTestProtocol:     "پروتکل:",
+	DNSTestCurrentIP:    "آی‌پی فعلی شما:",
+	DNSTestRegistered:   "ثبت‌شده روی اشتراک",
+	DNSTestUnregistered: "روی اشتراک ثبت نشده — اول آی‌پی را ثبت کن",
+	DNSTestScope:        "این تست فقط نشان می‌دهد آخرین کوئری به این سرور رسیده یا نه؛ ثابت نمی‌کند همهٔ ترافیک گوشی از این DNS می‌گذرد. VPN، DNS امن مرورگر و IPv6 می‌توانند بخشی از ترافیک را از مسیر دیگری ببرند.",
+	DNSTestTransports:   "وضعیت DoT/DoH:",
 
 	MsgCopied: "کپی شد!",
 	// Said only when the copy genuinely failed, which over plain http is the common
@@ -539,14 +599,46 @@ var portalEn = portalText{
 	AppleTitle: "Setting the DNS on iOS and macOS",
 	ApplePhone: "iPhone and iPad: go to Settings ➔ Wi-Fi ➔ the (i) icon next to your network ➔ Configure DNS ➔ Manual, " +
 		"delete the addresses already listed, then use Add Server to add the address below.",
-	AppleMac:     "Mac: go to System Settings ➔ Network ➔ Details ➔ the DNS tab, add the address below with the (+) button, and press OK.",
-	AndroidTitle: "Setting the DNS on Android",
-	AndroidPrivate: "Option 1: go to Settings ➔ Network & internet ➔ Private DNS, " +
-		"choose “Private DNS provider hostname” and enter the name below. " +
-		"If that does not work, use option 2.",
+	AppleMac:        "Mac: go to System Settings ➔ Network ➔ Details ➔ the DNS tab, add the address below with the (+) button, and press OK.",
+	AndroidTitle:    "Setting the DNS on Android",
 	AndroidNoDomain: "Use option 2 for your phone.",
-	AndroidStatic: "Option 2 — static Wi-Fi settings: go to Settings ➔ Wi-Fi ➔ long-press your network ➔ Modify network ➔ Advanced, " +
-		"set IP settings to Static and enter the two values below as DNS 1 and DNS 2.",
+
+	CardPrivateDNS:      "Android Private DNS",
+	LabelPrivateDNSHost: "Private DNS hostname",
+	PrivateDNSReady:     "Active and ready",
+	PrivateDNSNotReady:  "Not ready yet",
+	CopiedPrivateDNS:    "Private DNS hostname copied.",
+	CertStatusValid:     "Valid certificate",
+	CertStatusExpired:   "Certificate expired",
+	CertStatusMissing:   "Certificate not issued yet",
+	CertStatusNotCover:  "Certificate does not cover this name",
+	CertStatusListener:  "Certificate is valid but the service is not up yet",
+	AndroidMobileTitle:  "Mobile data (SIM)",
+	AndroidMobileSteps: []string{
+		"Turn Wi-Fi off so the phone is definitely on mobile data.",
+		"Open Settings ➔ Network & internet ➔ Private DNS (on some phones: Connection & sharing ➔ Private DNS).",
+		"Choose Private DNS provider hostname and enter the Private DNS hostname at the top of this page exactly — no https, no port.",
+		"Save, wait a few seconds, then run the DNS connection test on this page.",
+	},
+	AndroidWifiTitle: "Wi-Fi",
+	AndroidWifiSteps: []string{
+		"The Private DNS above also works on Wi-Fi; you do not set it per network.",
+		"If Private DNS is not ready, for that Wi-Fi network only: Settings ➔ Wi-Fi ➔ long-press the network ➔ Modify network ➔ Advanced, set IP settings to Static and enter DNS 1 and DNS 2 below.",
+		"Wi-Fi DNS settings affect only that network and do not apply to mobile data or another network.",
+	},
+	AndroidChangerNote:  "DNS Changer vs Wi-Fi DNS: a DNS Changer app creates a local VPN on the phone and affects both mobile data and Wi-Fi, but costs battery/speed and conflicts with a real VPN. Wi-Fi DNS is only that network's setting, runs no app, and does nothing on mobile data. Android's own Private DNS needs no app and works on both.",
+	AndroidLeakNote:     "The server cannot force the phone to send all traffic through this DNS: an active VPN, the browser's own secure DNS (DoH), or IPv6 on the network can send some requests elsewhere. This test only shows the last query seen, not that all traffic passes here.",
+	CardDNSTest:         "DNS connection test",
+	BtnDNSTest:          "Test again",
+	DNSTestSeen:         "Your last query reached this server.",
+	DNSTestNotSeen:      "No query from your IP/account has been seen yet. Set up DNS, open a site or game, then test again.",
+	DNSTestLast:         "Last query seen:",
+	DNSTestProtocol:     "Protocol:",
+	DNSTestCurrentIP:    "Your current IP:",
+	DNSTestRegistered:   "registered on the subscription",
+	DNSTestUnregistered: "not registered — register your IP first",
+	DNSTestScope:        "This test only shows whether the last query reached this server; it does not prove all phone traffic uses this DNS. A VPN, browser secure DNS and IPv6 can route some traffic elsewhere.",
+	DNSTestTransports:   "DoT/DoH status:",
 
 	MsgCopied:   "Copied.",
 	MsgCopyFail: "Could not copy automatically — please select the text by hand.",

@@ -308,8 +308,12 @@ class ConnectionGuideTest(Round13Base):
         self.assertEqual(master.gateway_dns_pair(bare),
                          ("gw.example.com", "203.0.113.5"))
         guide = master.gateway_guide(bare)
-        self.assertEqual(guide["doh_url"],
-                         "https://gw.example.com/dns-query")
+        # No ACME cert / running DoH reported: no derived DoH
+        # URL or Private DNS hostname is promised to buyers.
+        self.assertEqual(guide["doh_url"], "")
+        self.assertEqual(guide["private_dns_hostname"], "")
+        self.assertFalse(guide["doh_ready"])
+        self.assertFalse(guide["dot_ready"])
         # Behind a domain the raw server IP stays undisclosed;
         # it is the public IP only when it is the primary DNS.
         self.assertEqual(guide["public_ip"], "")
@@ -385,8 +389,11 @@ class ConnectionGuideTest(Round13Base):
         self.assertEqual(dns["primary"], "gw.example.com")
         # Cleared guide: secondary is the node IP repeated.
         self.assertEqual(dns["secondary"], "203.0.113.5")
-        self.assertEqual(dns["doh_url"],
-                         "https://gw.example.com/dns-query")
+        # Cleared override + no ready DoH on the node: no DoH
+        # URL is derived from the bare gateway domain.
+        self.assertEqual(dns["doh_url"], "")
+        self.assertEqual(dns["private_dns_hostname"], "")
+        self.assertFalse(dns["doh_ready"])
         self.assertEqual(dns["public_ip"], "")
 
 

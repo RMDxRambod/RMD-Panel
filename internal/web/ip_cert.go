@@ -574,14 +574,28 @@ func (ws *WebServer) swapPanelToHTTPS(certPath, keyPath string) {
 		log.Printf("[TLS] IP certificate could not be loaded for the live swap: %v", err)
 		return
 	}
+	// Publish the IP pair through the shared panel holder so
+	// DoT/DoH (dot_domain empty) serve it too, validated against
+	// the IP it was issued for. An invalid pair never displaces
+	// the serving one.
+	ip, _ := ws.ipCertAddress()
 	ws.certHolderMu.Lock()
 	if ws.certHolder == nil {
-		ws.certHolder = newCertHolder(&cert)
-	} else {
-		_ = ws.certHolder.Load(certPath, keyPath)
+		ws.certHolder = newCertHolder(nil)
 	}
 	holder := ws.certHolder
 	ws.certHolderMu.Unlock()
+	if err := holder.LoadValidated(certPath, keyPath, ip); err != nil {
+		// Fall back to the loaded pair only when no IP is known
+		// to validate against (boot harness); with a known IP an
+		// invalid pair is refused outright.
+		if ip != "" {
+			log.Printf("[TLS] IP certificate not published: %v", err)
+			return
+		}
+		holder.Swap(&cert)
+	}
+	ws.publishTransportCert()
 
 	ws.panelMu.Lock()
 	defer ws.panelMu.Unlock()

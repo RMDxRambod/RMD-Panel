@@ -2462,7 +2462,18 @@ LIVE_TABLE_DDL = (
 
 
 def _ensure_live_tables(conn):
+    # Read-first: CREATE TABLE IF NOT EXISTS still takes the
+    # write lock (and, under the old synchronous=FULL, an fsync)
+    # even when the table already exists.  Retention runs this
+    # every periodic pass, so on a live panel it was pure lock
+    # contention; only actually-missing tables get their DDL.
+    existing = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
     for ddl in LIVE_TABLE_DDL:
+        match = re.search(
+            r"CREATE TABLE IF NOT EXISTS\s+(\w+)", ddl)
+        if match and match.group(1) in existing:
+            continue
         conn.execute(ddl)
 
 
@@ -2635,7 +2646,47 @@ def _create_extra_indexes(conn):
 _migrate_lock_state = threading.local()
 
 
-def migrate_db(conn):
+def _schema_stamp():
+    """Identity of the schema this build migrates to.
+
+    Panel version + a hash of every DDL source: an update (new
+    version) or any schema edit changes the stamp and forces one
+    full migration on the next boot, so the fast path below can
+    never skip a real upgrade."""
+    digest = hashlib.sha256()
+    digest.update(SCHEMA.encode("utf-8"))
+    for ddl in LIVE_TABLE_DDL + _EXTRA_INDEXES:
+        digest.update(ddl.encode("utf-8"))
+    return "%s:%s" % (PANEL_VERSION, digest.hexdigest()[:16])
+
+
+def _schema_stamp_current(conn):
+    try:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key='schema_stamp'"
+        ).fetchone()
+    except Exception:
+        return False
+    return bool(row) and row[0] == _schema_stamp()
+
+
+def _write_schema_stamp(conn):
+    try:
+        conn.execute(
+            "INSERT INTO settings(key,value) VALUES('schema_stamp',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_schema_stamp(),))
+        conn.commit()
+    except Exception:
+        # A missing stamp only costs one full migration next
+        # boot; never fail a boot that already migrated.
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
+
+def migrate_db(conn, fast_path=False):
     """Create the schema and upgrade an older DB in place. Idempotent.
 
     Serialized across processes with an flock next to the DB
@@ -2643,7 +2694,19 @@ def migrate_db(conn):
     fresh install used to race the same CREATE/ALTER/backfill
     statements. In-memory DBs (tests, verify) skip the lock,
     and a nested call on the same thread/path does not
-    self-deadlock."""
+    self-deadlock.
+
+    fast_path=True (worker boot only): when the stored schema
+    stamp already matches this build, return after one indexed
+    read -- no flock, no write lock.  Passenger recycles workers
+    constantly on shared hosting, and the full migration is
+    ~200 statements ending in a long write transaction; running
+    it on every recycle made every other worker's writes queue
+    behind a boot that changed nothing (the recurring 503
+    "panel busy" on an otherwise idle new panel).  Direct
+    callers (restore, tests) keep the full migration."""
+    if fast_path and _schema_stamp_current(conn):
+        return
     db_path = ""
     try:
         for row in conn.execute("PRAGMA database_list").fetchall():
@@ -2652,12 +2715,16 @@ def migrate_db(conn):
     except Exception:
         db_path = ""
     if not db_path:
-        return _migrate_db_inner(conn)
+        _migrate_db_inner(conn)
+        _write_schema_stamp(conn)
+        return
     held = getattr(_migrate_lock_state, "paths", None)
     if held is None:
         held = _migrate_lock_state.paths = set()
     if db_path in held:
-        return _migrate_db_inner(conn)
+        _migrate_db_inner(conn)
+        _write_schema_stamp(conn)
+        return
     lock_fh = None
     try:
         import fcntl
@@ -2669,7 +2736,12 @@ def migrate_db(conn):
             lock_fh = None
     held.add(db_path)
     try:
-        return _migrate_db_inner(conn)
+        # Another worker may have migrated while this one waited
+        # on the flock; re-check before paying for it again.
+        if fast_path and _schema_stamp_current(conn):
+            return
+        _migrate_db_inner(conn)
+        _write_schema_stamp(conn)
     finally:
         held.discard(db_path)
         if lock_fh is not None:
@@ -3071,8 +3143,12 @@ def _migrate_db_inner(conn):
     # Normalise any legacy/partial download flag: missing or
     # non-zero means open, only an explicit 0 means closed.
     conn.execute(
+        # WHERE guard: without it this rewrote every user row
+        # (dirtying the whole table) on every worker boot.
         "UPDATE node_users SET download_enabled="
-        "CASE WHEN download_enabled=0 THEN 0 ELSE 1 END")
+        "CASE WHEN download_enabled=0 THEN 0 ELSE 1 END "
+        "WHERE download_enabled IS NULL "
+        "OR download_enabled NOT IN (0,1)")
     if download_column_missing:
         # Legacy users just became download-open: force every node
         # to pull a fresh snapshot (a same-version snapshot is
@@ -3150,7 +3226,14 @@ def _migrate_db_inner(conn):
             "AND o.discount_code=sales_discounts.code "
             "AND o.discount_code<>'' "
             "AND o.status='pending' AND o.discount_reserved=0) "
-            "WHERE sales_discounts.code<>''")
+            # Only discounts with an unreserved pending order
+            # change; the rest were rewritten (+0) every boot.
+            "WHERE sales_discounts.code<>'' AND EXISTS ("
+            "SELECT 1 FROM sales_orders o "
+            "WHERE o.owner=sales_discounts.owner "
+            "AND o.discount_code=sales_discounts.code "
+            "AND o.status='pending' "
+            "AND o.discount_reserved=0)")
         conn.execute(
             "UPDATE sales_orders SET discount_reserved=1 "
             "WHERE status='pending' AND discount_code<>'' "
@@ -4986,7 +5069,7 @@ class PanelApp:
         conn = self.db()
         try:
             try:
-                migrate_db(conn)
+                migrate_db(conn, fast_path=True)
             except Exception:
                 # New version cannot even migrate: roll the code
                 # tree back from the journal backup, blacklist
@@ -5054,6 +5137,25 @@ class PanelApp:
         # for the writer instead of failing with "database is
         # locked" on the first contention.
         conn.execute("PRAGMA busy_timeout=%d" % DB_BUSY_TIMEOUT_MS)
+        # synchronous=NORMAL in WAL: the default FULL fsyncs the
+        # WAL on EVERY commit, and this panel commits constantly
+        # (node heartbeat every 30s, every bot update, session
+        # touches, periodic claims).  On a slow shared-host disk
+        # each fsync holds the single write lock for its whole
+        # duration, so writers queue behind one another until
+        # busy_timeout expires and the admin gets the 503 "panel
+        # busy" page.  NORMAL still fsyncs at checkpoint and
+        # cannot corrupt the DB; only an OS crash / power loss
+        # (not a worker crash) can lose the last commits, which
+        # the heartbeat/bot re-report on their next round anyway.
+        conn.execute("PRAGMA synchronous=NORMAL")
+        # Bound WAL growth so a checkpoint never has to fold an
+        # unbounded file back into the DB while holding the
+        # writer; temp b-trees (sorts/aggregates) stay in RAM
+        # instead of competing for the same slow disk.
+        conn.execute("PRAGMA journal_size_limit=16777216")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-4000")
         return conn
 
     def admin_password_hash(self, conn):
@@ -8354,6 +8456,16 @@ def maybe_process_periodic(app, conn, interval=300):
     now = app.now()
     try:
         if not conn.in_transaction:
+            # Read-first claim: every admin GET kicks periodic,
+            # and BEGIN IMMEDIATE took (or queued up to
+            # busy_timeout for) the single write lock even when
+            # the run was not due -- on a multi-worker host that
+            # is a standing queue of background writers in front
+            # of real requests.  Only a due run takes the lock,
+            # then re-checks the stamp inside it.
+            last = get_setting(conn, "last_periodic_check", "")
+            if last.isdigit() and now - int(last) < interval:
+                return None
             conn.execute("BEGIN IMMEDIATE")
             last = get_setting(conn, "last_periodic_check", "")
             if last.isdigit() and now - int(last) < interval:
@@ -14441,9 +14553,10 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         # clearing the field is how the override is removed.
         derived_primary = (gw["domain"] or gw["server_ip"]
                            or gw["last_reported_ip"] or "")
-        derived_doh = ("https://%s/dns-query" % gw["domain"]
-                       if gw["domain"] else
-                       "https://…/dns-query")
+        _acme = normalize_domain(_gateway_field(gw, "acme_domain"))
+        derived_doh = ("https://%s:8443/dns-query" % _acme
+                       if _acme and valid_domain(_acme) else
+                       "https://…:8443/dns-query")
         derived_ip = ("" if gw["domain"] else
                       gw["server_ip"] or gw["last_reported_ip"]
                       or "")
@@ -14498,8 +14611,11 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                "هرگز پذیرفته نمی‌شود.",
                "Save guide" if en else "ذخیرهٔ راهنما"))
     steps = (
-        "<ol><li>Android: Settings → Network → Private DNS → "
-        "hostname, or Wi-Fi DNS = Primary/Secondary.</li>"
+        "<ol><li>Android mobile data: Settings → Network &amp; "
+        "internet → Private DNS → Private DNS provider hostname "
+        "= the ready Private DNS hostname only (never an IP or "
+        "the DoH URL); Wi-Fi DNS = Primary/Secondary numeric, "
+        "for that Wi-Fi network only.</li>"
         "<li>iOS: Wi-Fi → Configure DNS → Manual → Primary/"
         "Secondary (DoH via a profile/app).</li>"
         "<li>Windows: Settings → Network → DNS server assignment "
@@ -14507,8 +14623,11 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         "<li>Router/console: DNS 1 = Primary, DNS 2 = Secondary.</li>"
         "<li>Register the device IP from the subscription link "
         "first, then test a game.</li></ol>" if en else
-        "<ol><li>اندروید: تنظیمات ← شبکه ← DNS خصوصی ← نام میزبان، "
-        "یا DNS وای‌فای = Primary/Secondary.</li>"
+        "<ol><li>اندروید روی دیتای سیم‌کارت: تنظیمات ← شبکه و "
+        "اینترنت ← DNS خصوصی (Private DNS) ← نام میزبان ارائه‌دهنده "
+        "= فقط نام میزبان Private DNS آماده (هرگز IP یا آدرس "
+        "DoH)؛ DNS وای‌فای = Primary/Secondary عددی و فقط برای "
+        "همان شبکهٔ Wi-Fi.</li>"
         "<li>iOS: وای‌فای ← Configure DNS ← Manual ← "
         "Primary/Secondary (DoH با پروفایل/اپ).</li>"
         "<li>ویندوز: تنظیمات ← شبکه ← DNS ← دستی ← "
@@ -17732,25 +17851,301 @@ def gateway_dns_pair(gateway, conn=None, reseller_id=None,
     return primary, secondary
 
 
+def _gateway_has_field(gateway, key):
+    if gateway is None:
+        return False
+    try:
+        return key in gateway.keys()
+    except Exception:
+        try:
+            return key in gateway
+        except Exception:
+            return False
+
+
+def _gateway_raw_field(gateway, key):
+    if not _gateway_has_field(gateway, key):
+        return None
+    try:
+        return gateway[key]
+    except Exception:
+        return None
+
+
+def _transport_flag(value):
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _transport_enabled(gateway, key):
+    """Desired DoH/DoT state: a stored NULL is the panel default
+    (on, synced to the node); a missing column/key is unknown and
+    never counts as really enabled."""
+    if not _gateway_has_field(gateway, key):
+        return False
+    value = _gateway_raw_field(gateway, key)
+    if value is None:
+        return True
+    return _transport_flag(value)
+
+
+def _acme_issued_domain(status):
+    """Domain an ACME status proves issuance for, else ''.
+
+    Only an explicit issued/renewed/success status naming the
+    domain counts (``issued:dns.example.com`` is the node
+    contract). A bare ``issued`` proves nothing about *which*
+    domain the certificate covers, so it returns '' here and the
+    caller treats it as unconfirmed, never as ready."""
+    text = str(status or "").strip().lower()
+    match = re.match(
+        r"^(?:cert(?:ificate)?[ _-]?)?"
+        r"(?:issued|renewed|success(?:ful)?|valid|ok)"
+        r"(?:\s+for)?\s*[:=]?\s*"
+        r"([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+        r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)"
+        r"(?:[;,\s]|$)", text)
+    if not match:
+        return ""
+    domain = normalize_domain(match.group(1))
+    return domain if valid_domain(domain) else ""
+
+
+def _acme_status_kind(status, acme_domain):
+    """(kind, detail) for a raw node ACME status; kind is one of
+    issued_same / issued_other / issued_unconfirmed / requested /
+    pending / failed / unknown / empty. Detail is a short
+    human-safe tail for failures, never the raw status."""
+    text = str(status or "").strip()
+    low = text.lower()
+    if not low:
+        return "empty", ""
+    issued = _acme_issued_domain(text)
+    if issued:
+        return ("issued_same" if issued == acme_domain
+                else "issued_other"), ""
+    if re.match(r"^(?:cert(?:ificate)?[ _-]?)?"
+                r"(?:issued|renewed|success(?:ful)?|valid|ok)\b",
+                low):
+        return "issued_unconfirmed", ""
+    if low.startswith(("requested", "request", "queued")):
+        return "requested", ""
+    if any(word in low for word in (
+            "pending", "issuing", "in_progress", "in progress",
+            "processing", "waiting", "challenge", "renewing")):
+        return "pending", ""
+    if any(word in low for word in (
+            "fail", "error", "denied", "invalid", "timeout",
+            "timed out", "rate limit", "rate_limit", "refused",
+            "unreachable", "expired")):
+        detail = ""
+        if ":" in text:
+            tail = text.split(":", 1)[1].strip()
+            # A domain tail is not an error detail worth showing.
+            if tail and not valid_domain(normalize_domain(tail)):
+                detail = tail[:160]
+        return "failed", detail
+    return "unknown", ""
+
+
 def gateway_guide(gateway, conn=None, reseller_id=None,
-                  now=None):
+                  now=None, lang="fa"):
     """The full connection guide shown to a buyer for one node.
 
-    guide_doh_url / guide_public_ip override the derived DoH URL
-    (https://<domain>/dns-query) and public IP when the admin set
-    them in Advanced settings. The raw server IP is only the
-    public IP when it is itself the primary DNS (no domain/guide
-    in front of it); behind a domain it stays undisclosed. A
-    public-resolver/private DoH host is dropped, never shown."""
+    Private DNS (DoT) hostname and the derived DoH URL are only
+    shown when they are really usable: a valid ACME domain, a
+    node status proving issuance for that same domain, an
+    unexpired certificate, and the transport both enabled and
+    reported running by the node. The derived DoH URL is
+    ``https://<acme-domain>:8443/dns-query`` (the node's DoH
+    port). A manual guide_doh_url override is preserved as typed
+    even while DoH is not ready, with doh_ready/doh_status saying
+    so plainly. guide_public_ip overrides the public IP; the raw
+    server IP is only the public IP when it is itself the primary
+    DNS (no domain/guide in front of it); behind a domain it
+    stays undisclosed. A public-resolver/private DoH host is
+    dropped, never shown.
+
+    When reseller_id names a reseller who does not own this
+    gateway (a master/other node assigned to them), the node's
+    ACME hostname and any DoH URL on that domain are suppressed:
+    the master domain must not leak to a reseller's buyers."""
+    en = lang == "en"
+    now = int(now if now is not None else time.time())
     primary, secondary = gateway_dns_pair(
         gateway, conn=conn, reseller_id=reseller_id, now=now)
     domain = _own_dns_value(_gateway_field(gateway, "domain"))
+    owner_id = _gateway_field(gateway, "owner_reseller_id")
+    suppressed = bool(reseller_id) and owner_id != str(reseller_id)
+
+    acme_domain = normalize_domain(
+        _gateway_field(gateway, "acme_domain"))
+    acme_valid = bool(acme_domain) and valid_domain(acme_domain) \
+        and not is_public_resolver(acme_domain) \
+        and _parse_ip_loose(acme_domain) is None
+    if not acme_valid:
+        acme_domain = acme_domain if acme_domain else ""
+    kind, detail = _acme_status_kind(
+        _gateway_field(gateway, "acme_status"),
+        acme_domain if acme_valid else "")
+    cert_raw = _gateway_raw_field(gateway, "cert_not_after")
+    try:
+        cert_not_after = int(cert_raw) if cert_raw else None
+    except (TypeError, ValueError):
+        cert_not_after = None
+    if cert_not_after is not None and cert_not_after <= 0:
+        cert_not_after = None
+    cert_valid = bool(acme_valid and kind == "issued_same"
+                      and cert_not_after
+                      and cert_not_after > now)
+    if suppressed:
+        cert_key = "suppressed"
+        cert_status = ("Private DNS is not enabled for this "
+                       "subscription." if en else
+                       "Private DNS اختصاصی برای این اشتراک "
+                       "فعال نیست.")
+    elif not acme_domain:
+        cert_key = "not_configured"
+        cert_status = ("No Private DNS domain is set on this node "
+                       "yet." if en else
+                       "هنوز دامنهٔ Private DNS روی این نود "
+                       "تنظیم نشده است.")
+    elif not acme_valid:
+        cert_key = "invalid_domain"
+        cert_status = ("The Private DNS domain set on this node "
+                       "is not valid." if en else
+                       "دامنهٔ Private DNS تنظیم‌شده روی این نود "
+                       "معتبر نیست.")
+    elif kind == "issued_same" and cert_not_after \
+            and cert_not_after <= now:
+        cert_key = "expired"
+        cert_status = ("The certificate has expired (expiry %s); "
+                       "it must be renewed on the node."
+                       % fmt_ts(cert_not_after, lang) if en else
+                       "گواهی منقضی شده است (انقضا: %s) و باید روی "
+                       "نود تمدید شود."
+                       % fmt_ts(cert_not_after, lang))
+    elif kind == "issued_same" and not cert_not_after:
+        cert_key = "unknown_expiry"
+        cert_status = ("The node has not reported the certificate "
+                       "expiry yet, so readiness is unconfirmed."
+                       if en else
+                       "تاریخ انقضای گواهی هنوز از نود گزارش نشده "
+                       "است؛ آماده‌بودن تأیید نشده است.")
+    elif cert_valid:
+        cert_key = "valid"
+        cert_status = ("Certificate is valid until %s."
+                       % fmt_ts(cert_not_after, lang) if en else
+                       "گواهی معتبر است؛ انقضا: %s."
+                       % fmt_ts(cert_not_after, lang))
+    elif kind == "issued_other":
+        cert_key = "mismatch"
+        cert_status = ("The certificate on the node was issued "
+                       "for a different domain." if en else
+                       "گواهی روی نود برای دامنهٔ دیگری صادر "
+                       "شده است.")
+    elif kind == "issued_unconfirmed":
+        cert_key = "unconfirmed"
+        cert_status = ("The node reported a certificate without "
+                       "confirming its domain." if en else
+                       "نود گواهی را گزارش کرده ولی دامنهٔ آن "
+                       "تأیید نشده است.")
+    elif kind == "requested":
+        cert_key = "requested"
+        cert_status = ("Certificate issuance was requested; "
+                       "waiting for the node." if en else
+                       "صدور گواهی درخواست شده و در انتظار نود "
+                       "است.")
+    elif kind == "failed":
+        cert_key = "failed"
+        cert_status = ("Certificate issuance failed on the node"
+                       + (": " + detail if detail else ".")
+                       if en else
+                       "صدور گواهی روی نود ناموفق بود"
+                       + ("؛ " + detail if detail else "."))
+    elif kind == "pending":
+        cert_key = "pending"
+        cert_status = ("Certificate issuance is in progress on "
+                       "the node." if en else
+                       "صدور گواهی روی نود در حال انجام است.")
+    elif kind == "empty":
+        cert_key = "pending"
+        cert_status = ("Waiting for the node to report "
+                       "certificate issuance." if en else
+                       "در انتظار گزارش صدور گواهی از نود است.")
+    else:
+        cert_key = "unknown"
+        cert_status = ("The node reported an unrecognised "
+                       "certificate status." if en else
+                       "نود وضعیت گواهی نامشخصی گزارش کرده است.")
+    # Expiry is only meaningful for this domain's certificate.
+    shown_cert_not_after = cert_not_after if (
+        not suppressed and acme_valid and kind == "issued_same"
+    ) else None
+
+    dot_enabled = _transport_enabled(gateway, "dot_enabled")
+    doh_enabled = _transport_enabled(gateway, "doh_enabled")
+    dot_running = _transport_flag(
+        _gateway_raw_field(gateway, "dot_running"))
+    doh_running = _transport_flag(
+        _gateway_raw_field(gateway, "doh_running"))
+    dot_ready = bool(cert_valid and dot_enabled and dot_running
+                     and not suppressed)
+    doh_ready = bool(cert_valid and doh_enabled and doh_running
+                     and not suppressed)
+    private_dns_hostname = acme_domain if dot_ready else ""
+
+    def _transport_status(label, ready, enabled, running):
+        if ready:
+            return ("Active and ready to use." if en else
+                    "فعال و آمادهٔ استفاده است.")
+        if suppressed:
+            return cert_status
+        if not enabled:
+            return ("%s is turned off on this node." % label
+                    if en else
+                    "%s روی این نود خاموش است." % label)
+        if not cert_valid:
+            return cert_status
+        if not running:
+            return ("%s is not running on the node yet." % label
+                    if en else
+                    "%s هنوز روی نود در حال اجرا نیست." % label)
+        return cert_status
+
+    private_dns_status = _transport_status(
+        "Private DNS (DoT)", dot_ready, dot_enabled, dot_running)
+    doh_status = _transport_status(
+        "DoH", doh_ready, doh_enabled, doh_running)
+
     doh_url = _gateway_field(gateway, "guide_doh_url")
-    if doh_url and (is_public_resolver(doh_url)
-                    or is_private_ip(doh_url)):
-        doh_url = ""
-    if not doh_url and domain:
-        doh_url = "https://%s/dns-query" % domain
+    doh_override = False
+    if doh_url:
+        try:
+            parsed = urllib.parse.urlparse(doh_url)
+            host = (parsed.hostname or "").rstrip(".")
+        except ValueError:
+            parsed, host = None, ""
+        if parsed is None or parsed.scheme != "https" or not host \
+                or parsed.username or parsed.password \
+                or not (valid_domain(host) or valid_ip(host)) \
+                or is_public_resolver(doh_url) \
+                or is_private_ip(doh_url):
+            doh_url = ""
+        elif suppressed and host in (acme_domain, domain):
+            # A manual URL on the master node's own domain would
+            # leak that domain to the reseller's buyers.
+            doh_url = ""
+        else:
+            doh_override = True
+    if not doh_url and doh_ready:
+        doh_url = "https://%s:8443/dns-query" % acme_domain
+    if doh_override and not doh_ready:
+        doh_status = (("A manual DoH address is set, but DoH is "
+                       "not ready yet. ") if en else
+                      "آدرس دستی DoH ثبت شده ولی DoH هنوز آماده "
+                      "نیست. ") + doh_status
     public_ip = _own_dns_value(
         _gateway_field(gateway, "guide_public_ip"))
     if _parse_ip_loose(public_ip) is None:
@@ -17759,7 +18154,22 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
             gateway, "guide_primary"):
         public_ip = _gateway_node_ip(gateway)
     return {"primary": primary, "secondary": secondary,
-            "doh_url": doh_url, "public_ip": public_ip}
+            "doh_url": doh_url, "public_ip": public_ip,
+            "private_dns_hostname": private_dns_hostname,
+            "private_dns_ready": dot_ready,
+            "private_dns_status": private_dns_status,
+            "dot_ready": dot_ready, "doh_ready": doh_ready,
+            "dot_enabled": dot_enabled,
+            "doh_enabled": doh_enabled,
+            "dot_running": dot_running,
+            "doh_running": doh_running,
+            "doh_status": doh_status,
+            "doh_url_is_override": doh_override,
+            "cert_not_after": shown_cert_not_after,
+            "cert_expires_at": shown_cert_not_after,
+            "cert_status": cert_status,
+            "cert_status_key": cert_key,
+            "acme_status_text": cert_status}
 
 
 def get_logical_node(conn, node_id):
@@ -19112,6 +19522,167 @@ def _benchmark_error_text(error, lang):
     return texts.get(error, texts["not_ready"])
 
 
+def _parse_acme_form(req, en):
+    """(domain, email, error) for the node ACME form.
+
+    The domain must be a bare hostname (no scheme, port, path,
+    wildcard or IP): it becomes the Android Private DNS hostname,
+    so anything else would be handed to buyers unusable. Email is
+    optional but must be a real address shape when given."""
+    raw_domain = (req.form.get("acme_domain") or "").strip()
+    email = (req.form.get("acme_email") or "").strip()
+    domain = normalize_domain(raw_domain)
+    if not raw_domain or raw_domain != domain \
+            or not valid_domain(domain) \
+            or is_public_resolver(domain) \
+            or _parse_ip_loose(domain) is not None:
+        return "", "", (
+            "Enter the node's real domain as a bare hostname, "
+            "e.g. dns.example.com (no https://, port, path, "
+            "wildcard or IP). It must point at this node's IP."
+            if en else
+            "دامنهٔ واقعی نود را به‌صورت نام میزبان خالی وارد "
+            "کنید، مثل dns.example.com (بدون https://، پورت، "
+            "مسیر، وایلدکارد یا IP)؛ باید به IP همین نود اشاره "
+            "کند.")
+    if email:
+        local, sep, host = email.partition("@")
+        if len(email) > 254 or not sep or not local \
+                or len(local) > 64 or "@" in host \
+                or any(ch.isspace() for ch in email) \
+                or not valid_domain(host.lower()):
+            return "", "", (
+                "The ACME email is not a valid address; fix it "
+                "or leave it empty." if en else
+                "ایمیل ACME معتبر نیست؛ اصلاحش کنید یا خالی "
+                "بگذارید.")
+        email = local + "@" + host.lower()
+    return domain, email, ""
+
+
+def _transports_panel_html(lang, gateway, now, csrf, action_base,
+                           reseller_id=None):
+    """DoH/DoT + ACME controls for one node, shared verbatim by
+    the admin node page and the owning reseller's node page.
+
+    Ready values (Private DNS hostname, DoH URL) are copy-ready;
+    anything not really ready shows its human status instead of a
+    copyable address, and the raw node ACME status never renders.
+    """
+    en = lang == "en"
+    guide = gateway_guide(gateway, reseller_id=reseller_id,
+                          now=now, lang=lang)
+
+    def _row(label, desired, running, ready):
+        state = (("Ready" if en else "آماده") if ready else
+                 ("Running" if en else "در حال اجرا") if running
+                 else ("Stopped" if en else "متوقف"))
+        css = "b-active" if ready else "b-disabled"
+        action = ("%s-disable" % label.lower()) if desired \
+            else ("%s-enable" % label.lower())
+        btn = ("Disable" if en else "غیرفعال") if desired \
+            else ("Enable" if en else "فعال")
+        return ('<span><b>%s</b> '
+                '<span class="badge %s">%s</span> '
+                '<form method="post" style="display:inline" '
+                'action="%s/%s">%s'
+                '<button class="btn ghost small" type="submit">'
+                '%s</button></form></span>'
+                % (label, css, state, esc(action_base), action,
+                   csrf_field(csrf), btn))
+
+    def _copy_row(label, value):
+        return ('<label style="margin-top:10px">%s</label>'
+                '<div class="grid2" style="align-items:end">'
+                '<input type="text" readonly dir="ltr" value="%s" '
+                'aria-label="%s">'
+                '<div><button class="btn ghost small" '
+                'type="button" data-copy="%s">%s</button>'
+                '</div></div>'
+                % (esc(label), esc(value), esc(label), esc(value),
+                   "Copy" if en else "کپی"))
+
+    bits = [
+        _row("DoH", guide["doh_enabled"], guide["doh_running"],
+             guide["doh_ready"]),
+        _row("DoT", guide["dot_enabled"], guide["dot_running"],
+             guide["dot_ready"]),
+    ]
+    if not _gateway_raw_field(gateway, "transports_available") \
+            and not (guide["doh_ready"] or guide["dot_ready"]):
+        bits.append(
+            '<span class="badge b-pending">%s</span>' % (
+                "No DoH/DoT certificate on node" if en else
+                "گواهی DoH/DoT روی نود نیست"))
+    copy_html = ""
+    if guide["private_dns_hostname"]:
+        copy_html += _copy_row(
+            "Private DNS hostname" if en
+            else "نام میزبان Private DNS",
+            guide["private_dns_hostname"])
+    if guide["doh_url"]:
+        copy_html += _copy_row("DoH URL", guide["doh_url"])
+    node_ip = _gateway_node_ip(gateway) or (
+        "the node IP" if en else "IP نود")
+    acme_domain = _gateway_field(gateway, "acme_domain")
+    return (
+        '<h3>%s</h3><div style="display:flex;gap:14px;'
+        'flex-wrap:wrap;align-items:center">%s</div>'
+        '<p class="muted small">%s</p>'
+        '<p class="muted small">%s<br>%s<br>%s</p>%s%s'
+        '<form method="post" action="%s/acme-set" '
+        'style="display:flex;gap:8px;flex-wrap:wrap">%s'
+        '<input type="text" name="acme_domain" dir="ltr" '
+        'placeholder="dns.example.com" value="%s" '
+        'style="max-width:240px" autocomplete="off">'
+        '<input type="email" name="acme_email" dir="ltr" '
+        'placeholder="email (optional)" value="%s" '
+        'style="max-width:220px" autocomplete="email">'
+        '<button class="btn ghost small" type="submit">%s</button>'
+        '<span class="badge %s">%s</span></form>'
+        '<p class="muted small">%s</p>'
+        % ("DoH / DoT" if en else "DoH / DoT (از راه نود)",
+           "".join(bits),
+           ("Changes apply on the node's next heartbeat (at most "
+            "about 30 seconds while online). The certificate is "
+            "issued by ACME on the node itself; shared hosting "
+            "cannot answer its HTTP-01 challenge." if en else
+            "تغییر در اتصال خودکار بعدی نود اعمال می‌شود (وقتی "
+            "آنلاین است حداکثر حدود ۳۰ ثانیه). گواهی با ACME روی "
+            "خود نود صادر می‌شود؛ هاست اشتراکی نمی‌تواند چالش "
+            "HTTP-01 نود را پاسخ دهد."),
+           esc(("Private DNS: " if en else "Private DNS: ")
+               + guide["private_dns_status"]),
+           esc("DoH: " + guide["doh_status"]),
+           esc(guide["cert_status"]),
+           alert_html("err", _gateway_field(
+               gateway, "transports_error"))
+           if _gateway_field(gateway, "transports_error") else "",
+           copy_html,
+           esc(action_base), csrf_field(csrf), esc(acme_domain),
+           esc(_gateway_field(gateway, "acme_email")),
+           "Issue/renew cert on node" if en
+           else "صدور/تمدید گواهی روی نود",
+           "b-active" if guide["cert_status_key"] == "valid"
+           else "b-pending",
+           esc(guide["cert_status"]),
+           ("Setup: create an A record for the domain above "
+            "pointing to %s (this node's IP), then open inbound "
+            "ports 80 (ACME HTTP-01), 853 (DoT / Private DNS) "
+            "and 8443 (DoH) on the node. The hostname is only "
+            "shown to buyers once the certificate for that exact "
+            "domain is valid and DoT is really running; the DoH "
+            "URL is https://<domain>:8443/dns-query."
+            % node_ip if en else
+            "راه‌اندازی: برای دامنهٔ بالا رکورد A به %s (IP همین "
+            "نود) بسازید و پورت‌های ورودی 80 (چالش ACME)، 853 "
+            "(DoT / Private DNS) و 8443 (DoH) را روی نود باز "
+            "کنید. نام میزبان فقط وقتی به خریدار نشان داده "
+            "می‌شود که گواهی همان دامنه معتبر و DoT واقعاً در "
+            "حال اجرا باشد؛ آدرس DoH به‌صورت "
+            "https://<domain>:8443/dns-query است." % node_ip)))
+
+
 def _benchmark_panel_html(lang, gateway, now, csrf, action_url):
     """Upstream benchmark button + last result next to the
     node. Latencies are only what the node itself reported;
@@ -20218,74 +20789,12 @@ def handle_nodes(app, req, conn):
                           esc(e["detail"] or "—"))
                        for e in gw_events)))
 
-        # 1.0.38: DoH/DoT management + live query log (admin only —
-        # this whole page is admin; resellers never see query logs).
-        def _transport_row(label, desired, running):
-            state = ("Running" if en else "در حال اجرا") if running \
-                else ("Stopped" if en else "متوقف")
-            css = "b-active" if running else "b-disabled"
-            action = ("%s-disable" % label.lower()) if desired \
-                else ("%s-enable" % label.lower())
-            btn = ("Disable" if en else "غیرفعال") if desired \
-                else ("Enable" if en else "فعال")
-            return ('<span><b>%s</b> '
-                    '<span class="badge %s">%s</span> '
-                    '<form method="post" style="display:inline" '
-                    'action="/admin/nodes/gateways/%s/%s">%s'
-                    '<button class="btn ghost small" type="submit">'
-                    '%s</button></form></span>'
-                    % (label, css, state, gid, action,
-                       csrf_field(csrf), btn))
-        doh_desired = gw["doh_enabled"] is None or bool(gw["doh_enabled"])
-        dot_desired = gw["dot_enabled"] is None or bool(gw["dot_enabled"])
-        transports_bits = [
-            _transport_row("DoH", doh_desired, bool(gw["doh_running"])),
-            _transport_row("DoT", dot_desired, bool(gw["dot_running"])),
-        ]
-        if not gw["transports_available"]:
-            transports_bits.append(
-                '<span class="badge b-pending">%s</span>' % (
-                    "No DoH/DoT certificate on node" if en else
-                    "گواهی DoH/DoT روی نود نیست"))
-        if gw["cert_not_after"]:
-            transports_bits.append(
-                '<span class="muted small">%s: %s</span>' % (
-                    "Cert expiry" if en else "انقضای گواهی",
-                    fmt_ts(gw["cert_not_after"], lang)))
-        transports_html = (
-            '<h3>%s</h3><div style="display:flex;gap:14px;'
-            'flex-wrap:wrap;align-items:center">%s</div>'
-            '<p class="muted small">%s</p>%s'
-            '<form method="post" action="/admin/nodes/gateways/%s/'
-            'acme-set" style="display:flex;gap:8px;flex-wrap:wrap">%s'
-            '<input type="text" name="acme_domain" dir="ltr" '
-            'placeholder="dns.example.com" value="%s" '
-            'style="max-width:240px">'
-            '<input type="email" name="acme_email" dir="ltr" '
-            'placeholder="email (optional)" value="%s" '
-            'style="max-width:220px">'
-            '<button class="btn ghost small" type="submit">%s</button>'
-            '%s</form>'
-            % ("DoH / DoT" if en else "DoH / DoT (از راه نود)",
-               "".join(transports_bits),
-               ("Changes apply on the node's next heartbeat (at most "
-                "about 30 seconds while online). The certificate is "
-                "issued by ACME on the node itself — the domain must "
-                "point at that node's IP; shared hosting cannot "
-                "answer its HTTP-01 challenge." if en else
-                "تغییر در اتصال خودکار بعدی نود اعمال می‌شود (وقتی "
-                "آنلاین است حداکثر حدود ۳۰ ثانیه). گواهی با ACME روی "
-                "خود نود صادر می‌شود؛ دامنه باید به IP همان نود "
-                "اشاره کند، چون هاست اشتراکی نمی‌تواند چالش HTTP-01 "
-                "نود را پاسخ دهد."),
-               alert_html("err", gw["transports_error"])
-               if gw["transports_error"] else "",
-               gid, csrf_field(csrf), esc(gw["acme_domain"] or ""),
-               esc(gw["acme_email"] or ""),
-               "Issue/renew cert on node" if en else
-               "صدور/تمدید گواهی روی نود",
-               ('<span class="badge b-pending">%s</span>'
-                % esc(gw["acme_status"])) if gw["acme_status"] else ""))
+        # DoH/DoT management (shared with the owning reseller's
+        # node page) + live query log (admin only -- resellers
+        # never see query logs).
+        transports_html = _transports_panel_html(
+            lang, gw, now, csrf,
+            "/admin/nodes/gateways/%s" % gid)
         recent_queries = []
         try:
             recent_queries = json.loads(
@@ -20631,7 +21140,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.68"
+PANEL_VERSION = "1.0.69"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22587,15 +23096,9 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
         conn.commit()
         return redirect(req, "/admin/nodes?msg=saved")
     if action == "acme-set":
-        domain = normalize_domain(
-            (req.form.get("acme_domain") or "").strip())
-        email = (req.form.get("acme_email") or "").strip()[:254]
-        if not domain or "." not in domain:
-            return _nodes_error(
-                req, "Enter the node's real domain (it must point "
-                "at the node IP)." if en else
-                "دامنهٔ واقعی نود را وارد کنید؛ باید به IP همان "
-                "نود اشاره کند.")
+        domain, email, error = _parse_acme_form(req, en)
+        if error:
+            return _nodes_error(req, error)
         conn.execute(
             "UPDATE gateways SET acme_domain=?,acme_email=?,"
             "acme_seq=acme_seq+1,acme_status='requested' WHERE id=?",
@@ -26785,7 +27288,11 @@ def handle_reseller_nodes(app, req, conn, reseller):
                esc(gateway["instance_id"] or "—"),
                "Usage" if en else "مصرف",
                esc(human_bytes(gateway["usage_bytes"])),
-               _node_reinstall_panel_html(
+               _transports_panel_html(
+                   lang, gateway, now, csrf,
+                   "/reseller/nodes/gateways/%s" % gid,
+                   reseller_id=reseller["id"])
+               + _node_reinstall_panel_html(
                    lang, gateway, now, csrf,
                    "/reseller/nodes/gateways/%s/reinstall" % gid)
                + _benchmark_panel_html(
@@ -26941,6 +27448,41 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
         return redirect(
             req, "/reseller/nodes?msg=node_benchmark_requested"
             "&gateway=%s#gateway-%s" % (gateway_id, gateway_id))
+    if action in ("doh-enable", "doh-disable",
+                  "dot-enable", "dot-disable"):
+        column = "doh_enabled" if action.startswith("doh") \
+            else "dot_enabled"
+        cur = conn.execute(
+            "UPDATE gateways SET %s=?,updated_at=? WHERE id=? "
+            "AND owner_reseller_id=?" % column,
+            (1 if action.endswith("enable") else 0, now,
+             gateway_id, reseller["id"]))
+        if cur.rowcount == 0:
+            return _lost()
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id, action,
+                       "reseller=%s" % reseller["username"],
+                       req.ip, now)
+        conn.commit()
+        return redirect(req, "/reseller/nodes?msg=saved")
+    if action == "acme-set":
+        domain, email, error = _parse_acme_form(req, en)
+        if error:
+            return _reseller_nodes_error(req, reseller, error)
+        cur = conn.execute(
+            "UPDATE gateways SET acme_domain=?,acme_email=?,"
+            "acme_seq=acme_seq+1,acme_status='requested',"
+            "updated_at=? WHERE id=? AND owner_reseller_id=?",
+            (domain, email, now, gateway_id, reseller["id"]))
+        if cur.rowcount == 0:
+            return _lost()
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id, "acme_requested",
+                       "reseller=%s %s" % (
+                           reseller["username"], domain),
+                       req.ip, now)
+        conn.commit()
+        return redirect(req, "/reseller/nodes?msg=saved")
     if action == "join-code":
         if not _claim_owner():
             return _lost()
@@ -28625,7 +29167,9 @@ SUB_THEME_TOKENS = (
     "brand_name", "slogan", "username", "customer", "plan", "status",
     "usage", "traffic_cap", "expires_at", "subscription_url",
     "configs", "dns_servers", "registered_ip",
-    "registration_password", "tenant_id", "node_name")
+    "registration_password", "tenant_id", "node_name",
+    "private_dns_hostname", "private_dns_status",
+    "doh_url", "doh_status", "cert_status")
 
 _IMPORTED_THEME_VAR_MAP = {
     "user.username": "username", "username": "username",
@@ -28643,6 +29187,11 @@ _IMPORTED_THEME_VAR_MAP = {
     "brand_name": "brand_name", "slogan": "slogan",
     "dns_servers": "dns_servers", "registered_ip": "registered_ip",
     "registration_password": "registration_password",
+    "private_dns_hostname": "private_dns_hostname",
+    "user.private_dns_hostname": "private_dns_hostname",
+    "private_dns_status": "private_dns_status",
+    "doh_url": "doh_url", "user.doh_url": "doh_url",
+    "doh_status": "doh_status", "cert_status": "cert_status",
 }
 
 
@@ -28798,6 +29347,8 @@ details.device-guide{border:1px solid __ACCENT__33;border-radius:14px;
 padding:4px 14px;margin-top:8px;background:__ACCENT__0d}
 details.device-guide summary{padding:8px 0}
 details.device-guide[open]{background:__ACCENT__14}
+.dns-test{margin-top:16px}.dns-test h3{margin:0 0 6px;font-size:15px}
+.dns-test ul{margin:6px 0;padding-inline-start:22px}
 .device-note{font-size:13px}
 .guide-note p{margin:4px 0}
 .support{text-align:center;color:__MUTED__;margin-top:18px;
@@ -28882,19 +29433,23 @@ overflow:hidden;text-overflow:ellipsis}
 
 
 
-def _sub_device_guide_html(en, primary="", secondary=""):
+def _sub_device_guide_html(en, primary="", secondary="",
+                           guide=None):
     """Per-device setup accordion for buyers (original RMD wording).
 
     One <details> per device with the exact manual-DNS path for that
     device, using this subscription's primary/secondary DNS and the
     IP-registration rule (the registered IP must be the public IP of
-    the internet the device plays on). No app to install and no
-    feature is promised that the service does not have: Android
-    mobile-data DNS and the Private DNS hostname field are called
-    out as different things instead of being given wrong steps.
+    the internet the device plays on). Android gets two separate
+    entries: mobile data uses the system Private DNS hostname
+    (only when the node really serves DoT for it), while Wi-Fi uses
+    the numeric DNS for that one network. No app to install and no
+    feature is promised that the service does not have.
     """
     primary = (primary or "").strip()
     secondary = (secondary or "").strip()
+    guide = guide or {}
+    hostname = str(guide.get("private_dns_hostname") or "").strip()
     dns_line = ""
     if primary:
         dns_line = (
@@ -28904,6 +29459,12 @@ def _sub_device_guide_html(en, primary="", secondary=""):
                (' · <span>%s</span> <code dir="ltr">%s</code>'
                 % ("Secondary DNS" if en else "DNS فرعی",
                    esc(secondary))) if secondary else ""))
+    if hostname:
+        dns_line += (
+            '<p class="device-dns"><span>%s</span> '
+            '<code dir="ltr">%s</code></p>'
+            % ("Private DNS hostname" if en
+               else "نام میزبان Private DNS", esc(hostname)))
     devices = [
         ("ps5", "پلی‌استیشن ۵", "PlayStation 5",
          ["اول با همان اینترنتی که کنسول به آن وصل است، در همین "
@@ -28983,6 +29544,86 @@ def _sub_device_guide_html(en, primary="", secondary=""):
           "shown above, and save.",
           "Restart the device once and test your game."],
          "", ""),
+        ("android-data",
+         "گوشی اندروید (دیتای سیم‌کارت / Private DNS)",
+         "Android phone (mobile data / Private DNS)",
+         (["اول Wi-Fi را خاموش کن تا گوشی حتماً روی دیتای "
+           "سیم‌کارت باشد؛ بعد با همان دیتا در همین صفحه IP را "
+           "ثبت کن (IP دیتا با IP وای‌فای فرق دارد).",
+           "تنظیمات ← شبکه و اینترنت ← DNS خصوصی (Private DNS) "
+           "← نام میزبان ارائه‌دهندهٔ DNS خصوصی (Private DNS "
+           "provider hostname).",
+           "فقط نام میزبان Private DNS بالای همین آموزش را "
+           "وارد کن: " + hostname + " و ذخیره کن. IP عددی یا "
+           "آدرس DoH را اینجا وارد نکن؛ این خانه فقط نام میزبان "
+           "قبول می‌کند.",
+           "یک بار حالت پرواز یا دیتا را خاموش و روشن کن، یک "
+           "سایت یا بازی باز کن و بعد «تست اتصال DNS» همین صفحه "
+           "را بزن.",
+           "برای برگشت به حالت عادی، در همان تنظیمات Private "
+           "DNS را روی «خودکار» (Automatic) بگذار. اگر اینترنت "
+           "قطع شد، اول همین برگشت را انجام بده و بعد IP "
+           "ثبت‌شده را بررسی کن."]
+          if hostname else
+          ["Private DNS اختصاصی برای این اشتراک هنوز فعال "
+           "نیست؛ پس فعلاً در خانهٔ Private DNS چیزی وارد نکن: "
+           "نه IP عددی و نه آدرس DoH، چون آن خانه فقط نام "
+           "میزبان قبول می‌کند و حدس‌زدن اینترنت گوشی را قطع "
+           "می‌کند.",
+           "روی اینترنت موبایل (دیتای سیم‌کارت)، اندروید خانهٔ "
+           "DNS عددی ندارد؛ "
+           "برای دیتا باید نام میزبان آماده از فروشنده بگیری. "
+           "تا آن موقع از آموزش Wi-Fi همین صفحه استفاده کن یا "
+           "به پشتیبانی پیام بده.",
+           "اگر قبلاً چیزی در Private DNS وارد کرده‌ای و "
+           "اینترنت نداری، آن را روی «خودکار» (Automatic) "
+           "برگردان."]),
+         (["First turn Wi-Fi off so the phone is definitely on "
+           "mobile data, then register your IP on this page over "
+           "that same mobile data (its IP differs from Wi-Fi).",
+           "Settings → Network & internet → Private DNS → "
+           "Private DNS provider hostname.",
+           "Enter only the Private DNS hostname shown above: "
+           + hostname + ", then save. Do not enter a numeric IP "
+           "or the DoH URL here; this field only accepts a "
+           "hostname.",
+           "Toggle airplane mode or mobile data once, open a "
+           "site or game, then run the DNS connection test on "
+           "this page.",
+           "To go back to normal, set Private DNS to Automatic "
+           "in the same settings. If the internet stops, do "
+           "that first, then check the registered IP."]
+          if hostname else
+          ["Dedicated Private DNS is not active for this "
+           "subscription yet, so do not type anything into the "
+           "Private DNS field for now: no numeric IP and no DoH "
+           "URL, because that field only accepts a hostname and "
+           "guessing can cut the phone's internet.",
+           "Android has no numeric DNS field for mobile data; "
+           "for mobile data you need a ready hostname from the "
+           "seller. Until then use the Wi-Fi guide on this page "
+           "or message support.",
+           "If you already typed something into Private DNS and "
+           "lost internet, set it back to Automatic."]),
+         "Private DNS تنظیم کل گوشی است و روی دیتا و Wi-Fi اعمال "
+         "می‌شود؛ با DNS عددی Wi-Fi فرق دارد که فقط همان یک "
+         "شبکهٔ Wi-Fi را عوض می‌کند. برنامه‌های DNS Changer هم "
+         "چیز دیگری‌اند: معمولاً یک VPN محلی می‌سازند، ممکن است "
+         "با VPN اصلی تداخل کنند و لازم نیست نصبشان کنی. سرور "
+         "نمی‌تواند گوشی تو را مجبور کند از این DNS استفاده کند؛ "
+         "VPN، مرورگر با Secure DNS داخلی، برنامه‌های دارای DNS "
+         "داخلی و IPv6 اپراتور یا روتر می‌توانند بعضی درخواست‌ها "
+         "را از مسیر دیگری ببرند (نشت DNS).",
+         "Private DNS is a whole-phone setting and applies on "
+         "mobile data and Wi-Fi; it differs from numeric Wi-Fi "
+         "DNS, which changes only that one Wi-Fi network. DNS "
+         "Changer apps are something else again: they usually "
+         "create a local VPN, can clash with a real VPN, and you "
+         "do not need to install one. The server cannot force "
+         "your phone to use this DNS; a VPN, a browser with "
+         "built-in Secure DNS, apps with their own DNS, and "
+         "carrier/router IPv6 can send some requests another "
+         "way (DNS leak)."),
         ("android", "گوشی اندروید (Wi-Fi)", "Android phone (Wi-Fi)",
          ["با همان Wi-Fi که بازی می‌کنی، در همین صفحه IP را ثبت کن.",
           "تنظیمات ← شبکه و اینترنت ← اینترنت ← روی شبکهٔ Wi-Fi "
@@ -29002,13 +29643,19 @@ def _sub_device_guide_html(en, primary="", secondary=""):
           "Put the primary DNS above in DNS 1 and the secondary "
           "in DNS 2, then save.",
           "Toggle Wi-Fi off and on once and test your game."],
-         "این تنظیم فقط برای همان Wi-Fi است. روی اینترنت موبایل "
-         "(دیتا) این روش کار نمی‌کند و خانهٔ «DNS خصوصی» "
-         "(Private DNS) جای دیگری است؛ آدرس عددی DNS را آنجا "
-         "وارد نکن.",
-         "This only applies to that Wi-Fi network. It does not "
-         "change mobile-data DNS, and the Private DNS field is a "
-         "different setting — do not type the numeric DNS there."),
+         "این تنظیم DNS عددی فقط برای همان یک شبکهٔ Wi-Fi است و "
+         "روی دیتای سیم‌کارت اعمال نمی‌شود؛ برای دیتا آموزش "
+         "Private DNS بالای همین بخش است. خانهٔ «DNS خصوصی» "
+         "(Private DNS) جای دیگری است؛ آدرس عددی DNS یا آدرس "
+         "DoH را آنجا وارد نکن. اگر Private DNS روی نام میزبان "
+         "تنظیم شده باشد، ممکن است بر DNS عددی Wi-Fi اولویت "
+         "داشته باشد.",
+         "This numeric DNS applies to that one Wi-Fi network "
+         "only and does not change mobile-data DNS; for mobile "
+         "data use the Private DNS guide above. The Private DNS "
+         "field is a different setting — do not type the numeric "
+         "DNS or the DoH URL there. If Private DNS is set to a "
+         "hostname, it may take precedence over Wi-Fi DNS."),
         ("iphone", "آیفون و آیپد (Wi-Fi)", "iPhone & iPad (Wi-Fi)",
          ["با همان Wi-Fi که بازی می‌کنی، در همین صفحه IP را ثبت کن.",
           "تنظیمات ← Wi-Fi ← روی علامت (i) کنار شبکهٔ خودت بزن.",
@@ -29123,14 +29770,65 @@ def _sub_device_guide_html(en, primary="", secondary=""):
                dns_line, items))
 
 
-def _sub_guide_html(en, primary="", secondary=""):
+def _dns_test_html(en, sub_token="", result=None, sample=False):
+    """DNS connection-test button + honest result block.
+
+    The test only reports what the panel can actually see
+    (registered IP, node online, DoT/DoH readiness, last query
+    the node reported for this IP/account); it never claims all
+    phone traffic goes through this DNS."""
+    result_html = ""
+    if result:
+        lines = "".join(
+            "<li>%s</li>" % esc(line)
+            for line in result.get("lines") or [])
+        result_html = (
+            '<div class="guide-note" role="status">'
+            '<p><b>%s</b></p><ul>%s</ul><p>%s</p></div>'
+            % (esc(result.get("title") or ""), lines,
+               esc(result.get("note") or "")))
+    if sample or not sub_token or sub_token == "sample":
+        form = ('<p><button class="copy" type="button" disabled>'
+                '%s</button></p>'
+                % ("Test DNS connection" if en
+                   else "تست اتصال DNS"))
+    else:
+        form = ('<form method="post" action="/sub/%s/dns-test" '
+                'style="margin-top:14px">'
+                '<button class="copy" type="submit">%s</button>'
+                '</form>'
+                % (esc(sub_token),
+                   "Test DNS connection" if en
+                   else "تست اتصال DNS"))
+    return ('<div class="dns-test"><h3>%s</h3>'
+            '<p class="device-dns">%s</p>%s%s</div>'
+            % ("DNS connection test" if en else "تست اتصال DNS",
+               ("After setting the DNS, open a site or game once, "
+                "wait about 30 seconds, then run this test. It "
+                "checks your registered IP, whether the node is "
+                "online, DoT/DoH readiness, and the last query "
+                "the node reported for your IP/account."
+                if en else
+                "بعد از تنظیم DNS، یک سایت یا بازی را یک بار باز "
+                "کن، حدود ۳۰ ثانیه صبر کن و بعد این تست را بزن. "
+                "تست، ثبت‌بودن IP فعلی، آنلاین‌بودن نود، "
+                "آماده‌بودن DoT/DoH و آخرین کوئری گزارش‌شده از "
+                "IP/حساب تو را بررسی می‌کند."),
+               form, result_html))
+
+
+def _sub_guide_html(en, primary="", secondary="", guide=None,
+                    sub_token="", dns_test=None, sample=False):
     """Simple step-by-step setup guide for buyers. No ports, no
     technical terms: register IP, copy DNS, enter it, restart, test."""
-    if not (primary or "").strip() or primary.strip() == "—":
+    guide = guide or {}
+    hostname = str(guide.get("private_dns_hostname") or "").strip()
+    if (not (primary or "").strip() or primary.strip() == "—") \
+            and not hostname:
         # No DNS to enter: a guide telling the buyer to copy
         # the address "above" (a placeholder) only misleads.
         return ('<div class="card" id="guide"><h2>%s</h2>'
-                '<p class="muted">%s</p></div>'
+                '<p class="muted">%s</p>%s</div>'
                 % ("Setup guide, step by step" if en else
                    "راهنمای تنظیم، قدم‌به‌قدم",
                    "DNS is not set for this subscription yet; "
@@ -29138,7 +29836,9 @@ def _sub_guide_html(en, primary="", secondary=""):
                    "device DNS." if en else
                    "DNS این اشتراک هنوز تنظیم نشده است؛ به "
                    "پشتیبانی پیام بدهید و فعلاً DNS دستگاه را "
-                   "عوض نکنید."))
+                   "عوض نکنید.",
+                   _dns_test_html(en, sub_token, dns_test, sample)
+                   if sub_token or dns_test else ""))
     icons = {
         "ip": '<path d="M12 21s-7-5.5-7-11a7 7 0 1 1 14 0c0 5.5-7 11-7 11z"/><circle cx="12" cy="10" r="2.6"/>',
         "copy": '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>',
@@ -29195,10 +29895,10 @@ def _sub_guide_html(en, primary="", secondary=""):
              "the DNS was typed correctly, then message support."),
     ])
     device_html = _sub_device_guide_html(
-        en, primary, secondary)
+        en, primary, secondary, guide=guide)
     notes = (
         '<div class="guide-note">'
-        '<p><b>%s</b> %s</p><p>%s</p><p>%s</p></div>'
+        '<p><b>%s</b> %s</p><p>%s</p><p>%s</p><p>%s</p></div>'
         % ("این VPN نیست." if not en else "This is not a VPN.",
            "فقط DNS دستگاهت عوض می‌شود و برنامه‌ای نصب نمی‌کنی."
            if not en else
@@ -29217,17 +29917,38 @@ def _sub_guide_html(en, primary="", secondary=""):
            "«خودکار» بگذار."
            if not en else
            "To go back to normal, set DNS to «Automatic» in the "
-           "same settings."))
+           "same settings.",
+           "هشدار صادقانه: سرور نمی‌تواند گوشی تو را مجبور کند "
+           "همهٔ درخواست‌ها را از این DNS بفرستد. VPN، مرورگر با "
+           "Secure DNS/DoH داخلی، برنامه‌های دارای DNS داخلی و "
+           "IPv6 اپراتور یا روتر می‌توانند نشت بدهند؛ برای همین "
+           "تست اتصال فقط نشانهٔ دیده‌شدن کوئری است، نه تضمین "
+           "اینکه همهٔ ترافیک گوشی از این DNS می‌گذرد. برنامهٔ "
+           "DNS Changer هم لازم نیست؛ آن‌ها معمولاً VPN محلی "
+           "می‌سازند و با تنظیم سیستمی Private DNS و DNS عددی "
+           "Wi-Fi فرق دارند."
+           if not en else
+           "Honest warning: the server cannot force your phone "
+           "to send every request through this DNS. A VPN, a "
+           "browser with built-in Secure DNS/DoH, apps with "
+           "their own DNS, and carrier/router IPv6 can leak; so "
+           "the connection test only shows whether a query was "
+           "seen, never that all phone traffic uses this DNS. "
+           "You do not need a DNS Changer app either; those "
+           "usually create a local VPN and differ from the "
+           "system Private DNS setting and numeric Wi-Fi DNS."))
     return ('<div class="card" id="guide"><h2>%s</h2>'
-            '<ol class="guide-steps">%s</ol>%s%s</div>'
+            '<ol class="guide-steps">%s</ol>%s%s%s</div>'
             % ("راهنمای تنظیم، قدم‌به‌قدم" if not en else
                "Setup guide, step by step",
-               steps, device_html, notes))
+               steps, device_html, notes,
+               _dns_test_html(en, sub_token, dns_test, sample)
+               if sub_token or dns_test else ""))
 
 
 def _subscription_rich_page(req, conn, user, reseller, values, style,
                             sample, sub_token, reg_message, reg_ok,
-                            status, embeddable):
+                            status, embeddable, dns_test=None):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     accent = style["accent"]
@@ -29247,26 +29968,47 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
     node = get_logical_node(conn, user["node_id"]) \
         if user["node_id"] else None
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
-    guide = gateway_guide(
+    guide_data = gateway_guide(
         gateway, conn=conn,
-        reseller_id=reseller["id"] if reseller else None)
-    primary, secondary = guide["primary"], guide["secondary"]
-    # Only real DNS values get a row + copy button: copying a
+        reseller_id=reseller["id"] if reseller else None,
+        lang=lang)
+    primary, secondary = guide_data["primary"], guide_data["secondary"]
+    # Only real DNS values get a copy button: copying a
     # placeholder ("—" / "") and showing ✓ misleads the buyer.
-    dns_rows = "".join(
-        '<div class="dns-row"><span>%s</span><code dir="ltr">%s</code>'
-        '<button class="copy" type="button" data-copy="%s">%s</button>'
-        '</div>' % (label, esc(item), esc(item),
-                    "Copy" if en else "کپی")
+    # The Private DNS row always renders with its honest status;
+    # the hostname + copy button appear only when DoT is ready.
+    def _dns_row(label, item):
+        if item and item != "—":
+            return ('<div class="dns-row"><span>%s</span>'
+                    '<code dir="ltr">%s</code>'
+                    '<button class="copy" type="button" '
+                    'data-copy="%s">%s</button></div>'
+                    % (esc(label), esc(item), esc(item),
+                       "Copy" if en else "کپی"))
+        return ('<div class="dns-row"><span>%s</span>'
+                '<code dir="ltr">—</code></div>' % esc(label))
+    dns_rows = _dns_row(
+        "Private DNS hostname" if en
+        else "نام میزبان Private DNS",
+        guide_data["private_dns_hostname"])
+    dns_rows += ('<p class="device-dns">%s<br>%s</p>'
+                 % (esc(guide_data["private_dns_status"]),
+                    esc(guide_data["cert_status"])))
+    dns_rows += "".join(
+        _dns_row(label, item)
         for label, item in (("Primary" if en else "DNS اصلی", primary),
                             ("Secondary" if en else "DNS فرعی",
                              secondary),
                             ("DoH URL" if en else "آدرس DoH",
-                             guide["doh_url"]),
+                             guide_data["doh_url"]),
                             ("Public IP" if en else "IP عمومی",
-                             guide["public_ip"]))
-        if item and item != "—") or (
-        '<p class="muted">%s</p>' % (
+                             guide_data["public_ip"]))
+        if item and item != "—")
+    dns_rows += ('<p class="device-dns">%s</p>'
+                 % esc(("DoH: " if en else "DoH: ")
+                       + guide_data["doh_status"]))
+    if not primary and not guide_data["private_dns_hostname"]:
+        dns_rows += ('<p class="muted">%s</p>' % (
             "DNS is not set for this subscription yet; "
             "message support." if en else
             "DNS این اشتراک هنوز تنظیم نشده است؛ به پشتیبانی "
@@ -29289,7 +30031,8 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
                    % ("Support" if en else "پشتیبانی",
                       esc(_support_id),
                       esc(reseller["bot_username"])))
-    guide = _sub_guide_html(en, primary, secondary)
+    guide = _sub_guide_html(en, primary, secondary,
+                            guide=guide_data)
     hero = (
         '<section class="hero" id="status">'
         '<div class="hero-top"><div><div class="username">%s</div>'
@@ -29358,9 +30101,10 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         if _k in _plan_keys) or (
         '<span class="pill">%s</span>' % (
             "None" if en else "هیچ‌کدام"))
-    dns_card = ('<div class="card" id="dns"><h2>%s</h2>%s'
+    dns_card = ('<div class="card" id="dns"><h2>%s</h2>%s%s'
                 '<h2 style="margin-top:14px">%s</h2><p>%s</p></div>'
                 % ("DNS servers" if en else "سرورهای DNS", dns_rows,
+                   _dns_test_html(en, sub_token, dns_test, sample),
                    "Active games" if en else "بازی‌های فعال", games))
     clock_card = ""
     if style["family"] == "clock":
@@ -29955,7 +30699,8 @@ def _reg_password_note(app, conn, user, lang, action_url="",
     _gw = get_gateway(conn, _node["gateway_id"]) if _node else None
     _guide = gateway_guide(
         _gw, conn=conn,
-        reseller_id=_gateway_field(user, "reseller_id"))
+        reseller_id=_gateway_field(user, "reseller_id"),
+        lang=lang)
     _primary, _secondary = _guide["primary"], _guide["secondary"]
     # Only a real value gets a copy button: copying "—"/"" and
     # showing "copied" (or a dead button) misleads the admin.
@@ -29974,7 +30719,15 @@ def _reg_password_note(app, conn, user, lang, action_url="",
                 '</div></div>'
                 % (esc(label), esc(value), esc(label),
                    esc(value), "Copy" if en else "کپی"))
-    _dns_html = _dns_row("Primary DNS", _primary) + \
+    _dns_html = _dns_row(
+        "Private DNS hostname" if en
+        else "نام میزبان Private DNS",
+        _guide["private_dns_hostname"])
+    _dns_html += ('<p class="muted small">%s<br>%s<br>%s</p>'
+                  % (esc(_guide["private_dns_status"]),
+                     esc(_guide["cert_status"]),
+                     esc("DoH: " + _guide["doh_status"])))
+    _dns_html += _dns_row("Primary DNS", _primary) + \
         _dns_row("Secondary DNS", _secondary)
     for _label, _value in (("DoH URL", _guide["doh_url"]),
                            ("Public IP" if en else "IP عمومی",
@@ -30193,7 +30946,8 @@ def subscription_values(conn, user, reseller, req):
             status = "disabled"
     guide = gateway_guide(
         gateway, conn=conn,
-        reseller_id=reseller["id"] if reseller else None)
+        reseller_id=reseller["id"] if reseller else None,
+        lang=getattr(req, "lang", "fa"))
     dns, secondary_dns = guide["primary"], guide["secondary"]
     configs = [dns] if dns else []
     portal = sub_portal_settings(conn)
@@ -30233,6 +30987,15 @@ def subscription_values(conn, user, reseller, req):
         "dns_servers": (dns + "\n" + secondary_dns)
         if dns else secondary_dns,
         "doh_url": guide["doh_url"],
+        "doh_ready": guide["doh_ready"],
+        "doh_status": guide["doh_status"],
+        "private_dns_hostname": guide["private_dns_hostname"],
+        "private_dns_ready": guide["private_dns_ready"],
+        "private_dns_status": guide["private_dns_status"],
+        "dot_ready": guide["dot_ready"],
+        "cert_not_after": guide["cert_not_after"],
+        "cert_status": guide["cert_status"],
+        "cert_status_key": guide["cert_status_key"],
         "public_ip": guide["public_ip"],
         "registered_ip": ", ".join(
             parse_registered_ips(user["registered_ip"])) or "—",
@@ -30324,7 +31087,7 @@ def active_theme_html(conn, reseller):
 def subscription_page(req, conn, user, reseller, sample=False,
                       force_theme_id=None, embeddable=False,
                       sub_token="", reg_message="", reg_ok=False,
-                      status=200):
+                      status=200, dns_test=None):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     values = subscription_values(conn, user, reseller, req)
@@ -30352,7 +31115,9 @@ def subscription_page(req, conn, user, reseller, sample=False,
                    'sans-serif">%s%s</div>'
                    % (form_html, _sub_guide_html(
                        en, _dns_pair[0] if _dns_pair else "",
-                       _dns_pair[1] if len(_dns_pair) > 1 else "")))
+                       _dns_pair[1] if len(_dns_pair) > 1 else "",
+                       guide=values, sub_token=sub_token,
+                       dns_test=dns_test, sample=sample)))
         _ff = ("<style>@font-face{font-family:Vazirmatn;"
                "src:url(/assets/vazirmatn-var.woff2) "
                "format('woff2');font-display:swap}"
@@ -30407,7 +31172,7 @@ def subscription_page(req, conn, user, reseller, sample=False,
             style["bg"] = bg
     return _subscription_rich_page(
         req, conn, user, reseller, values, style, sample, sub_token,
-        reg_message, reg_ok, status, embeddable)
+        reg_message, reg_ok, status, embeddable, dns_test=dns_test)
 
 def _sub_error_response(req, status):
     """Neutral Persian HTML error for browsers; JSON for API
@@ -31151,7 +31916,12 @@ def _handle_theme_import(app, req, conn, owner_type, reseller_id,
         "configs": "dns.example.com", "dns_servers": "dns.example.com",
         "registered_ip": "203.0.113.10",
         "registration_password": "", "tenant_id": "tenant-a",
-        "node_name": "Tenant A"})
+        "node_name": "Tenant A",
+        "private_dns_hostname": "dns.example.com",
+        "private_dns_status": "فعال و آمادهٔ استفاده است.",
+        "doh_url": "https://dns.example.com:8443/dns-query",
+        "doh_status": "فعال و آمادهٔ استفاده است.",
+        "cert_status": "گواهی معتبر است."})
     body = (
         '<div class="page-head"><h1>%s</h1></div>'
         '<div class="card"><p>%s</p><p class="muted small">%s: %s<br>'
@@ -31312,7 +32082,12 @@ def handle_admin_theme_action(app, req, conn, theme_id, action):
                   "configs": "dns.example.com", "dns_servers": "dns.example.com",
                   "registered_ip": "203.0.113.10",
                   "registration_password": "", "tenant_id": "tenant-a",
-                  "node_name": "Tenant A"}
+                  "node_name": "Tenant A",
+                  "private_dns_hostname": "dns.example.com",
+                  "private_dns_status": "فعال و آمادهٔ استفاده است.",
+                  "doh_url": "https://dns.example.com:8443/dns-query",
+                  "doh_status": "فعال و آمادهٔ استفاده است.",
+                  "cert_status": "گواهی معتبر است."}
         return respond(
             req, 200,
             render_theme_tokens(sanitize_theme_html(theme["html"])[0], values).encode("utf-8"),
@@ -32611,18 +33386,28 @@ def handle_api_node_heartbeat(app, req, conn):
     # users + executemany updates (was two queries per reported
     # user, up to 20000 entries per heartbeat).
     if fields["nodes_usage"]:
+        # Changed-rows only: an idle node re-reporting the same
+        # counters every 30s used to dirty every node/user row
+        # (and its indexes) on every heartbeat, inflating the
+        # WAL commit the whole panel queues behind.
         conn.executemany(
             "UPDATE nodes SET "
             "last_client_count=COALESCE(?,last_client_count),"
             "usage_bytes=COALESCE(?,usage_bytes),updated_at=? "
-            "WHERE gateway_id=? AND (id=? OR tenant_id=?)",
+            "WHERE gateway_id=? AND (id=? OR tenant_id=?) "
+            "AND ((? IS NOT NULL AND "
+            "COALESCE(last_client_count,-1)<>?) OR "
+            "(? IS NOT NULL AND COALESCE(usage_bytes,-1)<>?))",
             [(entry["client_count"], entry["traffic_bytes"], now,
-              gateway["id"], entry["node_id"], entry["tenant_id"])
+              gateway["id"], entry["node_id"], entry["tenant_id"],
+              entry["client_count"], entry["client_count"],
+              entry["traffic_bytes"], entry["traffic_bytes"])
              for entry in fields["nodes_usage"]])
     if fields["users_usage"]:
         gateway_users = conn.execute(
             "SELECT u.id,u.username,u.max_clients,"
-            "u.registered_ip FROM node_users u JOIN nodes n "
+            "u.registered_ip,u.last_client_count,u.usage_bytes "
+            "FROM node_users u JOIN nodes n "
             "ON n.id=u.node_id WHERE n.gateway_id=?",
             (gateway["id"],)).fetchall()
         by_id = {row[0]: row for row in gateway_users}
@@ -32649,9 +33434,13 @@ def handle_api_node_heartbeat(app, req, conn):
                     continue
                 row = matches[0]
                 user_id = row[0]
-            usage_updates.append(
-                (entry["client_count"], entry["traffic_bytes"],
-                 now, user_id))
+            if (entry["client_count"] is not None and
+                    entry["client_count"] != row[4]) or \
+                    (entry["traffic_bytes"] is not None and
+                     entry["traffic_bytes"] != row[5]):
+                usage_updates.append(
+                    (entry["client_count"],
+                     entry["traffic_bytes"], now, user_id))
             reported_ips = entry.get("allowed_ips")
             if reported_ips is not None and entry["user_id"] \
                     and not stale:
@@ -32916,10 +33705,19 @@ def handle_telegram_webhook(app, req, conn):
         conn.commit()
         return json_respond(req, 500, {"ok": False,
                                        "error": "handler error"})
-    set_setting(conn, "bot_webhook_status", "connected")
-    set_setting(conn, "bot_webhook_error", "")
-    set_setting(conn, "bot_webhook_checked_at", app.now())
-    conn.commit()
+    # Status stamp throttled: rewriting three settings + a
+    # commit after EVERY bot update made a busy bot a standing
+    # writer queueing in front of the admin.  Only a state
+    # change (or a 5-minute refresh) is worth the write lock.
+    _checked = settings.get("webhook_checked_at", "")
+    if settings.get("webhook_status") != "connected" or \
+            settings.get("webhook_error") or \
+            not str(_checked).isdigit() or \
+            app.now() - int(_checked) >= 300:
+        set_setting(conn, "bot_webhook_status", "connected")
+        set_setting(conn, "bot_webhook_error", "")
+        set_setting(conn, "bot_webhook_checked_at", app.now())
+        conn.commit()
     kick_periodic(app, interval=300)
     return json_respond(req, 200, {"ok": True, "handled": bool(handled)})
 
@@ -33020,11 +33818,18 @@ def handle_reseller_webhook(app, req, conn, reseller_id):
         conn.commit()
         return json_respond(req, 500, {"ok": False,
                                        "error": "handler error"})
-    conn.execute(
-        "UPDATE resellers SET bot_webhook_status='connected',"
-        "bot_webhook_error='',bot_webhook_checked_at=? WHERE id=?",
-        (app.now(), reseller_id))
-    conn.commit()
+    # Same throttle as the main bot: no write+commit per update
+    # when nothing changed (see handle_telegram_webhook).
+    _checked = reseller["bot_webhook_checked_at"] \
+        if "bot_webhook_checked_at" in reseller.keys() else None
+    if reseller["bot_webhook_status"] != "connected" or \
+            reseller["bot_webhook_error"] or not _checked or \
+            app.now() - int(_checked) >= 300:
+        conn.execute(
+            "UPDATE resellers SET bot_webhook_status='connected',"
+            "bot_webhook_error='',bot_webhook_checked_at=? "
+            "WHERE id=?", (app.now(), reseller_id))
+        conn.commit()
     kick_periodic(app, interval=300)
     return json_respond(req, 200, {"ok": True,
                                    "handled": bool(handled)})
@@ -33264,6 +34069,331 @@ __LOGO__
     return respond(req, 200, body.encode("utf-8"))
 
 
+DNS_TEST_WINDOW = 10 * 60
+DNS_TEST_MAX = 10
+
+
+def _dns_test_subject(token):
+    return hashlib.sha256(
+        ("dns_test:" + node_secret_hash(token)).encode()).hexdigest()
+
+
+def _dns_test_count(conn, ip, subject, now):
+    row = conn.execute(
+        "SELECT COUNT(*) AS c FROM attempts WHERE kind='dns_test' "
+        "AND ts>=? AND (ip=? OR subject=?)",
+        (now - DNS_TEST_WINDOW, ip, subject)).fetchone()
+    return int(row["c"] or 0)
+
+
+def _same_site_post(req):
+    """Reject a cross-site form POST when Origin/Referer proves
+    it; absent headers (API clients, tests) are allowed because
+    the subscription token itself is the credential."""
+    for raw in ((req.environ.get("HTTP_ORIGIN") or ""),
+                (getattr(req, "referer", "") or "")):
+        if not raw:
+            continue
+        try:
+            host = urllib.parse.urlparse(raw).hostname or ""
+        except ValueError:
+            return False
+        if host and host.lower().rstrip(".") != \
+                (getattr(req, "host", "") or "").lower():
+            return False
+        if host:
+            return True
+    return True
+
+
+def _query_timestamp(value):
+    if isinstance(value, (int, float)) and not isinstance(
+            value, bool):
+        return int(value) if value > 0 else None
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    try:
+        parsed = datetime.fromisoformat(
+            text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp())
+
+
+def _dns_test_result(conn, user, reseller, gateway, node, req,
+                     now, lang):
+    en = lang == "en"
+    guide = gateway_guide(
+        gateway, conn=conn,
+        reseller_id=reseller["id"] if reseller else None,
+        now=now, lang=lang)
+    current_ip = normalize_ip(getattr(req, "ip", "") or "")
+    registered = parse_registered_ips(user["registered_ip"])
+    ip_registered = bool(current_ip) and current_ip in registered
+    node_online = False
+    if gateway is not None:
+        try:
+            node_online = gateway_serving(
+                conn, gateway, now,
+                reseller["id"] if reseller else "")
+        except Exception:
+            node_online = gateway_online(gateway, now)
+    # Last query the node reported for this IP and/or account.
+    # The queried domain is deliberately never read into the
+    # result: the buyer does not need it to judge connectivity,
+    # and echoing browsing domains back is a privacy leak.
+    entries = []
+    if gateway is not None:
+        try:
+            raw = json.loads(
+                _gateway_field(gateway, "recent_queries_json")
+                or "[]")
+            entries = raw if isinstance(raw, list) else []
+        except Exception:
+            entries = []
+    tenant_id = ""
+    if node is not None:
+        try:
+            tenant_id = node["tenant_id"] or ""
+        except Exception:
+            tenant_id = ""
+    last = None
+    seen_ip = False
+    seen_account = False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        entry_ip = normalize_ip(str(entry.get("client_ip") or ""))
+        match_ip = bool(current_ip) and entry_ip == current_ip
+        entry_tenant = str(entry.get("tenant_id") or "").strip()
+        match_account = (
+            str(entry.get("account_name") or "").strip()
+            == str(user["username"] or "").strip()
+            and bool(str(user["username"] or "").strip())
+            and (not entry_tenant or not tenant_id
+                 or entry_tenant == tenant_id))
+        if not (match_ip or match_account):
+            continue
+        seen_ip = seen_ip or match_ip
+        seen_account = seen_account or match_account
+        at = _query_timestamp(entry.get("timestamp"))
+        candidate = {
+            "at": at,
+            "protocol": re.sub(
+                r"[^A-Za-z0-9/+_-]", "",
+                str(entry.get("protocol") or ""))[:16],
+            "action": re.sub(
+                r"[^A-Za-z0-9/+_-]", "",
+                str(entry.get("action") or ""))[:32],
+            "from_current_ip": match_ip,
+            "for_account": match_account,
+        }
+        if last is None or (at or 0) >= (last["at"] or 0):
+            last = candidate
+    seen = last is not None
+    if seen and ip_registered and node_online:
+        title = ("A connection sign was seen" if en else
+                 "نشانهٔ اتصال دیده شد")
+        verdict = "seen"
+    elif seen:
+        title = ("A query was seen, but check the items below"
+                 if en else
+                 "کوئری دیده شد، ولی موارد زیر را بررسی کن")
+        verdict = "seen_with_issues"
+    else:
+        title = ("No query from you has been seen yet" if en
+                 else "هنوز کوئری از تو دیده نشده است")
+        verdict = "not_seen"
+    lines = [
+        (("Your current IP (%s) is registered for this "
+          "subscription." % (current_ip or "—")) if en else
+         ("IP فعلی تو (%s) برای این اشتراک ثبت شده است."
+          % (current_ip or "—"))) if ip_registered else
+        (("Your current IP (%s) is NOT registered for this "
+          "subscription yet." % (current_ip or "—")) if en else
+         ("IP فعلی تو (%s) هنوز برای این اشتراک ثبت نشده است."
+          % (current_ip or "—"))),
+        ("The node is online." if en else "نود آنلاین است.")
+        if node_online else
+        ("The node is offline or not serving right now; "
+         "message the seller if this stays." if en else
+         "نود الان آفلاین است یا سرویس نمی‌دهد؛ اگر ماند به "
+         "فروشنده پیام بده."),
+        ("Private DNS (DoT): ready — hostname %s"
+         % guide["private_dns_hostname"] if en else
+         "Private DNS (DoT): آماده است — نام میزبان %s"
+         % guide["private_dns_hostname"])
+        if guide["dot_ready"] else
+        ("Private DNS (DoT): not ready. %s"
+         % guide["private_dns_status"] if en else
+         "Private DNS (DoT): آماده نیست. %s"
+         % guide["private_dns_status"]),
+        ("DoH: ready." if en else "DoH: آماده است.")
+        if guide["doh_ready"] else
+        ("DoH: not ready. %s" % guide["doh_status"] if en
+         else "DoH: آماده نیست. %s" % guide["doh_status"]),
+    ]
+    if seen:
+        when = fmt_ts(last["at"], lang) if last["at"] else (
+            "time not reported" if en else "زمان گزارش نشده")
+        source = (
+            "from your current IP and account" if en else
+            "از IP فعلی و حساب تو") if (
+                last["from_current_ip"] and last["for_account"]) \
+            else ("from your current IP" if en
+                  else "از IP فعلی تو") if last["from_current_ip"] \
+            else ("for your account" if en else "برای حساب تو")
+        lines.append(
+            ("Last query the node reported %s: %s%s%s. The "
+             "queried domain is not shown here."
+             % (source, when,
+                (" · " + last["protocol"]) if last["protocol"]
+                else "",
+                (" · " + last["action"]) if last["action"]
+                else "") if en else
+             "آخرین کوئری گزارش‌شده از نود %s: %s%s%s. دامنهٔ "
+             "کوئری اینجا نشان داده نمی‌شود."
+             % (source, when,
+                (" · " + last["protocol"]) if last["protocol"]
+                else "",
+                (" · " + last["action"]) if last["action"]
+                else "")))
+    next_steps = []
+    if not seen:
+        if not ip_registered:
+            next_steps.append(
+                "First register your IP on this page over the "
+                "same internet you will use (for mobile data: "
+                "Wi-Fi off, register with mobile data)."
+                if en else
+                "اول با همان اینترنتی که استفاده می‌کنی در همین "
+                "صفحه IP را ثبت کن (برای دیتای سیم‌کارت: Wi-Fi "
+                "خاموش و ثبت IP با همان دیتا).")
+        if guide["dot_ready"]:
+            next_steps.append(
+                "Set Private DNS provider hostname to %s (not "
+                "an IP, not the DoH URL), toggle mobile data or "
+                "airplane mode once, open a site/game, wait "
+                "about 30 seconds and test again."
+                % guide["private_dns_hostname"] if en else
+                "نام میزبان Private DNS را روی %s بگذار (نه IP "
+                "و نه آدرس DoH)، یک بار دیتا یا حالت پرواز را "
+                "خاموش و روشن کن، یک سایت یا بازی باز کن، حدود "
+                "۳۰ ثانیه صبر کن و دوباره تست بزن."
+                % guide["private_dns_hostname"])
+        else:
+            next_steps.append(
+                "Private DNS is not ready yet, so do not type "
+                "an IP or DoH URL into the Private DNS field; "
+                "use the numeric Wi-Fi DNS guide or ask the "
+                "seller for a ready hostname." if en else
+                "Private DNS هنوز آماده نیست؛ IP یا آدرس DoH را "
+                "در خانهٔ Private DNS وارد نکن؛ از آموزش DNS "
+                "عددی Wi-Fi استفاده کن یا نام میزبان آماده را "
+                "از فروشنده بگیر.")
+        next_steps.append(
+            "Turn off any VPN and the browser's built-in "
+            "Secure DNS for the test, and check Private DNS is "
+            "not left on Automatic; carrier/router IPv6 can "
+            "also bypass this DNS." if en else
+            "برای تست، VPN و Secure DNS داخلی مرورگر را خاموش "
+            "کن و ببین Private DNS روی Automatic نمانده باشد؛ "
+            "IPv6 اپراتور یا روتر هم می‌تواند این DNS را دور "
+            "بزند.")
+        lines.extend(next_steps)
+    note = (
+        "This test only shows what the panel/node reported; it "
+        "does not prove all phone traffic goes through this "
+        "DNS. The server cannot force the phone: a VPN, "
+        "browser Secure DNS, apps with their own DNS, and "
+        "IPv6 can leak." if en else
+        "این تست فقط چیزی را نشان می‌دهد که پنل/نود گزارش "
+        "کرده است و ثابت نمی‌کند همهٔ ترافیک گوشی از این DNS "
+        "می‌گذرد. سرور نمی‌تواند گوشی را مجبور کند؛ VPN، "
+        "Secure DNS مرورگر، برنامه‌های دارای DNS داخلی و "
+        "IPv6 می‌توانند نشت بدهند.")
+    return {
+        "status": "ok", "verdict": verdict, "title": title,
+        "lines": lines, "next_steps": next_steps, "note": note,
+        "current_ip": current_ip,
+        "current_ip_registered": ip_registered,
+        "node_online": node_online,
+        "private_dns_hostname": guide["private_dns_hostname"],
+        "private_dns_ready": guide["private_dns_ready"],
+        "private_dns_status": guide["private_dns_status"],
+        "dot_ready": guide["dot_ready"],
+        "doh_url": guide["doh_url"],
+        "doh_ready": guide["doh_ready"],
+        "doh_status": guide["doh_status"],
+        "cert_not_after": guide["cert_not_after"],
+        "cert_status": guide["cert_status"],
+        "last_query": {
+            "seen": seen,
+            "seen_from_current_ip": seen_ip,
+            "seen_for_account": seen_account,
+            "at": last["at"] if last else None,
+            "at_text": fmt_ts(last["at"], lang)
+            if last and last["at"] else "",
+            "protocol": last["protocol"] if last else "",
+            "action": last["action"] if last else "",
+        },
+        "server_time": now,
+    }
+
+
+def handle_dns_test(app, req, conn, token, host_reseller=None):
+    """POST /sub/<token>/dns-test: honest connectivity check.
+
+    Token-authenticated like the subscription page itself,
+    same-site checked when the browser sends Origin/Referer,
+    and rate-limited per IP and per subscription token. The
+    result never includes queried domains."""
+    if not sub_portal_settings(conn)["enabled"]:
+        return _sub_error_response(req, 404)
+    if not _same_site_post(req):
+        return json_respond(req, 403, {"status": "forbidden"})
+    subject = _dns_test_subject(token)
+    now = app.now()
+    if _dns_test_count(conn, req.ip, subject, now) >= DNS_TEST_MAX:
+        return _sub_error_response(req, 429)
+    user = conn.execute(
+        "SELECT * FROM node_users WHERE sub_token_hash=? "
+        "AND sub_token_hash<>''",
+        (node_secret_hash(token),)).fetchone()
+    if user is None:
+        app.record_attempt(conn, "dns_test", req.ip, False,
+                           subject=subject)
+        conn.commit()
+        return _sub_error_response(req, 404)
+    reseller = get_reseller(conn, user["reseller_id"]) \
+        if user["reseller_id"] else None
+    if host_reseller is not None and (
+            reseller is None
+            or reseller["id"] != host_reseller["id"]):
+        return _sub_error_response(req, 404)
+    app.record_attempt(conn, "dns_test", req.ip, True,
+                       subject=subject)
+    conn.commit()
+    node = get_logical_node(conn, user["node_id"]) \
+        if user["node_id"] else None
+    gateway = get_gateway(conn, node["gateway_id"]) if node else None
+    lang = getattr(req, "lang", "fa")
+    result = _dns_test_result(
+        conn, user, reseller, gateway, node, req, now, lang)
+    accept = (req.environ.get("HTTP_ACCEPT") or "").lower()
+    if "application/json" in accept \
+            or (req.query.get("format") or "") == "json":
+        return json_respond(req, 200, result)
+    return subscription_page(
+        req, conn, user, reseller, sub_token=token,
+        dns_test=result)
+
+
 def handle_api_sub(app, req, conn, token, host_reseller=None):
     """GET /api/sub/<token>: subscription JSON, no secrets."""
     if not sub_portal_settings(conn)["enabled"]:
@@ -33294,7 +34424,8 @@ def handle_api_sub(app, req, conn, token, host_reseller=None):
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
     guide = gateway_guide(
         gateway, conn=conn,
-        reseller_id=reseller["id"] if reseller else None)
+        reseller_id=reseller["id"] if reseller else None,
+        lang=getattr(req, "lang", "fa"))
     primary, secondary = guide["primary"], guide["secondary"]
     cap = int(user["traffic_cap_bytes"] or 0)
     used = int(user["usage_bytes"] or 0)
@@ -33319,7 +34450,17 @@ def handle_api_sub(app, req, conn, token, host_reseller=None):
         "traffic_reset_cycle": user["traffic_reset_cycle"]
         if "traffic_reset_cycle" in user.keys() else "",
         "dns": {"primary": primary, "secondary": secondary,
+                "private_dns_hostname":
+                    guide["private_dns_hostname"],
+                "private_dns_ready": guide["private_dns_ready"],
+                "private_dns_status": guide["private_dns_status"],
+                "dot_ready": guide["dot_ready"],
                 "doh_url": guide["doh_url"],
+                "doh_ready": guide["doh_ready"],
+                "doh_status": guide["doh_status"],
+                "cert_not_after": guide["cert_not_after"],
+                "cert_status": guide["cert_status"],
+                "cert_status_key": guide["cert_status_key"],
                 "public_ip": guide["public_ip"]},
         "dns_servers": [v for v in (primary, secondary) if v],
         "registered_ips": parse_registered_ips(user["registered_ip"]),
@@ -33343,7 +34484,16 @@ def _rest_delivery_fields(app, conn, user, identity=None):
     fields = {"subscription_url": "",
               "dns_primary": guide["primary"],
               "dns_secondary": guide["secondary"],
+              "private_dns_hostname":
+                  guide["private_dns_hostname"],
+              "private_dns_ready": guide["private_dns_ready"],
+              "private_dns_status": guide["private_dns_status"],
+              "dot_ready": guide["dot_ready"],
               "doh_url": guide["doh_url"],
+              "doh_ready": guide["doh_ready"],
+              "doh_status": guide["doh_status"],
+              "cert_not_after": guide["cert_not_after"],
+              "cert_status": guide["cert_status"],
               "public_ip": guide["public_ip"],
               "ip_password": ""}
     if app is None:
@@ -34156,7 +35306,15 @@ def _rest_gateway_json(conn, gateway, now, nodes=None,
         "domain": gateway["domain"],
         "server_ip": gateway["server_ip"],
         "dns_primary": primary, "dns_secondary": secondary,
+        "private_dns_hostname": guide["private_dns_hostname"],
+        "private_dns_ready": guide["private_dns_ready"],
+        "private_dns_status": guide["private_dns_status"],
+        "dot_ready": guide["dot_ready"],
         "doh_url": guide["doh_url"],
+        "doh_ready": guide["doh_ready"],
+        "doh_status": guide["doh_status"],
+        "cert_not_after": guide["cert_not_after"],
+        "cert_status": guide["cert_status"],
         "public_ip": guide["public_ip"],
         "version": gateway["version"],
         "config_version": int(gateway["config_version"] or 0),
@@ -36687,7 +37845,7 @@ def _dispatch_inner(app, req):
             if not (path == "/reseller"
                     or path in CUSTOMER_API_PATHS
                     or re.match(r"^/sub/[A-Za-z0-9_-]+"
-                                r"(/register-ip)?$", path)
+                                r"(/register-ip|/dns-test)?$", path)
                     or re.match(r"^/api/sub/[A-Za-z0-9_-]+$", path)
                     or path == "/status"
                     or path.startswith("/reseller/")
@@ -36742,6 +37900,12 @@ def _dispatch_inner(app, req):
                     app, req, conn, match.group(1),
                     host_reseller=host_reseller)
             match = re.match(
+                r"^/sub/([A-Za-z0-9_-]+)/dns-test$", path)
+            if match and method == "POST":
+                return handle_dns_test(
+                    app, req, conn, match.group(1),
+                    host_reseller=host_reseller)
+            match = re.match(
                 r"^/sales/banner/([A-Za-z0-9-]+)/([a-z_]+)$", path)
             if match and method == "GET":
                 import dns_sales
@@ -36785,6 +37949,9 @@ def _dispatch_inner(app, req):
         match = re.match(r"^/sub/([A-Za-z0-9_-]+)/register-ip$", path)
         if match and method == "POST":
             return handle_register_ip(app, req, conn, match.group(1))
+        match = re.match(r"^/sub/([A-Za-z0-9_-]+)/dns-test$", path)
+        if match and method == "POST":
+            return handle_dns_test(app, req, conn, match.group(1))
         match = re.match(
             r"^/sales/banner/([A-Za-z0-9-]+)/([a-z_]+)$", path)
         if match and method == "GET":
@@ -36943,7 +38110,9 @@ def _dispatch_inner(app, req):
             match = re.match(
                 r"^/reseller/nodes/gateways/([A-Za-z0-9-]+)/"
                 r"(join-code|revoke-join-code|revoke-credential|"
-                r"reinstall|benchmark|approve|reject|enable|disable)$", path)
+                r"reinstall|benchmark|approve|reject|enable|disable|"
+                r"doh-enable|doh-disable|dot-enable|dot-disable|"
+                r"acme-set)$", path)
             if match and method == "POST":
                 return handle_reseller_gateway_action(
                     app, req, conn, reseller, match.group(1),

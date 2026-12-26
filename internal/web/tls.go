@@ -479,15 +479,21 @@ func (ws *WebServer) applyIssuedPurpose(domain, purpose, certPath, keyPath strin
 		}); err != nil {
 			return fmt.Sprintf("could not persist the new certificate paths: %v", err)
 		}
-		if ws.certHolder != nil {
-			if err := ws.certHolder.Load(certPath, keyPath); err != nil {
-				log.Printf("[TLS] certificate is on disk and persisted but the live swap failed (%v) — it loads at next restart", err)
-			} else {
-				log.Printf("[TLS] serving the newly issued certificate for %s without restart", domain)
-			}
-		} else {
-			log.Printf("[TLS] certificate for %s issued and persisted; it loads at next restart", domain)
+		// Publish to every listener sharing the panel holder —
+		// the panel itself and, when dot_domain is empty, DoT
+		// 853 / DoH 8443. Validated swap: an expired or
+		// non-covering pair never displaces the serving one.
+		ws.certHolderMu.Lock()
+		if ws.certHolder == nil {
+			ws.certHolder = newCertHolder(nil)
 		}
+		holder := ws.certHolder
+		ws.certHolderMu.Unlock()
+		if err := holder.LoadValidated(certPath, keyPath, domain); err != nil {
+			return fmt.Sprintf("the certificate was issued but is not valid for %s: %v", domain, err)
+		}
+		log.Printf("[TLS] serving the newly issued certificate for %s without restart", domain)
+		ws.publishTransportCert()
 		return ""
 
 	case acmePurposeSubscription:
@@ -576,16 +582,19 @@ func (ws *WebServer) applyDotPurpose(domain, certPath, keyPath string) string {
 			}
 		}
 		log.Printf("[TLS] DoH/DoT custom domain cleared — the panel certificate applies")
+		ws.publishTransportCert()
 		return ""
 	}
 	// A holder that already exists serves every renewal and every rename by
 	// hot-swapping the pair through its closure — no rebind, no dropped
 	// handshake.
 	if holder := ws.dotCertHolder; holder != nil {
-		if err := holder.Load(certPath, keyPath); err != nil {
-			return fmt.Sprintf("the certificate is on disk but could not be loaded into the DoT/DoH listeners: %v", err)
+		if err := holder.LoadValidated(certPath, keyPath, domain); err != nil {
+			return fmt.Sprintf("the certificate is on disk but is not valid for the DoT/DoH listeners: %v", err)
 		}
 		log.Printf("[TLS] DoH/DoT listeners now serve %s", domain)
+		// A listener deferred at boot (no valid pair then) binds now.
+		ws.publishTransportCert()
 		return ""
 	}
 	// No holder was wired at boot (the domain was configured without a
@@ -593,7 +602,10 @@ func (ws *WebServer) applyDotPurpose(domain, certPath, keyPath string) string {
 	// riding the panel certificate). Construct the holder here and rebuild
 	// the listeners onto it — the first issuance must take effect live, not
 	// only after a restart.
-	newHolder := NewCertHolderLoading(certPath, keyPath)
+	newHolder := newCertHolder(nil)
+	if err := newHolder.LoadValidated(certPath, keyPath, domain); err != nil {
+		newHolder = nil
+	}
 	if newHolder == nil {
 		return fmt.Sprintf("the certificate for %s is on disk but could not be loaded into the DoT/DoH listeners", domain)
 	}
@@ -604,6 +616,7 @@ func (ws *WebServer) applyDotPurpose(domain, certPath, keyPath string) string {
 			return "the certificate is live in the holder, but the DoH/DoT listeners could not be rebuilt onto it: " + err.Error()
 		}
 		log.Printf("[TLS] DoH/DoT listeners rebuilt and now serve %s", domain)
+		ws.publishTransportCert()
 	} else {
 		log.Printf("[TLS] certificate for %s loaded; the DoH/DoT listeners pick it up at next restart", domain)
 	}

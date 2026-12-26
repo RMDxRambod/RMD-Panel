@@ -896,19 +896,20 @@ export function Servers() {
                         aria-label={L(f, `فعال بودن DoH نود ${g.name}`, `DoH enabled on node ${g.name}`)}
                         onChange={(v) => void gatewayAction(g, v ? 'doh-enable' : 'doh-disable')} />
                       <Tag color={g.doh_running === true ? 'green' : 'default'}>{g.doh_running === undefined ? '—' : g.doh_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
-                      <span>DoT:</span>
+                      <span>{L(f, 'نام میزبان Private DNS (DoT):', 'Private DNS hostname (DoT):')}</span>
                       <Switch size="small" checked={g.dot_enabled === true} disabled={readOnly || rowBusy(g.id) || g.dot_enabled === undefined}
                         aria-label={L(f, `فعال بودن DoT نود ${g.name}`, `DoT enabled on node ${g.name}`)}
                         onChange={(v) => void gatewayAction(g, v ? 'dot-enable' : 'dot-disable')} />
                       <Tag color={g.dot_running === true ? 'green' : 'default'}>{g.dot_running === undefined ? '—' : g.dot_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
-                      {g.transports_available === false && <Tag color="orange">{L(f, 'گواهی DoH/DoT ندارد', 'No DoH/DoT certificate')}</Tag>}
+                      {g.acme_domain && g.dot_running === true && g.transports_available === true && <Tag color="green">{g.acme_domain}</Tag>}
+                      {g.transports_available === false && <Tag color="orange">{L(f, 'گواهی معتبر DoH/DoT ندارد — نام میزبان Private DNS تبلیغ نمی‌شود', 'No valid DoH/DoT certificate — Private DNS hostname is not advertised')}</Tag>}
                       {g.transports_available === undefined && <Tag>—</Tag>}
                       {g.cert_not_after ? <Typography.Text type="secondary">{L(f, 'انقضای گواهی', 'Cert expiry')}: {fmtDate(f, new Date(g.cert_not_after * 1000))}</Typography.Text> : null}
                     </Space>
                     {g.transports_error && <Alert type="error" showIcon message={g.transports_error} />}
                     <Typography.Text type="secondary">
-                      {L(f, 'تغییر DoH/DoT در heartbeat بعدی نود اعمال می‌شود (حداکثر حدود ۳۰ ثانیه وقتی نود آنلاین است). گواهی با ACME روی خود نود صادر می‌شود؛ دامنه باید به IP همان نود اشاره کند.',
-                        'DoH/DoT changes apply on the node\'s next heartbeat (~30s when online). The certificate is issued by ACME on the node itself; the domain must point at that node.')}
+                      {L(f, 'تغییر DoH/DoT در heartbeat بعدی نود اعمال می‌شود (حداکثر حدود ۳۰ ثانیه وقتی نود آنلاین است). گواهی با ACME روی خود نود صادر می‌شود؛ دامنه باید به IP همان نود اشاره کند. نام میزبان Private DNS فقط با گواهی معتبر و listener فعال تبلیغ می‌شود و مشترک با «تست اتصال DNS» صفحهٔ اشتراک بررسی می‌کند.',
+                        'DoH/DoT changes apply on the node\'s next heartbeat (~30s when online). The certificate is issued by ACME on the node itself; the domain must point at that node. The Private DNS hostname is advertised only with a valid certificate and a running listener; subscribers verify with the DNS connection test on their subscription page.')}
                     </Typography.Text>
                     <NodeAcmeForm key={g.id} g={g} f={f} busy={rowBusy(g.id)} readOnly={readOnly}
                       onSubmit={(acme_domain, acme_email) => void gatewayAction(g, 'acme-set', { acme_domain, acme_email })} />

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -862,15 +863,32 @@ func main() {
 	defer func() { renewalLoop.stopAndJoin(5 * time.Second) }()
 	webServer.StartACMEIfNeeded()
 
-	tlsConfig, err := service.LoadOrGenerateTLSConfig(tlsSettings)
-	if err != nil {
-		// With a domain configured this is the "no trusted certificate" case:
-		// the panel listener below refuses to start for the same reason, so
-		// the daemon exits with a clear journal. DoT and the DoH/8443 listener
-		// simply stay down (a nil config skips them) — port 53 keeps answering
-		// for as long as the process lives.
-		log.Printf("[Main] TLS configuration error: %v", err)
+	// One shared panel-certificate holder for the panel listener
+	// AND (when dot_domain is empty) DoT 853 / DoH 8443. Before
+	// this, the transports held the static pair loaded here while
+	// issuance/renewal swapped a different holder inside the web
+	// server, so a first or renewed panel/IP certificate never
+	// reached 853/8443 without a restart — and with no pair at
+	// boot the listeners never bound at all.
+	panelHolder := internalWeb.NewCertHolder()
+	webServer.SetCertHolder(panelHolder)
+	panelHost := tlsSettings.GetDomain()
+	if panelHost == "" {
+		panelHost = serverSettings.GetPublicIP()
 	}
+	if loaded, err := service.LoadOrGenerateTLSConfig(tlsSettings); err != nil {
+		// No trusted pair yet: the holder stays empty, the
+		// transports defer binding, and the first issuance
+		// publishes through the holder + EnsureTLSListeners.
+		log.Printf("[Main] TLS configuration error: %v", err)
+	} else if loaded != nil && len(loaded.Certificates) > 0 {
+		// Only a pair valid for the panel name/IP is published;
+		// the self-signed fallback is never served on 853/8443.
+		if err := panelHolder.SwapValidated(&loaded.Certificates[0], panelHost); err != nil {
+			log.Printf("[TLS] Existing pair not published to DoT/DoH: %v", err)
+		}
+	}
+	tlsConfig := &tls.Config{GetCertificate: panelHolder.GetCertificate, MinVersion: tls.VersionTLS12}
 
 	// The DoT/DoH listeners can carry a certificate of their own (the custom
 	// DoH/DoT domain, v2.2.0). The holder is created before the DNS server so
@@ -878,13 +896,19 @@ func main() {
 	// hot-swaps through it without touching the listeners. No pair / no
 	// domain = nil source = the transports ride the panel certificate.
 	var dotHolder *internalWeb.CertHolder
+	transportHost := panelHost
 	if d := tlsSettings.GetDoTDomain(); d != "" {
+		transportHost = d
+		// The dedicated holder exists even before a valid pair
+		// does, so the transports defer instead of serving the
+		// panel certificate under the dot name, and the first
+		// dot issuance hot-swaps + binds without a restart.
+		dotHolder = internalWeb.NewCertHolder()
 		crt := filepath.Join(acmeDir, d+".crt")
 		key := filepath.Join(acmeDir, d+".key")
-		if err := internalWeb.ValidatePanelCertificate(crt, key, d); err != nil {
-			log.Printf("[TLS] Configured DoH/DoT domain %s has no valid certificate yet (%v) — the transports serve the panel certificate; issue one from Settings", d, err)
+		if err := dotHolder.LoadValidated(crt, key, d); err != nil {
+			log.Printf("[TLS] Configured DoH/DoT domain %s has no valid certificate yet (%v) — DoT/DoH stay deferred until one is issued from Settings", d, err)
 		} else {
-			dotHolder = internalWeb.NewCertHolderLoading(crt, key)
 			log.Printf("[TLS] DoT/DoH listeners will serve the certificate for %s", d)
 		}
 	}
@@ -892,9 +916,16 @@ func main() {
 	// port answers /dns-query and the public portal routes, and never the
 	// admin namespace (Mantis v2.1.0 finding #1).
 	dnsServer := dns.NewServer(dnsHandler, tlsConfig, webServer.BuildDoHHandler(), serverSettings.BindHost, dnsSettings.Port, dnsSettings.DoTPort, dnsSettings.DoHPort)
+	dnsServer.SetTransportHostname(transportHost)
 	if dotHolder != nil {
 		dnsServer.SetDOTCertSource(dotHolder)
 	}
+	webServer.SetTransportHooks(dnsServer.TransportsState, func(host string) error {
+		if host != "" {
+			dnsServer.SetTransportHostname(host)
+		}
+		return dnsServer.EnsureTLSListeners()
+	})
 	// The rebind hook carries the source to install, not just a signal: a
 	// dedicated domain's first issuance constructs its holder mid-process and
 	// lands it here, and a cleared domain lands nil so the transports fall
@@ -906,6 +937,18 @@ func main() {
 	controlAdapter.defaultEngine = defaultEngine
 	webServer.SetDOTCertHolder(dotHolder, func(src *internalWeb.CertHolder) error {
 		dnsServer.SetDOTCertSource(src)
+		// Current panel name, not the boot-time one: a rename
+		// since boot must not resurrect the old coverage target.
+		host := tlsSettings.GetDomain()
+		if host == "" {
+			host = serverSettings.GetPublicIP()
+		}
+		if src != nil {
+			if d := tlsSettings.GetDoTDomain(); d != "" {
+				host = d
+			}
+		}
+		dnsServer.SetTransportHostname(host)
 		return dnsServer.RebindTLS()
 	})
 

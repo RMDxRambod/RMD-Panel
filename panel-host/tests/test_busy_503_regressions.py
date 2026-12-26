@@ -21,6 +21,7 @@ Run from panel-host/:
   python3 -m unittest tests.test_busy_503_regressions -v
 """
 
+import hashlib
 import os
 import sqlite3
 import sys
@@ -34,7 +35,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as master  # noqa: E402
 import dns_sales  # noqa: E402
-from test_panel_host import ADMIN_PASSWORD, login, make_client  # noqa: E402
+from test_panel_host import (  # noqa: E402
+    ADMIN_PASSWORD, Client, login, make_client,
+    node_public_key_hex)
 
 
 class _LockHolder:
@@ -319,6 +322,223 @@ class Busy503Test(unittest.TestCase):
             for thread in threads:
                 thread.join(10)
         self.assertEqual(errors, [])
+
+    # -- root causes of the recurring 503 on the new panel ---------
+    #
+    # The panel commits constantly (heartbeat, bot updates,
+    # session touches, periodic claims).  Three things turned
+    # that into a standing writer queue on slow shared hosting:
+    # synchronous=FULL fsynced the WAL on every tiny commit
+    # while holding the write lock; every Passenger worker
+    # recycle re-ran the full ~200-statement migration (ending
+    # in a long write transaction under an flock); and the
+    # periodic claim took BEGIN IMMEDIATE even when not due.
+
+    def test_db_connections_use_wal_normal_sync(self):
+        conn = self.conn()
+        try:
+            self.assertEqual(
+                conn.execute(
+                    "PRAGMA journal_mode").fetchone()[0], "wal")
+            # 1 = NORMAL (FULL=2 fsyncs every commit).
+            self.assertEqual(
+                conn.execute(
+                    "PRAGMA synchronous").fetchone()[0], 1)
+        finally:
+            conn.close()
+
+    def test_worker_recycle_boot_takes_no_write_lock(self):
+        # Stamp is current after the first boot: a recycled
+        # worker must boot read-only even while another writer
+        # holds the lock (before: full migration queued behind
+        # it and every other writer queued behind the boot).
+        cfg = dict(self.panel.cfg)
+        with _LockHolder(self.db_path, 2.0):
+            started = time.monotonic()
+            master.PanelApp(cfg)
+            self.assertLess(time.monotonic() - started, 1.0)
+        # A stale/absent stamp still gets the full migration.
+        conn = self.conn()
+        conn.execute(
+            "DELETE FROM settings WHERE key='schema_stamp'")
+        conn.commit()
+        conn.close()
+        master.PanelApp(cfg)
+        conn = self.conn()
+        try:
+            self.assertTrue(master._schema_stamp_current(conn))
+        finally:
+            conn.close()
+
+    def test_periodic_claim_not_due_never_queues_for_lock(self):
+        master.DB_BUSY_TIMEOUT_MS = 5000
+        conn = self.conn()
+        master.set_setting(
+            conn, "last_periodic_check", self.panel.now())
+        conn.commit()
+        try:
+            with _LockHolder(self.db_path, 2.0):
+                started = time.monotonic()
+                result = master.maybe_process_periodic(
+                    self.panel, conn, interval=300)
+                elapsed = time.monotonic() - started
+            self.assertIsNone(result)
+            self.assertLess(elapsed, 1.0)
+        finally:
+            conn.close()
+
+    def test_realistic_load_no_503(self):
+        """Heartbeat + bot updates + periodic + worker recycles
+        + admin/subscription reads, all at once: no 503."""
+        master.DB_BUSY_TIMEOUT_MS = 10000
+        login(self.client)
+        now = self.panel.now()
+        conn = self.conn()
+        self.enable_main_bot(conn)
+        master.set_setting(
+            conn, "bot_webhook_secret_hash",
+            hashlib.sha256(b"whsec").hexdigest())
+        master.set_setting(conn, "bot_webhook_status", "connected")
+        master.set_setting(conn, "bot_webhook_error", "")
+        master.set_setting(conn, "bot_webhook_checked_at", now)
+        conn.execute(
+            "INSERT INTO gateways(id,name,server_ip,enabled,"
+            "approval_status,credential_hash,identity_public_key,"
+            "instance_id,last_heartbeat_at,created_at,updated_at) "
+            "VALUES('gw-load','Load','203.0.113.5',1,'approved',"
+            "?,?,?, ?,?,?)",
+            (master.node_secret_hash("load-cred"),
+             node_public_key_hex(), "instance-1", now, now, now))
+        conn.execute(
+            "INSERT INTO nodes(id,gateway_id,tenant_id,name,"
+            "created_at,updated_at) VALUES('node-load','gw-load',"
+            "'tenant-load','Load',?,?)", (now, now))
+        conn.execute(
+            "INSERT INTO node_users(id,node_id,username,plan,"
+            "registered_ip,sub_token_hash,sub_token_enc,"
+            "reg_password_hash,reg_password_enc,"
+            "created_at,updated_at) VALUES('u-load','node-load',"
+            "'buyer','gaming','198.51.100.7',?,?,?,?,?,?)",
+            (master.node_secret_hash("load-sub-token"),
+             master.encrypt_secret(self.panel, "load-sub-token"),
+             master.node_secret_hash("reg-pass"),
+             master.encrypt_secret(self.panel, "reg-pass"),
+             now, now))
+        conn.commit()
+        conn.close()
+
+        statuses = []
+        errors = []
+        lock = threading.Lock()
+        stop = threading.Event()
+
+        def record(resp):
+            with lock:
+                statuses.append(resp["status"])
+
+        def heartbeat(n):
+            client = Client(self.client.app)
+            try:
+                for i in range(12):
+                    record(client.post_json(
+                        "/api/node/heartbeat",
+                        {"gateway_id": "gw-load",
+                         "instance_id": "instance-1",
+                         "client_count": 1,
+                         "usage_bytes": 1000 * (i + 1),
+                         "users_usage": [{
+                             "user_id": "u-load",
+                             "client_count": 1,
+                             "traffic_bytes": 1000 * (i + 1)}],
+                         "nodes_usage": [{
+                             "node_id": "node-load",
+                             "tenant_id": "tenant-load",
+                             "client_count": 1,
+                             "traffic_bytes": 1000 * (i + 1)}]},
+                        headers={
+                            "Authorization": "Bearer load-cred"}))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def bot(n):
+            client = Client(self.client.app)
+            try:
+                for i in range(12):
+                    record(client.post_json(
+                        "/telegram/webhook",
+                        {"update_id": 900000 + n * 1000 + i,
+                         "message": {
+                             "message_id": i + 1, "date": now,
+                             "chat": {"id": 12345 + n,
+                                      "type": "private"},
+                             "from": {"id": 12345 + n,
+                                      "first_name": "Load"},
+                             "text": "/start"}},
+                        headers={
+                            "X-Telegram-Bot-Api-Secret-Token":
+                                "whsec"}))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def periodic():
+            while not stop.is_set():
+                conn = self.panel.db()
+                try:
+                    master.maybe_process_periodic(
+                        self.panel, conn, interval=1)
+                    conn.commit()
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+                finally:
+                    conn.close()
+                time.sleep(0.05)
+
+        def recycle():
+            # Passenger worker recycles: boot must stay read-only
+            # (schema stamp fast path) under load.
+            cfg = dict(self.panel.cfg)
+            try:
+                for _ in range(8):
+                    master.PanelApp(cfg)
+                    time.sleep(0.05)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = (
+            [threading.Thread(target=heartbeat, args=(n,))
+             for n in range(2)] +
+            [threading.Thread(target=bot, args=(n,))
+             for n in range(2)] +
+            [threading.Thread(target=periodic),
+             threading.Thread(target=recycle)])
+        for thread in threads:
+            thread.start()
+        try:
+            for _ in range(10):
+                for path in ("/admin/dashboard",
+                             "/sub/load-sub-token", "/status"):
+                    started = time.monotonic()
+                    resp = self.client.get(path)
+                    elapsed = time.monotonic() - started
+                    record(resp)
+                    self.assertEqual(
+                        resp["status"], 200,
+                        (path, resp["body"][:200]))
+                    self.assertLess(elapsed, 5.0, path)
+            for _ in range(3):
+                resp = self.client.post_form(
+                    "/sub/load-sub-token/dns-test", {},
+                    csrf=False)
+                record(resp)
+                self.assertEqual(
+                    resp["status"], 200, resp["body"][:200])
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join(30)
+        self.assertEqual(errors, [])
+        self.assertNotIn(503, statuses, statuses)
+        self.assertGreaterEqual(len(statuses), 70)
 
     # -- login/status payload ---------------------------------------
 

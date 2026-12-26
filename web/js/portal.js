@@ -152,7 +152,9 @@
       return;
     }
     var reg = e.target.closest('[data-reg]');
-    if (reg) runRegister(reg);
+    if (reg) { runRegister(reg); return; }
+    var test = e.target.closest('[data-test]');
+    if (test) runDNSTest(test);
   });
 
   /* --- Expiry countdown ----------------------------------------------------- */
@@ -417,6 +419,36 @@
     var btn = document.getElementById('register-btn');
     if (btn) runRegister(btn);
   });
+
+  /* --- DNS connection test ---------------------------------------------------- */
+
+  // Refreshes the honest last-query evidence from /api/sub/<token>
+  // (dns_test). It never claims all traffic passes here; the scope
+  // note is server-rendered next to the button.
+  function runDNSTest(btn) {
+    var url = btn.getAttribute('data-test');
+    if (!url || btn.disabled) return;
+    btn.disabled = true;
+    fetch(url, { headers: { Accept: 'application/json' } })
+      .then(function (res) { return res.json(); })
+      .then(function (data) {
+        var t = (data && data.dns_test) || {};
+        var seen = document.getElementById('dns-test-seen');
+        if (seen) seen.textContent = t.seen ? seen.getAttribute('data-seen') : seen.getAttribute('data-notseen');
+        var last = document.getElementById('dns-test-last');
+        if (last) last.textContent = t.last_seen_at ? new Date(t.last_seen_at).toLocaleString() : '';
+        var proto = document.getElementById('dns-test-protocol');
+        if (proto) proto.textContent = t.protocol || '';
+        var ip = document.getElementById('dns-test-ip');
+        if (ip) ip.textContent = t.current_ip || '';
+        var reg = document.getElementById('dns-test-registered');
+        if (reg) reg.textContent = t.ip_registered ? reg.getAttribute('data-registered') : reg.getAttribute('data-unregistered');
+        var tr = document.getElementById('dns-test-transports');
+        if (tr) tr.textContent = 'DoT: ' + (t.dot_ready ? '✓' : '—') + ' · DoH: ' + (t.doh_ready ? '✓' : '—');
+      })
+      .catch(function () { /* keep the server-rendered values */ })
+      .then(function () { btn.disabled = false; });
+  }
 
   /* --- Boot ------------------------------------------------------------------ */
 

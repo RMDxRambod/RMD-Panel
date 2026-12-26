@@ -116,6 +116,12 @@ export interface PanelConfig {
   dns_secondary?: string
   doh_url?: string
   public_doh_url?: string
+  private_dns_hostname?: string
+  private_dns_ready?: boolean
+  private_dns_cert_status?: string
+  private_dns_cert_expires_at?: string
+  dot_ready?: boolean
+  doh_ready?: boolean
   ip_register_no_password?: boolean
 }
 

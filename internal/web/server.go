@@ -193,6 +193,11 @@ type WebServer struct {
 	// rebuild's: a listener that did not come back up is a failed save.
 	dnsRebind func(src *certHolder) error
 
+	// transportState/transportEnsure are the live DoT/DoH
+	// listener hooks (cert_holder.go SetTransportHooks).
+	transportState  func() (dohRunning, dotRunning, available bool)
+	transportEnsure func(host string) error
+
 	// totpReplay makes validated TOTP codes single-use across every gated
 	// endpoint (login included) — one observed code must not authorise every
 	// gated call in its validity window. Guard methods live in auth2fa.go.
@@ -1331,6 +1336,15 @@ func (ws *WebServer) Start() error {
 		ws.certHolderMu.Lock()
 		if ws.certHolder == nil {
 			ws.certHolder = newCertHolder(&cert)
+		} else if ws.certHolder.Status(certName) != "valid" {
+			// The shared holder main wired into DoT/DoH may still
+			// be empty (first issuance landed after construction):
+			// prime it with the validated pair instead of serving
+			// handshakes with no certificate.
+			if err := ws.certHolder.LoadValidated(ws.tlsSettings.CertPath, ws.tlsSettings.KeyPath, certName); err != nil {
+				ws.certHolderMu.Unlock()
+				return fmt.Errorf("panel HTTPS certificate could not be published: %w", err)
+			}
 		}
 		holder := ws.certHolder
 		ws.certHolderMu.Unlock()
@@ -1730,6 +1744,7 @@ func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		authView.OTPAuthURI = ""
 	}
 	dnsPrimary, dnsSecondary := ws.dnsPairForClient(nil, ws.settings.GetPublicIP())
+	contract := ws.privateDNSForClient(nil)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"server":  serverView,
 		"tls":     tlsView,
@@ -1748,11 +1763,19 @@ func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		// The DoH endpoint as the daemon serves it — its own port, https, and
 		// the configured domain in preference to the public IP. The Connect
 		// Guide used to rebuild this from the web port and got all three wrong.
-		"doh_url":                 ws.dohURL(),
-		"dns_primary":             dnsPrimary,
-		"dns_secondary":           dnsSecondary,
-		"public_doh_url":          ws.publicDoHURL(),
-		"ip_register_no_password": func() bool { var v bool; _ = ws.db.GetSetting("ip_register_no_password", &v); return v }(),
+		"doh_url": contract.DoHURL,
+		// The one Private DNS contract, shared with the
+		// subscription page/API (private_dns.go).
+		"private_dns_hostname":        contract.Hostname,
+		"private_dns_ready":           contract.Ready,
+		"private_dns_cert_status":     contract.CertStatus,
+		"private_dns_cert_expires_at": contract.CertExpiresAt,
+		"dot_ready":                   contract.DoTReady,
+		"doh_ready":                   contract.DoHReady,
+		"dns_primary":                 dnsPrimary,
+		"dns_secondary":               dnsSecondary,
+		"public_doh_url":              ws.publicDoHURL(),
+		"ip_register_no_password":     func() bool { var v bool; _ = ws.db.GetSetting("ip_register_no_password", &v); return v }(),
 		// Auth state for the settings panel's 2FA prompts: the snapshot type
 		// structurally cannot carry the TOTP secret or the LDAP bind password.
 		"auth": authView,

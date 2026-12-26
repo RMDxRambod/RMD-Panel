@@ -110,52 +110,12 @@ func (ws *WebServer) subscriptionOrigin() string {
 	return scheme + "://" + host + ":" + strconv.Itoa(port)
 }
 
-// dohURL builds the DNS-over-HTTPS endpoint URL a client should configure.
-// The addressable host prefers the dedicated DoH/DoT domain (the only name
-// that domain's certificate is guaranteed to cover), then the panel domain,
-// then the public IP. The port is the DoH listener's own — NOT the web port —
-// and is suppressed only when it is the scheme default. Empty when there is
-// no host to name.
-//
-// This is the single source of truth for the Connect Guide's DoH line, the
-// portal's copy button, and the /api/config field the dashboard renders from;
-// each of those three used to guess independently (web port, http scheme,
-// hardcoded 8443), and no two guesses agreed.
+// dohURL is the panel's own DoH endpoint from the one Private
+// DNS contract (private_dns.go): dot_domain respected, :8443
+// unless a valid public override or configured port, and empty
+// when no valid certificate + ready listener can serve it.
 func (ws *WebServer) dohURL() string {
-	ws.dnsMu.RLock()
-	if ws.dnsCfg != nil && ws.dnsCfg.PublicDoHURL != "" && !strings.Contains(strings.ToLower(ws.dnsCfg.PublicDoHURL), "example.") && !isPublicResolver(ws.dnsCfg.PublicDoHURL) {
-		url := ws.dnsCfg.PublicDoHURL
-		ws.dnsMu.RUnlock()
-		return url
-	}
-	port := 0
-	if ws.dnsCfg != nil {
-		port = ws.dnsCfg.DoHPort
-	}
-	ws.dnsMu.RUnlock()
-	host := ""
-	if ws.tlsSettings != nil {
-		host = realHost(ws.tlsSettings.GetDoTDomain())
-	}
-	if host == "" {
-		host = ws.effectivePanelDomain()
-	}
-	if host == "" {
-		// DoH needs a real HTTPS domain; an IP/example link would fail cert checks.
-		if d := realHost(ws.effectiveSubscriptionDomain()); d != "" && !isIPLiteral(d) {
-			host = d
-		}
-	}
-	if host == "" {
-		return ""
-	}
-	if port == 0 {
-		port = 8443
-	}
-	if port == 443 {
-		return "https://" + host + "/dns-query"
-	}
-	return "https://" + host + ":" + strconv.Itoa(port) + "/dns-query"
+	return ws.privateDNSForClient(nil).DoHURL
 }
 
 func (ws *WebServer) publicDoHURL() string {
@@ -347,25 +307,11 @@ func (ws *WebServer) registerLinkForClient(client *database.Client) string {
 	return origin + "/ip/" + client.Token
 }
 
-// dohURLForClient is dohURL on the reseller's SubDomain when set.
+// dohURLForClient is the contract DoH URL for one subscriber:
+// their node's or their reseller domain's endpoint, never a
+// master-domain fallback for a reseller buyer.
 func (ws *WebServer) dohURLForClient(client *database.Client) string {
-	host := ws.resellerSubDomain(client)
-	if host == "" {
-		return ws.dohURL()
-	}
-	ws.dnsMu.RLock()
-	port := 0
-	if ws.dnsCfg != nil {
-		port = ws.dnsCfg.DoHPort
-	}
-	ws.dnsMu.RUnlock()
-	if port == 0 {
-		port = 8443
-	}
-	if port == 443 {
-		return "https://" + host + "/dns-query"
-	}
-	return "https://" + host + ":" + strconv.Itoa(port) + "/dns-query"
+	return ws.privateDNSForClient(client).DoHURL
 }
 
 // dashLoginURL returns the hidden login address as a display string, for the

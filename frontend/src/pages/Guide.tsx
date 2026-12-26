@@ -16,7 +16,7 @@ const PLATFORMS: Platform[] = [
   { key: 'ps', steps: 5, values: ['ip', 'ip2'] },
   { key: 'xbox', steps: 5, values: ['ip', 'ip2'] },
   { key: 'switch', steps: 5, values: ['ip', 'ip2'] },
-  { key: 'android', steps: 4, values: ['dot', 'ip', 'ip2'] },
+  { key: 'android', steps: 7, values: ['dot', 'ip', 'ip2'] },
   { key: 'ios', steps: 5, values: ['ip', 'ip2', 'doh'] },
   { key: 'win', steps: 6, values: ['ip', 'ip2', 'doh'] },
   { key: 'router', steps: 4, values: ['ip', 'ip2'] },
@@ -54,7 +54,9 @@ export default function Guide() {
   // which may be unset or a different address entirely.
   const ip = cfg.dns_primary ?? ''
   // The DoT/DoH name is the only one the 853 certificate is guaranteed to cover.
-  const dot = cfg.tls?.dot_domain || cfg.tls?.domain || ''
+  // Only the ready contract hostname is advertised: valid
+  // certificate + running DoT listener (backend private_dns.go).
+  const dot = cfg.private_dns_ready ? (cfg.private_dns_hostname ?? '') : ''
   const doh = cfg.doh_url ?? ''
   // Secondary is the serving node's alternate IP from the
   // backend, or a repeat of the primary — never a public
@@ -78,6 +80,7 @@ export default function Guide() {
             <ValueRow key={v} label={label[v]} value={val[v]} missing={t(v === 'dot' ? 'guide.noDot' : 'guide.noValue')} />
           ))}
           {!dot && <Alert type="info" showIcon title={t('guide.dotHint')} />}
+          <Typography.Text type="secondary">{t('guide.certStatus')}: {cfg.private_dns_cert_status ?? '—'}{cfg.private_dns_cert_expires_at ? ` · ${cfg.private_dns_cert_expires_at}` : ''} · DoT: {cfg.dot_ready ? '✓' : '—'} · DoH: {cfg.doh_ready ? '✓' : '—'}</Typography.Text>
           <Typography.Text type="secondary">{t('guide.whitelist')}</Typography.Text>
         </Space>
       </Card>
@@ -102,6 +105,10 @@ export default function Guide() {
           ),
         }))}
       />
+
+      <Card title={t('guide.testTitle')} size="small">
+        <Typography.Text>{t('guide.testBody')}</Typography.Text>
+      </Card>
 
       <Typography.Text type="secondary">
         {t('guide.moreHelp')}{' '}

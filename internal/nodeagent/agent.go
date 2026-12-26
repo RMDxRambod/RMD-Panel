@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -309,6 +308,7 @@ func (a *Agent) prepare() error {
 	var tlsCfg *tls.Config
 	doh := http.Handler(&dohHandler{gateway: a.gateway})
 	dotPort, dohPort := StandardDoTPort, StandardDoHPort
+	a.loadACMEStateLocked()
 	if acmeCfg, notAfter := a.loadACMETransportCert(); acmeCfg != nil {
 		// A panel-requested ACME pair from a previous run wins over
 		// the file pair in config.
@@ -322,15 +322,31 @@ func (a *Agent) prepare() error {
 		if err != nil {
 			return fmt.Errorf("load DoT/DoH certificate: %w", err)
 		}
-		tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 		dotPort, dohPort = a.cfg.TLS.DoTPort, a.cfg.TLS.DoHPort
-		if len(cert.Certificate) > 0 {
-			if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
-				a.certNotAfter = leaf.NotAfter.Unix()
-			}
+		leaf := certLeaf(&cert)
+		if leaf != nil {
+			a.certNotAfter = leaf.NotAfter.Unix()
+		}
+		// Manual pair: same validity bar as ACME. An expired or
+		// non-covering pair defers DoT/DoH (plain DNS still
+		// serves) instead of occupying 853/8443 with a handshake
+		// every client rejects.
+		if status := transportCertStatus(leaf, a.knownTransportDomain()); status != "valid" {
+			a.transportsErr = "گواهی دستی DoH/DoT معتبر نیست (" + status + ")؛ DoT/DoH تا صدور گواهی معتبر متوقف است"
+			log.Printf("[Node] Manual DoT/DoH certificate is not valid (%s) — transports deferred", status)
+		} else {
+			tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 		}
 	}
+	// Even with no valid pair yet, hand the DNS server an empty
+	// TLS config so a later ACME issuance can bind 853/8443 via
+	// SetTLSConfig/Ensure without a process restart. The server
+	// defers binding until a valid certificate is present.
+	if tlsCfg == nil {
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
 	a.dnsServer = dns.NewServer(a.gateway, tlsCfg, doh, a.cfg.BindIP, a.cfg.DNSPort, dotPort, dohPort)
+	a.dnsServer.SetTransportHostname(a.knownTransportDomain())
 
 	sniSettings := database.SNIProxySettings{
 		Enabled:             true,

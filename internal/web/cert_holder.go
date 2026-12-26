@@ -2,9 +2,13 @@ package web
 
 import (
 	"crypto/tls"
+	"crypto/x509"
+	"fmt"
 	"log"
 	"sync"
+	"time"
 
+	"whiteprivatedns/internal/service"
 	"whiteprivatedns/internal/service/acme"
 )
 
@@ -62,6 +66,56 @@ func (h *certHolder) Load(certPath, keyPath string) error {
 	return nil
 }
 
+// LoadValidated swaps in a pair only when it is valid for host:
+// in date, covering host, and not self-signed. An expired or
+// non-covering renewal must never displace the pair currently
+// serving, and must never be reported ready.
+func (h *certHolder) LoadValidated(certPath, keyPath, host string) error {
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return err
+	}
+	if status := service.ValidateTLSCertificate(&cert, host, time.Now()); status != service.CertStatusValid {
+		return fmt.Errorf("certificate for %q is not valid (%s); keeping the current pair", host, status)
+	}
+	h.Swap(&cert)
+	return nil
+}
+
+// SwapValidated is LoadValidated for an already-loaded pair.
+func (h *certHolder) SwapValidated(cert *tls.Certificate, host string) error {
+	if status := service.ValidateTLSCertificate(cert, host, time.Now()); status != service.CertStatusValid {
+		return fmt.Errorf("certificate for %q is not valid (%s)", host, status)
+	}
+	h.Swap(cert)
+	return nil
+}
+
+// Leaf returns the currently held leaf, or nil.
+func (h *certHolder) Leaf() *x509.Certificate {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return service.CertificateLeaf(h.cert)
+}
+
+// Status validates the held pair for host (service.CertStatus*).
+func (h *certHolder) Status(host string) string {
+	if h == nil {
+		return service.CertStatusMissing
+	}
+	return service.ValidateCertificateLeaf(h.Leaf(), host, time.Now())
+}
+
+// NewCertHolder builds an empty holder. Main creates the panel
+// holder before the DNS server so DoT/DoH and the panel listener
+// share one GetCertificate closure: a panel/IP issuance or
+// renewal then reaches 853/8443 by hot-swap, with no restart,
+// whenever dot_domain is empty.
+func NewCertHolder() *certHolder { return newCertHolder(nil) }
+
 // SetACMEManager attaches the embedded ACME client (test seam: nil in
 // harnesses that never issue).
 func (ws *WebServer) SetACMEManager(m *acme.Manager) {
@@ -106,4 +160,40 @@ func NewCertHolderLoading(certPath, keyPath string) *certHolder {
 func (ws *WebServer) SetDOTCertHolder(h *certHolder, rebind func(src *certHolder) error) {
 	ws.dotCertHolder = h
 	ws.dnsRebind = rebind
+}
+
+// SetTransportHooks wires the live DoT/DoH listener state and the
+// ensure-listener publish path (main: dns.Server.TransportsState /
+// EnsureTLSListeners). Without them the portal cannot claim a
+// listener is ready, and a first certificate cannot bind a
+// listener that was deferred at boot.
+func (ws *WebServer) SetTransportHooks(state func() (dohRunning, dotRunning, available bool), ensure func(host string) error) {
+	ws.transportState = state
+	ws.transportEnsure = ensure
+}
+
+// publishTransportCert is called after every panel/IP/dot
+// certificate apply: hot-swap already updated live handshakes via
+// the shared holder; ensure binds any listener that was deferred
+// for lack of a valid pair. Already-running listeners are not
+// restarted.
+func (ws *WebServer) publishTransportCert() {
+	if ws.transportEnsure == nil {
+		return
+	}
+	// The current transport name travels with the publish so a
+	// panel-domain rename updates the coverage target too.
+	host := ""
+	if ws.tlsSettings != nil {
+		host = ws.tlsSettings.GetDoTDomain()
+		if host == "" {
+			host = ws.tlsSettings.GetDomain()
+		}
+	}
+	if host == "" && ws.settings != nil {
+		host = ws.settings.GetPublicIP()
+	}
+	if err := ws.transportEnsure(host); err != nil {
+		log.Printf("[TLS] certificate published but a DoT/DoH listener could not start: %v", err)
+	}
 }
