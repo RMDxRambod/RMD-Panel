@@ -523,3 +523,17 @@ class LorenaCommandTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class NodePortListTest(unittest.TestCase):
+    def test_only_real_ports_with_reasons(self):
+        src = (ROOT / "scripts/install-rmd-node.sh").read_text()
+        self.assertIn('CORE_PORTS="53 80 443"', src)
+        self.assertIn('EXTRA_PORTS="853 8443 5222 5223 2099 8393"', src)
+        for label in ("853 (DoT)", "8443 (DoH)", "5222 (چت بازی XMPP)",
+                      "5223 (چت بازی TLS)", "2099 (Riot RTM)",
+                      "8393 (Riot patcher)", "--disable-extra-ports",
+                      "نصاب فایروال را دست نمی‌زند"):
+            self.assertIn(label, src)
+        # Installer never opens firewall ports itself.
+        self.assertNotIn("ufw allow", src)
+        self.assertNotIn("firewall-cmd", src)

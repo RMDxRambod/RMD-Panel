@@ -1,3 +1,14 @@
+# RMD PANEL v1.0.66
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.66
+
+- **پورت‌های نود شفاف شد**: پیام نصب دلیل هر پورت را می‌گوید — 53 DNS، 80 و 443 رلهٔ HTTP/SNI، 853 DoT، 8443 DoH، 5222 و 5223 چت بازی، 2099 و 8393 Riot — و نصاب فایروال را دست نمی‌زند و هیچ پورتی را خودش باز نمی‌کند؛ فقط bind می‌کند. برای فقط 53/80/443 گزینهٔ `--disable-extra-ports` هست.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.66: node ports explained at install — 53 DNS, 80/443 HTTP/SNI relay, 853 DoT, 8443 DoH, 5222/5223 game chat, 2099/8393 Riot. The installer never touches the firewall or opens ports itself; it only binds. Use --disable-extra-ports for 53/80/443 only. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.65
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

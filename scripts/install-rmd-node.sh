@@ -5598,9 +5598,9 @@ EOF_REINSTALL_DISK
     if [ "${DISABLE_EXTRA}" = "1" ]; then
         info "  پورت‌های اضافه خاموش‌اند؛ بعد از تأیید فقط 53/80/443 گرفته می‌شود."
     elif [ "${CERT_READY}" = "1" ]; then
-        info "  پورت‌های اضافهٔ همین IP بعد از تأیید: 853 (DoT)، 8443 (DoH)، 5222، 5223، 2099، 8393"
+        info "  پورت‌های اضافهٔ همین IP بعد از تأیید: 853 (DoT)، 8443 (DoH)، 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ نصاب فایروال را دست نمی‌زند و این‌ها را فقط bind می‌کند. برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
     else
-        info "  DoT/DoH خاموش است؛ پورت‌های بازی همین IP بعد از تأیید: 5222، 5223، 2099، 8393"
+        info "  DoT/DoH خاموش است؛ پورت‌های بازی همین IP بعد از تأیید: 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ نصاب فایروال را دست نمی‌زند. برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
     fi
     info "  پوشه: ${INST_DIR_REAL} | سرویس: ${INST_UNIT} | کاربر: ${INST_USER}"
     info "  سقف منابع: حافظه ${MEMORY_MAX}، CPU ${CPU_QUOTA}"
