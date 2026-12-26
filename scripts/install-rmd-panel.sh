@@ -1256,6 +1256,370 @@ panel_health_check() { # panel_health_check [expected_version]
     done
 }
 
+# ------------------------------------------------------------------------------
+# Round 19: default-node (built-in DNS/SNI engine) preflight + health.
+# The panel web port answering was the only health proof, and node
+# port conflicts (53/80/443/853/8443/game) were discovered only
+# after apt/config/env/resolver/firewall changes — or never, when
+# the engine failed to bind and the panel stayed up without DNS.
+# --with-node (separate node owns the ports) and a disabled
+# default node are a different topology: no port conflict is
+# claimed for them, and health reports the node as off instead of
+# demanding listeners.
+# ------------------------------------------------------------------------------
+
+# panel_control_default_node: "<enabled> <running>" (1/0) from the
+# running daemon's control socket — the DB-backed switch is
+# authoritative over config.json. Empty when unavailable.
+panel_control_default_node() {
+    local sock_path="${RMD_CTRL_SOCK:-/run/whiteprivatedns/control.sock}"
+    [ -S "${sock_path}" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    RMD_CTRL_SOCK="${sock_path}" python3 - <<'PYEOF' 2>/dev/null
+import json, os, socket
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(3)
+try:
+    sock.connect(os.environ["RMD_CTRL_SOCK"])
+    sock.sendall(b"GET /v1/settings HTTP/1.1\r\nHost: localhost\r\n"
+                 b"X-WhitePrivateDns-Control-Version: v1\r\n"
+                 b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+    data = b""
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+except OSError:
+    raise SystemExit(0)
+head, _, payload = data.partition(b"\r\n\r\n")
+if b" 200" not in head.split(b"\r\n", 1)[0]:
+    raise SystemExit(0)
+try:
+    settings = json.loads(payload)
+except Exception:
+    raise SystemExit(0)
+if "default_node_enabled" not in settings:
+    raise SystemExit(0)
+print("%d %d" % (1 if settings.get("default_node_enabled") else 0,
+                 1 if settings.get("default_node_running") else 0))
+PYEOF
+}
+
+# panel_default_node_state: on|off|unknown — the state this run
+# will leave the built-in node in. Explicit --with-node/
+# --without-node wins, then a pending desired-state marker, then
+# the running daemon's DB switch, then config.json's seed. A
+# fresh install defaults on. An existing config with no dns/
+# sniproxy switch and no running daemon is unknown (the DB may
+# hold either state), never guessed.
+panel_default_node_state() {
+    if [ "${WITH_NODE_GIVEN:-0}" = "1" ]; then
+        if [ "${WITH_NODE:-0}" = "1" ]; then
+            printf 'off'
+        else
+            printf 'on'
+        fi
+        return 0
+    fi
+    local marker="${INSTALL_DIR:-/opt/rmd-panel}/default-node.desired"
+    if [ -f "${marker}" ] && [ ! -L "${marker}" ]; then
+        case "$(head -n 1 "${marker}" 2>/dev/null | tr -d '[:space:]')" in
+            on) printf 'on'; return 0 ;;
+            off) printf 'off'; return 0 ;;
+        esac
+    fi
+    local control enabled running
+    control="$(panel_control_default_node)"
+    if [ -n "${control}" ]; then
+        enabled="${control%% *}"; running="${control#* }"
+        if [ "${enabled}" = "1" ]; then
+            printf 'on'
+        else
+            printf 'off'
+        fi
+        return 0
+    fi
+    local cfg="${INSTALL_DIR:-/opt/rmd-panel}/config.json"
+    if [ ! -f "${cfg}" ]; then
+        printf 'on'
+        return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "${cfg}" <<'PYEOF' 2>/dev/null || printf 'unknown'
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    print("unknown"); raise SystemExit(0)
+states = []
+for section in ("dns", "sniproxy"):
+    sec = cfg.get(section) if isinstance(cfg, dict) else None
+    if isinstance(sec, dict) and isinstance(sec.get("enabled"), bool):
+        states.append(sec["enabled"])
+if not states or len(set(states)) > 1:
+    print("unknown")
+else:
+    print("on" if states[0] else "off")
+PYEOF
+        return 0
+    fi
+    printf 'unknown'
+}
+
+# panel_default_node_ports: "dns dot doh http https game_tls
+# game_xmpp riot_rtm riot_patch" from config.json over the
+# built-in defaults. DNS/DoT/DoH 0 means the default; SNI/game
+# 0 means that listener is disabled (panel settings semantics).
+panel_default_node_ports() {
+    local cfg="${INSTALL_DIR:-/opt/rmd-panel}/config.json"
+    if [ -f "${cfg}" ] && command -v python3 >/dev/null 2>&1; then
+        python3 - "${cfg}" <<'PYEOF' 2>/dev/null && return 0
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    cfg = {}
+dns = cfg.get("dns") if isinstance(cfg, dict) else None
+sni = cfg.get("sniproxy") if isinstance(cfg, dict) else None
+dns = dns if isinstance(dns, dict) else {}
+sni = sni if isinstance(sni, dict) else {}
+def port(sec, key, default, zero_default):
+    try:
+        value = int(sec.get(key) or 0)
+    except Exception:
+        value = 0
+    if value == 0:
+        return default if zero_default else 0
+    if value < 0 or value > 65535:
+        return default if zero_default else 0
+    return value
+print("%d %d %d %d %d %d %d %d %d" % (
+    port(dns, "port", 53, True), port(dns, "dot_port", 853, True),
+    port(dns, "doh_port", 8443, True), port(sni, "http_port", 80, False),
+    port(sni, "https_port", 443, False),
+    port(sni, "game_chat_tls_port", 5223, False),
+    port(sni, "game_chat_xmpp_port", 5222, False),
+    port(sni, "riot_rtm_port", 2099, False),
+    port(sni, "riot_patcher_port", 8393, False)))
+PYEOF
+    fi
+    printf '53 853 8443 80 443 5223 5222 2099 8393'
+}
+
+# panel_node_listeners: TSV "proto addr port pid proc" from ss.
+# Non-zero when ss is missing or fails (caller warns explicitly
+# instead of silently skipping the check).
+panel_node_listeners() {
+    command -v ss >/dev/null 2>&1 || return 1
+    local out
+    out="$(ss -H -lntup 2>/dev/null || ss -H -lntu 2>/dev/null)" || return 1
+    printf '%s\n' "${out}" | awk '
+        NF >= 5 {
+            proto = $1; local = $5
+            n = split(local, parts, ":")
+            port = parts[n]
+            addr = substr(local, 1, length(local) - length(port) - 1)
+            gsub(/^\[|\]$/, "", addr)
+            proc = ""; pid = ""
+            if (match($0, /\(\("[^"]+"/)) {
+                proc = substr($0, RSTART + 3, RLENGTH - 4)
+            }
+            if (match($0, /pid=[0-9]+/)) {
+                pid = substr($0, RSTART + 4, RLENGTH - 4)
+            }
+            printf "%s\t%s\t%s\t%s\t%s\n", proto, addr, port, pid, proc
+        }'
+}
+
+# panel_node_preflight: read-only, before any change (apt,
+# config, env, resolver, firewall, binary). The legacy
+# whiteprivatedns service and foreign listeners on the default
+# node's ports stop the install here with nothing changed.
+panel_node_preflight() {
+    if systemctl is-active --quiet whiteprivatedns 2>/dev/null; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            warn "سرویس قدیمی whiteprivatedns روی این سرور فعال است؛ نصب واقعی قبل از هر تغییری متوقف می‌شود تا آن را متوقف کنید (systemctl stop whiteprivatedns)."
+            return 0
+        fi
+        die "سرویس قدیمی whiteprivatedns روی این سرور فعال است و پورت‌ها را گرفته است. اول آن را متوقف کنید (systemctl stop whiteprivatedns) و بعد دوباره اجرا کنید؛ چیزی تغییر نکرد."
+    fi
+    local state
+    state="$(panel_default_node_state)"
+    if [ "${state}" = "off" ]; then
+        info "نود پیش‌فرض داخلی خاموش است (--with-node یا تنظیم فعلی پنل)؛ پورت‌های 53/80/443 برای نود جدا می‌ماند و تعارض پورت نود برای پنل بررسی نمی‌شود."
+        return 0
+    fi
+    local listeners
+    if ! listeners="$(panel_node_listeners)"; then
+        warn "ابزار ss پیدا نشد یا اجرا نشد؛ اشغال‌بودن پورت‌های نود پیش‌فرض (53/80/443/853/8443) قبل از نصب بررسی نشد. اگر سرویسی آن‌ها را گرفته باشد نود داخلی بالا نمی‌آید و در بررسی سلامت پایان نصب صریح هشدار داده می‌شود."
+        return 0
+    fi
+    local dns dot doh http https gtls gxmpp rtm patch
+    read -r dns dot doh http https gtls gxmpp rtm patch <<EOF_NODE_PORTS
+$(panel_default_node_ports)
+EOF_NODE_PORTS
+    local main_pid=""
+    if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+        main_pid="$(systemctl show "${SERVICE_NAME}" \
+            --property=MainPID --value 2>/dev/null || true)"
+        case "${main_pid}" in ''|*[!0-9]*|0) main_pid="" ;; esac
+    fi
+    local specs="udp:${dns}:DNS tcp:${dns}:DNS tcp:${http}:HTTP tcp:${https}:HTTPS/SNI tcp:${dot}:DoT tcp:${doh}:DoH tcp:${gxmpp}:چت بازی tcp:${gtls}:چت بازی TLS tcp:${rtm}:بازی tcp:${patch}:بازی"
+    local conflicts="" separate_node=0 spec proto port label
+    local lproto laddr lport lpid lproc
+    for spec in ${specs}; do
+        proto="${spec%%:*}"; label="${spec##*:}"
+        port="$(printf '%s' "${spec}" | cut -d: -f2)"
+        case "${port}" in ''|*[!0-9]*|0) continue ;; esac
+        while IFS="$(printf '\t')" read -r lproto laddr lport lpid lproc; do
+            [ "${lproto}" = "${proto}" ] || continue
+            [ "${lport}" = "${port}" ] || continue
+            # Own panel already owning its node ports is the
+            # update case, not a conflict.
+            if [ -n "${main_pid}" ] && [ "${lpid}" = "${main_pid}" ]; then
+                continue
+            fi
+            # systemd-resolved stub: section 8 frees it before
+            # the daemon starts.
+            if [ "${port}" = "53" ]; then
+                case "${laddr}" in
+                    127.0.0.53|127.0.0.54) continue ;;
+                esac
+            fi
+            case "${lproc}" in
+                rmd-node*) separate_node=1 ;;
+            esac
+            conflicts="${conflicts}
+  - ${proto}/${port} (${label}) اشغال است${lproc:+ (پروسه: ${lproc}${lpid:+، pid ${lpid}})}"
+        done <<EOF_LISTENERS
+${listeners}
+EOF_LISTENERS
+    done
+    if [ -z "${conflicts}" ]; then
+        ok "preflight نود پیش‌فرض سالم است: پورت‌های DNS/SNI روی این سرور آزادند یا در اختیار خود پنل‌اند."
+        return 0
+    fi
+    if [ "${state}" = "unknown" ]; then
+        if [ "${separate_node}" = "1" ]; then
+            info "پورت‌های نود روی این سرور در اختیار نود جداست و وضعیت نود پیش‌فرض از کانفیگ معلوم نیست؛ نصب ادامه پیدا می‌کند و سلامت نود در پایان صریح بررسی می‌شود."
+        else
+            warn "وضعیت نود پیش‌فرض از کانفیگ معلوم نیست و این پورت‌ها اشغال‌اند:${conflicts}
+اگر نود پیش‌فرض در دیتابیس پنل فعال باشد بالا نمی‌آید؛ سلامت نود در پایان نصب صریح بررسی و هشدار داده می‌شود."
+        fi
+        return 0
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        warn "پورت‌های نود پیش‌فرض داخلی پنل اشغال‌اند:${conflicts}
+نصب واقعی قبل از هر تغییری متوقف می‌شود؛ سرویس اشغال‌کننده را متوقف کنید یا با --with-node اجرا کنید تا نود پیش‌فرض خاموش شود و پورت‌ها برای نود جدا بماند."
+        return 0
+    fi
+    die "پورت‌های نود پیش‌فرض داخلی پنل اشغال‌اند و نصب قبل از هر تغییری متوقف شد:${conflicts}
+سرویس اشغال‌کننده را متوقف کنید، یا اگر نود جدا روی همین سرور می‌خواهید با --with-node اجرا کنید تا نود پیش‌فرض خاموش شود و پورت‌ها برای نود جدا بماند. چیزی تغییر نکرد و سرویس دیگری دست نخورد."
+}
+
+# panel_default_node_health: DNS/SNI engine proof after the web
+# health passes. Sets NODE_HEALTH_RESULT=ok|off|failed|unknown
+# and returns non-zero for failed/unknown so the caller warns
+# explicitly instead of announcing a silent web-only success.
+# The control socket's enabled+running is authoritative; ss
+# listener ownership is the fallback when it is unavailable.
+panel_default_node_health() {
+    NODE_HEALTH_RESULT="unknown"
+    local state
+    state="$(panel_default_node_state)"
+    local attempts="${RMD_PANEL_NODE_HEALTH_ATTEMPTS:-6}"
+    case "${attempts}" in ''|*[!0-9]*) attempts=6 ;; esac
+    [ "${attempts}" -ge 1 ] || attempts=1
+    local attempt=0 control enabled running
+    while [ "${attempt}" -lt "${attempts}" ]; do
+        attempt=$((attempt + 1))
+        control="$(panel_control_default_node)"
+        if [ -n "${control}" ]; then
+            enabled="${control%% *}"; running="${control#* }"
+            if [ "${state}" = "off" ]; then
+                if [ "${enabled}" = "0" ]; then
+                    NODE_HEALTH_RESULT="off"
+                    info "نود پیش‌فرض داخلی خاموش است؛ پورت‌های 53/80/443 برای نود جدا آزاد می‌ماند و سلامت پنل فقط وب است."
+                    return 0
+                fi
+                NODE_HEALTH_RESULT="failed"
+                warn "نود پیش‌فرض داخلی باید خاموش می‌بود (--with-node) ولی در پنل فعال گزارش شد؛ وضعیت نودها را در پنل بررسی کنید."
+                return 1
+            fi
+            if [ "${enabled}" = "1" ] && [ "${running}" = "1" ]; then
+                NODE_HEALTH_RESULT="ok"
+                ok "نود پیش‌فرض داخلی فعال است و موتور DNS/SNI آن در حال اجراست."
+                return 0
+            fi
+            if [ "${enabled}" = "0" ] && [ "${state}" = "unknown" ]; then
+                NODE_HEALTH_RESULT="off"
+                info "نود پیش‌فرض داخلی در پنل خاموش است؛ پورت‌های 53/80/443 برای نود جدا آزاد می‌ماند."
+                return 0
+            fi
+            # Enabled but not running (or expected on, reported
+            # off): retry briefly, the engine may still bind.
+            [ "${attempt}" -lt "${attempts}" ] && sleep 1
+            continue
+        fi
+        break
+    done
+    if [ -n "${control}" ]; then
+        NODE_HEALTH_RESULT="failed"
+        warn "پنل روی وب جواب می‌دهد ولی نود پیش‌فرض داخلی (DNS/SNI) در حال اجرا نیست؛ کاربر نود پیش‌فرض سرویس نمی‌گیرد. علت معمول اشغال‌بودن پورت‌های 53/80/443 است؛ لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
+        return 1
+    fi
+    if [ "${state}" = "off" ]; then
+        NODE_HEALTH_RESULT="off"
+        info "نود پیش‌فرض داخلی خاموش است؛ پورت‌های 53/80/443 برای نود جدا آزاد می‌ماند و سلامت پنل فقط وب است."
+        return 0
+    fi
+    # Fallback: core listeners owned by the panel MainPID.
+    local listeners main_pid=""
+    if ! listeners="$(panel_node_listeners)"; then
+        NODE_HEALTH_RESULT="unknown"
+        warn "سلامت نود پیش‌فرض داخلی (DNS/SNI) بررسی نشد: سوکت کنترل پنل و ابزار ss در دسترس نیستند؛ فقط سلامت وب پنل تأیید شده است. وضعیت نود را در پنل بررسی کنید."
+        return 1
+    fi
+    main_pid="$(systemctl show "${SERVICE_NAME}" \
+        --property=MainPID --value 2>/dev/null || true)"
+    case "${main_pid}" in ''|*[!0-9]*|0) main_pid="" ;; esac
+    local dns dot doh http https gtls gxmpp rtm patch
+    read -r dns dot doh http https gtls gxmpp rtm patch <<EOF_NODE_PORTS2
+$(panel_default_node_ports)
+EOF_NODE_PORTS2
+    local spec proto port found missing="" foreign=""
+    local lproto laddr lport lpid lproc
+    for spec in "udp:${dns}" "tcp:${dns}" "tcp:${http}" "tcp:${https}"; do
+        proto="${spec%%:*}"; port="${spec##*:}"
+        case "${port}" in ''|*[!0-9]*|0) continue ;; esac
+        found=0
+        while IFS="$(printf '\t')" read -r lproto laddr lport lpid lproc; do
+            [ "${lproto}" = "${proto}" ] || continue
+            [ "${lport}" = "${port}" ] || continue
+            if [ -n "${main_pid}" ] && [ "${lpid}" = "${main_pid}" ]; then
+                found=1
+            elif [ -n "${lpid}" ]; then
+                foreign="${foreign} ${proto}/${port}"
+            else
+                found=2
+            fi
+        done <<EOF_LISTENERS2
+${listeners}
+EOF_LISTENERS2
+        [ "${found}" = "0" ] && missing="${missing} ${proto}/${port}"
+        [ "${found}" = "2" ] && missing="${missing} ${proto}/${port}(مالک نامشخص)"
+    done
+    if [ -z "${missing}" ] && [ -z "${foreign}" ]; then
+        NODE_HEALTH_RESULT="ok"
+        ok "نود پیش‌فرض داخلی فعال است و شنونده‌های DNS/SNI در اختیار خود پنل‌اند."
+        return 0
+    fi
+    NODE_HEALTH_RESULT="failed"
+    warn "پنل روی وب جواب می‌دهد ولی سلامت نود پیش‌فرض داخلی (DNS/SNI) تأیید نشد${missing:+؛ شنوندهٔ خود پنل پیدا نشد:${missing}}${foreign:+؛ پورت در اختیار پروسهٔ دیگری است:${foreign}}. کاربر نود پیش‌فرض ممکن است سرویس نگیرد؛ لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
+    return 1
+}
+
 # کپی یک فایل داخل بکاپ pre-update بدون دنبال‌کردن symlink: منبع
 # symlink (کاشته‌شده در پوشهٔ قابل‌نوشتن سرویس) کپی نمی‌شود و مقصد هم
 # اول پاک می‌شود تا cp از روی symlink مقصد روی فایل دیگری ننویسد.
@@ -2818,6 +3182,13 @@ if [ -n "${DISK_FREE_GB:-}" ] && [ "${DISK_FREE_GB}" -lt 10 ] 2>/dev/null; then
 fi
 
 
+# Round 19: default-node port preflight + legacy-service check
+# BEFORE any change (apt, config, env, resolver, firewall,
+# binary). --with-node / disabled default node skip the port
+# claim; a foreign listener on 53/80/443/... stops here with
+# nothing changed instead of surfacing after the install.
+panel_node_preflight
+
 # ۲) وابستگی‌های حداقلی ---------------------------------------------------------
 need_pkgs=""
 command -v curl >/dev/null 2>&1 || need_pkgs="${need_pkgs} curl"
@@ -3731,6 +4102,14 @@ if [ "${PANEL_ANSWERED}" != "1" ]; then
     die "${HEALTH_WHY} و نصب کامل نشد. لاگ را ببینید: journalctl -u ${SERVICE_NAME} -n 50 --no-pager — اگر خطای گواهی/دامنه بود، رکورد A و بازبودن پورت ۸۰ را بررسی کنید."
 fi
 ok "سرویس RMD PANEL فعال است و پنل روی پورت ${PANEL_PORT} جواب می‌دهد."
+# Round 19: web health alone is not node health. Prove the
+# default node's DNS/SNI engine too (or that it is deliberately
+# off for a separate node); a failure is an explicit warning
+# repeated in the final summary, never a silent success.
+DEFAULT_NODE_HEALTH_WARN=0
+if ! panel_default_node_health; then
+    DEFAULT_NODE_HEALTH_WARN=1
+fi
 # Prune only after the new version proved healthy, keep current + 2,
 # and never recurse through a planted symlink.
 if [ -n "${BACKUP_DIR}" ] && [ -d "${INSTALL_DIR}/backups" ] \
@@ -3819,6 +4198,9 @@ fi
 echo
 info "════════════════════════════════════════════════════════════"
 ok "نصب RMD PANEL تمام شد."
+if [ "${DEFAULT_NODE_HEALTH_WARN:-0}" = "1" ]; then
+    warn "هشدار: سلامت نود پیش‌فرض داخلی (DNS/SNI) تأیید نشد؛ پنل روی وب سالم است ولی کاربر نود پیش‌فرض ممکن است سرویس نگیرد. وضعیت نودها را در پنل و لاگ را بررسی کنید: journalctl -u ${SERVICE_NAME} -n 80 --no-pager"
+fi
 echo
 if [ "${IP_MODE}" = "1" ]; then
     echo "  حالت نصب:          روی IP سرور (بدون دامنه، گواهی IP خودکار)"

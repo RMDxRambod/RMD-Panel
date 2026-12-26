@@ -47,7 +47,7 @@ class Transports1038Test(NodeModeTest):
         resp = self.client.request("GET", "/admin/nodes")
         self.assertEqual(resp["status"], 200)
         self.assertIn("riotgames.com", resp["body"])
-        self.assertIn("Live query log", resp["body"])
+        self.assertIn("Live queries", resp["body"])
         self.assertIn("DoH", resp["body"])
         resp = self.client.request("GET", "/admin/nodes?live=1")
         # Smart live-refresh (defers while typing/modal), never a

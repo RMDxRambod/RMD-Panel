@@ -151,6 +151,16 @@ body {
   margin-bottom: 16px;
 }
 
+/* Checked radio-button text and switch inner text sit on/against
+   the neon: use the contrast-clamped variants, not raw turquoise
+   (antd derives both from colorPrimary/colorTextLightSolid). */
+.ant-radio-group:not(.ant-radio-group-solid) .ant-radio-button-wrapper-checked:not(.ant-radio-button-wrapper-disabled) {
+  color: var(--neon-text, #0e7490);
+}
+.ant-switch-checked .ant-switch-inner {
+  color: var(--on-neon, #041016);
+}
+
 /* Tabs: no heavy ink bar glow; simple text tabs. */
 .ant-tabs .ant-tabs-tab {
   font-size: 14px;
@@ -447,7 +457,8 @@ video {
   border: 1px solid rgba(148, 163, 184, 0.14);
   border-radius: 13px;
   background: rgba(255, 255, 255, 0.015);
-  white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
 }
 .rmd-side-brand-name {
   display: block;
@@ -455,20 +466,29 @@ video {
   font-size: 14.5px;
   line-height: 1.35;
   letter-spacing: 0.4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .rmd-side-brand-sub {
   display: block;
   font-size: 11.5px;
   line-height: 1.4;
-  opacity: 0.55;
+  /* No opacity fade: 55% of the secondary colour measured under
+     4.5:1 in both modes; the token colour alone is the muted. */
+  color: var(--rmd-brand-sub, inherit);
+  white-space: normal;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
+html[data-theme='light'] .rmd-side-brand-sub { --rmd-brand-sub: #46566e; }
+html:not([data-theme='light']) .rmd-side-brand-sub { --rmd-brand-sub: rgba(226, 232, 240, 0.72); }
 .ant-menu .ant-menu-item-group-title {
   padding: 14px 12px 5px;
   font-size: 12px;
   font-weight: 700;
-  opacity: 0.55;
+  /* Colour comes from the Menu groupTitleColor token; an extra
+     opacity fade pushed it under 4.5:1 in both modes. */
 }
 .ant-menu-inline .ant-menu-submenu-title {
   height: 40px;

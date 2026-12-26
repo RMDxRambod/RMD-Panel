@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -168,6 +169,24 @@ func (ws *WebServer) viewReseller(r *database.Reseller, now int64) resellerView 
 		st.Shop.ensure()
 		v.BotMessageEffects = st.Shop.MessageEffects
 		v.BotReactions = st.Shop.Reactions
+		// Round 19: the scoped shop config is what the reseller
+		// bot actually runs with, so the portal view reads
+		// pause/FAQ/banner/referral from there. The reseller row
+		// is only the legacy fallback for values never seeded
+		// into the shop yet (syncResellerShopConfig mirrors the
+		// shop back onto the row after every scoped pass).
+		if st.Shop.PauseDNS {
+			v.BotPauseDNS = true
+		}
+		if st.Shop.ReferralPercent != 0 {
+			v.BotReferralPercent = st.Shop.ReferralPercent
+		}
+		if faq := st.Shop.Texts["faq"]; faq != "" {
+			v.BotFAQ = faq
+		}
+		if banner := st.Shop.Texts["banner"]; banner != "" {
+			v.BotBanner = banner
+		}
 	}
 	return v
 }
@@ -1265,17 +1284,54 @@ func (ws *WebServer) resellerClientExpiryCap(reseller *database.Reseller, now in
 // allowed plan, service active for new users, user cap (legacy/
 // trial always, PAYG when the offer/admin set it), allocated-
 // traffic cap and expiry cap.
+// defaultNodeChoiceFor resolves an empty node choice (the
+// portal's "default node" option) to a node that can actually
+// serve this reseller's users (round 19): the built-in default
+// node only when it is assigned to a master-mode panel, else
+// the first allowed node (like bot provisioning), else "" —
+// no serving node exists and the create must refuse instead of
+// minting a dead user PAYG then bills for.
+func (ws *WebServer) defaultNodeChoiceFor(reseller *database.Reseller) string {
+	allowed := ws.allowedNodeIDsFor(reseller)
+	for _, id := range allowed {
+		if id == database.DefaultInternalNodeID {
+			return id
+		}
+	}
+	if len(allowed) > 0 {
+		return allowed[0]
+	}
+	return ""
+}
+
 func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in resellerClientInput, existing *database.Client, now int64) error {
-	if in.NodeID != "" {
+	{
+		// Round 19: an empty NodeID means the built-in default
+		// node, which only serves master-mode panels it was
+		// assigned to. Own-mode / unassigned panels used to mint
+		// users on it that no engine ever served, while PAYG
+		// billed the per-user fee. Editing a user already on
+		// that node is grandfathered (never trapped), creating
+		// or moving onto it is not.
+		effectiveNode := in.NodeID
+		if effectiveNode == "" {
+			effectiveNode = database.DefaultInternalNodeID
+		}
 		allowed := false
 		for _, id := range ws.allowedNodeIDsFor(reseller) {
-			if id == in.NodeID {
+			if id == effectiveNode {
 				allowed = true
 			}
 		}
-		grandfathered := existing != nil && existing.NodeID == in.NodeID
+		grandfathered := existing != nil &&
+			(existing.NodeID == in.NodeID ||
+				(in.NodeID == "" && existing.NodeID == database.DefaultInternalNodeID) ||
+				(existing.NodeID == "" && in.NodeID == database.DefaultInternalNodeID))
 		if !allowed && !grandfathered {
-			return fmt.Errorf("این نود به شما اختصاص داده نشده است")
+			if len(ws.allowedNodeIDsFor(reseller)) == 0 {
+				return fmt.Errorf("هنوز نودی برای پنل شما فعال نیست؛ اول نود وصل کنید یا از مدیر بخواهید نود اختصاص دهد، بعد کاربر بسازید")
+			}
+			return fmt.Errorf("این نود به شما اختصاص داده نشده است؛ یک نود مجاز انتخاب کنید")
 		}
 	}
 	plan := in.ProfilePlan
@@ -1327,7 +1383,13 @@ func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in res
 		}
 		return fmt.Errorf("موجودی کیف پول پنل تمام شده است؛ اول کیف پول پنل را شارژ کنید")
 	}
-	clients, _ := ws.db.ListClientsRaw()
+	// Round 19: fail closed. Swallowing this error counted zero
+	// users / zero allocated traffic, so a transient read failure
+	// waved creates straight past the user and traffic caps.
+	clients, err := ws.db.ListClientsRaw()
+	if err != nil {
+		return internalOpErr(fmt.Errorf("cap check unavailable: %w", err))
+	}
 	users := 0
 	var allocated int64
 	for _, c := range clients {
@@ -1377,6 +1439,12 @@ func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resell
 		return nil, fmt.Errorf("نماینده پیدا نشد؛ ممکن است حذف شده باشد")
 	}
 	reseller = fresh
+	if in.NodeID == "" {
+		// Round 19: "default node" resolves to a node that can
+		// serve this panel (see defaultNodeChoiceFor); when none
+		// exists the cap check below refuses the dead user.
+		in.NodeID = ws.defaultNodeChoiceFor(reseller)
+	}
 	if err := ws.checkResellerClientCaps(reseller, in, nil, now); err != nil {
 		return nil, err
 	}
@@ -1567,6 +1635,31 @@ func (ws *WebServer) ownClient(reseller *database.Reseller, id string) (*databas
 	return client, true
 }
 
+var errRenewExpiryPast = errors.New("renewal expiry is in the past")
+
+// mutateOwnClient applies fn to the reseller's client in ONE
+// write transaction (round 19): toggle/renew/reset/edit used to
+// SaveClient a snapshot read before the request, so a delete
+// landing in between was undone by the upsert — the user came
+// back. MutateClient refuses a deleted row (ErrClientNotFound)
+// and fn re-checks ownership on the freshest record.
+func (ws *WebServer) mutateOwnClient(reseller *database.Reseller, id string, fn func(*database.Client) error) (*database.Client, error) {
+	return ws.db.MutateClient(id, func(c *database.Client) error {
+		if c.OwnerResellerID != reseller.ID {
+			return database.ErrClientNotFound
+		}
+		return fn(c)
+	})
+}
+
+func writeMutateClientErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, database.ErrClientNotFound) {
+		httpx.WriteJSONError(w, http.StatusNotFound, "کاربر پیدا نشد")
+		return
+	}
+	httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+}
+
 func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Request, reseller *database.Reseller) {
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/reseller/clients/"), "/")
 	parts := strings.Split(rest, "/")
@@ -1600,13 +1693,17 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 				return
 			}
-			client.Enabled = *in.Enabled
-			client.ServiceSuspended = false
-			client.StoredEnabled = *in.Enabled
-			if err := ws.db.SaveClient(*client); err != nil {
-				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			updated, err := ws.mutateOwnClient(reseller, client.ID, func(c *database.Client) error {
+				c.Enabled = *in.Enabled
+				c.ServiceSuspended = false
+				c.StoredEnabled = *in.Enabled
+				return nil
+			})
+			if err != nil {
+				writeMutateClientErr(w, err)
 				return
 			}
+			client = updated
 		case "renew":
 			var in struct {
 				ExtendDays int `json:"extend_days"`
@@ -1615,7 +1712,14 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 				httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 				return
 			}
-			if in.ExtendDays <= 0 {
+			// Round 19: a negative extend_days used to silently
+			// become +30 (the admin path already rejects it).
+			// Omitted/zero keeps the historical 30-day default.
+			if in.ExtendDays < 0 {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "extend_days must be a positive number of days")
+				return
+			}
+			if in.ExtendDays == 0 {
 				in.ExtendDays = 30
 			}
 			if err := checkDaysCap(in.ExtendDays); err != nil {
@@ -1626,22 +1730,42 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 				return
 			}
-			base := now
-			if !client.ExpiresAt.IsZero() && client.ExpiresAt.Unix() > base {
-				base = client.ExpiresAt.Unix()
-			}
-			expiry := base + int64(in.ExtendDays)*86400
-			if capAt := ws.resellerClientExpiryCap(reseller, now); capAt > 0 && expiry > capAt {
-				expiry = capAt
-			}
-			client.ExpiresAt = time.Unix(expiry, 0)
-			client.Enabled = true
-			client.ServiceSuspended = false
-			client.StoredEnabled = true
-			if err := ws.db.SaveClient(*client); err != nil {
-				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			capAt := ws.resellerClientExpiryCap(reseller, now)
+			// Round 19: when the panel term already ran out, the
+			// cap clamped the renewal expiry into the past and
+			// the handler still answered success with a dead
+			// user. Refuse clearly; nothing is saved.
+			if capAt > 0 && capAt <= now {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "مدت پنل شما تمام شده است؛ برای تمدید کاربر اول پنل را تمدید کنید")
 				return
 			}
+			updated, err := ws.mutateOwnClient(reseller, client.ID, func(c *database.Client) error {
+				base := now
+				if !c.ExpiresAt.IsZero() && c.ExpiresAt.Unix() > base {
+					base = c.ExpiresAt.Unix()
+				}
+				expiry := base + int64(in.ExtendDays)*86400
+				if capAt > 0 && expiry > capAt {
+					expiry = capAt
+				}
+				if expiry <= now {
+					return errRenewExpiryPast
+				}
+				c.ExpiresAt = time.Unix(expiry, 0)
+				c.Enabled = true
+				c.ServiceSuspended = false
+				c.StoredEnabled = true
+				return nil
+			})
+			if err != nil {
+				if errors.Is(err, errRenewExpiryPast) {
+					httpx.WriteJSONError(w, http.StatusBadRequest, "مدت پنل شما تمام شده است؛ برای تمدید کاربر اول پنل را تمدید کنید")
+					return
+				}
+				writeMutateClientErr(w, err)
+				return
+			}
+			client = updated
 			if err := ws.trackResellerUserBillingErr(client.ID, reseller.ID, now); err != nil {
 				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 				return
@@ -1659,19 +1783,23 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			if ws.clients != nil {
 				ws.clients.DiscardPendingTraffic(client.ID)
 			}
-			client.TrafficUsedBytes = 0
-			// Strictly increasing: the node applies a reset only
-			// when the stamp advances past the last one it saw,
-			// so a second reset in the same second still counts.
-			if now <= client.TrafficManualResetAt {
-				client.TrafficManualResetAt++
-			} else {
-				client.TrafficManualResetAt = now
-			}
-			if err := ws.db.SaveClient(*client); err != nil {
-				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			updated, err := ws.mutateOwnClient(reseller, client.ID, func(c *database.Client) error {
+				c.TrafficUsedBytes = 0
+				// Strictly increasing: the node applies a reset only
+				// when the stamp advances past the last one it saw,
+				// so a second reset in the same second still counts.
+				if now <= c.TrafficManualResetAt {
+					c.TrafficManualResetAt++
+				} else {
+					c.TrafficManualResetAt = now
+				}
+				return nil
+			})
+			if err != nil {
+				writeMutateClientErr(w, err)
 				return
 			}
+			client = updated
 		case "regenerate-register-secret":
 			// The reseller re-issues their own buyer's registration
 			// secret (lost/leaked) without master involvement; the
@@ -1757,8 +1885,14 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			return
 		}
 		oldNodeID := client.NodeID
-		if !present("node_id") || in.NodeID == "" {
+		if !present("node_id") {
 			in.NodeID = client.NodeID
+		} else if in.NodeID == "" {
+			// Round 19: an explicit empty node_id is the portal's
+			// "default node" choice, not "keep the old node" —
+			// resolve it to a serving node; "" here means none
+			// exists and the cap check refuses the move.
+			in.NodeID = ws.defaultNodeChoiceFor(reseller)
 		}
 		if !present("profile_plan") || in.ProfilePlan == "" {
 			in.ProfilePlan = client.ProfilePlan
@@ -1784,31 +1918,40 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 			return
 		}
-		if present("name") && in.Name != "" {
-			client.Name = in.Name
-		}
-		client.NodeID = in.NodeID
-		client.ProfilePlan = in.ProfilePlan
-		client.TrafficLimitGB = in.TrafficLimitGB
-		client.MaxClients = in.effectiveMaxClients()
-		if present("custom_policies") && in.CustomPolicies != nil {
-			client.CustomPolicies = in.CustomPolicies
-		}
-		if present("note") {
-			client.Note = in.Note
-		}
-		if in.Days > 0 {
-			expiry := now + int64(in.Days)*86400
-			// Expiry cap, exactly like create/renew.
-			if capAt := ws.resellerClientExpiryCap(reseller, now); capAt > 0 && expiry > capAt {
-				expiry = capAt
-			}
-			client.ExpiresAt = time.Unix(expiry, 0)
-		}
-		if err := ws.db.SaveClient(*client); err != nil {
-			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+		capAt := ws.resellerClientExpiryCap(reseller, now)
+		if in.Days > 0 && capAt > 0 && capAt <= now {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "مدت پنل شما تمام شده است؛ برای تمدید کاربر اول پنل را تمدید کنید")
 			return
 		}
+		updated, err := ws.mutateOwnClient(reseller, client.ID, func(c *database.Client) error {
+			if present("name") && in.Name != "" {
+				c.Name = in.Name
+			}
+			c.NodeID = in.NodeID
+			c.ProfilePlan = in.ProfilePlan
+			c.TrafficLimitGB = in.TrafficLimitGB
+			c.MaxClients = in.effectiveMaxClients()
+			if present("custom_policies") && in.CustomPolicies != nil {
+				c.CustomPolicies = in.CustomPolicies
+			}
+			if present("note") {
+				c.Note = in.Note
+			}
+			if in.Days > 0 {
+				expiry := now + int64(in.Days)*86400
+				// Expiry cap, exactly like create/renew.
+				if capAt > 0 && expiry > capAt {
+					expiry = capAt
+				}
+				c.ExpiresAt = time.Unix(expiry, 0)
+			}
+			return nil
+		})
+		if err != nil {
+			writeMutateClientErr(w, err)
+			return
+		}
+		client = updated
 		// A move between nodes bumps both gateways: the old one
 		// must drop the user, the new one must pick them up.
 		var bumpErr error
@@ -1948,6 +2091,14 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 				return
 			}
 		}
+		// Round 19: an out-of-range referral percent used to be
+		// stored verbatim; the startup cross-ref check then
+		// refused to boot the panel (101 = dead on restart).
+		if present("bot_referral_percent") &&
+			(in.BotReferralPercent < 0 || in.BotReferralPercent > 100) {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "درصد کمیسیون زیرمجموعه‌گیری باید بین ۰ تا ۱۰۰ باشد")
+			return
+		}
 		if reseller.SubLocked {
 			brandChanged :=
 				(present("brand_name") && in.BrandName != reseller.BrandName) ||
@@ -2062,12 +2213,19 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, saveErr)
 			return
 		}
-		if present("bot_message_effects") || present("bot_reactions") {
-			// The reseller bot's own effects/reactions live in its
-			// scoped shop config, separate from the master bot.
+		if present("bot_message_effects") || present("bot_reactions") ||
+			in.BotPauseDNS != nil || present("bot_faq") ||
+			present("bot_banner") || present("bot_referral_percent") {
+			// The reseller bot's own effects/reactions — and, since
+			// round 19, its pause switch, FAQ, banner and referral
+			// percent — live in its scoped shop config, separate
+			// from the master bot: that is what the runtime reads.
+			// The old code stored pause/FAQ/banner/percent only on
+			// the reseller row and answered 200 while the bot kept
+			// running with the old shop values (and the next scoped
+			// pass mirrored the stale percent back over the row).
 			// A load/save failure is reported, never dressed as
-			// success (round 18, Go7): the old code swallowed both
-			// errors and answered 200 with the old values.
+			// success (round 18, Go7).
 			ws.salesBotMu.Lock()
 			st, err := ws.loadSalesBotStateForScopeErr(reseller.ID)
 			if err == nil && st == nil {
@@ -2081,12 +2239,30 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 				if present("bot_reactions") {
 					st.Shop.Reactions = sanitizeReactions(in.BotReactions)
 				}
+				if in.BotPauseDNS != nil {
+					st.Shop.PauseDNS = *in.BotPauseDNS
+				}
+				if present("bot_referral_percent") {
+					st.Shop.ReferralPercent = in.BotReferralPercent
+				}
+				if present("bot_faq") {
+					if st.Shop.Texts == nil {
+						st.Shop.Texts = map[string]string{}
+					}
+					st.Shop.Texts["faq"] = in.BotFAQ
+				}
+				if present("bot_banner") {
+					if st.Shop.Texts == nil {
+						st.Shop.Texts = map[string]string{}
+					}
+					st.Shop.Texts["banner"] = in.BotBanner
+				}
 				err = ws.saveSalesBotStateForScope(reseller.ID, st)
 			}
 			ws.salesBotMu.Unlock()
 			if err != nil {
 				httpx.WriteJSONError(w, http.StatusInternalServerError,
-					"ذخیرهٔ افکت/ری‌اکشن ربات انجام نشد؛ دوباره تلاش کنید / Saving bot effects/reactions failed; please retry")
+					"ذخیرهٔ تنظیمات ربات انجام نشد؛ دوباره تلاش کنید / Saving bot settings failed; please retry")
 				return
 			}
 		}

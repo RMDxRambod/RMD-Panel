@@ -137,7 +137,7 @@ function RecentQueriesCard({ fa }: { fa: boolean }) {
       title={fa ? '۵ کوئری اخیر' : 'Last 5 queries'}
       extra={
         <Button type="link" size="small" onClick={() => nav('/logs')}>
-          {fa ? 'لاگ زنده' : 'Live log'}
+          {fa ? 'کوئری‌های زنده' : 'Live queries'}
         </Button>
       }
     >
@@ -146,11 +146,11 @@ function RecentQueriesCard({ fa }: { fa: boolean }) {
           description={
             status === 'reconnecting'
               ? fa
-                ? `اتصال لاگ قطع است؛ تلاش مجدد تا ${Math.max(retryIn, 0)} ثانیه دیگر`
-                : `Log stream disconnected; retrying in ${Math.max(retryIn, 0)}s`
+                ? `اتصال کوئری‌های زنده قطع است؛ تلاش مجدد تا ${Math.max(retryIn, 0)} ثانیه دیگر`
+                : `Live queries disconnected; retrying in ${Math.max(retryIn, 0)}s`
               : status === 'connecting'
                 ? fa
-                  ? 'در حال اتصال به لاگ زنده…'
+                  ? 'در حال اتصال به کوئری‌های زنده…'
                   : 'Connecting to the live log…'
                 : fa
                   ? 'هنوز کوئری‌ای نیامده است'

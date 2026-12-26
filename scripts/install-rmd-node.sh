@@ -182,6 +182,11 @@ NEW_TOKEN_GIVEN=0
 NEW_TOKEN_PANEL=""
 ROTATION_DONE=0
 ROTATION_UNVERIFIED=0
+# Round 19: rotate killed by timeout/OOM/signal — the panel may
+# already have committed, so the outcome is UNKNOWN, never a
+# definite failure. Current data stays (snapshot restore could
+# resurrect the revoked old token and lock the node out).
+ROTATION_UNKNOWN=0
 REINSTALL_ROTATION_STARTED=0
 REINSTALL_KEEP_DATA_ON_ROLLBACK=0
 HEALTH_STABLE="${RMD_NODE_HEALTH_STABLE:-5}"
@@ -2286,10 +2291,29 @@ effective_ports() {
                 https_port) [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ] && https="${v}" ;;
                 tls_dot_port) [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ] && dot="${v}" ;;
                 tls_doh_port) [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ] && doh="${v}" ;;
-                game_chat_tls_port) game_tls="${v}" ;;
-                game_chat_xmpp_port) game_xmpp="${v}" ;;
-                riot_rtm_port) riot_rtm="${v}" ;;
-                riot_patcher_port) riot_patch="${v}" ;;
+                # Round 19: game ports follow the Go config
+                # exactly — 0 means the DEFAULT port (not
+                # disabled), negative means disabled, and an
+                # out-of-range value falls back to the default
+                # on rewrite. The old copy took 0 literally and
+                # preflight skipped a listener the node was
+                # about to bind.
+                game_chat_tls_port)
+                    if [ "${v}" -lt 0 ]; then game_tls=-1
+                    elif [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ]; then game_tls="${v}"
+                    fi ;;
+                game_chat_xmpp_port)
+                    if [ "${v}" -lt 0 ]; then game_xmpp=-1
+                    elif [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ]; then game_xmpp="${v}"
+                    fi ;;
+                riot_rtm_port)
+                    if [ "${v}" -lt 0 ]; then riot_rtm=-1
+                    elif [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ]; then riot_rtm="${v}"
+                    fi ;;
+                riot_patcher_port)
+                    if [ "${v}" -lt 0 ]; then riot_patch=-1
+                    elif [ "${v}" -ge 1 ] && [ "${v}" -le 65535 ]; then riot_patch="${v}"
+                    fi ;;
             esac
         done <<EOF_PORTS
 $(preserved_config_values "${cfg}" 2>/dev/null)
@@ -2298,6 +2322,48 @@ EOF_PORTS
     printf '%s %s %s %s %s %s %s %s %s' \
         "${dns}" "${http}" "${https}" "${dot}" "${doh}" \
         "${game_tls}" "${game_xmpp}" "${riot_rtm}" "${riot_patch}"
+}
+
+# preflight_dot_doh_will_run: will DoT/DoH actually bind after
+# this install? Yes when openssl can generate the instance pair,
+# when a custom tls cert/key pair in the existing config survives
+# the rewrite (write_node_config keeps it with or without
+# openssl — round 19: preflight used to skip DoT/DoH then and
+# miss the conflict), or when the default instance pair already
+# exists non-empty (ensure_node_certificate reuses it).
+preflight_dot_doh_will_run() {
+    command -v openssl >/dev/null 2>&1 && return 0
+    [ -n "${NAME:-}" ] || return 1
+    local inst_dir="${ROOT}/opt/rmd-node-${NAME}"
+    local cfg="${inst_dir}/node.json"
+    if [ -f "${cfg}" ] && [ ! -L "${cfg}" ]; then
+        local kv k v tls_cert="" tls_key=""
+        while IFS= read -r kv; do
+            k="${kv%%=*}"; v="${kv#*=}"
+            case "${k}" in
+                tls_cert_file) tls_cert="${v}" ;;
+                tls_key_file) tls_key="${v}" ;;
+            esac
+        done <<EOF_PF_TLS
+$(preserved_config_values "${cfg}" 2>/dev/null)
+EOF_PF_TLS
+        if [ -n "${tls_cert}" ] && [ -n "${tls_key}" ]; then
+            local cert_fs key_fs
+            case "${tls_cert}" in
+                /*) cert_fs="${ROOT}${tls_cert}" ;;
+                *) cert_fs="${inst_dir}/${tls_cert}" ;;
+            esac
+            case "${tls_key}" in
+                /*) key_fs="${ROOT}${tls_key}" ;;
+                *) key_fs="${inst_dir}/${tls_key}" ;;
+            esac
+            if [ -f "${cert_fs}" ] && [ -f "${key_fs}" ]; then
+                return 0
+            fi
+        fi
+    fi
+    [ -s "${inst_dir}/certs/node.crt" ] \
+        && [ -s "${inst_dir}/certs/node.key" ]
 }
 
 # Preflight کامل. اگر تعارض باشد با کد ۲ و گزارش فارسی تمام می‌شود؛ در این
@@ -2353,11 +2419,11 @@ EOF_PF_PORTS
     if [ "${DISABLE_EXTRA}" = "1" ]; then
         info "  پورت‌های اضافه (${pf_dot}/${pf_doh}/${pf_gxmpp}/${pf_gtls}/${pf_rtm}/${pf_patch}) خاموش‌اند و گرفته نمی‌شوند."
     else
-        if command -v openssl >/dev/null 2>&1 || { [ -n "${NAME}" ] && [ -f "${ROOT}/opt/rmd-node-${NAME}/certs/node.crt" ]; }; then
+        if preflight_dot_doh_will_run; then
             check_port tcp "${pf_dot}" "DNS-over-TLS"
             check_port tcp "${pf_doh}" "DNS-over-HTTPS"
         else
-            info "  openssl نیست؛ کلید/سرتیفیکیت ساخته نمی‌شود و DoT/DoH (${pf_dot}/${pf_doh}) خاموش می‌ماند، ولی اتصال و ${pf_dns}/${pf_http}/${pf_https} کار می‌کند."
+            info "  openssl نیست و جفت سرتیفیکیت موجودی هم نیست؛ کلید/سرتیفیکیت ساخته نمی‌شود و DoT/DoH (${pf_dot}/${pf_doh}) خاموش می‌ماند، ولی اتصال و ${pf_dns}/${pf_http}/${pf_https} کار می‌کند."
         fi
         # -1 یعنی آن شنونده در کانفیگ کاستوم خاموش است.
         [ "${pf_gxmpp}" -ge 1 ] 2>/dev/null && check_port tcp "${pf_gxmpp}" "چت بازی"
@@ -4163,11 +4229,15 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
         systemctl stop "${INST_UPDATE_UNIT}" >/dev/null 2>&1 || true
         systemctl disable "${INST_UPDATE_UNIT}" >/dev/null 2>&1 || true
     fi
+    # Round 19: track whether the binary actually rolled back,
+    # so the binary.sha256 pin below follows the binary that is
+    # really on disk (see the pin restore after the units).
+    local _bin_restored=0 _bin_want=""
     if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/bin.snapshot" ] \
         && [ -f "${INST_DIR}/bin/rmd-node.prev" ]; then
         # Verify the rollback binary against the checksum taken
         # at snapshot time before it replaces the running one.
-        local _bin_want _bin_got
+        local _bin_got
         _bin_want="$(cat "${backup_dir}/bin.sha256" 2>/dev/null || true)"
         _bin_got="$(sha256sum "${INST_DIR}/bin/rmd-node.prev" \
             2>/dev/null | awk '{print $1}')"
@@ -4184,6 +4254,9 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
                     2>/dev/null | awk '{print $1}')"
                 if [ "${#_bin_want}" -eq 64 ] && [ "${_bin_got}" != "${_bin_want}" ]; then
                     warn "باینری برگشته با checksum زمان بکاپ نمی‌خواند؛ وضعیت نود را بررسی کنید."
+                else
+                    _bin_restored=1
+                    [ "${#_bin_want}" -eq 64 ] || _bin_want="${_bin_got}"
                 fi
             else
                 warn "کپی باینری rollback کامل نشد؛ باینری فعلی ماند و .prev حفظ شد."
@@ -4191,6 +4264,7 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
         fi
     elif [ -n "${backup_dir}" ] && [ -f "${backup_dir}/bin.absent" ]; then
         rm -f "${INST_DIR}/bin/rmd-node" "${INST_DIR}/bin/rmd-node.new"
+        _bin_restored=1
     fi
     restore_backup_file "${backup_dir}" unit "${INST_UNIT_FILE}" 0644
     restore_backup_file "${backup_dir}" update-unit \
@@ -4199,6 +4273,41 @@ restore_existing_backup() { # restore_existing_backup <backup_dir>
         "${INST_UPDATE_PATH_FILE}" 0644
     restore_backup_file "${backup_dir}" update-helper \
         "${INST_UPDATE_HELPER}" 0755
+    # Round 19: the checksum pin rolls back with the binary.
+    # write_update_units pinned the NEW binary; without this the
+    # root helper refused the restored old binary against the
+    # new pin and staged updates/reinstalls dead-ended. Only a
+    # proven binary rollback moves the pin: when the binary
+    # restore failed, the current binary stays and its (new)
+    # pin is the one that matches it. Backups taken before the
+    # pin was snapshotted carry no pin record — re-pin to the
+    # verified restored binary instead. Operations that never
+    # touched the binary (add/delete connection) have neither
+    # record and leave the pin exactly as it is.
+    if [ "${_bin_restored}" = "1" ] && [ -n "${backup_dir}" ]; then
+        if [ -f "${backup_dir}/binary-sha256.prev" ] \
+            || [ -f "${backup_dir}/binary-sha256.absent" ]; then
+            restore_backup_file "${backup_dir}" binary-sha256 \
+                "${INST_ETC}/binary.sha256" 0600 \
+                || warn "رکورد checksum باینری (binary.sha256) برنگشت؛ آپدیت خودکار از پنل ممکن است باینری برگشته را قبول نکند. نصب‌کننده نود را یک بار با update اجرا کنید تا رکورد دوباره ثبت شود."
+        elif [ -f "${backup_dir}/bin.snapshot" ] \
+            && [ "${#_bin_want}" -eq 64 ]; then
+            local _pin_tmp=""
+            mkdir -p "${INST_ETC}"
+            _pin_tmp="$(mktemp "${INST_ETC}/.binary-sha.XXXXXX" 2>/dev/null || true)"
+            if [ -n "${_pin_tmp}" ] \
+                && printf '%s\n' "${_bin_want}" > "${_pin_tmp}"; then
+                chmod 0600 "${_pin_tmp}"
+                chown root:root "${_pin_tmp}" 2>/dev/null || true
+                fsync_path "${_pin_tmp}"
+                mv -f "${_pin_tmp}" "${INST_ETC}/binary.sha256"
+                fsync_path "${INST_ETC}"
+            else
+                [ -n "${_pin_tmp}" ] && rm -f "${_pin_tmp}"
+                warn "رکورد checksum باینری (binary.sha256) برای باینری برگشته ثبت نشد؛ آپدیت خودکار از پنل ممکن است آن را قبول نکند. نصب‌کننده نود را یک بار با update اجرا کنید تا رکورد دوباره ثبت شود."
+            fi
+        fi
+    fi
     if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/manifest.prev" ]; then
         backup_copy_validated "${backup_dir}/manifest.prev" \
             "${INST_MANIFEST}" 0600 || return 1
@@ -4291,24 +4400,75 @@ txn_rollback_install() {
 }
 
 TXN_NODE_NAME=""; TXN_DATA_DIR=""; TXN_ENTRY_EXISTS=0
-TXN_DATA_EXISTED=0; TXN_CRED_EXISTED=0
-txn_rollback_connection() {
-    restore_existing_backup "${TXN_BACKUP_DIR}"
+TXN_DATA_EXISTED=0; TXN_CRED_EXISTED=0; TXN_ENTRY_URL=""
+# rollback_add_connection <backup> <was_active> <entry_exists>
+# <node> <data_dir> <data_existed> <cred_existed> [entry_url]:
+# roll an add/join-connection attempt back AND prove it
+# (round 19). The old shape ignored every result and announced
+# "gateway به کانفیگ قبلی برگشت" even when the restore, the
+# restart or the config itself had not come back. Proof is:
+# restore reported success, node.json and manifest byte-match
+# the backup, the connection entry is back to its pre-attempt
+# state (absent for a new node, same panel URL for an existing
+# one), and the service is in its pre-attempt state (restarted
+# and staying up, or proven stopped). Returns non-zero when any
+# of that cannot be proven; callers must not claim success then.
+rollback_add_connection() {
+    local backup_dir="$1" was_active="$2" entry_exists="$3"
+    local node_name="$4" data_dir="$5" data_existed="$6"
+    local cred_existed="$7" entry_url="${8:-}"
+    local proven=1
+    restore_existing_backup "${backup_dir}" || proven=0
     scrub_backups_join_codes
-    if [ "${TXN_ENTRY_EXISTS}" != "1" ] && [ "${TXN_DATA_EXISTED}" != "1" ]; then
-        rm -rf "${TXN_DATA_DIR}"
-    elif [ "${TXN_ENTRY_EXISTS}" != "1" ] && [ "${TXN_CRED_EXISTED}" != "1" ]; then
-        rm -f "${TXN_DATA_DIR}/node-credential.json" \
-              "${TXN_DATA_DIR}/credential.json" \
-              "${TXN_DATA_DIR}/status.json"
+    if [ "${entry_exists}" != "1" ] && [ "${data_existed}" != "1" ]; then
+        rm -rf "${data_dir}"
+    elif [ "${entry_exists}" != "1" ] && [ "${cred_existed}" != "1" ]; then
+        rm -f "${data_dir}/node-credential.json" \
+              "${data_dir}/credential.json" \
+              "${data_dir}/status.json"
+    fi
+    # Config/manifest must be byte-identical to the backup, not
+    # merely "restore ran".
+    if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/node.json" ]; then
+        cmp -s "${backup_dir}/node.json" "${INST_CONFIG}" || proven=0
+    fi
+    if [ -n "${backup_dir}" ] && [ -f "${backup_dir}/manifest.prev" ]; then
+        cmp -s "${backup_dir}/manifest.prev" "${INST_MANIFEST}" \
+            || proven=0
     fi
     load_panels
-    if [ "${TXN_WAS_ACTIVE}" = "1" ]; then
-        systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
-        service_stays_up || true
-    else
-        systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
+    if [ "${entry_exists}" = "1" ]; then
+        if ! panel_index "${node_name}" >/dev/null; then
+            proven=0
+        elif [ -n "${entry_url}" ] \
+            && [ "$(panel_url_of "${node_name}")" != "${entry_url}" ]; then
+            proven=0
+        fi
+    elif panel_index "${node_name}" >/dev/null; then
+        proven=0
     fi
+    if [ "${was_active}" = "1" ]; then
+        enable_or_warn "${INST_UNIT}"
+        if ! systemctl restart "${INST_UNIT}" \
+            || ! service_stays_up; then
+            proven=0
+        fi
+    else
+        stop_verified "${INST_UNIT}" || proven=0
+    fi
+    [ "${proven}" = "1" ]
+}
+txn_rollback_connection() {
+    if rollback_add_connection "${TXN_BACKUP_DIR}" \
+        "${TXN_WAS_ACTIVE}" "${TXN_ENTRY_EXISTS}" \
+        "${TXN_NODE_NAME}" "${TXN_DATA_DIR}" \
+        "${TXN_DATA_EXISTED}" "${TXN_CRED_EXISTED}" \
+        "${TXN_ENTRY_URL}"; then
+        ok "برگشت به وضعیت قبل از افزودن اتصال تأیید شد؛ کانفیگ قبلی gateway و وضعیت سرویس قبلی برگشتند."
+        return 0
+    fi
+    warn "برگشت افزودن اتصال تأیید نشد: کانفیگ یا وضعیت سرویس gateway به وضعیت قبل برنگشته است. بکاپ در ${INST_DIR_REAL}/backups/ هست؛ چیزی را دستی پاک نکنید و وضعیت را بررسی کنید: bash install-rmd-node.sh status --gateway ${INST_NAME} — لاگ: bash install-rmd-node.sh logs --gateway ${INST_NAME}"
+    return 1
 }
 
 TXN_TRASH_DIR=""; TXN_SECRET_DIR=""
@@ -4516,7 +4676,7 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
     TXN_BACKUP_DIR="${backup_dir}"; TXN_WAS_ACTIVE="${was_active}"
     TXN_NODE_NAME="${node_name}"; TXN_DATA_DIR="${data_dir_pre}"
     TXN_ENTRY_EXISTS="${entry_exists}"; TXN_DATA_EXISTED="${data_existed}"
-    TXN_CRED_EXISTED="${cred_existed}"
+    TXN_CRED_EXISTED="${cred_existed}"; TXN_ENTRY_URL="${existing_url}"
     arm_txn txn_rollback_connection
     # Prove the old gateway process stopped BEFORE the config
     # or join code changes (round 9): a still-running process
@@ -4541,24 +4701,17 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
     enable_or_warn "${INST_UNIT}"
     if ! systemctl restart "${INST_UNIT}" || ! service_stays_up; then
         warn "اتصال تازه بالا نیامد؛ کانفیگ قبلی gateway برمی‌گردد تا نودهای دیگر آسیب نبینند…"
-        restore_existing_backup "${backup_dir}"
-        scrub_backups_join_codes
-        if [ "${entry_exists}" != "1" ] && [ "${data_existed}" != "1" ]; then
-            rm -rf "$(panel_data_fs_dir "${node_name}")"
-        elif [ "${entry_exists}" != "1" ] && [ "${cred_existed}" != "1" ]; then
-            rm -f "${data_dir_pre}/node-credential.json" \
-                  "${data_dir_pre}/credential.json" \
-                  "${data_dir_pre}/status.json"
-        fi
-        load_panels
-        if [ "${was_active}" = "1" ]; then
-            systemctl restart "${INST_UNIT}" >/dev/null 2>&1 || true
-            service_stays_up || true
-        else
-            systemctl stop "${INST_UNIT}" >/dev/null 2>&1 || true
+        # Round 19: success is claimed only when the rollback
+        # is proven (config byte-match, entry state, service
+        # state); otherwise say so plainly with the backup path.
+        if rollback_add_connection "${backup_dir}" "${was_active}" \
+            "${entry_exists}" "${node_name}" "${data_dir_pre}" \
+            "${data_existed}" "${cred_existed}" "${existing_url}"; then
+            disarm_txn
+            die "افزودن نود «${node_name}» ناموفق بود و gateway به کانفیگ قبلی برگشت و فعال‌بودن قبلی‌اش تأیید شد؛ اتصال‌های دیگر حفظ شدند. لاگ: bash install-rmd-node.sh logs --gateway ${gateway_name} --name ${node_name}"
         fi
         disarm_txn
-        die "افزودن نود «${node_name}» ناموفق بود و gateway به کانفیگ قبلی برگشت؛ اتصال‌های دیگر حفظ شدند. لاگ: bash install-rmd-node.sh logs --gateway ${gateway_name} --name ${node_name}"
+        die "افزودن نود «${node_name}» ناموفق بود و برگشت gateway به کانفیگ قبلی تأیید نشد؛ وضعیت فعلی را بررسی کنید و چیزی را دستی پاک نکنید. بکاپ در ${INST_DIR_REAL}/backups/ هست. وضعیت: bash install-rmd-node.sh status --gateway ${gateway_name} — لاگ: bash install-rmd-node.sh logs --gateway ${gateway_name} --name ${node_name}"
     fi
     wait_for_join "${node_name}"
     JOIN_STATE="$(derive_join_state)"
@@ -5026,6 +5179,13 @@ EOF_REINSTALL_DISK
         snapshot_backup_file "${snap}" update-helper \
             "${INST_UPDATE_HELPER}" \
             || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."; }
+        # Round 19: snapshot the binary checksum pin too.
+        # write_update_units re-pins binary.sha256 to the NEW
+        # binary; a rollback restoring only the old binary left
+        # the root helper refusing it against the new pin.
+        snapshot_backup_file "${snap}" binary-sha256 \
+            "${INST_ETC}/binary.sha256" \
+            || { rm -rf "${snap}"; die "بکاپ قبل از آپدیت کامل نشد؛ چیزی جایگزین نشد. فضای دیسک را بررسی کنید."; }
         # Node cert pair: ensure_node_certificate may regenerate
         # it below; rollback must bring the old pair back too.
         snapshot_backup_file "${snap}" node-crt "${INST_CERT_FILE}" \
@@ -5316,10 +5476,33 @@ EOF_REINSTALL_DISK
                 REINSTALL_KEEP_DATA_ON_ROLLBACK=1
                 warn "توکن جدید صادر و نصب شد ولی تأیید نهایی چرخش از پنل گرفته نشد؛ نود با همان توکن جدید وصل می‌شود و قفل نمی‌شود."
                 ;;
+            124|12[89]|13[0-9]|14[0-9]|15[0-9]|16[0-9]|17[0-9]|18[0-9]|19[0-9]|2[0-9][0-9])
+                # Round 19: timeout (124) or death by signal
+                # (128+n: OOM SIGKILL=137, SIGTERM=143, ...).
+                # The rotate process may have been killed AFTER
+                # the panel committed and the new credential file
+                # landed, but before it could report — outcome
+                # unknown, not a definite failure. Restoring the
+                # snapshot would resurrect the revoked old token
+                # and lock the node out, so current data stays
+                # exactly as exit 3 and only service/identity
+                # health is checked below. (A definite failure
+                # still exits 1 — including
+                # ErrRotationRestoreFailed, where the panel
+                # aborted and the snapshot's old token is the
+                # valid one — and takes the snapshot path.)
+                ROTATION_UNKNOWN=1
+                ROTATION_UNVERIFIED=1
+                REINSTALL_KEEP_DATA_ON_ROLLBACK=1
+                warn "صدور توکن جدید وسط کار قطع شد (timeout یا کشته‌شدن پروسه، کد ${rotate_rc}) و نتیجه‌اش نامشخص است: ممکن است چرخش در پنل نهایی شده باشد. برای قفل‌نشدن نود، داده و فایل توکن فعلی دست‌نخورده ماند و اسنپ‌شات توکن قبلی برگردانده نشد؛ سرویس با همان فایل فعلی بالا می‌آید و وصل می‌شود."
+                ;;
             *)
-                # شکست صدور: باینری تازه چرخش را خودش برگردانده و
-                # توکن قبلی معتبر مانده است؛ حالا کل نصب مجدد هم
-                # کامل برمی‌گردد تا نود قبلی با توکن قبلی سالم بماند.
+                # شکست قطعی صدور (خروج ۱/۲، ازجمله
+                # ErrRotationRestoreFailed که پنل چرخش را لغو کرده
+                # و توکن اسنپ‌شات معتبر است): باینری تازه چرخش را
+                # خودش برگردانده و توکن قبلی معتبر مانده است؛ حالا
+                # کل نصب مجدد هم کامل برمی‌گردد تا نود قبلی با
+                # توکن قبلی سالم بماند.
                 warn "صدور توکن جدید ناموفق بود؛ برگشت کامل به نود قبلی با همان توکن قبلی…"
                 restore_existing_backup "${backup_dir}"
                 scrub_backups_join_codes
@@ -5343,18 +5526,25 @@ EOF_REINSTALL_DISK
             if ! systemctl restart "${INST_UNIT}" \
                 || ! service_stays_up \
                 || ! reinstall_identity_preserved; then
-                warn "سرویس با توکن جدید سالم بالا نیامد؛ برگشت باینری/یونیت/کانفیگ قبلی با همان توکن جدید…"
+                # Round 19: after a killed rotate the token state
+                # is unknown — never claim the new token is the
+                # valid one; current data stays either way.
+                local token_state_fa="توکن جدید معتبر و توکن قبلی باطل است"
+                if [ "${ROTATION_UNKNOWN}" = "1" ]; then
+                    token_state_fa="نتیجهٔ صدور توکن جدید نامشخص است و داده و فایل توکن فعلی نگه داشته شد تا نود قفل نشود"
+                fi
+                warn "سرویس با فایل توکن فعلی سالم بالا نیامد؛ برگشت باینری/یونیت/کانفیگ قبلی با همان دادهٔ فعلی…"
                 REINSTALL_KEEP_DATA_ON_ROLLBACK=1
                 restore_existing_backup "${backup_dir}"
                 scrub_backups_join_codes
                 if [ "${KEPT_DATA}" = "1" ]; then
-                    die "نصب مجدد با توکن جدید سالم بالا نیامد و به وضعیت قبلی برگشت؛ توکن جدید صادر شده و معتبر است و در دادهٔ نگه‌داشته‌شده مانده و توکن قبلی باطل شده است. برای برگرداندن سرویس با همان توکن جدید بزنید: sudo bash install-rmd-node.sh reinstall --name ${NAME} --yes — چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+                    die "نصب مجدد سالم بالا نیامد و به وضعیت قبلی برگشت؛ ${token_state_fa} و در دادهٔ نگه‌داشته‌شده مانده است. برای برگرداندن سرویس بزنید: sudo bash install-rmd-node.sh reinstall --name ${NAME} --yes — چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
                 fi
                 enable_or_warn "${INST_UNIT}"
                 if systemctl restart "${INST_UNIT}" && service_stays_up; then
-                    die "نصب مجدد با توکن جدید سالم بالا نیامد و نسخهٔ قبلی با همان توکن جدید برگشت و الان فعال است؛ توکن جدید معتبر و توکن قبلی باطل است و زمان باقی‌مانده دست نخورد. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+                    die "نصب مجدد سالم بالا نیامد و نسخهٔ قبلی با همان دادهٔ فعلی برگشت و الان فعال است؛ ${token_state_fa} و زمان باقی‌مانده دست نخورد. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
                 fi
-                die "نصب مجدد با توکن جدید سالم بالا نیامد و نسخهٔ قبلی هم فعال نشد؛ توکن جدید معتبر و توکن قبلی باطل است و بکاپ در ${INST_DIR_REAL}/backups/ هست و چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
+                die "نصب مجدد سالم بالا نیامد و نسخهٔ قبلی هم فعال نشد؛ ${token_state_fa} و بکاپ در ${INST_DIR_REAL}/backups/ هست و چیزی را دستی پاک نکنید. لاگ: bash install-rmd-node.sh logs --name ${NAME}"
             fi
             wait_for_join "${NAME}"
             write_manifest
@@ -5394,7 +5584,9 @@ EOF_REINSTALL_DISK
     echo
     if [ "${REINSTALL}" = "1" ]; then
         ok "نصب مجدد نمونهٔ «${NAME}» تمام شد (حالت: ${MODE}): باینری و سرویس و فایل‌ها از نو نصب شدند و هویت نود حفظ شد."
-        if [ "${ROTATION_DONE}" = "1" ]; then
+        if [ "${ROTATION_UNKNOWN}" = "1" ]; then
+            warn "  اتصال به همان پنل(ها)، کاربران و IPهای ثبت‌شده، مصرف و زمان باقی‌مانده دست نخورد؛ ولی صدور توکن جدید وسط کار قطع شد و نتیجه‌اش نامشخص ماند: داده و فایل توکن فعلی نگه داشته شد تا نود قفل نشود و ثبت یا تأیید تازه‌ای در پنل ساخته نشد. وضعیت اتصال را در پنل خودتان بررسی کنید."
+        elif [ "${ROTATION_DONE}" = "1" ]; then
             info "  اتصال به همان پنل(ها)، کاربران و IPهای ثبت‌شده، مصرف و زمان باقی‌مانده دست نخورد؛ توکن جدید صادر شد و توکن قبلی باطل شد و ثبت یا تأیید تازه‌ای در پنل ساخته نشد."
         else
             info "  اتصال به همان پنل(ها)، کاربران و IPهای ثبت‌شده، مصرف و زمان باقی‌مانده دست نخورد؛ همان توکن قبلی نگه داشته شد، کد اتصال تازه لازم نبود و ثبت یا تأیید تازه‌ای در پنل ساخته نشد."
@@ -5417,7 +5609,9 @@ EOF_REINSTALL_DISK
         info "  اتصال «${PANEL_NAMES[$pi]}» | پنل خودش: ${PANEL_URLS[$pi]} | وضعیت: $(panel_state "${PANEL_NAMES[$pi]}")"
     done
     if [ "${REINSTALL}" = "1" ]; then
-        if [ "${ROTATION_DONE}" = "1" ] && [ "${should_start}" = "1" ]; then
+        if [ "${ROTATION_UNKNOWN}" = "1" ] && [ "${should_start}" = "1" ]; then
+            warn "سرویس نود با همان هویت قبلی و فایل توکن فعلی بالا آمد و سلامت هویتی آن تأیید شد؛ نتیجهٔ صدور توکن جدید نامشخص ماند و تأیید دوباره در پنل لازم نیست."
+        elif [ "${ROTATION_DONE}" = "1" ] && [ "${should_start}" = "1" ]; then
             ok "سرویس نود با همان هویت قبلی و توکن جدید بالا آمد و سلامت هویتی آن تأیید شد؛ تأیید دوباره در پنل لازم نیست."
         elif [ "${should_start}" = "1" ] \
             && printf '%s' "${REINSTALL_EXPECTED_PANELS}" \

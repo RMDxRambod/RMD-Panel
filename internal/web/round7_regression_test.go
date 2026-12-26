@@ -271,6 +271,7 @@ func TestRound7ResellerCapRace(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
 	reseller := mtCreateReseller(t, ws, "caprace", database.NodeModeOwn, database.BillingLegacy, 1)
+	r19Node(t, ws, "gw-caprace", reseller.ID, "n-caprace")
 	now := time.Now().Unix()
 	var wg sync.WaitGroup
 	var mu sync.Mutex

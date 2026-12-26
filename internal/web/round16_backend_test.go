@@ -26,6 +26,7 @@ func r16ManualPanel(t *testing.T, ws *WebServer, username string, tgID int64, no
 	if err != nil {
 		t.Fatal(err)
 	}
+	r19Node(t, ws, "gw-"+panel.ID, panel.ID, "n-"+panel.ID)
 	return panel
 }
 

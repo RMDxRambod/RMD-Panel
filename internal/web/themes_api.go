@@ -124,6 +124,10 @@ func themeCSSFor(st themeStyle) string {
 		"--ink-faint:" + mix(st.Muted, st.BG, 92),
 		"--ink-body:" + mix(st.FG, st.BG, 86),
 		"--cyan:" + st.Accent,
+		// Accent AS TEXT, clamped to 4.5:1 on this theme’s own bg
+		// (host readable_accent_color); without it the portal kept
+		// the brand neon’s --cyan-text under a different theme.
+		"--cyan-text:" + readableAccentTextOn(st.Accent, st.BG),
 		"--cyan-deep:" + cyanDeep,
 		"--green:" + green,
 		"--red:" + red,

@@ -99,9 +99,10 @@ test('frontend contrast: light status, custom neon menu and skip-link', () => {
   assert.ok(styles.includes('outline:2px solid var(--neon-text,#22d3ee)'))
   assert.ok(styles.includes('.card-columns{display:grid;'))
   const theme = read('src/theme.tsx')
-  assert.ok(theme.includes('itemSelectedColor: linkColorFor(mode, neon)'))
-  assert.ok(theme.includes('darkItemSelectedColor: linkColorFor(mode, neon)'))
-  assert.ok(!theme.includes('darkItemSelectedColor: neon'))
+  // Round 19: shared clamped text colour; dead dark-item tokens gone.
+  assert.ok(theme.includes('const text = linkColorFor(mode, neon)'))
+  assert.ok(theme.includes('itemSelectedColor: text'))
+  assert.ok(!/darkItem\w+:/.test(theme))
   assert.ok(theme.includes("setProperty('--on-neon', onAccentText(neon))"))
   assert.ok(theme.includes("setProperty('--neon-text', linkColorFor(mode, neon))"))
 })

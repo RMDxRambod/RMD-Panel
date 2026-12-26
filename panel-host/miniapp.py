@@ -118,6 +118,23 @@ def esc(value):
     return html.escape("" if value is None else str(value), quote=True)
 
 
+def _receipt_approved_message(order):
+    """Approved-receipt copy keyed off the recorded delivery.
+
+    status='approved' alone never means the buyer got the
+    delivery in the bot (the auto-receipt send can fail or
+    have no token); only delivered_at proves it landed.
+    """
+    if order is not None and "delivered_at" in order.keys() \
+            and order["delivered_at"]:
+        return ("✅ رسید تأیید و تحویل "
+                "انجام شد؛ جزئیات در ربات "
+                "ارسال شد.")
+    return ("✅ رسید تأیید شد، ولی ارسال "
+            "تحویل در ربات ناموفق بود؛ "
+            "به پشتیبانی پیام دهید.")
+
+
 def _sha(text):
     return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
 
@@ -161,6 +178,8 @@ _EN_MESSAGES = {
         "🧾 Receipt submitted; waiting for admin approval.",
     "✅ رسید تأیید و تحویل انجام شد؛ جزئیات در ربات ارسال شد.":
         "✅ Receipt approved and delivered; details were sent in the bot.",
+    "✅ رسید تأیید شد، ولی ارسال تحویل در ربات ناموفق بود؛ به پشتیبانی پیام دهید.":
+        "✅ Receipt approved, but sending the delivery in the bot failed; contact support.",
     "سفارش ساخته شد؛ وضعیت پرداخت را در سفارش‌ها ببینید.":
         "Order created; check its payment status in your orders.",
     "ساخت لینک پرداخت ناموفق بود؛ روش دیگری را انتخاب کنید.":
@@ -1444,9 +1463,9 @@ class MiniApp:
                         {"status": "approved",
                          "order_code": dns_sales.order_code(
                              order["id"]),
-                         "message": "✅ رسید تأیید و تحویل "
-                                    "انجام شد؛ جزئیات در ربات "
-                                    "ارسال شد."}, **shares)
+                         "message":
+                             _receipt_approved_message(fresh)},
+                        **shares)
             split_line = dns_sales.order_split_text(order, lang)
             return dict(
                 {"status": "pending",
@@ -2078,9 +2097,8 @@ class MiniApp:
                     return {"status": "approved",
                             "order_code": dns_sales.order_code(
                                 order["id"]),
-                            "message": "✅ رسید تأیید و تحویل "
-                                       "انجام شد؛ جزئیات در ربات "
-                                       "ارسال شد."}
+                            "message":
+                                _receipt_approved_message(fresh)}
             return {"status": "pending",
                     "order_code": dns_sales.order_code(order["id"]),
                     "message": "🧾 رسید جدید ثبت شد."}

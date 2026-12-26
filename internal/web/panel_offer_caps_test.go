@@ -45,11 +45,13 @@ func pocBuyPanel(t *testing.T, rt *salesBotRuntime, tgID int64) *database.Resell
 	if panel == nil {
 		t.Fatal("panel not provisioned")
 	}
+	r19Node(t, rt.ws, "gw-"+panel.ID, panel.ID, "n-"+panel.ID)
 	return panel
 }
 
 func pocCreate(t *testing.T, ws *WebServer, panel *database.Reseller, name string, now int64) error {
 	t.Helper()
+	r19Node(t, ws, "gw-"+panel.ID, panel.ID, "n-"+panel.ID)
 	_, err := ws.createResellerClient(panel, resellerClientInput{Name: name, Days: 30}, now)
 	return err
 }

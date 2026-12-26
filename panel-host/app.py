@@ -378,6 +378,29 @@ def normalize_domain(value):
     return value.rstrip(".")
 
 
+def parse_host_header(value):
+    """Bare lowercase host from a Host header / SERVER_NAME.
+
+    "[::1]:8080" -> "::1" (a naive split(":") gave "[", so a
+    local IPv6 panel never matched the loopback admin host);
+    "Example.COM.:8443" -> "example.com". A zone id
+    ("[fe80::1%25eth0]") is dropped: routing compares the
+    address, not the interface. Anything malformed stays a
+    value that simply matches no configured domain.
+    """
+    raw = (value or "").strip().lower()
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return raw
+        suffix = raw[end + 1:]
+        if suffix and not re.fullmatch(r":[0-9]+", suffix):
+            return raw
+        host = raw[1:end]
+        return host.split("%", 1)[0]
+    return raw.split(":")[0].rstrip(".")
+
+
 def valid_domain(value):
     if not value or len(value) > 253:
         return False
@@ -3456,16 +3479,45 @@ def _secret_material(app, create=False):
     if cache is not None and stamp is not None \
             and cache[0] == stamp:
         return cache[1]
-    try:
-        with open(path, "rb") as fh:
-            content = fh.read().strip()
-        if len(content) >= 32:
-            material = hashlib.sha256(content).digest()
-            if stamp is not None:
-                app._secret_material_cache = (stamp, material)
-            return material
-    except OSError:
-        pass
+
+    def read_existing():
+        """Key bytes from an existing file, or None when absent.
+
+        An existing file is NEVER overwritten: a valid key that
+        is merely unreadable (permissions/owner), truncated or
+        corrupt may be the only copy that decrypts stored
+        secrets, so minting a replacement over it would destroy
+        them silently. Fail loudly and let the operator fix the
+        file (or remove it deliberately) instead.
+        """
+        try:
+            with open(path, "rb") as fh:
+                content = fh.read().strip()
+        except FileNotFoundError:
+            if os.path.lexists(path):
+                raise SecretError(
+                    "secret key file exists but cannot be read "
+                    "(broken link?): %s; refusing to overwrite "
+                    "it" % path)
+            return None
+        except OSError as exc:
+            raise SecretError(
+                "secret key file exists but is not readable: "
+                "%s (%s); fix its permissions/owner -- "
+                "refusing to overwrite it" % (path, exc))
+        if len(content) < 32:
+            raise SecretError(
+                "secret key file exists but is too short/"
+                "corrupt: %s; refusing to overwrite it -- "
+                "restore the original key or remove the file "
+                "deliberately" % path)
+        return hashlib.sha256(content).digest()
+
+    material = read_existing()
+    if material is not None:
+        if stamp is not None:
+            app._secret_material_cache = (stamp, material)
+        return material
     if not create:
         raise SecretError("secret key file is missing")
     # Atomic creation: write the full key to a temp file in the
@@ -3493,27 +3545,21 @@ def _secret_material(app, create=False):
         try:
             os.link(tmp_path, path)
         except FileExistsError:
-            # Another worker won (or a short/corrupt leftover
-            # from a crashed pre-atomic create is in the way).
+            # Another worker won the race (its file landed
+            # complete via the atomic link), or a pre-existing
+            # file appeared meanwhile. Either way the file on
+            # disk wins: read it, never replace it. A brief
+            # retry covers a filesystem still settling; an
+            # unreadable/short file is a loud SecretError from
+            # read_existing, not a reason to overwrite it.
             for _attempt in range(50):
-                try:
-                    with open(path, "rb") as fh:
-                        content = fh.read().strip()
-                except OSError:
-                    content = b""
-                if len(content) >= 32:
-                    return hashlib.sha256(content).digest()
+                material = read_existing()
+                if material is not None:
+                    return material
                 time.sleep(0.02)
-            # Still invalid: no valid secret can depend on a
-            # <32-byte file, so atomically replace it and then
-            # return whatever actually landed on disk.
-            _atomic_replace(tmp_path, path)
-            tmp_path = ""
-            with open(path, "rb") as fh:
-                content = fh.read().strip()
-            if len(content) < 32:
-                raise SecretError("secret key file is unusable")
-            return hashlib.sha256(content).digest()
+            raise SecretError(
+                "secret key file appeared but could not be "
+                "read: %s; refusing to overwrite it" % path)
         try:
             os.chmod(path, 0o600)
         except OSError:
@@ -8483,7 +8529,7 @@ select{cursor:pointer}
 .switch{position:relative;margin:0!important}
 .switch input{position:absolute;opacity:0;pointer-events:none}
 .switch span{display:inline-block;padding:6px 15px;border:1px solid var(--line2);border-radius:999px;background:#0a0d10;color:#aebbb6;cursor:pointer;font-size:13px;font-weight:650}
-.switch input:checked+span{border-color:var(--neon-text,var(--neon));color:#02141a;background:var(--neon);font-weight:800}
+.switch input:checked+span{border-color:var(--neon-text,var(--neon));color:var(--on-neon,#02141a);background:var(--neon);font-weight:800}
 .switch input:focus-visible+span{outline:2px solid #fff;outline-offset:2px}
 details.advanced{border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin:16px 0 4px;background:rgba(255,255,255,.012)}
 details.advanced>summary{cursor:pointer;font-weight:700;color:#c9d6d1;font-size:13.5px;list-style:none;display:flex;align-items:center;gap:8px}
@@ -8733,7 +8779,12 @@ details:not([open])>.menu{display:none}
  .sidebar{position:fixed;top:0;bottom:0;inset-inline-start:0;height:100dvh;width:min(280px,84vw);flex:none;flex-direction:column;padding:18px 14px calc(18px + env(safe-area-inset-bottom));border-inline-end:1px solid var(--line);border-top:0;z-index:70;transition:transform .2s ease;overflow-y:auto}
  [dir=rtl] .sidebar{transform:translateX(110%)}
  [dir=ltr] .sidebar{transform:translateX(-110%)}
- .nav-toggle:checked~.sidebar{transform:none;box-shadow:0 0 60px rgba(0,0,0,.6)}
+ /* Closed drawer: visibility:hidden also removes it from the tab
+    order and the accessibility tree (transform alone left every
+    nav link keyboard-reachable off-screen). The delayed visibility
+    transition keeps the slide-out visible; opening is instant. */
+ .sidebar{visibility:hidden;transition:transform .2s ease,visibility 0s linear .2s}
+ .nav-toggle:checked~.sidebar{transform:none;visibility:visible;transition:transform .2s ease,visibility 0s;box-shadow:0 0 60px rgba(0,0,0,.6)}
  .side-brand,.side-foot{display:flex}
  .side-nav{flex-direction:column;gap:3px}
  .side-nav a{flex:none;flex-direction:row;gap:11px;padding:10px 12px;font-size:14px}
@@ -8751,7 +8802,7 @@ details:not([open])>.menu{display:none}
 .sidebar{width:264px;flex-basis:264px;padding:14px 12px;background:#090b0e}
 .side-brand{border:1px solid var(--line);border-radius:13px;padding:8px 12px;margin-bottom:6px;background:rgba(255,255,255,.015)}
 .side-brand img{width:44px;height:44px;border-radius:9px;object-fit:cover;object-position:left center}
-.side-brand>span:nth-child(2){flex:1;min-width:0;text-align:start}.side-brand .name,.side-brand .sub{display:block;text-align:start;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.side-brand img,.side-brand .chev{flex:0 0 auto}.side-brand .chev{margin-inline-start:auto;color:var(--faint);font-size:15px;line-height:1}
+.side-brand>.brand-text{flex:1;min-width:0;text-align:start}.side-brand .name,.side-brand .sub{display:block;text-align:start;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.side-brand img,.side-brand .chev{flex:0 0 auto}.side-brand .chev{margin-inline-start:auto;color:var(--faint);font-size:15px;line-height:1}
 .side-section{color:var(--faint);font-size:12px;font-weight:700;margin:18px 12px 7px}
 .side-nav{gap:2px}
 .side-nav a,.side-collapse>summary{position:relative;display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:11px;color:#c3d0ca;font-weight:650;font-size:14px;cursor:pointer;list-style:none}
@@ -9458,14 +9509,18 @@ def modal(mid, title, inner, lang="fa", open_=False):
                esc(title), close, inner))
 
 
-def dots_menu(items, label=""):
+def dots_menu(items, label="", lang="fa"):
     """items: list of html strings; '' renders a separator.
 
     ``label`` is the row's name so the button announces whose
-    actions it opens, not just "⋮"."""
+    actions it opens, not just "⋮" — in the page language, so an
+    English page never announces Persian."""
     inner = "".join('<div class="menu-sep"></div>' if not item else item
                     for item in items)
-    aria = ("اقدام‌های %s" % label) if label else "اقدام‌ها"
+    if lang == "en":
+        aria = ("Actions for %s" % label) if label else "Actions"
+    else:
+        aria = ("اقدام‌های %s" % label) if label else "اقدام‌ها"
     return ('<details class="menu-wrap"><summary class="icon-btn" '
             'aria-label="%s">⋮</summary><div class="menu">%s</div>'
             '</details>' % (esc(aria), inner))
@@ -9635,7 +9690,7 @@ def page(req, title, body, authed=False, csrf="", brand=None):
                 and tab == "builtin")
             + side_sub_link(
                 "/admin/themes?tab=import", "import",
-                "Import template" if en else "وارد کردن تم",
+                "Import theme" if en else "وارد کردن تم",
                 path.startswith("/admin/themes")
                 and tab == "import"),
             open_=path.startswith("/admin/themes"),
@@ -9656,7 +9711,7 @@ def page(req, title, body, authed=False, csrf="", brand=None):
         '<a class="side-brand" href="/admin/dashboard">'
         '<img src="%s" alt="RMD PANEL" '
         'onerror="this.style.display=\'none\'">'
-        '<span><span class="name" title="RMD PANEL">RMD PANEL</span><br>'
+        '<span class="brand-text"><span class="name" title="RMD PANEL">RMD PANEL</span><br>'
         '<span class="sub" title="%s">%s</span></span>'
         '<span class="chev">⌄</span></a>'
         '<nav class="side-nav">%s</nav>'
@@ -10052,7 +10107,7 @@ class Request:
         self.path = environ.get("PATH_INFO", "/") or "/"
         raw_host = (environ.get("HTTP_HOST")
                     or environ.get("SERVER_NAME") or "")
-        self.host = raw_host.strip().lower().split(":")[0].rstrip(".")
+        self.host = parse_host_header(raw_host)
         self.query = {k: v[0] for k, v in parse_qs(
             environ.get("QUERY_STRING", ""),
             keep_blank_values=True).items()}
@@ -10531,12 +10586,18 @@ def admin_role_forbidden(role, path, method):
     if role not in ("viewer", "operator"):
         return True
     # Secret/money-bearing reads: admin-only for both roles.
+    # The bank-receipt photo is one: it carries the buyer's
+    # payment proof (card/bank details), so viewer/operator
+    # sessions never fetch it even though the orders list
+    # itself is readable.
     if path.startswith(("/admin/backup/", "/admin/export/",
                         "/admin/update",
                         "/admin/sales/export.csv",
                         "/admin/sales/backup.json")) or \
             re.match(r"^/admin/themes/[^/]+/export$", path) or \
             re.match(r"^/admin/themes/reseller/[^/]+/preview$",
+                     path) or \
+            re.match(r"^/admin/sales/orders/[^/]+/receipt$",
                      path):
         return True
     if method in ("GET", "HEAD"):
@@ -19773,7 +19834,7 @@ def handle_nodes(app, req, conn):
                     else ("%d IP/CIDR" % len(ips))),
                    "Usage (clients · traffic)" if en else
                    "مصرف (کلاینت · ترافیک)", esc(usage),
-                   dots_menu(node_menu, node["name"])))
+                   dots_menu(node_menu, node["name"], lang)))
             modals.append(modal(
                 "edit-node-%s" % nid,
                 ("Edit logical node" if en else "ویرایش نود"),
@@ -20062,7 +20123,7 @@ def handle_nodes(app, req, conn):
                        esc(fmt_ts(user["expires_at"], lang))
                        if user["expires_at"] else "—",
                        "Status" if en else "وضعیت", scss, slabel,
-                       dots_menu(user_menu, user["username"])))
+                       dots_menu(user_menu, user["username"], lang)))
         users_html = (
             '<h3>%s (%d)</h3>' % (
                 "Assigned users" if en else "کاربران اختصاص‌یافته",
@@ -20199,7 +20260,7 @@ def handle_nodes(app, req, conn):
                 '<thead><tr><th>%s</th><th>%s</th><th>IP</th>'
                 '<th>%s</th><th>%s</th><th>%s</th><th>ms</th></tr>'
                 '</thead><tbody>%s</tbody></table></div>'
-                % ("Live query log" if en else "لاگ زندهٔ کوئری",
+                % ("Live queries" if en else "کوئری‌های زنده",
                    ("Reported by the node heartbeat; last batch" if en
                     else "گزارش اتصال خودکار نود؛ آخرین دسته"),
                    fmt_ts(gw["recent_queries_at"], lang),
@@ -20213,7 +20274,7 @@ def handle_nodes(app, req, conn):
         else:
             live_html = (
                 '<h3>%s</h3><p class="muted small">%s</p>'
-                % ("Live query log" if en else "لاگ زندهٔ کوئری",
+                % ("Live queries" if en else "کوئری‌های زنده",
                    "No query batch reported yet — it arrives with the "
                    "node heartbeat once users query through it."
                    if en else
@@ -20311,7 +20372,7 @@ def handle_nodes(app, req, conn):
                 'data-open="add-node-%s">+ %s</button>'
                 % (gid, "Logical node" if en else "نود"))
                if _is_admin_role(req) else "",
-               dots_menu(menu_items, gw["name"]) if _is_admin_role(req) else "",
+               dots_menu(menu_items, gw["name"], lang) if _is_admin_role(req) else "",
                pending_html, error_html,
                "Status" if en else "وضعیت",
                _gateway_badge(gw, now, lang),
@@ -20518,7 +20579,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.63"
+PANEL_VERSION = "1.0.64"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -25006,7 +25067,7 @@ def handle_resellers(app, req, conn, form_error="", form_values=None,
                esc((reseller["bot_username"] or "—") + " · " +
                    (reseller["sub_domain"] or "—") + " (" +
                    reseller["sub_domain_status"] + ")"),
-               dots_menu(menu)))
+               dots_menu(menu, "", lang)))
         cap_gb = (reseller["traffic_cap_bytes"] or 0) / float(1024 ** 3)
         expires_value = ""
         if reseller["expires_at"]:
@@ -25976,7 +26037,7 @@ def handle_admin_users(app, req, conn):
                esc(fmt_ts(user["expires_at"], lang))
                if user["expires_at"] else "—",
                "Status" if en else "وضعیت", scss, slabel,
-               dots_menu(menu) if menu else ""))
+               dots_menu(menu, "", lang) if menu else ""))
         cap_gb = (user["traffic_cap_bytes"] or 0) / float(1024 ** 3)
         expires_value = ""
         if user["expires_at"]:
@@ -26212,7 +26273,7 @@ def reseller_page(req, reseller, title, body, csrf=""):
                     "tab", "builtin") == "builtin")
             + side_sub_link(
                 "/reseller/themes?tab=import", "import",
-                "Import template" if en else "وارد کردن تم",
+                "Import theme" if en else "وارد کردن تم",
                 path.startswith("/reseller/themes")
                 and (getattr(req, "query", {}) or {}).get(
                     "tab", "") == "import"),
@@ -26237,7 +26298,7 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<label class="scrim" for="nav-toggle" aria-hidden="true"></label>'
         '<aside class="sidebar">'
         '<a class="side-brand" href="/reseller">%s'
-        '<span><span class="name" title="%s">%s</span><br>'
+        '<span class="brand-text"><span class="name" title="%s">%s</span><br>'
         '<span class="sub" title="%s">%s</span></span>'
         '<span class="chev">⌄</span></a>'
         '<nav class="side-nav">%s</nav>'
@@ -27351,7 +27412,7 @@ def handle_reseller_users(app, req, conn, reseller):
                esc(fmt_ts(user["expires_at"], lang))
                if user["expires_at"] else "—",
                "Status" if en else "وضعیت", scss, slabel,
-               dots_menu(menu)))
+               dots_menu(menu, "", lang)))
         cap_gb = (user["traffic_cap_bytes"] or 0) / float(1024 ** 3)
         expires_value = ""
         if user["expires_at"]:
@@ -28506,7 +28567,7 @@ BUILTIN_THEMES = (
       "family": "glass", "extra": ""}),
     ("liquid-glass-light", "Liquid Glass روشن", "Liquid Glass light",
      {"bg": "#e8eef7", "fg": "#14213a", "card": "rgba(255,255,255,.55)",
-      "muted": "#5d6f8c", "accent": "#2563eb", "radius": "26px",
+      "muted": "#4f617c", "accent": "#2563eb", "radius": "26px",
       "family": "glass", "extra": ""}),
     ("dashboard-tabs", "داشبورد تب‌دار", "Tabbed dashboard",
      {"bg": "#0a0e13", "fg": "#e9f1ef", "card": "#11161d",
@@ -28518,7 +28579,7 @@ BUILTIN_THEMES = (
       "family": "gaming", "extra": ""}),
     ("minimal-white", "مینیمال سفید", "Minimal white",
      {"bg": "#f7f7f4", "fg": "#181818", "card": "#ffffff",
-      "muted": "#707070", "accent": "#111111", "radius": "14px",
+      "muted": "#5f5f5f", "accent": "#111111", "radius": "14px",
       "family": "minimal", "extra": ""}),
     ("terminal", "ترمینال", "Terminal",
      {"bg": "#020604", "fg": "#b6ffce", "card": "#04120a",
@@ -28587,7 +28648,7 @@ overflow-wrap:anywhere;word-break:break-word}
 .lang{position:relative;z-index:1;text-align:end;font-size:13px}
 .pill{display:inline-block;padding:3px 14px;border-radius:999px;
 background:__ACCENT__22;color:__ACCENT_TEXT__;font-weight:700;font-size:13px}
-.pill.off{background:#ef444422;color:#ef4444}
+.pill.off{background:#ef444422;color:__PILL_OFF__}
 .hero-top{display:flex;justify-content:space-between;align-items:center;
 gap:14px;flex-wrap:wrap}
 .username{font-size:22px;font-weight:900;overflow-wrap:anywhere}
@@ -28718,7 +28779,9 @@ overflow:hidden;text-overflow:ellipsis}
     if embeddable:
         css += ("html{scrollbar-width:none}"
                 "::-webkit-scrollbar{display:none}")
-    return (css.replace("__ACCENT_TEXT__",
+    return (css.replace("__PILL_OFF__",
+                        readable_accent_color("#ef4444", style["bg"]))
+            .replace("__ACCENT_TEXT__",
                         readable_accent_color(accent, style["bg"]))
             .replace("__ON_ACCENT__", on_accent_color(accent))
             .replace("__BG__", style["bg"])
@@ -29106,9 +29169,11 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         '<button class="copy" type="button" data-copy="%s">%s</button>'
         '</div>' % (label, esc(item), esc(item),
                     "Copy" if en else "کپی")
-        for label, item in (("Primary", primary),
-                            ("Secondary", secondary),
-                            ("DoH URL", guide["doh_url"]),
+        for label, item in (("Primary" if en else "DNS اصلی", primary),
+                            ("Secondary" if en else "DNS فرعی",
+                             secondary),
+                            ("DoH URL" if en else "آدرس DoH",
+                             guide["doh_url"]),
                             ("Public IP" if en else "IP عمومی",
                              guide["public_ip"]))
         if item and item != "—") or (
@@ -29185,7 +29250,8 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
            "Your current IP" if en else "IP فعلی شما",
            esc(req.ip or "—"),
            register_ip_form_html(req, sub_token or "sample", req.ip,
-                                 reg_message, reg_ok, user=user)))
+                                 reg_message, reg_ok, user=user,
+                                 accent=accent, bg=style["bg"])))
     # Active games come from the real policy: the plan rules
     # intersected with this user's custom category subset.
     _plan_keys = set(get_plan_definitions(conn).get(
@@ -29249,7 +29315,7 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
                "Status" if en else "وضعیت",
                "Register IP" if en else "ثبت IP",
                "Connect guide" if en else "راهنمای اتصال",
-               "Connect guide" if en else "راهنمای اتصال"))
+               "Guide" if en else "راهنما"))
         main = ('<div class="layout"><aside class="side">%s</aside>'
                 '<div>%s%s%s%s</div></div>'
                 '<nav class="bottom-nav">%s</nav>'
@@ -29277,6 +29343,8 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         '<header class="brand">%s<h1>%s</h1>'
         '<p class="slogan">%s</p></header>%s%s'
         '<p class="support">%s</p></div>'
+        '<span class="sr-only" role="status" aria-live="polite" '
+        'id="copy-live"></span>'
         '<script>'
         'document.querySelectorAll("[data-copy]").forEach(function(b){'
         'b.addEventListener("click",function(){'
@@ -29298,6 +29366,8 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         'try{prev.setSelectionRange(st,en);}catch(e){}}}'
         'return ok;}'
         'function done(ok){b.textContent=ok?"✓":"✗";'
+        'var live=document.getElementById("copy-live");'
+        'if(live)live.textContent=ok?%s:%s;'
         'setTimeout(function(){b.textContent=label;},1400);}'
         'if(navigator.clipboard&&navigator.clipboard.writeText){'
         'navigator.clipboard.writeText(t).then('
@@ -29320,6 +29390,10 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
            main, support,
            "Sample preview" if sample and en else
            "پیش‌نمایش نمونه" if sample else "",
+           json.dumps("Copied" if en else "کپی شد",
+                      ensure_ascii=False),
+           json.dumps("Copy failed" if en else "کپی نشد",
+                      ensure_ascii=False),
            "en-GB" if en else "fa-IR",
            "en-GB" if en else "fa-IR"))
     return respond(req, status, html_doc.encode("utf-8"),
@@ -29856,25 +29930,38 @@ def _reg_password_note(app, conn, user, lang, action_url="",
 
 
 def register_ip_form_html(req, token, current_ip, message="",
-                          ok=False, user=None):
+                          ok=False, user=None, accent="", bg=""):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
+    accent = normalize_neon_color(accent) or "#22d3ee"
+
+    def msg_color(color):
+        # Raw status colours measured 2.2-3.8:1 on light themes.
+        # With a known theme bg, clamp to >=4.5:1 on it; on a
+        # custom theme (bg unknown) inherit the theme's own text
+        # colour and carry the status in a coloured border instead.
+        if valid_neon_color(bg or ""):
+            return "color:%s" % readable_accent_color(color, bg)
+        return ("color:inherit;font-weight:700;border-inline-start:"
+                "3px solid %s;padding-inline-start:8px" % color)
+
     note = ""
     if message:
-        note = ('<p role="%s" style="color:%s;margin:8px 0">%s</p>'
+        note = ('<p role="%s" style="%s;margin:8px 0">%s</p>'
                 % ("status" if ok else "alert",
-                   "#22c55e" if ok else "#ef4444", esc(message)))
+                   msg_color("#22c55e" if ok else "#ef4444"),
+                   esc(message)))
     if user is not None and "reg_password_hash" in user.keys() \
             and not user["reg_password_hash"]:
-        note += ('<p role="alert" style="color:#f59e0b;margin:8px 0">'
-                 '%s</p>' % esc(
+        note += ('<p role="alert" style="%s;margin:8px 0">'
+                 '%s</p>' % (msg_color("#f59e0b"), esc(
                      "No registration password exists for this "
                      "subscription yet — ask the seller for it; "
                      "your subscription does not need to be "
                      "recreated." if en else
                      "برای این اشتراک هنوز رمز ثبت IP ساخته نشده "
                      "است؛ رمز را از فروشنده بگیرید. نیازی به ساخت "
-                     "دوبارهٔ اشتراک نیست."))
+                     "دوبارهٔ اشتراک نیست.")))
     ips = parse_registered_ips(user["registered_ip"]) if user else []
     cap = max(1, int(user["max_clients"] or 1)) if user else 1
     count_text = ("%d of %d IPs registered" % (len(ips), cap)
@@ -29941,7 +30028,8 @@ def register_ip_form_html(req, token, current_ip, message="",
     full_note = ""
     replace_button = ""
     if full and cap > 1:
-        full_note = '<p style="color:#f59e0b;margin:8px 0">%s</p>' % (
+        full_note = '<p style="%s;margin:8px 0">%s</p>' % (
+            msg_color("#f59e0b"),
             "Your IP limit is full. Delete one IP, or replace the "
             "oldest IP with your current IP." if en else
             "سقف IP شما پر است. یک IP را حذف کنید یا قدیمی‌ترین IP "
@@ -29976,8 +30064,8 @@ def register_ip_form_html(req, token, current_ip, message="",
         '<button type="submit" name="ip_action" value="register" '
         'style="width:100%%;margin-top:10px;'
         'padding:13px;border:0;border-radius:12px;font:inherit;'
-        'font-weight:700;cursor:pointer;background:#22d3ee;'
-        'color:#04222b">%s</button>%s</form>'
+        'font-weight:700;cursor:pointer;background:%s;'
+        'color:%s">%s</button>%s</form>'
         % (esc(token), note, esc(count_text), rows, full_note,
            "Your current IP" if en else "IP فعلی شما",
            esc(current_ip or "—"),
@@ -29985,6 +30073,7 @@ def register_ip_form_html(req, token, current_ip, message="",
            "the seller." if en else
            "رمز ثبت IP را که از فروشنده گرفته‌ای وارد کن.",
            "Registration password" if en else "رمز ثبت IP",
+           accent, on_accent_color(accent),
            "Register my IP" if en else "ثبت IP من",
            replace_button))
 
@@ -30149,7 +30238,10 @@ def subscription_page(req, conn, user, reseller, sample=False,
         # IP-registration form with password + clear button.
         form_html = register_ip_form_html(
             req, sub_token or "sample", req.ip, reg_message, reg_ok,
-            user=user)
+            user=user,
+            accent=(normalize_neon_color(reseller["neon_color"])
+                    if reseller else None)
+            or get_customer_neon_color(conn))
         _dns_pair = values.get("dns_servers", "").split("\n")
         wrapped = ('<div style="max-width:520px;margin:16px auto;'
                    'padding:0 16px;font-family:Vazirmatn,Tahoma,'
@@ -30872,7 +30964,7 @@ def _themes_list_html(lang, conn, owner_type, reseller_id, base,
                        confirm=("Delete this theme?" if en else
                                 "این تم حذف شود؟"),
                        confirm_ok="Delete" if en else "حذف"),
-               ])))
+               ], "", lang)))
     return (
         '<div class="card"><h2>%s</h2>%s'
         '<form method="post" action="%s/revert">%s'
@@ -31005,7 +31097,7 @@ def _admin_reseller_themes_html(lang, conn, csrf):
                        confirm=("Delete this reseller theme?" if en
                                 else "تم این نماینده حذف شود؟"),
                        confirm_ok="Delete" if en else "حذف"),
-               ])))
+               ], "", lang)))
     return (
         '<div class="card"><h2>%s</h2>%s</div>'
         % ("Reseller custom themes" if en else

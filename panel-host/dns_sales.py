@@ -2889,6 +2889,10 @@ def process_auto_receipts(app, conn, transport=None):
                 approved += 1
                 done += 1
                 post_trust_purchase(app, conn, _order)
+                # Record the delivery outcome on the order: an
+                # approved status alone must never read as
+                # "delivered in the bot" (the mini-app and the
+                # panel key their success copy off delivered_at).
                 if settings.get("token") and text:
                     try:
                         bot.send(
@@ -2898,8 +2902,28 @@ def process_auto_receipts(app, conn, transport=None):
                                 settings,
                                 order_effect_section(
                                     order["kind"])))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        conn.execute(
+                            "UPDATE sales_orders SET "
+                            "delivery_error=? WHERE id=?",
+                            (master._sanitize_bot_error(
+                                exc, settings["token"]),
+                             order["id"]))
+                    else:
+                        conn.execute(
+                            "UPDATE sales_orders SET "
+                            "delivered_at=?,delivery_error='' "
+                            "WHERE id=?",
+                            (app.now(), order["id"]))
+                    conn.commit()
+                else:
+                    conn.execute(
+                        "UPDATE sales_orders SET "
+                        "delivery_error=? WHERE id=?",
+                        ("bot token missing" if not
+                         settings.get("token") else
+                         "empty delivery text", order["id"]))
+                    conn.commit()
     return done
 
 
@@ -11281,6 +11305,7 @@ class DnsSalesBot:
                 "❌ Receipt for order <code>%s</code> was rejected.\n"
                 "Reason: %s\nYou may send a new receipt."
                 % (esc(order_code(order_id)), esc(label[1])))
+        notified = True
         try:
             self.send(token, order["telegram_user_id"], text,
                       kb([btn(tr(buyer_lang, "resend_receipt"),
@@ -11288,9 +11313,12 @@ class DnsSalesBot:
                       effect_id=self._effect(settings,
                                              "receipt"))
         except RuntimeError:
-            pass
+            notified = False
         self.present(token, chat_id,
-                     esc("رسید رد و به خریدار اعلام شد."),
+                     esc("رسید رد و به خریدار اعلام شد."
+                         if notified else
+                         "رسید رد شد، ولی اعلام به خریدار "
+                         "ناموفق بود؛ خریدار هنوز خبر ندارد."),
                      kb([btn(tr(lang, "pending_orders"),
                              "ds:adm:pending")]), message_id)
 
@@ -15185,6 +15213,11 @@ def _orders_html(app, conn, lang, owner, base, csrf, req):
 def _deliver_from_panel(app, conn, owner, order, delivery):
     settings = settings_for(app, conn, owner)
     if not settings or not settings["token"] or not delivery:
+        conn.execute(
+            "UPDATE sales_orders SET delivery_error=? WHERE id=?",
+            ("bot token missing" if not settings or not
+             settings.get("token") else "empty delivery text",
+             order["id"]))
         return False
     bot = DnsSalesBot(app, owner,
                       transport=app.telegram_transport())
@@ -15347,6 +15380,18 @@ def handle_order_receipt_image(app, req, conn, owner, order_id):
     directly. Failures say so in Persian instead of a bare 404."""
     lang = getattr(req, "lang", "en")
     en = lang == "en"
+    # Defense in depth beside admin_role_forbidden: a
+    # viewer/operator master session never receives the bank
+    # receipt photo, whichever route reaches here. (Reseller
+    # sessions carry no admin_role and see only their own
+    # scope's receipts, enforced by the owner check below.)
+    if getattr(req, "admin_role", "admin") in ("viewer",
+                                               "operator"):
+        return master.respond(
+            req, 403, "دسترسی به عکس رسید فقط برای مدیر است."
+            if not en else
+            "Receipt photos are admin-only.",
+            content_type="text/plain; charset=utf-8")
     order = get_order(conn, order_id)
     if order is None or order["owner"] != owner:
         return master.respond(
@@ -15455,13 +15500,19 @@ def handle_order_action(app, req, conn, owner, base, order_id,
                   now=app.now())
         conn.commit()
         post_trust_purchase(app, conn, order)
-        _deliver_from_panel(app, conn, owner, order, delivery)
+        delivered = _deliver_from_panel(
+            app, conn, owner, order, delivery)
         conn.commit()
         if owner == MAIN:
             check_panel_cap_alert(app, conn,
                                   transport=app.telegram_transport())
             conn.commit()
-        return master.redirect(req, base + "?tab=stats&msg=sales_approved")
+        # Approved is not delivered: when the bot send failed
+        # (or no token), say so instead of the delivered flash.
+        return master.redirect(
+            req, base + "?tab=stats&msg=" + (
+                "sales_approved" if delivered else
+                "sales_approved_undelivered"))
     if action == "redeliver":
         if order["status"] != "approved":
             return _sales_error(
@@ -15487,44 +15538,53 @@ def handle_order_action(app, req, conn, owner, base, order_id,
         return master.redirect(req, base + "?tab=stats&msg=sales_saved")
     if action == "reject":
         reason = req.form.get("reason") or "other"
-        if reject_order(conn, order_id, "panel", reason):
-            conn.commit()
-            settings = settings_for(app, conn, owner)
-            if settings and settings["token"]:
-                bot = DnsSalesBot(
-                    app, owner, transport=app.telegram_transport())
-                buyer_lang = bot.lang_of(
-                    conn, order["telegram_user_id"])
-                label = REJECT_REASONS.get(
-                    reason, REJECT_REASONS["other"])
-                try:
-                    bot.send(
-                        settings["token"],
-                        order["telegram_user_id"],
-                        ("❌ رسید سفارش <code>%s</code> رد شد.\n"
-                         "دلیل: %s" % (esc(order_code(order_id)),
-                                        esc(label[0])))
-                        if buyer_lang == "fa" else
-                        ("❌ Receipt for order <code>%s</code> was "
-                         "rejected.\nReason: %s"
-                         % (esc(order_code(order_id)),
-                            esc(label[1]))),
-                        kb([btn(tr(buyer_lang, "resend_receipt"),
-                                "ds:resend:" + order_id)])
-                        if split_base_method(
-                            order["payment_method"]) == "card"
-                        else None)
-                except RuntimeError:
-                    pass
-        if order["status"] != "pending":
+        # reject_order's conditional UPDATE is the race claim:
+        # its result decides, never the stale row fetched at
+        # entry (a concurrent approve/reject used to fall
+        # through to the "rejected" success flash + audit log).
+        if not reject_order(conn, order_id, "panel", reason):
+            conn.rollback()
             return _sales_error(
                 req, owner, base,
                 "Order already decided." if en else
                 "این سفارش قبلاً تعیین‌تکلیف شده است.")
+        conn.commit()
+        notified = False
+        settings = settings_for(app, conn, owner)
+        if settings and settings["token"]:
+            bot = DnsSalesBot(
+                app, owner, transport=app.telegram_transport())
+            buyer_lang = bot.lang_of(
+                conn, order["telegram_user_id"])
+            label = REJECT_REASONS.get(
+                reason, REJECT_REASONS["other"])
+            try:
+                bot.send(
+                    settings["token"],
+                    order["telegram_user_id"],
+                    ("❌ رسید سفارش <code>%s</code> رد شد.\n"
+                     "دلیل: %s" % (esc(order_code(order_id)),
+                                    esc(label[0])))
+                    if buyer_lang == "fa" else
+                    ("❌ Receipt for order <code>%s</code> was "
+                     "rejected.\nReason: %s"
+                     % (esc(order_code(order_id)),
+                        esc(label[1]))),
+                    kb([btn(tr(buyer_lang, "resend_receipt"),
+                            "ds:resend:" + order_id)])
+                    if split_base_method(
+                        order["payment_method"]) == "card"
+                    else None)
+                notified = True
+            except RuntimeError:
+                notified = False
         log_admin(conn, owner, "panel", "order_reject", order_id,
                   now=app.now())
         conn.commit()
-        return master.redirect(req, base + "?tab=stats&msg=sales_rejected")
+        return master.redirect(
+            req, base + "?tab=stats&msg=" + (
+                "sales_rejected" if notified else
+                "sales_rejected_unnotified"))
     return _sales_error(req, owner, base, "Invalid action.",
                         status=404)
 
@@ -15649,7 +15709,23 @@ def _sales_flash(req, lang):
             "ذخیره شد. بیش از ۲۰ پلن فعال دارید؛ در ربات "
             "صفحه‌بندی می‌شوند و مینی‌اپ همه را نشان می‌دهد."),
     }
+    # Partial-success flashes render as errors, never as the
+    # plain success copy: the order was decided, but the buyer
+    # was not reached.
+    warn_texts = {
+        "sales_approved_undelivered": (
+            "Order approved, but delivery to the buyer in the "
+            "bot failed; use redeliver." if en else
+            "سفارش تأیید شد، ولی تحویل به خریدار در ربات "
+            "ناموفق بود؛ از «ارسال دوباره» استفاده کنید."),
+        "sales_rejected_unnotified": (
+            "Receipt rejected, but notifying the buyer in the "
+            "bot failed." if en else
+            "رسید رد شد، ولی اعلام به خریدار در ربات ناموفق بود."),
+    }
     out = ""
+    if msg in warn_texts:
+        out += master.alert_html("err", warn_texts[msg])
     if msg in texts:
         out += master.alert_html("ok", texts[msg])
     if req.query.get("err"):
@@ -15997,18 +16073,37 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
             "id", "PaymentId", "PaymentID")]
         candidates += [data.get("id")]
         for candidate in candidates:
-            if candidate in (None, ""):
+            if candidate in (None, "") or isinstance(
+                    candidate, bool) or not isinstance(
+                    candidate, (str, int)):
                 continue
-            row = conn.execute(
+            # The candidate is attacker/gateway-controlled text:
+            # escape LIKE wildcards so "%"/"_" cannot match an
+            # arbitrary (newest) order, and require a UNIQUE
+            # match -- the same gateway reference can exist
+            # under several tenants (each with its own merchant
+            # account), and picking the newest silently settled
+            # one tenant's callback against another's order.
+            # An exact ref beats prefix refs ("ref:extra"); an
+            # ambiguous candidate selects nothing and the
+            # order-ref echo below may still identify it.
+            text = str(candidate)
+            escaped = text.replace("\\", "\\\\") \
+                .replace("%", "\\%").replace("_", "\\_")
+            methods = ("gateway:" + gateway_id,
+                       "split:gateway:" + gateway_id)
+            exact = conn.execute(
                 "SELECT * FROM sales_orders WHERE "
-                "payment_method IN (?,?) AND (gateway_ref=? OR "
-                "gateway_ref LIKE ?) ORDER BY created_at DESC",
-                ("gateway:" + gateway_id,
-                 "split:gateway:" + gateway_id, str(candidate),
-                 str(candidate) + ":%")).fetchone()
-            if row is not None:
-                order = row
-                order_id = row["id"]
+                "payment_method IN (?,?) AND gateway_ref=? "
+                "LIMIT 2", methods + (text,)).fetchall()
+            picked = exact or conn.execute(
+                "SELECT * FROM sales_orders WHERE "
+                "payment_method IN (?,?) AND "
+                "gateway_ref LIKE ? ESCAPE '\\' LIMIT 2",
+                methods + (escaped + ":%",)).fetchall()
+            if len(picked) == 1:
+                order = picked[0]
+                order_id = order["id"]
                 break
         if order is None:
             for key in ("order_id", "order_number",
@@ -16024,6 +16119,10 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
                         break
     page_ok = ("✅ پرداخت موفق بود؛ اشتراک در ربات تحویل شد."
                )
+    page_undelivered = (
+        "✅ پرداخت موفق بود، ولی "
+        "تحویل در ربات انجام نشد؛ "
+        "پشتیبانی پیگیری می‌کند.")
     page_fail = "❌ پرداخت تأیید نشد؛ اگر مبلغ کم شده، با "
     page_fail += "پشتیبانی در تماس باشید."
     def respond_page(text, status=200):
@@ -16127,7 +16226,11 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
         param_values = {str(v) for v in params.values()
                         if isinstance(v, (str, int))}
         if ok or (stored_txn and stored_txn in param_values):
-            return respond_page(page_ok)
+            # Approved is not delivered: only a recorded
+            # delivery earns the delivered page.
+            return respond_page(
+                page_ok if order["delivered_at"]
+                else page_undelivered)
         return respond_page(page_fail, 400)
     if not ok:
         return respond_page(page_fail)
@@ -16225,6 +16328,8 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
     conn.commit()
     post_trust_purchase(app, conn, order)
     token = (settings or {}).get("token") or ""
+    delivered = False
+    delivery_claimed_elsewhere = False
     if token:
         # Claim the delivery atomically: a concurrent callback
         # that also verified (and got the redelivery text from
@@ -16245,16 +16350,40 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
                              settings,
                              order_effect_section(
                                  order["kind"])))
-            except RuntimeError:
+            except RuntimeError as exc:
                 # Send failed: release the claim so a later
-                # callback / admin redelivery can deliver.
+                # callback / admin redelivery can deliver, and
+                # record why -- the page below must not claim
+                # a delivery that never landed.
                 conn.execute(
-                    "UPDATE sales_orders SET delivered_at=NULL "
+                    "UPDATE sales_orders SET delivered_at=NULL,"
+                    "delivery_error=? WHERE id=?",
+                    (master._sanitize_bot_error(exc, token),
+                     order_id))
+                conn.commit()
+            else:
+                delivered = True
+                conn.execute(
+                    "UPDATE sales_orders SET delivery_error='' "
                     "WHERE id=?", (order_id,))
                 conn.commit()
             bot.notify_admin_order(conn, settings, token, order)
-    return respond_page(page_ok)
-
+        else:
+            delivery_claimed_elsewhere = True
+    else:
+        conn.execute(
+            "UPDATE sales_orders SET delivery_error=? WHERE id=?",
+            ("bot token missing", order_id))
+        conn.commit()
+    if delivered:
+        return respond_page(page_ok)
+    if delivery_claimed_elsewhere:
+        # A concurrent callback holds the delivery claim; this
+        # page cannot honestly say it landed yet.
+        return respond_page(
+            "✅ پرداخت موفق بود؛ "
+            "تحویل را در ربات بررسی کنید.")
+    return respond_page(page_undelivered)
 
 
 def handle_reseller_wallet(app, req, conn, reseller):
@@ -16354,8 +16483,9 @@ def handle_reseller_wallet(app, req, conn, reseller):
                             (settings.get("gateways") or {}).get(
                                 gateway_id),
                             amount, order["id"], callback,
-                            http=app.gateway_http())
+                            http=app.gateway_http(), lang=lang)
                         url, ref = result[0], result[1]
+                        note = result[2] if len(result) > 2 else ""
                     except Exception:
                         reject_order(conn, order["id"], "gateway",
                                      now=now)
@@ -16369,7 +16499,19 @@ def handle_reseller_wallet(app, req, conn, reseller):
                         conn.commit()
                         if url:
                             return master.redirect(req, url)
-                        notice = "سفارش پرداخت ساخته شد."
+                        # Card-based gateways (Residesh) have no
+                        # payment page: the note IS the payment
+                        # instruction (exact amount + card).
+                        # Dropping it left the reseller with a
+                        # pending order and no way to pay. The
+                        # alert escapes text, so strip our own
+                        # <code> markup and unescape the
+                        # gateway-supplied fields back to plain.
+                        plain_note = html.unescape(re.sub(
+                            r"</?code>", "", note or ""))
+                        notice = ("سفارش پرداخت ساخته شد."
+                                  + ("\n" + plain_note
+                                     if plain_note else ""))
         wallet, active = master.reseller_wallet_state(
             conn, reseller, now)
         conn.commit()
@@ -17514,7 +17656,7 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             if ("reaction_" + key) not in form:
                 continue
             emoji = (form.get("reaction_" + key) or "").strip()
-            emoji = emoji.replace("\ufe0f", "")
+            emoji = emoji.replace("️", "")
             if emoji in REACTION_EMOJIS:
                 reactions[key] = emoji
             else:
@@ -17828,7 +17970,7 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                     "بررسی رسیدها را بزنید.")
             ids = [i for i in (getattr(req, "form_multi", {}) or {})
                    .get("order_ids", []) if i][:50]
-            done = failed = 0
+            done = failed = undelivered = 0
             for oid in ids:
                 order = get_order(conn, oid)
                 if order is None or order["owner"] != scope or \
@@ -17858,14 +18000,26 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                     continue
                 conn.commit()
                 post_trust_purchase(app, conn, order)
-                _deliver_from_panel(app, conn, scope, order,
-                                    delivery)
+                if _deliver_from_panel(app, conn, scope, order,
+                                       delivery):
+                    done += 1
+                else:
+                    # Approved but not delivered is not "done".
+                    undelivered += 1
                 conn.commit()
-                done += 1
             log_admin(conn, scope, actor, action,
-                      "%d ok %d failed" % (done, failed),
+                      "%d ok %d failed %d undelivered"
+                      % (done, failed, undelivered),
                       now=app.now())
             conn.commit()
+            if undelivered:
+                return back(
+                    "stats", err=(
+                        "انجام شد: %d · "
+                        "ناموفق: %d · "
+                        "تأیید‌شده ولی "
+                        "تحویل‌نشده: %d"
+                        % (done, failed, undelivered)))
             return back("stats", note="انجام شد: %d · ناموفق: %d" %
                         (done, failed))
         if action == "report_now":
@@ -18547,7 +18701,7 @@ EMOJI_NAME_EN = {
     'ترس شدید': 'Scream',
     'فحش': 'Swearing',
     'گریه': 'Cry',
-    'ستاره\u200cچشم': 'Star-struck',
+    'ستاره‌چشم': 'Star-struck',
     'تهوع': 'Vomit',
     'دعا و تشکر': 'Prayer / thanks',
     'اوکی': 'OK hand',
@@ -18555,11 +18709,11 @@ EMOJI_NAME_EN = {
     'دلقک': 'Clown',
     'خمیازه': 'Yawn',
     'گیج': 'Woozy',
-    'قلب\u200cچشم': 'Heart eyes',
+    'قلب‌چشم': 'Heart eyes',
     'نهنگ': 'Whale',
     'قلب آتشین': 'Heart on fire',
     'ماه': 'Moon',
-    'هات\u200cداگ': 'Hot dog',
+    'هات‌داگ': 'Hot dog',
     'صد': 'Hundred',
     'خندهٔ غلتان': 'Rolling laugh',
     'برق': 'Lightning',
@@ -18567,18 +18721,18 @@ EMOJI_NAME_EN = {
     'جام': 'Trophy',
     'قلب شکسته': 'Broken heart',
     'ابروی بالا': 'Raised eyebrow',
-    'بی\u200cحالت': 'Neutral face',
-    'توت\u200cفرنگی': 'Strawberry',
+    'بی‌حالت': 'Neutral face',
+    'توت‌فرنگی': 'Strawberry',
     'شامپاین': 'Champagne',
     'بوسه': 'Kiss',
     'انگشت وسط': 'Middle finger',
     'شیطانک': 'Devil',
     'خواب': 'Sleep',
     'زار زدن': 'Sobbing',
-    'درس\u200cخوان': 'Nerd',
+    'درس‌خوان': 'Nerd',
     'روح': 'Ghost',
-    'برنامه\u200cنویس': 'Programmer',
-    'چشم\u200cها': 'Eyes',
+    'برنامه‌نویس': 'Programmer',
+    'چشم‌ها': 'Eyes',
     'کدو هالووین': 'Halloween pumpkin',
     'میمون ندیدن': 'See-no-evil monkey',
     'فرشته': 'Angel',
@@ -18589,14 +18743,14 @@ EMOJI_NAME_EN = {
     'احترام نظامی': 'Salute',
     'بابانوئل': 'Santa',
     'درخت کریسمس': 'Christmas tree',
-    'آدم\u200cبرفی': 'Snowman',
+    'آدم‌برفی': 'Snowman',
     'لاک ناخن': 'Nail polish',
-    'دیوانه\u200cبازی': 'Zany face',
+    'دیوانه‌بازی': 'Zany face',
     'مجسمهٔ موآی': 'Moai statue',
     'کول': 'Cool',
     'قلب تیرخورده': 'Heart with arrow',
     'میمون نشنیدن': 'Hear-no-evil monkey',
-    'تک\u200cشاخ': 'Unicorn',
+    'تک‌شاخ': 'Unicorn',
     'بوس فرستادن': 'Blowing a kiss',
     'قرص': 'Pill',
     'میمون نگفتن': 'Speak-no-evil monkey',
@@ -18613,7 +18767,7 @@ EMOJI_NAME_EN = {
     'درخشش': 'Sparkles',
     'برف': 'Snow',
     'کیک تولد': 'Birthday cake',
-    'آتش\u200cبازی': 'Fireworks',
+    'آتش‌بازی': 'Fireworks',
     'بادکنک': 'Balloon',
     'کنفتی': 'Confetti',
     'پرچم دزد دریایی': 'Pirate flag',
@@ -18624,7 +18778,7 @@ EMOJI_NAME_EN = {
     'پلیس': 'Police officer',
     'رقص زن': 'Woman dancing',
     'الماس': 'Diamond',
-    'دسته\u200cگل': 'Bouquet',
+    'دسته‌گل': 'Bouquet',
     'انفجار': 'Explosion',
     'پول پرنده': 'Flying money',
     'بالا': 'Top',
@@ -18636,8 +18790,8 @@ EMOJI_NAME_EN = {
     'سرگیجه': 'Dizzy',
     'انگشت ایتالیایی': 'Italian gesture',
     'قلب سفید': 'White heart',
-    'قلب قهوه\u200cای': 'Brown heart',
-    'پول\u200cدوست': 'Money face',
+    'قلب قهوه‌ای': 'Brown heart',
+    'پول‌دوست': 'Money face',
     'بیمار': 'Sick',
     'زخمی': 'Injured',
     'شاخ راک': 'Rock horns',

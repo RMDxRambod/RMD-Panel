@@ -914,7 +914,7 @@ export function Servers() {
                       onSubmit={(acme_domain, acme_email) => void gatewayAction(g, 'acme-set', { acme_domain, acme_email })} />
                     {(g.recent_queries?.length ?? 0) > 0 && (
                       <>
-                        <Typography.Text strong>{L(f, 'لاگ زندهٔ کوئری (گزارش heartbeat نود، فقط مدیر)', 'Live query log (node heartbeat report, admin only)')}</Typography.Text>
+                        <Typography.Text strong>{L(f, 'کوئری‌های زنده (گزارش heartbeat نود، فقط مدیر)', 'Live queries (node heartbeat report, admin only)')}</Typography.Text>
                         <Table<RecentQuery> size="small" pagination={false} scroll={{ x: 'max-content' }}
                           rowKey={(q, i) => `${q.timestamp}-${i}`}
                           dataSource={[...(g.recent_queries ?? [])].reverse().slice(0, 20)}

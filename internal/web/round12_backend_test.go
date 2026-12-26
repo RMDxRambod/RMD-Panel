@@ -282,7 +282,11 @@ func TestRound12PaygEmptyNodeDefaultDisabled(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
 	now := time.Now().Unix()
-	r := mtCreateReseller(t, ws, "payg-empty-node", database.NodeModeOwn, database.BillingPayg, 0)
+	r := mtCreateReseller(t, ws, "payg-empty-node", database.NodeModeMaster, database.BillingPayg, 0)
+	r.AllowedNodeIDs = []string{database.DefaultInternalNodeID}
+	if err := ws.db.SaveReseller(*r); err != nil {
+		t.Fatal(err)
+	}
 	client := database.Client{ID: "empty-node-user", Name: "u", Token: "tok-empty",
 		Enabled: true, OwnerResellerID: r.ID, NodeID: "",
 		CreatedAt: time.Unix(now-3600, 0)}
@@ -339,11 +343,12 @@ func TestRound12AdminToggleSettlesFirst(t *testing.T) {
 	defer cleanup()
 	now := time.Now().Unix()
 	r := mtCreateReseller(t, ws, "payg-toggle", database.NodeModeOwn, database.BillingPayg, 0)
+	r19Node(t, ws, "gw-payg-toggle", r.ID, "n-payg-toggle")
 	if _, _, err := ws.creditResellerWallet(r.ID, 1000, "test", "ord-toggle", now, ""); err != nil {
 		t.Fatal(err)
 	}
 	client := database.Client{ID: "toggle-user", Name: "u", Token: "tok-toggle",
-		Enabled: true, OwnerResellerID: r.ID, CreatedAt: time.Unix(now-3600, 0)}
+		Enabled: true, OwnerResellerID: r.ID, NodeID: "n-payg-toggle", CreatedAt: time.Unix(now-3600, 0)}
 	if err := ws.db.SaveClient(client); err != nil {
 		t.Fatal(err)
 	}

@@ -274,14 +274,33 @@ func (ws *WebServer) sellModeForScope(scope string) string {
 	return normalizeSellMode(ws.loadPaygSettings().SellMode)
 }
 
-func (ws *WebServer) loadPaygSettings() paygSettings {
+// loadPaygSettingsErr is loadPaygSettings with a corrupt stored
+// record surfaced (round 19): the old load silently fell back to
+// the factory defaults, so billing charged fabricated prices
+// (70+70/hour) over whatever the operator had configured, with
+// no error anywhere. Billing paths use this and refuse to move
+// money; display paths keep the defaulting wrapper, which logs.
+func (ws *WebServer) loadPaygSettingsErr() (paygSettings, error) {
 	s := defaultPaygSettings()
-	if ws.db != nil {
+	if ws.db != nil && ws.db.HasSetting(paygSettingsKey) {
 		var stored paygSettings
-		if err := ws.db.GetSetting(paygSettingsKey, &stored); err == nil && ws.db.HasSetting(paygSettingsKey) {
-			s = stored
+		if err := ws.db.GetSetting(paygSettingsKey, &stored); err != nil {
+			return s, fmt.Errorf("تنظیمات Pay as you go خراب است و خوانده نمی‌شود؛ صورتحساب متوقف شد تا تنظیمات اصلاح شود: %w", err)
 		}
+		s = stored
 	}
+	return normalizePaygSettings(s), nil
+}
+
+func (ws *WebServer) loadPaygSettings() paygSettings {
+	s, err := ws.loadPaygSettingsErr()
+	if err != nil {
+		log.Printf("[PAYG] %v (showing defaults; billing refuses)", err)
+	}
+	return s
+}
+
+func normalizePaygSettings(s paygSettings) paygSettings {
 	if s.MinCharge < 1 {
 		s.MinCharge = 10000
 	}
@@ -838,8 +857,22 @@ func (ws *WebServer) beginManualTerm(resellerID, orderID string, oldCap, now, te
 	if err != nil {
 		return 0, err
 	}
-	wasManual := wallet.BillingMode == database.BillingManual
-	if wasManual {
+	carry = applyManualTermWallet(wallet, totals, oldCap, orderID, now, termExpiresAt)
+	if err := ws.db.SaveResellerWalletIfResellerExists(*wallet); err != nil {
+		return 0, err
+	}
+	return carry, nil
+}
+
+// applyManualTermWallet is the pure wallet half of a manual-term
+// start (round 19 extraction): fold the old term, derive the
+// carry, reset + baseline. The bot renewal path runs it inside
+// MutateResellerAndWallet so the wallet reset and the reseller
+// caps/expiry land in one transaction; beginManualTerm (admin
+// path) saves the wallet on its own as before. Caller has
+// already handled the idempotent already-applied order.
+func applyManualTermWallet(wallet *database.ResellerWallet, totals map[string]int64, oldCap int64, orderID string, now, termExpiresAt int64) (carry int64) {
+	if wallet.BillingMode == database.BillingManual {
 		foldManualTraffic(wallet, totals)
 		if oldCap > 0 {
 			carry = oldCap - wallet.ManualTrafficUsedBytes
@@ -858,10 +891,7 @@ func (ws *WebServer) beginManualTerm(resellerID, orderID string, oldCap, now, te
 	wallet.Suspended = false
 	wallet.LastBilledAt = now
 	wallet.UpdatedAt = now
-	if err := ws.db.SaveResellerWalletIfResellerExists(*wallet); err != nil {
-		return 0, err
-	}
-	return carry, nil
+	return carry
 }
 
 // baselineManualClient records a just-assigned user's current
@@ -927,6 +957,14 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 			return nil, rerr
 		}
 		return ws.syncManualWalletPre(wallet, reseller, now, pre)
+	}
+	// Round 19: corrupt PAYG settings stop billing loudly
+	// before any clock/mode/balance mutation — never charge the
+	// factory-default prices. LastBilledAt stays put, so the
+	// period bills at the real price once settings are repaired.
+	prices, err := ws.loadPaygSettingsErr()
+	if err != nil {
+		return nil, err
 	}
 	if rerr == nil && !reseller.Enabled {
 		// Disabled panel: neither fee accrues; advance the clock so
@@ -1009,7 +1047,6 @@ func (ws *WebServer) billResellerWalletPre(resellerID string, now int64, pre *pa
 		}
 		return ws.walletResultPre(wallet, pre)
 	}
-	prices := ws.loadPaygSettings()
 	segments, err := ws.activeUserSegmentsPre(resellerID, start, billUntil, pre)
 	if err != nil {
 		return nil, err
@@ -1143,6 +1180,10 @@ type paygPreload struct {
 	// Round 11: node/gateway state for the per-user fee gate.
 	nodesByID    map[string]*database.LogicalNode
 	gatewaysByID map[string]*database.Gateway
+	// Round 19: owner records for the node-eligibility billing
+	// gate (a user on a node that cannot serve them accrues no
+	// per-user fee).
+	resellersByID map[string]*database.Reseller
 	// Round 9 batching: during a billAll sweep, usage-charge
 	// wallet+ledger writes are deferred into pending and flushed
 	// in one bolt transaction (one fsync for the sweep, not one
@@ -1173,12 +1214,20 @@ func (ws *WebServer) loadPaygPreload() (*paygPreload, error) {
 	if err != nil {
 		return nil, err
 	}
+	resellers, err := ws.db.ListResellers()
+	if err != nil {
+		return nil, err
+	}
 	pre := &paygPreload{
 		clientsByID:       map[string]*database.Client{},
 		clientsByReseller: map[string][]*database.Client{},
 		billingByReseller: map[string][]database.ResellerUserBilling{},
 		nodesByID:         map[string]*database.LogicalNode{},
 		gatewaysByID:      map[string]*database.Gateway{},
+		resellersByID:     map[string]*database.Reseller{},
+	}
+	for i := range resellers {
+		pre.resellersByID[resellers[i].ID] = &resellers[i]
 	}
 	for i := range nodes {
 		pre.nodesByID[nodes[i].ID] = &nodes[i]
@@ -1198,6 +1247,46 @@ func (ws *WebServer) loadPaygPreload() (*paygPreload, error) {
 	return pre, nil
 }
 
+// resellerNodeBillable reports whether a reseller's user on
+// nodeID can actually be served there: own-mode panels only on
+// their own gateways, master-mode panels only on assigned
+// master nodes (the built-in default node included — it is a
+// master node like any other). A missing owner or, for a
+// non-default node, a missing node/gateway record is not
+// billable; the default node needs no record to judge (legacy
+// panels predate it, and eligibility there is assignment-only).
+func resellerNodeBillable(owner *database.Reseller, nodeID string, nodesByID map[string]*database.LogicalNode, gatewaysByID map[string]*database.Gateway) bool {
+	if owner == nil {
+		return false
+	}
+	if database.NormalizeNodeMode(owner.NodeMode) == database.NodeModeOwn {
+		node := nodesByID[nodeID]
+		if node == nil {
+			return false
+		}
+		gw := gatewaysByID[node.GatewayID]
+		return gw != nil && gw.OwnerResellerID == owner.ID
+	}
+	assigned := false
+	for _, id := range owner.AllowedNodeIDs {
+		if id == nodeID {
+			assigned = true
+		}
+	}
+	if !assigned {
+		return false
+	}
+	if nodeID == database.DefaultInternalNodeID {
+		return true
+	}
+	node := nodesByID[nodeID]
+	if node == nil {
+		return false
+	}
+	gw := gatewaysByID[node.GatewayID]
+	return gw != nil && gw.OwnerResellerID == ""
+}
+
 func (ws *WebServer) activeUserSegments(resellerID string, from, to int64) ([][2]int64, error) {
 	return ws.activeUserSegmentsPre(resellerID, from, to, nil)
 }
@@ -1208,12 +1297,14 @@ func (ws *WebServer) activeUserSegmentsPre(resellerID string, from, to int64, pr
 	byID := map[string]*database.Client{}
 	nodesByID := map[string]*database.LogicalNode{}
 	gatewaysByID := map[string]*database.Gateway{}
+	var owner *database.Reseller
 	if pre != nil {
 		billing = pre.billingByReseller[resellerID]
 		clients = pre.clientsByReseller[resellerID]
 		byID = pre.clientsByID
 		nodesByID = pre.nodesByID
 		gatewaysByID = pre.gatewaysByID
+		owner = pre.resellersByID[resellerID]
 	} else {
 		var err error
 		billing, err = ws.db.ListResellerUserBilling(resellerID)
@@ -1244,6 +1335,11 @@ func (ws *WebServer) activeUserSegmentsPre(resellerID string, from, to int64, pr
 		for i := range gateways {
 			gatewaysByID[gateways[i].ID] = &gateways[i]
 		}
+		if r, err := ws.db.GetReseller(resellerID); err == nil {
+			owner = r
+		} else if !errors.Is(err, database.ErrResellerNotFound) {
+			return nil, err
+		}
 	}
 	// Users created before billing tracking (or by paths that did not
 	// track) still accrue from creation: synthesize a segment.
@@ -1272,6 +1368,17 @@ func (ws *WebServer) activeUserSegmentsPre(resellerID string, from, to int64, pr
 			nodeID := client.NodeID
 			if nodeID == "" {
 				nodeID = database.DefaultInternalNodeID
+			}
+			// Round 19: no per-user fee for a user no engine can
+			// serve — on the built-in default node of an own-mode
+			// or unassigned panel, on another tenant's gateway,
+			// or on a master node never assigned to this panel.
+			// This mirrors the gateway-config tenant filter and
+			// the internal engine's eligibility exactly. (The
+			// fixed panel fee still accrues; only the per-user
+			// segment stops.)
+			if !resellerNodeBillable(owner, nodeID, nodesByID, gatewaysByID) {
+				return
 			}
 			if node := nodesByID[nodeID]; node != nil {
 				if !node.Enabled {
@@ -1804,7 +1911,12 @@ func (ws *WebServer) handlePaygSettings(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", "application/json")
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		_ = json.NewEncoder(w).Encode(ws.loadPaygSettings())
+		settings, err := ws.loadPaygSettingsErr()
+		if err != nil {
+			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(settings)
 	case http.MethodPost, http.MethodPut:
 		var in paygSettings
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {

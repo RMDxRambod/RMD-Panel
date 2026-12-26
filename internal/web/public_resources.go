@@ -399,6 +399,16 @@ func (ws *WebServer) pubWalletAdjust(w http.ResponseWriter, r *http.Request, ide
 			pubErr(w, http.StatusBadRequest, "invalid_request", "action must be credit or debit")
 			return
 		}
+		// Round 19: contradictory fields are refused, never
+		// silently resolved — a body user_id different from the
+		// path id was ignored (money moved on the path user),
+		// and delta+amount/action disagreements applied delta
+		// alone, so {delta:100, amount:50, action:debit}
+		// CREDITED 100.
+		if pathUserID != 0 && in.UserID != 0 && in.UserID != pathUserID {
+			pubErr(w, http.StatusBadRequest, "invalid_request", "user_id does not match the path user")
+			return
+		}
 		userID := pathUserID
 		if userID == 0 {
 			userID = in.UserID
@@ -415,12 +425,19 @@ func (ws *WebServer) pubWalletAdjust(w http.ResponseWriter, r *http.Request, ide
 				pubErr(w, http.StatusBadRequest, "invalid_request", "action must be credit or debit")
 				return
 			}
-			if delta == 0 {
-				delta = in.Amount
-				if in.Action == "debit" {
-					delta = -in.Amount
-				}
+			signed := in.Amount
+			if in.Action == "debit" {
+				signed = -in.Amount
 			}
+			if delta != 0 && delta != signed {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "delta and amount/action disagree")
+				return
+			}
+			delta = signed
+		} else if in.Action != "" && delta != 0 &&
+			((in.Action == "credit" && delta < 0) || (in.Action == "debit" && delta > 0)) {
+			pubErr(w, http.StatusBadRequest, "invalid_request", "delta sign disagrees with action")
+			return
 		}
 		if delta > 1_000_000_000_000 || delta < -1_000_000_000_000 {
 			pubErr(w, http.StatusBadRequest, "invalid_request", "delta out of range")

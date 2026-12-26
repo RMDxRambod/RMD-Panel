@@ -161,6 +161,59 @@ func (db *DB) MutateReseller(id string, fn func(*Reseller) error) error {
 	})
 }
 
+// MutateResellerAndWallet applies fn to the stored reseller row
+// AND its wallet row in ONE write transaction (round 19): the
+// manual-term start used to save the wallet (accumulator reset,
+// unsuspended) and the reseller caps/expiry in two transactions,
+// so a failure or crash between them left a fresh term on the
+// wallet under the old expired caps (or the reverse on retry
+// paths). A missing wallet is created empty for fn to fill; a
+// missing reseller is ErrResellerNotFound and nothing is
+// written. fn returning an error rolls both rows back.
+func (db *DB) MutateResellerAndWallet(id string, fn func(*Reseller, *ResellerWallet) error) error {
+	if id == "" {
+		return ErrResellerNotFound
+	}
+	return db.bolt.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketResellers)
+		if b == nil {
+			return ErrResellerNotFound
+		}
+		data := b.Get([]byte(id))
+		if data == nil {
+			return ErrResellerNotFound
+		}
+		var r Reseller
+		if err := db.decodeSetting(data, &r); err != nil {
+			return err
+		}
+		w := ResellerWallet{ResellerID: id}
+		if wb := tx.Bucket(bucketResellerWallets); wb != nil {
+			if wdata := wb.Get([]byte(id)); wdata != nil {
+				if err := db.decodeSetting(wdata, &w); err != nil {
+					return err
+				}
+			}
+		}
+		if err := fn(&r, &w); err != nil {
+			return err
+		}
+		if r.ID != id || r.Username == "" {
+			return fmt.Errorf("reseller id and username are required")
+		}
+		if w.ResellerID != id {
+			return fmt.Errorf("wallet reseller id mismatch")
+		}
+		if err := db.checkResellerUsernameTx(b, id, r.Username); err != nil {
+			return err
+		}
+		if err := db.putSealedTx(tx, bucketResellers, id, r); err != nil {
+			return err
+		}
+		return db.putSealedTx(tx, bucketResellerWallets, id, w)
+	})
+}
+
 func (db *DB) GetReseller(id string) (*Reseller, error) {
 	var r Reseller
 	found, err := db.getSealed(bucketResellers, id, &r)

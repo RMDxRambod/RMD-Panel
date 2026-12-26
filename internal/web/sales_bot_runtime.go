@@ -2619,6 +2619,12 @@ func sbOrderStatusIcon(status string) string {
 func (rt *salesBotRuntime) showFAQ(chatID int64, lang string) {
 	rt.markEffect("faq")
 	body := sbTr(lang, "faq_title") + "\n\n" + sbTr(lang, "faq_body")
+	// Round 19: the operator's own FAQ text (portal bot_faq ->
+	// scoped shop Texts["faq"]) rides under the built-in body;
+	// it used to be stored and never shown.
+	if faq := strings.TrimSpace(rt.shop().Texts["faq"]); faq != "" {
+		body += "\n\n" + sbEsc(faq)
+	}
 	if rt.ws.ownNodeMissing() {
 		body = ownNodeWarningText(lang) + "\n\n" + body
 	}

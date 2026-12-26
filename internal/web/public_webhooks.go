@@ -299,9 +299,21 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 						"webhook is disabled; enable it before testing")
 					return
 				}
+				// Round 19: bounded concurrency for test pings —
+				// each holds its handler for up to the 12s attempt
+				// cap, so unbounded parallel tests could pin every
+				// handler goroutine on a dead receiver.
+				select {
+				case webhookTestSem <- struct{}{}:
+				default:
+					pubErr(w, http.StatusTooManyRequests, "rate_limited",
+						"too many webhook tests in flight; retry shortly")
+					return
+				}
 				delivery := ws.deliverWebhook(wh, "ping", map[string]any{
 					"message": "RMD PANEL webhook test", "at": now,
 				})
+				<-webhookTestSem
 				pubOK(w, http.StatusOK, map[string]any{"delivery": delivery})
 				return
 			}
@@ -665,8 +677,14 @@ func (ws *WebServer) webhookOutboxLoop() {
 	sem := make(chan struct{}, 4)
 	for {
 		worked := ws.drainWebhookOutbox(sem)
-		wait := time.Minute
-		if worked {
+		// Round 19: sleep until the next entry is actually due,
+		// not a flat minute. The old loop drained once, found
+		// the just-rescheduled retry not yet due on its immediate
+		// second pass, and slept a full minute (then exited) —
+		// a short backoff retry effectively waited 60s+ and the
+		// worker could exit with due entries still queued.
+		wait, pending := ws.webhookOutboxWait()
+		if worked && wait > 2*time.Second {
 			wait = 2 * time.Second
 		}
 		ws.webhookWorkerMu.Lock()
@@ -677,11 +695,37 @@ func (ws *WebServer) webhookOutboxLoop() {
 		case <-wake:
 			timer.Stop()
 		case <-timer.C:
-			if !worked {
+			if !worked && !pending {
 				return
 			}
 		}
 	}
+}
+
+// webhookOutboxWait reports whether entries remain queued and
+// how long until the earliest one is due (clamped so a due-but-
+// unclaimable entry retries soon without spinning, and a far
+// backoff still re-checks within the minute).
+func (ws *WebServer) webhookOutboxWait() (time.Duration, bool) {
+	st, err := ws.db.LoadPublicAPIStateErr()
+	if err != nil || len(st.Outbox) == 0 {
+		return time.Minute, false
+	}
+	now := time.Now().Unix()
+	wait := time.Minute
+	for _, entry := range st.Outbox {
+		d := time.Duration(entry.NextAt-now) * time.Second
+		if d < wait {
+			wait = d
+		}
+	}
+	if wait < 500*time.Millisecond {
+		wait = 500 * time.Millisecond
+	}
+	if wait > time.Minute {
+		wait = time.Minute
+	}
+	return wait, true
 }
 
 func (ws *WebServer) drainWebhookOutbox(sem chan struct{}) bool {
@@ -769,6 +813,7 @@ func (ws *WebServer) attemptOutboxEntry(entry database.PublicWebhookOutbox, wh d
 		}
 		return nil
 	})
+	ws.kickWebhookWorker()
 }
 
 func (ws *WebServer) finishOutboxEntry(entry database.PublicWebhookOutbox, delivery database.PublicWebhookDelivery, record bool) {
@@ -816,7 +861,16 @@ func (ws *WebServer) webhookAttempt(wh database.PublicWebhook, event, deliveryID
 	return resp.StatusCode, fmt.Sprintf("receiver answered HTTP %d", resp.StatusCode), true
 }
 
-// deliverWebhook performs the retry chain and records the outcome.
+// webhookTestSem bounds concurrent synchronous test pings.
+var webhookTestSem = make(chan struct{}, 4)
+
+// deliverWebhook performs ONE signed test attempt and records
+// the outcome (round 19). It used to run the full retry chain
+// inline — 0+60+300+1800+7200s of sleeps — holding the test
+// handler for 2h36m on a dead receiver. Real events still retry
+// with that backoff, asynchronously through the durable outbox;
+// a test ping answers with its single attempt's result (12s cap
+// inside webhookAttempt) so the operator sees the failure now.
 func (ws *WebServer) deliverWebhook(wh database.PublicWebhook, event string, data map[string]any) database.PublicWebhookDelivery {
 	deliveryID := sbRandomHex(8)
 	payload := map[string]any{
@@ -826,42 +880,14 @@ func (ws *WebServer) deliverWebhook(wh database.PublicWebhook, event string, dat
 	start := time.Now()
 	delivery := database.PublicWebhookDelivery{
 		ID: deliveryID, WebhookID: wh.ID, Event: event, CreatedAt: start.Unix(),
+		Attempts: 1,
 	}
-	for attempt, delay := range webhookRetryDelays {
-		if delay > 0 {
-			time.Sleep(delay)
-		}
-		delivery.Attempts = attempt + 1
-		ts := time.Now().Unix()
-		req, err := http.NewRequest(http.MethodPost, wh.URL, bytes.NewReader(body))
-		if err != nil {
-			delivery.Error = "invalid URL"
-			break
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", "RMD-PANEL-Webhook/1.0")
-		req.Header.Set("X-RMD-Event", event)
-		req.Header.Set("X-RMD-Delivery", deliveryID)
-		req.Header.Set("X-RMD-Timestamp", strconv.FormatInt(ts, 10))
-		req.Header.Set("X-RMD-Signature", signWebhook(wh.Secret, ts, body))
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		resp, err := webhookHTTPDo(ctx, req)
-		cancel()
-		if err != nil {
-			delivery.Error = redactWebhookError(wh, err.Error())
-			delivery.StatusCode = 0
-			continue
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		_ = resp.Body.Close()
-		delivery.StatusCode = resp.StatusCode
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			delivery.Success = true
-			delivery.Error = ""
-			break
-		}
-		delivery.Error = fmt.Sprintf("receiver answered HTTP %d", resp.StatusCode)
-		// Host parity: retry every non-2xx, 4xx included.
+	status, errText, _ := ws.webhookAttempt(wh, event, deliveryID, body)
+	delivery.StatusCode = status
+	delivery.Error = errText
+	delivery.Success = status >= 200 && status < 300
+	if delivery.Success {
+		delivery.Error = ""
 	}
 	delivery.DurationMS = time.Since(start).Milliseconds()
 	if ws.db != nil {

@@ -262,6 +262,7 @@ func TestRound14ResellerTrialScopedAndCapped(t *testing.T) {
 	h.ws.clients.Reload()
 
 	r := mtCreateReseller(t, h.ws, "r14-trial", database.NodeModeOwn, database.BillingLegacy, 10)
+	r19Node(t, h.ws, "gw-r14-trial", r.ID, "n-r14-trial")
 	r.BotEnabled = true
 	r.BotToken = sbTestToken1
 	r.BotTrialDays = 3

@@ -112,13 +112,17 @@ class Round6UnitTest(unittest.TestCase):
                 t.join()
             self.assertEqual(len(set(results)), 1)
             self.assertEqual(len(results[0]), 32)
+            # Round 19: an existing short/corrupt key file is
+            # never overwritten (it may be a truncated copy of
+            # the only key); it is a loud SecretError and the
+            # bytes on disk stay exactly as they were.
             with open(path, "wb") as fh:
                 fh.write(b"short")
-            fixed = master._secret_material(
-                FakeApp(path), create=True)
-            self.assertEqual(len(fixed), 32)
+            with self.assertRaises(master.SecretError):
+                master._secret_material(
+                    FakeApp(path), create=True)
             with open(path, "rb") as fh:
-                self.assertGreaterEqual(len(fh.read().strip()), 32)
+                self.assertEqual(fh.read(), b"short")
 
     def test_extract_zip_cap_before_extract(self):
         with tempfile.TemporaryDirectory() as tmp:

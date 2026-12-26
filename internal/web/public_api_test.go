@@ -288,10 +288,13 @@ func TestPublicWebhooksSignedRetryAndLog(t *testing.T) {
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("http public webhook = %d %s", w.Code, w.Body.String())
 	}
-	// Ping test retries twice on 500 then succeeds; signature verifies.
+	// Round 19: the ping test is ONE attempt (the old inline
+	// retry chain held the handler for 2h36m); it reports the
+	// 500 honestly, and the signature still verifies. Retries
+	// live in the async outbox, exercised by the emit below.
 	w = pubReq(t, h, "POST", "/api/v1/webhooks/"+whID+"/test", `{}`, pubMasterKey, nil)
 	delivery, _ := pubData(t, w)["delivery"].(map[string]any)
-	if delivery["success"] != true || delivery["attempts"] != float64(3) {
+	if delivery["success"] != false || delivery["attempts"] != float64(1) || calls.Load() != 1 {
 		t.Fatalf("ping delivery = %v calls=%d", delivery, calls.Load())
 	}
 	if lastEvent != "ping" {
@@ -319,7 +322,7 @@ func TestPublicWebhooksSignedRetryAndLog(t *testing.T) {
 	}
 	// Event emission is async; poll briefly for the log to grow.
 	ws.emitPublicEvent("order.paid", map[string]any{"id": "o1"})
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if len(ws.db.LoadPublicAPIState().Deliveries) >= 2 {
 			break

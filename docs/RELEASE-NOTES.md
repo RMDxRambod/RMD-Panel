@@ -1,3 +1,18 @@
+# RMD PANEL v1.0.64
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.64
+
+- **دور نوزدهم ممیزی** در هر چهار مسیر بسته شد: بک‌اند Go، پنل هاست و ربات و مینی‌اپ، فرانت و تم و پورتال، نصب و نود.
+- **امنیت و پول**: درصد کمیسیون نامعتبر دیگر پنل را بعد از ری‌استارت نمی‌خواباند؛ کال‌بک درگاه سفارش مستأجر دیگر را انتخاب نمی‌کند؛ کاربر مرده روی نود پیش‌فرض ساخته نمی‌شود و PAYG برایش پول نمی‌گیرد؛ تمدید از ربات همان لحظه به نود خارجی می‌رسد؛ تنظیمات ربات پورتال نماینده واقعاً اعمال می‌شود؛ عکس رسید بانکی از viewer و operator بسته شد و فایل کلید اسرار ناخوانا هرگز overwrite نمی‌شود.
+- **موفقیت صادقانه**: شکست تحویل در پنل وب، کال‌بک درگاه، تأیید خودکار رسید و مینی‌اپ دیگر موفقیت اعلام نمی‌شود؛ شارژ Residesh از وب کارت و مبلغ دقیق را نشان می‌دهد و note آن در ربات escape می‌شود.
+- **نصب و نود**: rotate کشته‌شده با timeout توکن باطل‌شده را برنمی‌گرداند؛ rollback نود pin چک‌سام را درست برمی‌گرداند؛ preflight پورت‌های نود پیش‌فرض و health موتور DNS/SNI قبل از اعلام موفقیت؛ rollback gateway فقط با اثبات موفقیت اعلام می‌شود.
+- **فرانت و دسترسی‌پذیری**: تولتیپ و متن فعال و تم اشتراک خوانا شد، دراور موبایل هاست با کیبورد پیمایش نمی‌شود، سرریز برند و برچسب‌ها و کنتراست‌ها اصلاح و مسیر نقش‌ها بین دو پنل یکی شد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.64: nineteenth audit round closed across Go backend, host panel/bot/mini-app, frontend/themes/portal and installer/node. Invalid referral percent can no longer brick the panel on restart; gateway callbacks never pick another tenant's order; dead users on the default node are not created or billed; bot renewals reach external nodes immediately; reseller portal bot settings really apply; receipt photos are closed to viewer/operator and an unreadable secret key is never overwritten. Delivery failures are reported honestly in the web panel, gateway callback, auto-receipt and mini-app; Residesh web top-up shows the exact card and amount. Killed token rotation no longer restores a revoked token, node rollback restores the checksum pin, panel preflight/health covers the default node engine, and gateway rollback claims success only when proven. Tooltips, active text and subscription themes are readable, the host mobile drawer leaves the tab order when closed, brand/label overflow and contrast are fixed, and role paths match across both panels. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.63
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

@@ -53,6 +53,7 @@ func pmBuy(t *testing.T, rt *salesBotRuntime, tgID int64, productID string, amou
 	if panel == nil {
 		t.Fatal("panel not provisioned")
 	}
+	r19Node(t, rt.ws, "gw-"+panel.ID, panel.ID, "n-"+panel.ID)
 	return panel
 }
 
@@ -409,6 +410,7 @@ func TestManualAdminConversionBaselinesUsage(t *testing.T) {
 	now := time.Now().Unix()
 	// Existing PAYG panel with a user who already consumed 8 GB.
 	panel := mtCreateReseller(t, ws, "conv-manual", database.NodeModeOwn, database.BillingPayg, 0)
+	r19Node(t, ws, "gw-conv-manual", panel.ID, "n-conv-manual")
 	if _, _, err := ws.creditResellerWallet(panel.ID, 100000, "test", "pm-conv", now, ""); err != nil {
 		t.Fatal(err)
 	}

@@ -371,6 +371,7 @@ func TestInvalidSubpaths404BeforeMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	reseller := mtCreateReseller(t, ws, "owner1", database.NodeModeOwn, database.BillingLegacy, 0)
+	r19Node(t, ws, "gw-owner1", reseller.ID, "n-owner1")
 	client, err := ws.createResellerClient(reseller, resellerClientInput{Name: "u1", Days: 30}, now)
 	if err != nil {
 		t.Fatal(err)
@@ -495,7 +496,8 @@ func TestResellerClientCreationTracksBilling(t *testing.T) {
 	ws, db, cleanup := setupTestWebServer(t)
 	defer cleanup()
 	now := time.Now().Unix()
-	reseller := mtCreateReseller(t, ws, "owner2", database.NodeModeMaster, database.BillingLegacy, 0)
+	reseller := mtCreateReseller(t, ws, "owner2", database.NodeModeOwn, database.BillingLegacy, 0)
+	r19Node(t, ws, "gw-owner2", reseller.ID, "n-owner2")
 	client, err := ws.createResellerClient(reseller, resellerClientInput{Name: "u1", Days: 30}, now)
 	if err != nil {
 		t.Fatal(err)

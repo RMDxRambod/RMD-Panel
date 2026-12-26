@@ -67,9 +67,34 @@ export const useSalesBot = (enabled = true) =>
 export const profileLabel = (_plan: string | undefined, fa: boolean) => (fa ? 'گیمینگ' : 'Gaming')
 export const gamingOnlyPlans = (_plans: string[] | undefined) => ['gaming']
 
-// Role helpers (me.role): admin everything, operator clients/policies/logs,
-// viewer read-only. Until /api/auth/me loads the role is unknown, so
-// mutation controls stay hidden/disabled rather than flashing enabled.
+// Role helpers (me.role) — the SAME path matrix as the host panel
+// (panel-host admin_role_forbidden + its sidebar): admin everything;
+// viewer reads every page with forms disabled; operator reads
+// everything except Settings / Live queries / API gateway and
+// mutates only subscribers + policies (+ cache flush). Until
+// /api/auth/me loads the role is unknown, so mutation controls
+// stay hidden/disabled rather than flashing enabled.
+export type PanelPage =
+  | 'overview' | 'clients' | 'servers' | 'resellers' | 'policies'
+  | 'logs' | 'guide' | 'sales' | 'themes' | 'api' | 'settings'
+
+// Pages an operator session cannot open at all (host: 403 on GET).
+const OPERATOR_CLOSED: PanelPage[] = ['settings', 'logs', 'api']
+// Pages only an admin may mutate; viewer/operator read them with
+// disabled forms, exactly like the host panel's fieldset wrap.
+const ADMIN_MUTATE: PanelPage[] = ['servers', 'resellers', 'sales', 'themes', 'api', 'settings']
+
+export const roleCanView = (role: string | undefined, page: PanelPage): boolean => {
+  if (role === 'admin' || role === 'viewer') return true
+  if (role === 'operator') return !OPERATOR_CLOSED.includes(page)
+  return false
+}
+export const roleCanMutatePage = (role: string | undefined, page: PanelPage): boolean => {
+  if (role === 'admin') return true
+  if (role === 'operator') return !ADMIN_MUTATE.includes(page)
+  return false
+}
+
 export const useRole = () => {
   const { data: me, isLoading, error } = useMe()
   const role = me?.role
@@ -80,8 +105,12 @@ export const useRole = () => {
     roleLoading: isLoading,
     roleError: error,
     isAdmin: role === 'admin',
+    isViewer: role === 'viewer',
+    isOperator: role === 'operator',
     canMutate: role === 'admin' || role === 'operator',
     readOnly: role !== 'admin' && role !== 'operator',
+    canView: (page: PanelPage) => roleCanView(role, page),
+    canMutatePage: (page: PanelPage) => roleCanMutatePage(role, page),
   }
 }
 

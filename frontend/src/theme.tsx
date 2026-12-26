@@ -53,12 +53,50 @@ export function linkColorFor(mode: Mode, neon: string): string {
 const brand = (neon: string, mode: Mode = 'dark') => ({
   colorPrimary: neon,
   colorLink: linkColorFor(mode, neon),
-  colorTextLightSolid: onAccentText(neon),
+  // NOT onAccentText(neon): colorTextLightSolid is the text on every
+  // dark solid surface (tooltip spotlight, badge, image preview),
+  // so a near-black value for a bright neon made light-theme
+  // tooltips invisible. Neon fills opt in per component below
+  // (Button/Radio primaryColor), where the fill really is the neon.
+  colorTextLightSolid: '#ffffff',
   borderRadius: 10,
   controlHeight: 36,
   fontSize: 14,
   fontFamily: "'Vazirmatn', Tahoma, 'Segoe UI', 'Noto Naskh Arabic', system-ui, -apple-system, sans-serif",
 })
+
+// Component tokens shared by all three modes. Active tab / pager /
+// radio / segmented / menu text uses the contrast-clamped link
+// colour, never the raw neon (turquoise on white is ~1.8:1); the
+// Menu tokens are the plain item* ones because AppLayout's Menu
+// never receives theme="dark", so the dark-item tokens were dead
+// and the selected item fell back to raw colorPrimary.
+function sharedComponents(mode: Mode, neon: string) {
+  const text = linkColorFor(mode, neon)
+  const onNeon = onAccentText(neon)
+  const light = mode === 'light'
+  return {
+    Button: { primaryColor: onNeon, solidTextColor: onNeon },
+    Radio: { buttonSolidCheckedColor: onNeon, buttonSolidCheckedBg: neon },
+    Tabs: { itemSelectedColor: text, itemHoverColor: text, itemActiveColor: text, inkBarColor: text },
+    Pagination: { itemActiveColor: text, itemActiveColorHover: text },
+    Segmented: { itemSelectedColor: text, itemHoverColor: text },
+    Menu: {
+      itemBg: 'transparent',
+      itemColor: light ? 'rgba(15,23,42,0.78)' : 'rgba(226,232,240,0.78)',
+      itemHoverBg: light ? 'rgba(15,23,42,0.05)' : 'rgba(148,163,184,0.08)',
+      itemHoverColor: light ? '#0f172a' : '#f1f5f9',
+      itemSelectedBg: `${text}1f`,
+      itemSelectedColor: text,
+      subMenuItemSelectedColor: text,
+      groupTitleColor: light ? '#526075' : 'rgba(226,232,240,0.66)',
+    },
+    Table: light
+      ? { headerColor: '#526075', rowHoverBg: 'rgba(15,23,42,0.03)', borderColor: 'rgba(15,23,42,0.07)' }
+      : { headerColor: 'rgba(226,232,240,0.66)', rowHoverBg: 'rgba(148,163,184,0.05)', borderColor: 'rgba(148,163,184,0.09)' },
+    Card: { colorBorderSecondary: light ? 'rgba(15,23,42,0.08)' : 'rgba(148,163,184,0.12)' },
+  }
+}
 
 // Quiet black-neon, clean: flat near-black surfaces, hairline
 // borders, and the neon kept for the primary action / selected item only —
@@ -68,13 +106,18 @@ const brand = (neon: string, mode: Mode = 'dark') => ({
 export function themeFor(mode: Mode, neon: string = DEFAULT_NEON): ThemeConfig {
   if (mode === 'light') {
     return {
-      token: brand(neon, mode),
+      token: {
+        ...brand(neon, mode),
+        // Subtitles/secondary text: antd's default 45% black is
+        // ~3.9:1 on white, under the 4.5:1 floor for small text.
+        colorTextSecondary: '#46566e',
+        colorTextTertiary: '#526075',
+        colorTextDescription: '#46566e',
+      },
       algorithm: antTheme.defaultAlgorithm,
       components: {
+        ...sharedComponents(mode, neon),
         Layout: { siderBg: '#ffffff', headerBg: '#ffffff', bodyBg: '#f6f7f9' },
-        Menu: { itemSelectedBg: `${linkColorFor(mode, neon)}1a`, itemSelectedColor: linkColorFor(mode, neon) },
-        Table: { headerColor: '#6b7280', rowHoverBg: 'rgba(15,23,42,0.03)', borderColor: 'rgba(15,23,42,0.07)' },
-        Card: { colorBorderSecondary: 'rgba(15,23,42,0.08)' },
       },
     }
   }
@@ -88,15 +131,14 @@ export function themeFor(mode: Mode, neon: string = DEFAULT_NEON): ThemeConfig {
         colorBgLayout: '#0b0d10',
         colorBorder: 'rgba(148,163,184,0.16)',
         colorBorderSecondary: 'rgba(148,163,184,0.10)',
-        colorTextSecondary: 'rgba(226,232,240,0.62)',
-        colorTextTertiary: 'rgba(226,232,240,0.45)',
+        colorTextSecondary: 'rgba(226,232,240,0.72)',
+        colorTextTertiary: 'rgba(226,232,240,0.62)',
+        colorTextDescription: 'rgba(226,232,240,0.72)',
       },
       algorithm: antTheme.darkAlgorithm,
       components: {
+        ...sharedComponents(mode, neon),
         Layout: { siderBg: '#0e1013', headerBg: '#0e1013', bodyBg: '#0b0d10' },
-        Menu: { darkItemBg: 'transparent', darkItemSelectedBg: `${neon}1f`, darkItemSelectedColor: linkColorFor(mode, neon), darkItemColor: 'rgba(226,232,240,0.78)', darkItemHoverBg: 'rgba(148,163,184,0.08)' },
-        Table: { headerColor: 'rgba(226,232,240,0.5)', rowHoverBg: 'rgba(148,163,184,0.05)', borderColor: 'rgba(148,163,184,0.09)' },
-        Card: { colorBorderSecondary: 'rgba(148,163,184,0.12)' },
       },
     }
   }
@@ -110,13 +152,13 @@ export function themeFor(mode: Mode, neon: string = DEFAULT_NEON): ThemeConfig {
       colorBgLayout: '#000',
       colorBorder: 'rgba(148,163,184,0.16)',
       colorBorderSecondary: 'rgba(148,163,184,0.10)',
-      colorTextSecondary: 'rgba(226,232,240,0.62)',
+      colorTextSecondary: 'rgba(226,232,240,0.72)',
+      colorTextTertiary: 'rgba(226,232,240,0.62)',
+      colorTextDescription: 'rgba(226,232,240,0.72)',
     },
     components: {
+      ...sharedComponents(mode, neon),
       Layout: { siderBg: '#050505', headerBg: '#050505', bodyBg: '#000' },
-      Menu: { darkItemBg: 'transparent', darkItemSelectedBg: `${neon}1f`, darkItemSelectedColor: linkColorFor(mode, neon), darkItemColor: 'rgba(226,232,240,0.78)', darkItemHoverBg: 'rgba(148,163,184,0.08)' },
-      Table: { headerColor: 'rgba(226,232,240,0.5)', rowHoverBg: 'rgba(148,163,184,0.05)', borderColor: 'rgba(148,163,184,0.09)' },
-      Card: { colorBorderSecondary: 'rgba(148,163,184,0.12)' },
     },
   }
 }

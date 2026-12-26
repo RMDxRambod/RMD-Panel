@@ -382,6 +382,29 @@ func (ws *WebServer) withResellerBotScope(r *database.Reseller, fn func()) (err 
 		state.Shop.ReferralPercent = r.BotReferralPercent
 		seeded = true
 	}
+	// Round 19: legacy portal values for pause/FAQ/banner lived
+	// only on the reseller row and never reached the bot. Seed
+	// them into the scoped shop once (shop wins afterwards; the
+	// portal save writes the shop directly now).
+	state.Shop.ensure()
+	if r.BotPauseDNS && !state.Shop.PauseDNS {
+		state.Shop.PauseDNS = true
+		seeded = true
+	}
+	if state.Shop.Texts["faq"] == "" && r.BotFAQ != "" {
+		if state.Shop.Texts == nil {
+			state.Shop.Texts = map[string]string{}
+		}
+		state.Shop.Texts["faq"] = r.BotFAQ
+		seeded = true
+	}
+	if state.Shop.Texts["banner"] == "" && r.BotBanner != "" {
+		if state.Shop.Texts == nil {
+			state.Shop.Texts = map[string]string{}
+		}
+		state.Shop.Texts["banner"] = r.BotBanner
+		seeded = true
+	}
 	if seeded {
 		if err := ws.saveSalesBotStateForScope(r.ID, state); err != nil {
 			return err
@@ -407,14 +430,29 @@ func (ws *WebServer) withResellerBotScope(r *database.Reseller, fn func()) (err 
 // view of them), after a scoped pass.
 func (ws *WebServer) syncResellerShopConfig(r *database.Reseller) {
 	st := ws.loadSalesBotStateForScope(r.ID)
-	if len(st.Shop.Gateways) == 0 && st.Shop.ReferralPercent == 0 {
-		return
-	}
+	st.Shop.ensure()
 	gatewaysJSON := ""
 	if len(st.Shop.Gateways) > 0 {
 		if gw, err := json.Marshal(st.Shop.Gateways); err == nil {
 			gatewaysJSON = string(gw)
 		}
+	}
+	// Round 19: mirror pause/FAQ/banner too, and mirror a zero
+	// referral percent as well — the old early return (no
+	// gateways + percent 0) left the row claiming the old values
+	// after the bot-side settings were cleared. Skip the write
+	// entirely when the row already matches the shop.
+	fresh, err := ws.db.GetReseller(r.ID)
+	if err != nil || fresh == nil {
+		return
+	}
+	if (gatewaysJSON == "" || fresh.BotGatewaysJSON == gatewaysJSON) &&
+		fresh.BotReferralPercent == st.Shop.ReferralPercent &&
+		fresh.BotPauseDNS == st.Shop.PauseDNS &&
+		fresh.BotFAQ == st.Shop.Texts["faq"] &&
+		fresh.BotBanner == st.Shop.Texts["banner"] {
+		*r = *fresh
+		return
 	}
 	// Fresh-row mutate (round 14): a deleted tenant stays deleted
 	// and concurrent admin fields are not overwritten.
@@ -424,6 +462,9 @@ func (ws *WebServer) syncResellerShopConfig(r *database.Reseller) {
 			fresh.BotGatewaysJSON = gatewaysJSON
 		}
 		fresh.BotReferralPercent = st.Shop.ReferralPercent
+		fresh.BotPauseDNS = st.Shop.PauseDNS
+		fresh.BotFAQ = st.Shop.Texts["faq"]
+		fresh.BotBanner = st.Shop.Texts["banner"]
 		fresh.UpdatedAt = time.Now().Unix()
 		cp := *fresh
 		saved = &cp
@@ -856,6 +897,23 @@ func orderPanelMode(order *salesBotOrder) string {
 	return database.BillingPayg
 }
 
+// refreshPanelServing pushes a panel term/cap/balance change to
+// every gateway and the local DNS index at once (round 19),
+// exactly like the admin reseller edit. The bot renewal paths
+// relied on the suspension flip to bump; a renewal that flipped
+// nothing (term extended while unsuspended, balance topped up
+// while the flag was already clear) left external nodes serving
+// the stale config for up to the 24h heartbeat cycle.
+func (ws *WebServer) refreshPanelServing(now int64) error {
+	if err := ws.bumpAllGatewayConfigsErr(now); err != nil {
+		return err
+	}
+	if ws.clients != nil {
+		ws.clients.Reload()
+	}
+	return nil
+}
+
 // applyPanelOffer lands a purchased panel product's caps on
 // the reseller — the same panel is renewed, never a new one:
 // MaxUsers becomes the product cap (enforced in both models)
@@ -900,32 +958,7 @@ func (ws *WebServer) applyPanelOffer(resellerID string, order *salesBotOrder, no
 	if !before.Enabled && !alreadyApplied {
 		return nil, fmt.Errorf("panel is disabled")
 	}
-	effectiveTrafficCap := before.TrafficCapBytes
-	if mode == database.BillingManual && !alreadyApplied {
-		// Round 16: fold + carry + accumulator reset + baseline
-		// are one paygMu section (beginManualTerm), and the
-		// carry persists on the wallet, so consumption between
-		// sync and baseline is not free and a baseline read
-		// failure aborts instead of emptying the seen map.
-		carry, err := ws.beginManualTerm(resellerID, order.ID, before.TrafficCapBytes, now, 0)
-		if err != nil {
-			return nil, err
-		}
-		newCap := trafficGBToBytes(order.PanelTrafficCapGB)
-		effectiveTrafficCap = newCap
-		if newCap > 0 && carry > 0 {
-			effectiveTrafficCap = saturatingAddInt64(carry, newCap)
-		}
-	} else if _, err := ws.billResellerWallet(resellerID, now); err != nil {
-		return nil, err
-	}
-	var saved *database.Reseller
-	err = ws.db.MutateReseller(resellerID, func(fresh *database.Reseller) error {
-		if fresh.PanelOfferOrderID == order.ID {
-			cp := *fresh
-			saved = &cp
-			return nil // already applied by an earlier settle attempt
-		}
+	applyCaps := func(fresh *database.Reseller, effectiveTrafficCap int64) {
 		fresh.MaxUsers = order.PanelMaxUsers
 		fresh.UserCapEnforced = true
 		if order.PanelDurationDays > 0 {
@@ -943,12 +976,75 @@ func (ws *WebServer) applyPanelOffer(resellerID string, order *salesBotOrder, no
 		}
 		fresh.PanelOfferOrderID = order.ID
 		fresh.UpdatedAt = now
-		cp := *fresh
-		saved = &cp
-		return nil
-	})
-	if err != nil {
-		return nil, err
+	}
+	var saved *database.Reseller
+	if mode == database.BillingManual && !alreadyApplied {
+		// Round 19: the manual-term start is ONE transaction —
+		// wallet fold/carry/reset/baseline and the reseller
+		// caps/expiry land together or not at all. The old flow
+		// saved the wallet first (beginManualTerm) and the caps
+		// second, so a failure between them left a fresh,
+		// unsuspended term under the old expired caps. Totals are
+		// read under paygMu before the transaction (a bolt View
+		// inside the write tx would deadlock); the cap lock held
+		// by the caller keeps the client set stable meanwhile.
+		paygMu.Lock()
+		totals, terr := ws.manualTrafficTotals(resellerID)
+		if terr != nil {
+			paygMu.Unlock()
+			return nil, terr
+		}
+		err = ws.db.MutateResellerAndWallet(resellerID, func(fresh *database.Reseller, wallet *database.ResellerWallet) error {
+			if fresh.PanelOfferOrderID == order.ID {
+				cp := *fresh
+				saved = &cp
+				return nil // already applied by an earlier settle attempt
+			}
+			if !fresh.Enabled {
+				return fmt.Errorf("panel is disabled")
+			}
+			var carry int64
+			if wallet.BillingMode == database.BillingManual &&
+				wallet.ManualOrderID == order.ID && order.ID != "" {
+				// Legacy partial state: the wallet reset landed
+				// under the old two-save flow; reuse its carry
+				// instead of resetting the accumulator twice.
+				carry = wallet.ManualCarryBytes
+			} else {
+				carry = applyManualTermWallet(wallet, totals, fresh.TrafficCapBytes, order.ID, now, 0)
+			}
+			newCap := trafficGBToBytes(order.PanelTrafficCapGB)
+			effectiveTrafficCap := newCap
+			if newCap > 0 && carry > 0 {
+				effectiveTrafficCap = saturatingAddInt64(carry, newCap)
+			}
+			applyCaps(fresh, effectiveTrafficCap)
+			cp := *fresh
+			saved = &cp
+			return nil
+		})
+		paygMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := ws.billResellerWallet(resellerID, now); err != nil {
+			return nil, err
+		}
+		err = ws.db.MutateReseller(resellerID, func(fresh *database.Reseller) error {
+			if fresh.PanelOfferOrderID == order.ID {
+				cp := *fresh
+				saved = &cp
+				return nil // already applied by an earlier settle attempt
+			}
+			applyCaps(fresh, fresh.TrafficCapBytes)
+			cp := *fresh
+			saved = &cp
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	if mode == database.BillingManual {
 		if alreadyApplied {
@@ -967,6 +1063,13 @@ func (ws *WebServer) applyPanelOffer(resellerID string, order *salesBotOrder, no
 		if fresh, err := ws.db.GetReseller(resellerID); err == nil && fresh != nil {
 			saved = fresh
 		}
+	}
+	// Round 19: bump + reload like the admin edit, whether or
+	// not the suspension flag flipped (see refreshPanelServing).
+	// A bump failure fails the settle; the retry is idempotent
+	// per order and re-bumps.
+	if err := ws.refreshPanelServing(now); err != nil {
+		return nil, err
 	}
 	return saved, nil
 }
@@ -1587,6 +1690,14 @@ func (rt *salesBotRuntime) settlePanelOrder(order *salesBotOrder) error {
 			return err
 		}
 		reseller = fresh
+		// Round 19: a top-up that flipped no suspension flag
+		// still changes service-active on external nodes; bump
+		// + reload like the admin edit before approving. The
+		// credit is order-idempotent, so a bump failure simply
+		// retries the settle.
+		if err := ws.refreshPanelServing(rt.now); err != nil {
+			return err
+		}
 		order.Status = "approved"
 		order.PanelClientID = reseller.ID
 		order.UpdatedAt = rt.now
@@ -1609,6 +1720,12 @@ func (rt *salesBotRuntime) settlePanelOrder(order *salesBotOrder) error {
 			if err := ws.convertTrialPanelToPayg(reseller, rt.now); err != nil {
 				return err
 			}
+		}
+		// Round 19: conversions after applyPanelOffer (trial /
+		// manual -> PAYG, cap lifts) change what nodes serve;
+		// one final bump + reload covers the whole settle.
+		if err := ws.refreshPanelServing(rt.now); err != nil {
+			return err
 		}
 		order.Status = "approved"
 		order.PanelClientID = reseller.ID

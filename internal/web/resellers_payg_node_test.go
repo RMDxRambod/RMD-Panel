@@ -239,7 +239,8 @@ func TestPaygBillingSuspensionAndReturn(t *testing.T) {
 	if wallet.BalanceMicro != 140*paygMicro {
 		t.Fatalf("balance after idempotent credit = %d micro, want %d", wallet.BalanceMicro, 140*paygMicro)
 	}
-	c := mtClient(t, ws, r.ID, "", true)
+	r19Node(t, ws, "gw-payg-bill", r.ID, "n-payg-bill")
+	c := mtClient(t, ws, r.ID, "n-payg-bill", true)
 	ws.trackResellerUserBilling(c.ID, r.ID, now)
 	// Rewind billing clock one hour and bill.
 	wallet.LastBilledAt = now - 3600

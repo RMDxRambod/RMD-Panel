@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { App as AntApp, Card, ConfigProvider } from 'antd'
+import { Alert, App as AntApp, Card, ConfigProvider } from 'antd'
 import enUS from 'antd/locale/en_US'
 import faIR from 'antd/locale/fa_IR'
 import { useEffect } from 'react'
@@ -19,7 +19,7 @@ import Settings from './pages/Settings'
 import Themes from './pages/Themes'
 import { Resellers, Servers } from './pages/Unified'
 import { themeFor, ThemeModeProvider, useMode } from './theme'
-import { useRole } from './lib/panel'
+import { roleCanMutatePage, roleCanView, useRole, type PanelPage } from './lib/panel'
 
 // A 401/403 will not heal by retrying; retrying only spams the dead
 // session in the background while the operator reads the warning.
@@ -33,13 +33,38 @@ const queryClient = new QueryClient({
   },
 })
 
-// Admin-only routes (settings, bot web panel, themes, API, resellers):
-// operator/viewer sessions are bounced to the overview instead of
-// seeing mutation pages the server would reject anyway.
-function AdminRoute() {
-  const { isAdmin, roleLoaded } = useRole()
+// Role paths identical to the host panel: Settings / Live queries /
+// API gateway open for admin+viewer only (operator is bounced to
+// the overview, like the host sidebar hiding them); resellers,
+// themes and the bot web panel are readable by operator/viewer
+// with their forms disabled (ReadOnlyPage), never dead controls
+// that only 403 on submit.
+function AdminRoute({ page }: { page: PanelPage }) {
+  const { role, roleLoaded } = useRole()
   if (!roleLoaded) return <Card loading />
-  return isAdmin ? <Outlet /> : <Navigate to="/overview" replace />
+  return roleCanView(role, page) ? <Outlet /> : <Navigate to="/overview" replace />
+}
+
+function ReadOnlyPage({ page, children }: { page: PanelPage; children: React.ReactNode }) {
+  const { role, roleLoaded } = useRole()
+  const { i18n } = useTranslation()
+  if (!roleLoaded || roleCanMutatePage(role, page)) return <>{children}</>
+  const fa = i18n.language === 'fa'
+  return (
+    <>
+      <Alert
+        type="warning"
+        showIcon
+        style={{ marginBottom: 16 }}
+        message={role === 'viewer'
+          ? (fa ? 'نقش viewer فقط خواندن است: فرم‌ها غیرفعال‌اند.' : 'Read-only (viewer) role: forms are disabled.')
+          : (fa ? 'نقش operator: فقط عملیات کاربران و سیاست‌ها مجاز است؛ فرم‌های این صفحه غیرفعال‌اند.' : 'Operator role: only subscriber and policy actions are available; forms on this page are disabled.')}
+      />
+      <fieldset disabled aria-label={fa ? 'فرم‌های غیرفعال (فقط خواندن)' : 'Disabled forms (read-only)'} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
+        {children}
+      </fieldset>
+    </>
+  )
 }
 
 function Themed() {
@@ -63,14 +88,18 @@ function Themed() {
               <Route path="clients" element={<Clients />} />
               <Route path="servers" element={<Servers />} />
               <Route path="policies" element={<Policies />} />
-              <Route path="logs" element={<Logs />} />
               <Route path="guide" element={<Guide />} />
-              <Route element={<AdminRoute />}>
-                <Route path="resellers" element={<Resellers />} />
-                <Route path="sales" element={<BotWebPanel />} />
-                <Route path="themes" element={<Themes />} />
-                <Route path="api" element={<ApiGateway />} />
-                <Route path="settings" element={<Settings />} />
+              <Route path="resellers" element={<ReadOnlyPage page="resellers"><Resellers /></ReadOnlyPage>} />
+              <Route path="sales" element={<ReadOnlyPage page="sales"><BotWebPanel /></ReadOnlyPage>} />
+              <Route path="themes" element={<ReadOnlyPage page="themes"><Themes /></ReadOnlyPage>} />
+              <Route element={<AdminRoute page="logs" />}>
+                <Route path="logs" element={<Logs />} />
+              </Route>
+              <Route element={<AdminRoute page="api" />}>
+                <Route path="api" element={<ReadOnlyPage page="api"><ApiGateway /></ReadOnlyPage>} />
+              </Route>
+              <Route element={<AdminRoute page="settings" />}>
+                <Route path="settings" element={<ReadOnlyPage page="settings"><Settings /></ReadOnlyPage>} />
               </Route>
               <Route path="*" element={<Navigate to="/overview" replace />} />
             </Route>

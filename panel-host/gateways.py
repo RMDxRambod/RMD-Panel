@@ -87,6 +87,7 @@ mismatch, redirect or non-2xx leaves the order unpaid.
 
 import hashlib
 import hmac
+import html
 import http.client
 import inspect
 import ipaddress
@@ -687,15 +688,28 @@ def _hmac_ok(algo, secret, body_bytes, given):
 
 
 def _https_url(value):
+    """A gateway-supplied payment URL, or "" when not clean HTTPS.
+
+    No whitespace/control/backslash anywhere (they smuggle a
+    different host past a startswith check and break Telegram
+    buttons / redirect headers), no userinfo, a real hostname
+    and a parseable port.
+    """
     value = str(value or "").strip()
     if not value.startswith("https://") or len(value) > 2048:
         return ""
+    if any(ord(ch) <= 32 or ord(ch) == 127 or ch == "\\"
+           for ch in value):
+        return ""
     try:
         parsed = urllib.parse.urlsplit(value)
+        port = parsed.port
     except ValueError:
         return ""
     if not parsed.hostname or parsed.username is not None or \
             parsed.password is not None:
+        return ""
+    if port is not None and not 1 <= port <= 65535:
         return ""
     return value
 
@@ -1225,11 +1239,12 @@ def _atlaspay_create(config, amount, order_id, callback, http):
         json_body={"merchantOrderRef": order_id,
                    "baseAmountToman": amount},
         headers={"X-API-Key": _cfg(config, "api_key")})
-    url = _https_url(_dig(data, "customerStartLink")) or \
-        str(_dig(data, "customerStartLink") or "")
-    if url and not (url.startswith("https://t.me/") or
-                    url.startswith("https://")):
-        url = ""
+    # No raw fallback: a customerStartLink that fails HTTPS
+    # validation (userinfo, whitespace/control, bad port,
+    # non-HTTPS scheme) must fail the create, not ride through
+    # on a startswith("https://") check into the buyer's
+    # payment button / web redirect.
+    url = _https_url(_dig(data, "customerStartLink"))
     gateway_order = _dig(data, "orderId")
     if not url or gateway_order is None:
         _fail("atlaspay order failed")
@@ -1406,20 +1421,23 @@ def _residesh_create(config, amount, order_id, callback, http):
     pay_toman = _int(_dig(data, "pay_toman"))
     if not pay_toman or pay_toman <= 0:
         _fail("residesh order failed")
+    # The note is appended to an HTML-parse-mode bot message:
+    # gateway-supplied holder/bank text is escaped here (the
+    # only markup is our own <code> around the validated card
+    # digits), so a holder named e.g. "<a href=...>x</a>" can
+    # never inject a link into the buyer's payment message.
+    holder = html.escape(str(_dig(data, "card_holder") or ""))
+    bank = html.escape(str(_dig(data, "bank") or ""))
     if config.get("_lang") == "en":
         note = ("💳 Transfer the exact amount of {:,} Toman "
                 "to this card:\n<code>{}</code>\n{} · {}\n"
                 "Delivery is automatic after payment.").format(
-                    pay_toman, _dig(data, "card_number") or "",
-                    _dig(data, "card_holder") or "",
-                    _dig(data, "bank") or "")
+                    pay_toman, card_digits, holder, bank)
     else:
         note = ("💳 مبلغ دقیق {:,} تومان را به این کارت واریز کنید:\n"
                 "<code>{}</code>\n{} · {}\n"
                 "بعد از واریز، تحویل خودکار انجام می‌شود.").format(
-                    pay_toman, _dig(data, "card_number") or "",
-                    _dig(data, "card_holder") or "",
-                    _dig(data, "bank") or "")
+                    pay_toman, card_digits, holder, bank)
     return "", str(gateway_order), note
 
 

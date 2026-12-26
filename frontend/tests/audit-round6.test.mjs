@@ -51,7 +51,10 @@ test('logs tooltip, table region, recent user, chart summary', () => {
 
 test('contrast derived from neon; copy live region', () => {
   const theme = read('src/theme.tsx')
-  assert.match(theme, /colorTextLightSolid: onAccentText\(neon\)/)
+  // Round 19: light-solid stays white (tooltip); on-accent moved
+  // to the neon-fill components (Button primaryColor).
+  assert.match(theme, /colorTextLightSolid: '#ffffff'/)
+  assert.match(theme, /primaryColor: onNeon/)
   assert.match(theme, /linkColorFor\(mode, neon\)/)
   assert.match(read('src/pages/settings/panelSections/BrandSection.tsx'), /contrastRatio\(neon/)
   const copy = read('src/components/CopyButton.tsx')

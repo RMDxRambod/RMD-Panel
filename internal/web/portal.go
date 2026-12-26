@@ -751,7 +751,27 @@ func wrapThemeCSS(css string) template.HTML {
 	if strings.TrimSpace(css) == "" {
 		return ""
 	}
+	if !strings.Contains(css, "--cyan-text") {
+		if cyan := themeCSSVar(css, "--cyan"); cyan != "" {
+			css += "\n:root{--cyan-text:" +
+				readableAccentTextOn(cyan, themeCSSVar(css, "--bg")) + "}"
+		}
+	}
 	return template.HTML("<style>\n" + css + "\n</style>")
+}
+
+// themeCSSVar reads one #rrggbb custom property out of sanitised
+// theme CSS ("" when absent or not a plain hex colour).
+func themeCSSVar(css, name string) string {
+	idx := strings.Index(css, name+":")
+	if idx < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(css[idx+len(name)+1:])
+	if len(rest) < 7 {
+		return ""
+	}
+	return normalizeNeon(rest[:7])
 }
 
 // portalClientActive / portalIPBound drive the two status pills
@@ -839,11 +859,24 @@ func onAccentFor(hex string) string {
 // against the dark panel (#0d1426). The neon itself still fills
 // buttons/gradients (with --on-accent text); only the text/link
 // variant moves, so a dark brand colour stays recognisable
-// without becoming unreadable.
+// without becoming unreadable. This is the host panel's
+// readable_accent_color(accent, bg) with the dark panel as bg.
 func readableAccentText(hex string) string {
+	return readableAccentTextOn(hex, "#0d1426")
+}
+
+// readableAccentTextOn is readableAccentText against an arbitrary
+// background: subscription themes carry their own --bg, and a light
+// theme's accent must DARKEN toward black (the liquid-glass-light
+// blue measures 4.43:1 raw on its bg), a dark theme's lighten.
+func readableAccentTextOn(hex, bg string) string {
 	hex = normalizeNeon(hex)
 	if hex == "" {
 		return "#38bdf8"
+	}
+	bg = normalizeNeon(bg)
+	if bg == "" {
+		bg = "#0d1426"
 	}
 	parse := func(h string, i int) int {
 		n := 0
@@ -861,16 +894,29 @@ func readableAccentText(hex string) string {
 		return 0.2126*lin(r) + 0.7152*lin(g) + 0.0722*lin(b)
 	}
 	r, g, b := parse(hex, 1), parse(hex, 3), parse(hex, 5)
-	panelLum := lum(0x0d, 0x14, 0x26)
+	bgLum := lum(parse(bg, 1), parse(bg, 3), parse(bg, 5))
+	// Mix away from the background: toward white on dark, black on light.
+	target := 255
+	if bgLum > 0.18 {
+		target = 0
+	}
 	for step := 0; step <= 25; step++ {
 		f := float64(step) * 0.04
 		mix := func(v int) int {
-			return int(float64(v)*(1-f) + 255*f + 0.5)
+			return int(float64(v)*(1-f) + float64(target)*f + 0.5)
 		}
 		mr, mg, mb := mix(r), mix(g), mix(b)
-		if (lum(mr, mg, mb)+0.05)/(panelLum+0.05) >= 4.5 {
+		cl := lum(mr, mg, mb)
+		hi, lo := cl, bgLum
+		if lo > hi {
+			hi, lo = lo, hi
+		}
+		if (hi+0.05)/(lo+0.05) >= 4.5 {
 			return fmt.Sprintf("#%02x%02x%02x", mr, mg, mb)
 		}
+	}
+	if target == 0 {
+		return "#000000"
 	}
 	return "#ffffff"
 }

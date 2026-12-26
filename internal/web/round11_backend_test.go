@@ -20,9 +20,10 @@ func TestRound11DeleteUserKeepsEndedSegmentAndDebt(t *testing.T) {
 	if _, _, err := ws.creditResellerWallet(r.ID, 1000, "test", "ord-del", now, ""); err != nil {
 		t.Fatal(err)
 	}
+	r19Node(t, ws, "gw-payg-del", r.ID, "n-payg-del")
 	client := database.Client{
 		ID: "del-user-1", Name: "u", Token: "tok-del-1", Enabled: true,
-		OwnerResellerID: r.ID, CreatedAt: time.Unix(now-3600, 0),
+		OwnerResellerID: r.ID, NodeID: "n-payg-del", CreatedAt: time.Unix(now-3600, 0),
 	}
 	if err := ws.db.SaveClient(client); err != nil {
 		t.Fatal(err)

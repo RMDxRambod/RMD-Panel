@@ -3,6 +3,7 @@ package web
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -196,6 +197,14 @@ func pubDecode(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err := dec.Decode(dst); err != nil {
 		pubErr(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+		return false
+	}
+	// Round 19: a second JSON value (or trailing garbage) after
+	// the first was silently ignored, so `{...}{...}` applied
+	// only half of what the caller sent. Exactly one value.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		pubErr(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload: exactly one JSON value")
 		return false
 	}
 	return true

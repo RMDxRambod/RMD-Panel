@@ -242,6 +242,12 @@ func (rt *salesBotRuntime) showSectionMenu(chatID int64, lang string, userID int
 		w != "Hello! Welcome 👋\nPick an option below to get started." {
 		text += sbEsc(w) + "\n\n"
 	}
+	// Round 19: the operator's banner text/link (portal
+	// bot_banner -> scoped shop Texts["banner"]) shows above the
+	// section text; it used to be stored and never shown.
+	if banner := strings.TrimSpace(rt.shop().Texts["banner"]); banner != "" {
+		text += sbEsc(banner) + "\n\n"
+	}
 	text += rt.sectionText(lang, section)
 	if rt.editMsgID == 0 {
 		rt.sendBanner(chatID, "start")
@@ -327,6 +333,9 @@ func (rt *salesBotRuntime) showSectionFAQ(chatID int64, lang, section string) {
 		return
 	}
 	body := sbTr(lang, "faq_title") + "\n\n" + sbTr(lang, "faq_body")
+	if faq := strings.TrimSpace(rt.shop().Texts["faq"]); faq != "" {
+		body += "\n\n" + sbEsc(faq)
+	}
 	if rt.ws.ownNodeMissing() {
 		body = ownNodeWarningText(lang) + "\n\n" + body
 	}

@@ -768,7 +768,7 @@ func (ws *WebServer) gatewayConfigErrBoundary(g *database.Gateway, now int64) (m
 					"enabled": c.Enabled, "effective_enabled": effective,
 					"reseller_id": c.OwnerResellerID, "note": c.Note,
 					"download_enabled":    downloadEnabledFor(c),
-					"traffic_cap_bytes":   int64(c.TrafficLimitGB * 1024 * 1024 * 1024),
+					"traffic_cap_bytes":   trafficGBToBytes(c.TrafficLimitGB), // round 19: negative/NaN/huge stored GB clamps, never a negative cap to the node
 					"traffic_reset_cycle": c.TrafficResetCycle,
 					"usage_reset_at":      c.TrafficManualResetAt,
 				})
