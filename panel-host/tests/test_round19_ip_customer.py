@@ -139,3 +139,36 @@ class RenameUserTest(UserFormRegisteredIpTest):
         self.assertIn("نویسهٔ نامعتبر", resp["body"])
         self.assertNotIn("custom_policies_mode", resp["body"])
         self.assertNotIn("download_enabled", resp["body"])
+
+class ManualIpTest(UserFormRegisteredIpTest):
+    def test_manual_ip_and_invalid_and_no_password(self):
+        import app as master, re
+        rc = self.make_reseller()
+        resp = rc.post_form("/reseller/users/new", {
+            "node_id": "node1", "customer": "C", "username": "henry",
+            "plan": "gaming", "traffic_cap_gb": "10",
+            "max_clients": "2", "expires_at_input": ""})
+        self.assertEqual(resp["status"], 302)
+        page = rc.get("/reseller/users")["body"]
+        token = re.findall(r"/sub/(rmd_sub_[A-Za-z0-9_-]+)", page)[-1]
+        password = re.search(
+            r'رمز ثبت IP</label>\s*<input[^>]*value="([^"]+)"',
+            page).group(1)
+        sub = self.client.get("/sub/" + token)["body"]
+        self.assertIn('name="manual_ip"', sub)
+        resp = self.client.post_form("/sub/%s/register-ip" % token, {
+            "reg_password": password, "manual_ip": "8.8.4.4"}, csrf=False)
+        self.assertEqual(resp["status"], 200, resp["body"][:300])
+        self.assertEqual(self.user("henry")["registered_ip"], "8.8.4.4")
+        for bad in ("192.168.1.5", "not-ip"):
+            resp = self.client.post_form("/sub/%s/register-ip" % token, {
+                "reg_password": password, "manual_ip": bad}, csrf=False)
+            self.assertIn("معتبر و عمومی نیست", resp["body"])
+            self.assertEqual(self.user("henry")["registered_ip"], "8.8.4.4")
+        conn = self.conn()
+        master.set_setting(conn, "ip_register_no_password", "1")
+        conn.commit(); conn.close()
+        resp = self.client.post_form("/sub/%s/register-ip" % token, {
+            "reg_password": "", "manual_ip": "1.1.1.1"}, csrf=False)
+        self.assertEqual(resp["status"], 200)
+        self.assertIn("1.1.1.1", self.user("henry")["registered_ip"])

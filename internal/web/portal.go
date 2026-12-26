@@ -1356,6 +1356,8 @@ const portalPageHTML = `<!DOCTYPE html>
       <div class="reg-row">
         <input type="password" id="register-secret" class="reg-input" autocomplete="off"
                placeholder="{{.T.PlaceholderSecret}}" dir="ltr" aria-describedby="register-error">
+        <input type="text" id="manual-ip" class="reg-input" autocomplete="off" inputmode="decimal"
+               placeholder="IP دستی (اختیاری)" dir="ltr" aria-label="IP دستی">
         <button type="button" class="btn btn-primary" id="register-btn" data-reg="{{.RegisterAPIPath}}"><i class="ico ico-refresh" aria-hidden="true"></i>{{.T.BtnRegister}}</button>
       </div>
       <div class="form-error is-gone" id="register-error" role="alert"></div>

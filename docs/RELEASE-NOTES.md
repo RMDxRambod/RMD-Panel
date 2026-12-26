@@ -1,3 +1,14 @@
+# RMD PANEL v1.0.68
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.68
+
+- **IP دستی در لینک اشتراک**: کنار «ثبت IP من» فیلد «IP دستی» آمد تا کاربر IP ایران خودش را تایپ و ثبت کند؛ IP خصوصی و نامعتبر با خطای فارسی روشن رد می‌شود و سقف دستگاه و رمز یا حالت بدون رمز رعایت می‌شود.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.68: manual IP entry on the subscription link, beside "Register my IP", so buyers can type their own IP; private/invalid IPs are refused with a clear message, device cap and password/no-password mode still apply. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.67
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

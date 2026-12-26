@@ -20631,7 +20631,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.67"
+PANEL_VERSION = "1.0.68"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -30146,6 +30146,14 @@ def register_ip_form_html(req, token, current_ip, message="",
         '<b class="mono" dir="ltr">%s</b></label>'
         '<p style="margin:6px 0"><label for="reg-password">'
         '%s</label></p>'
+        '<p style="margin:6px 0"><label for="manual-ip">'
+        '%s</label></p>'
+        '<input type="text" id="manual-ip" name="manual_ip" '
+        'dir="ltr" inputmode="decimal" placeholder="203.0.113.10" '
+        'style="width:100%%;padding:12px;border-radius:12px;'
+        'font-size:16px;border:1px solid currentColor;'
+        'background:transparent;color:inherit;'
+        'box-sizing:border-box">'
         '<input type="password" id="reg-password" '
         'name="reg_password" dir="ltr" '
         'autocomplete="current-password" placeholder="%s" '
@@ -30161,6 +30169,9 @@ def register_ip_form_html(req, token, current_ip, message="",
         % (esc(token), note, esc(count_text), rows, full_note,
            "Your current IP" if en else "IP فعلی شما",
            esc(current_ip or "—"),
+           "Manual IP (optional — type your own IP if the link "
+           "is filtered)" if en else
+           "IP دستی (اختیاری — اگر لینک فیلتر است IP خودت را وارد کن)",
            "Enter the IP registration password you received from "
            "the seller." if en else
            "رمز ثبت IP را که از فروشنده گرفته‌ای وارد کن.",
@@ -30596,10 +30607,19 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
             reg_message=(
                 "This subscription is not active." if en else
                 "این اشتراک فعال نیست."))
+    manual_ip = (req.form.get("manual_ip") or "").strip()
     try:
-        current_ip = str(ipaddress.ip_address(req.ip))
+        addr = ipaddress.ip_address(manual_ip or req.ip)
+        if manual_ip and not addr.is_global:
+            raise ValueError("not public")
+        current_ip = str(addr)
     except ValueError:
-        return json_respond(req, 400, {"status": "invalid_ip"})
+        return subscription_page(
+            req, conn, user, reseller, sub_token=token,
+            reg_message=(
+                "That IP is not a valid public IP." if en else
+                "این IP معتبر و عمومی نیست؛ IP ایران خودت را درست وارد کن."))
+
     # max_clients is the number of IPs this account may register.
     # Legacy 0 means one IP. Cap 1 replaces; larger caps never
     # silently drop an IP: the user deletes one or explicitly

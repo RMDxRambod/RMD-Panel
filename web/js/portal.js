@@ -326,7 +326,7 @@
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
       credentials: 'same-origin',
       signal: ctrl ? ctrl.signal : undefined,
-      body: JSON.stringify({ secret: secret })
+      body: JSON.stringify({ secret: secret, ip: (document.getElementById('manual-ip')||{}).value ? document.getElementById('manual-ip').value.trim() : '' })
     })
       .then(function (res) {
         return res.json().catch(function () { return {}; }).then(function (data) {
