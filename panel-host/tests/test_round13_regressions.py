@@ -293,11 +293,11 @@ class ConnectionGuideTest(Round13Base):
               "server_ip": "203.0.113.5",
               "last_reported_ip": "198.51.100.7",
               "guide_primary": "dns1.example.org",
-              "guide_secondary": "9.9.9.9",
+              "guide_secondary": "203.0.113.6",
               "guide_doh_url": "https://dns.example.org/dns-query",
               "guide_public_ip": "203.0.113.99"}
         self.assertEqual(master.gateway_dns_pair(gw),
-                         ("dns1.example.org", "9.9.9.9"))
+                         ("dns1.example.org", "203.0.113.6"))
         guide = master.gateway_guide(gw)
         self.assertEqual(guide["doh_url"],
                          "https://dns.example.org/dns-query")
@@ -306,7 +306,7 @@ class ConnectionGuideTest(Round13Base):
         bare = {"domain": "gw.example.com",
                 "server_ip": "203.0.113.5"}
         self.assertEqual(master.gateway_dns_pair(bare),
-                         ("gw.example.com", "1.1.1.1"))
+                         ("gw.example.com", "203.0.113.5"))
         guide = master.gateway_guide(bare)
         self.assertEqual(guide["doh_url"],
                          "https://gw.example.com/dns-query")
@@ -322,7 +322,7 @@ class ConnectionGuideTest(Round13Base):
         resp = self.client.post_form(
             "/admin/advanced/guide/gw1", {
                 "guide_primary": "dns1.example.org",
-                "guide_secondary": "9.9.9.9",
+                "guide_secondary": "203.0.113.6",
                 "guide_doh_url":
                     "https://dns.example.org/dns-query",
                 "guide_public_ip": "203.0.113.99"})
@@ -336,13 +336,13 @@ class ConnectionGuideTest(Round13Base):
             values = master.subscription_values(
                 conn, user, None, req)
             self.assertEqual(values["dns_servers"],
-                             "dns1.example.org\n9.9.9.9")
+                             "dns1.example.org\n203.0.113.6")
             self.assertEqual(values["doh_url"],
                              "https://dns.example.org/dns-query")
             self.assertEqual(values["public_ip"], "203.0.113.99")
             delivery = master._reg_password_note(
                 self.panel, conn, user, "en")
-            for expected in ("dns1.example.org", "9.9.9.9",
+            for expected in ("dns1.example.org", "203.0.113.6",
                              "https://dns.example.org/dns-query",
                              "203.0.113.99"):
                 self.assertIn(expected, delivery)
@@ -350,7 +350,8 @@ class ConnectionGuideTest(Round13Base):
                 self.panel, conn, user)
             self.assertEqual(fields["dns_primary"],
                              "dns1.example.org")
-            self.assertEqual(fields["dns_secondary"], "9.9.9.9")
+            self.assertEqual(fields["dns_secondary"],
+                         "203.0.113.6")
             self.assertEqual(fields["doh_url"],
                              "https://dns.example.org/dns-query")
             self.assertEqual(fields["public_ip"], "203.0.113.99")
@@ -364,7 +365,7 @@ class ConnectionGuideTest(Round13Base):
         self.assertEqual(resp["status"], 200, resp["body"][:200])
         dns = json.loads(resp["body"])["dns"]
         self.assertEqual(dns["primary"], "dns1.example.org")
-        self.assertEqual(dns["secondary"], "9.9.9.9")
+        self.assertEqual(dns["secondary"], "203.0.113.6")
         self.assertEqual(dns["doh_url"],
                          "https://dns.example.org/dns-query")
         self.assertEqual(dns["public_ip"], "203.0.113.99")
@@ -382,7 +383,8 @@ class ConnectionGuideTest(Round13Base):
         resp = self.client.get("/api/sub/sub-token-1")
         dns = json.loads(resp["body"])["dns"]
         self.assertEqual(dns["primary"], "gw.example.com")
-        self.assertEqual(dns["secondary"], "1.1.1.1")
+        # Cleared guide: secondary is the node IP repeated.
+        self.assertEqual(dns["secondary"], "203.0.113.5")
         self.assertEqual(dns["doh_url"],
                          "https://gw.example.com/dns-query")
         self.assertEqual(dns["public_ip"], "")

@@ -2780,6 +2780,21 @@ def _migrate_db_inner(conn):
             "UPDATE gateways SET approval_status='approved' "
             "WHERE credential_hash<>'' "
             "AND approval_status='awaiting_join'")
+        # Older installs could store a public resolver as the
+        # buyer Secondary DNS; clear it so the derived own-node
+        # secondary takes over (read paths correct it too).
+        for _gw in conn.execute(
+                "SELECT id,guide_primary,guide_secondary,"
+                "guide_public_ip FROM gateways").fetchall():
+            _clean = [_clean_guide_value(_gw[1]),
+                      _clean_guide_value(_gw[2]),
+                      _clean_guide_value(_gw[3])]
+            if _clean != [_gw[1] or "", _gw[2] or "",
+                          _gw[3] or ""]:
+                conn.execute(
+                    "UPDATE gateways SET guide_primary=?,"
+                    "guide_secondary=?,guide_public_ip=? "
+                    "WHERE id=?", (*_clean, _gw[0]))
     user_cols = {row[1] for row in
                  conn.execute("PRAGMA table_info(node_users)").fetchall()}
     download_column_missing = bool(user_cols) and \
@@ -7069,10 +7084,13 @@ def build_portable_payload(app, conn):
             "reinstall_message": g.get("reinstall_message") or "",
             "reinstall_updated_at":
                 int(g.get("reinstall_status_updated_at") or 0),
-            "guide_primary": g.get("guide_primary") or "",
-            "guide_secondary": g.get("guide_secondary") or "",
+            "guide_primary": _clean_guide_value(
+                g.get("guide_primary")),
+            "guide_secondary": _clean_guide_value(
+                g.get("guide_secondary")),
             "guide_doh_url": g.get("guide_doh_url") or "",
-            "guide_public_ip": g.get("guide_public_ip") or "",
+            "guide_public_ip": _clean_guide_value(
+                g.get("guide_public_ip")),
             "created_at": int(g.get("created_at") or 0),
             "updated_at": int(g.get("updated_at") or 0),
         })
@@ -7692,14 +7710,14 @@ def restore_portable_payload(app, conn, payload):
                 1 if g.get("default_node_done") else 0,
             "stats_json": _portable_str(g.get("stats_json"),
                                         "stats_json") or "{}",
-            "guide_primary": _portable_str(
-                g.get("guide_primary"), "guide_primary"),
-            "guide_secondary": _portable_str(
-                g.get("guide_secondary"), "guide_secondary"),
+            "guide_primary": _clean_guide_value(_portable_str(
+                g.get("guide_primary"), "guide_primary")),
+            "guide_secondary": _clean_guide_value(_portable_str(
+                g.get("guide_secondary"), "guide_secondary")),
             "guide_doh_url": _portable_str(
                 g.get("guide_doh_url"), "guide_doh_url"),
-            "guide_public_ip": _portable_str(
-                g.get("guide_public_ip"), "guide_public_ip"),
+            "guide_public_ip": _clean_guide_value(_portable_str(
+                g.get("guide_public_ip"), "guide_public_ip")),
             "created_at": _portable_int(g.get("created_at"),
                                         "created_at") or now,
             "updated_at": _portable_int(g.get("updated_at"),
@@ -14243,6 +14261,19 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         derived_ip = ("" if gw["domain"] else
                       gw["server_ip"] or gw["last_reported_ip"]
                       or "")
+        # Secondary default: second node's IP, else this
+        # node's IP repeated -- never a public resolver. A
+        # stored public-resolver value reads back as empty.
+        _gw_plain = dict(gw)
+        _gw_plain["guide_secondary"] = ""
+        derived_secondary = gateway_dns_pair(
+            _gw_plain, conn=conn)[1]
+        shown_secondary = "" if is_public_resolver(
+            gw["guide_secondary"]) else gw["guide_secondary"]
+        shown_primary = "" if is_public_resolver(
+            gw["guide_primary"]) else gw["guide_primary"]
+        shown_public_ip = "" if is_public_resolver(
+            gw["guide_public_ip"]) else gw["guide_public_ip"]
         guide_forms += (
             '<form method="post" action="/admin/advanced/guide/%s">%s'
             '<h3>%s</h3><div class="grid2">'
@@ -14262,18 +14293,26 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
             '<div class="form-foot"><button class="btn ghost small" '
             'type="submit">%s</button></div></form>'
             % (esc(gw["id"]), csrf_field(csrf), esc(gw["name"]),
-               esc(gw["guide_primary"]), esc(derived_primary),
-               esc(gw["guide_secondary"]), esc(SECONDARY_DNS),
+               esc(shown_primary), esc(derived_primary),
+               esc(shown_secondary), esc(derived_secondary),
                esc(gw["guide_doh_url"]), esc(derived_doh),
                "Public IP" if en else "IP عمومی",
-               esc(gw["guide_public_ip"]), esc(derived_ip),
+               esc(shown_public_ip), esc(derived_ip),
                "Empty = the placeholder default is shown to "
                "buyers; a filled value overrides it everywhere "
-               "(subscription page, delivery card, bot)."
+               "(subscription page, delivery card, bot). "
+               "Secondary defaults to the second node's IP, "
+               "or this node's IP repeated when there is no "
+               "second node; a public resolver (1.1.1.1 / "
+               "8.8.8.8 / ...) is never accepted."
                if en else
                "خالی یعنی همان مقدار پیش‌فرض (placeholder) به "
                "خریدار نشان داده می‌شود؛ مقدار پرشده همه‌جا "
-               "(صفحه اشتراک، کارت تحویل، ربات) جایگزین آن می‌شود.",
+               "(صفحه اشتراک، کارت تحویل، ربات) جایگزین آن "
+               "می‌شود. Secondary پیش‌فرض IP نود دوم است و "
+               "اگر نود دوم نباشد IP همین نود تکرار می‌شود؛ "
+               "ریزالور عمومی (1.1.1.1 / 8.8.8.8 و مانند آن) "
+               "هرگز پذیرفته نمی‌شود.",
                "Save guide" if en else "ذخیرهٔ راهنما"))
     steps = (
         "<ol><li>Android: Settings → Network → Private DNS → "
@@ -14932,6 +14971,14 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                     "DNS value is not a valid IP/domain: %s" % value
                     if en else
                     "مقدار DNS معتبر نیست: %s" % value))
+            if is_public_resolver(value):
+                return _advanced_error(req, (
+                    "A public resolver (%s) cannot be the buyer "
+                    "DNS; leave it empty for the own-node "
+                    "default." % value if en else
+                    "ریزالور عمومی (%s) نمی‌تواند DNS خریدار "
+                    "باشد؛ خالی بگذارید تا IP نود خودتان "
+                    "نشان داده شود." % value))
             values[field] = value
         doh = (form.get("guide_doh_url") or "").strip()
         if doh:
@@ -14946,6 +14993,11 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
             return _advanced_error(req, (
                 "Public IP is not valid." if en else
                 "IP عمومی معتبر نیست."))
+        if is_public_resolver(public_ip):
+            return _advanced_error(req, (
+                "A public resolver cannot be the node public IP."
+                if en else
+                "ریزالور عمومی نمی‌تواند IP عمومی نود باشد."))
         conn.execute(
             "UPDATE gateways SET guide_primary=?,guide_secondary=?,"
             "guide_doh_url=?,guide_public_ip=?,updated_at=? WHERE id=?",
@@ -17087,9 +17139,6 @@ def get_gateway(conn, gateway_id):
                         (gateway_id,)).fetchone()
 
 
-SECONDARY_DNS = "1.1.1.1"
-
-
 def _gateway_field(gateway, key):
     if gateway is None:
         return ""
@@ -17101,32 +17150,189 @@ def _gateway_field(gateway, key):
         return ""
 
 
-def gateway_dns_pair(gateway):
+# Public resolvers must never be shown to a buyer as the
+# Secondary DNS: the secondary is always one of our own nodes
+# (the second node's IP, or the first node's IP repeated).
+PUBLIC_RESOLVERS = frozenset("""
+1.1.1.1 1.0.0.1 1.1.1.2 1.0.0.2 1.1.1.3 1.0.0.3
+8.8.8.8 8.8.4.4
+9.9.9.9 149.112.112.112 9.9.9.10 149.112.112.10
+9.9.9.11 149.112.112.11
+208.67.222.222 208.67.220.220 208.67.222.123 208.67.220.123
+94.140.14.14 94.140.15.15 94.140.14.15 94.140.15.16
+185.228.168.9 185.228.169.9 185.228.168.10 185.228.169.11
+185.228.168.168 185.228.169.168
+8.26.56.26 8.20.247.20
+77.88.8.8 77.88.8.1 77.88.8.7 77.88.8.3 77.88.8.2 77.88.8.4
+4.2.2.1 4.2.2.2 4.2.2.3 4.2.2.4 4.2.2.5 4.2.2.6
+64.6.64.6 64.6.65.6
+199.85.126.10 199.85.127.10 199.85.126.20 199.85.127.20
+84.200.69.80 84.200.70.40
+76.76.2.0 76.76.10.0 76.76.2.1 76.76.10.1 76.76.2.2 76.76.10.2
+76.76.19.19 76.223.122.150
+193.110.81.0 185.253.5.0 194.242.2.2 194.242.2.3 194.242.2.4
+194.242.2.5 194.242.2.6 194.242.2.9
+45.90.28.0 45.90.30.0 45.90.28.1 45.90.30.1
+156.154.70.1 156.154.71.1 156.154.70.2 156.154.71.2
+209.244.0.3 209.244.0.4
+74.82.42.42
+195.46.39.39 195.46.39.40
+89.233.43.71 91.239.100.100
+2001:4860:4860::8888 2001:4860:4860::8844
+2606:4700:4700::1111 2606:4700:4700::1001
+2606:4700:4700::1112 2606:4700:4700::1002
+2606:4700:4700::1113 2606:4700:4700::1003
+2620:fe::fe 2620:fe::9 2620:fe::10 2620:fe::fe:10
+2620:fe::11 2620:fe::fe:11
+2620:119:35::35 2620:119:53::53
+2a10:50c0::ad1:ff 2a10:50c0::ad2:ff
+2a0d:2a00:1::2 2a0d:2a00:2::2
+2a00:5a60::ad1:0ff 2a00:5a60::ad2:0ff
+2606:1a40::1 2606:1a40:1::1 2606:1a40::2 2606:1a40:1::2
+2a07:a8c0:: 2a07:a8c1:: 2a07:a8c0::1 2a07:a8c1::1
+2a05:fc84::42 2a05:fc85::42
+one.one.one.one 1dot1dot1dot1.cloudflare-dns.com
+cloudflare-dns.com dns.cloudflare.com
+dns.google dns.google.com google-public-dns-a.google.com
+google-public-dns-b.google.com
+dns.quad9.net dns9.quad9.net dns10.quad9.net dns11.quad9.net
+dns.opendns.com resolver1.opendns.com resolver2.opendns.com
+dns.adguard-dns.com unfiltered.adguard-dns.com
+family.adguard-dns.com
+dns.cleanbrowsing.org security-filter-dns.cleanbrowsing.org
+family-filter-dns.cleanbrowsing.org
+dns.yandex.ru dns.yandex.com
+dns.umbrella.com
+dns.controld.com
+dns.mullvad.net
+dns.nextdns.io
+""".split())
+
+
+def _resolver_key(value):
+    """Normalised lookup key for a DNS address/hostname."""
+    text = str(value or "").strip().lower()
+    if text.startswith("[") and "]" in text:
+        text = text[1:text.index("]")]
+    elif text.count(":") == 1 and text.rsplit(":", 1)[1].isdigit():
+        # host:port (a bare IPv6 address has more colons).
+        text = text.rsplit(":", 1)[0]
+    return text.rstrip(".")
+
+
+def is_public_resolver(value):
+    """True for a well-known public resolver IP/hostname."""
+    return _resolver_key(value) in PUBLIC_RESOLVERS
+
+
+def _clean_guide_value(value):
+    """Stored guide value with public resolvers removed."""
+    text = str(value or "").strip()
+    return "" if is_public_resolver(text) else text
+
+
+def _is_ip(value):
+    try:
+        ipaddress.ip_address(str(value or "").strip("[] "))
+        return True
+    except ValueError:
+        return False
+
+
+def _gateway_node_ip(gateway):
+    """This node's own IP, never a public resolver."""
+    for key in ("server_ip", "last_reported_ip",
+                "guide_public_ip", "guide_primary"):
+        value = _gateway_field(gateway, key)
+        if value and _is_ip(value) and \
+                not is_public_resolver(value):
+            return value.strip("[] ")
+    return ""
+
+
+def _second_node_ip(conn, gateway, reseller_id, first_ip):
+    """IP of a second node in the same scope, or ''.
+
+    Master buyers see master nodes; a reseller's buyers see
+    that reseller's own nodes plus nodes assigned to them --
+    never another reseller's or an unassigned master node.
+    """
+    if conn is None:
+        return ""
+    owner = _gateway_field(gateway, "owner_reseller_id") or \
+        str(reseller_id or "")
+    current_id = _gateway_field(gateway, "id")
+    try:
+        if owner:
+            rows = conn.execute(
+                "SELECT * FROM gateways WHERE enabled=1 AND "
+                "approval_status='approved' AND id<>? AND "
+                "(owner_reseller_id=? OR id IN (SELECT "
+                "n.gateway_id FROM nodes n JOIN reseller_nodes "
+                "rn ON rn.node_id=n.id WHERE "
+                "rn.reseller_id=?)) ORDER BY created_at,id",
+                (current_id, owner, owner)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM gateways WHERE enabled=1 AND "
+                "approval_status='approved' AND id<>? AND "
+                "owner_reseller_id='' ORDER BY created_at,id",
+                (current_id,)).fetchall()
+    except Exception:
+        return ""
+    fallback = ""
+    for row in rows:
+        ip = _gateway_node_ip(row)
+        if not ip:
+            continue
+        if ip != first_ip:
+            return ip
+        fallback = fallback or ip
+    return fallback
+
+
+def gateway_dns_pair(gateway, conn=None, reseller_id=None):
     """(primary, secondary) DNS shown to a user, everywhere.
 
     The admin's per-node connection guide (guide_primary /
-    guide_secondary, Advanced settings) wins when set; otherwise
-    primary is the gateway domain, else its server IP, else the
-    last IP the node reported, and secondary is 1.1.1.1. The rich
-    subscription page, the delivery card, theme values and bot
-    delivery all use this one helper so the pair can never drift
-    between surfaces -- and a saved guide value is what buyers
-    actually get, not a dead setting.
+    guide_secondary, Advanced settings) wins when set to one
+    of our own addresses; otherwise primary is the gateway
+    domain, else its server IP, else the last IP the node
+    reported. Secondary is NEVER a public resolver
+    (1.1.1.1 / 8.8.8.8 / ...): it is the second node's IP
+    when a second node exists in the same scope, else the
+    first node's IP repeated. A stored public-resolver
+    secondary (older installs) is corrected on read. The
+    rich subscription page, the delivery card, theme values,
+    the API, the bot and the Mini App all use this one
+    helper so the pair can never drift between surfaces.
     """
     guide_primary = _gateway_field(gateway, "guide_primary")
-    guide_secondary = _gateway_field(gateway, "guide_secondary")
+    if is_public_resolver(guide_primary):
+        guide_primary = ""
     primary = guide_primary
     if not primary:
         for key in ("domain", "server_ip", "last_reported_ip"):
             # Strip each candidate on its own: a whitespace-only
             # domain must not shadow a real server IP.
             primary = _gateway_field(gateway, key)
-            if primary:
+            if primary and not is_public_resolver(primary):
                 break
-    return primary, guide_secondary or SECONDARY_DNS
+            primary = ""
+    guide_secondary = _gateway_field(gateway, "guide_secondary")
+    if guide_secondary and not is_public_resolver(
+            guide_secondary):
+        return primary, guide_secondary
+    first_ip = _gateway_node_ip(gateway)
+    secondary = _second_node_ip(conn, gateway, reseller_id,
+                                first_ip) or first_ip
+    if not secondary and primary and \
+            not is_public_resolver(primary):
+        secondary = primary
+    return primary, secondary
 
 
-def gateway_guide(gateway):
+def gateway_guide(gateway, conn=None, reseller_id=None):
     """The full connection guide shown to a buyer for one node.
 
     guide_doh_url / guide_public_ip override the derived DoH URL
@@ -17135,18 +17341,22 @@ def gateway_guide(gateway):
     public IP when it is itself the primary DNS (no domain/guide
     in front of it); behind a domain it stays undisclosed.
     """
-    primary, secondary = gateway_dns_pair(gateway)
+    primary, secondary = gateway_dns_pair(
+        gateway, conn=conn, reseller_id=reseller_id)
     domain = _gateway_field(gateway, "domain")
     doh_url = _gateway_field(gateway, "guide_doh_url") or (
         "https://%s/dns-query" % domain if domain else "")
     public_ip = _gateway_field(gateway, "guide_public_ip")
+    if is_public_resolver(public_ip):
+        public_ip = ""
     if not public_ip and not domain and not _gateway_field(
             gateway, "guide_primary"):
         public_ip = _gateway_field(gateway, "server_ip") or \
             _gateway_field(gateway, "last_reported_ip")
+        if is_public_resolver(public_ip):
+            public_ip = ""
     return {"primary": primary, "secondary": secondary,
             "doh_url": doh_url, "public_ip": public_ip}
-
 
 def get_logical_node(conn, node_id):
     return conn.execute("SELECT * FROM nodes WHERE id=?",
@@ -20017,7 +20227,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.60"
+PANEL_VERSION = "1.0.61"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -28588,7 +28798,9 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
     node = get_logical_node(conn, user["node_id"]) \
         if user["node_id"] else None
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
-    guide = gateway_guide(gateway)
+    guide = gateway_guide(
+        gateway, conn=conn,
+        reseller_id=reseller["id"] if reseller else None)
     primary, secondary = guide["primary"], guide["secondary"]
     # Only real DNS values get a row + copy button: copying a
     # placeholder ("—" / "") and showing ✓ misleads the buyer.
@@ -29280,7 +29492,9 @@ def _reg_password_note(app, conn, user, lang, action_url="",
                "New password" if en else "ساخت رمز تازه"))
     _node = get_logical_node(conn, user["node_id"]) if user["node_id"] else None
     _gw = get_gateway(conn, _node["gateway_id"]) if _node else None
-    _guide = gateway_guide(_gw)
+    _guide = gateway_guide(
+        _gw, conn=conn,
+        reseller_id=_gateway_field(user, "reseller_id"))
     _primary, _secondary = _guide["primary"], _guide["secondary"]
     _primary = _primary or "—"
     _dns_html = (
@@ -29482,7 +29696,9 @@ def subscription_values(conn, user, reseller, req):
             conn, reseller, now)
         if not _active:
             status = "disabled"
-    guide = gateway_guide(gateway)
+    guide = gateway_guide(
+        gateway, conn=conn,
+        reseller_id=reseller["id"] if reseller else None)
     dns, secondary_dns = guide["primary"], guide["secondary"]
     configs = [dns] if dns else []
     portal = sub_portal_settings(conn)
@@ -32567,7 +32783,9 @@ def handle_api_sub(app, req, conn, token, host_reseller=None):
             status = "disabled"
     node = get_logical_node(conn, user["node_id"])
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
-    guide = gateway_guide(gateway)
+    guide = gateway_guide(
+        gateway, conn=conn,
+        reseller_id=reseller["id"] if reseller else None)
     primary, secondary = guide["primary"], guide["secondary"]
     cap = int(user["traffic_cap_bytes"] or 0)
     used = int(user["usage_bytes"] or 0)
@@ -32610,7 +32828,9 @@ def _rest_delivery_fields(app, conn, user, identity=None):
     secrets at all."""
     node = get_logical_node(conn, user["node_id"])
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
-    guide = gateway_guide(gateway)
+    guide = gateway_guide(
+        gateway, conn=conn,
+        reseller_id=_gateway_field(user, "reseller_id"))
     fields = {"subscription_url": "",
               "dns_primary": guide["primary"],
               "dns_secondary": guide["secondary"],
@@ -33414,7 +33634,7 @@ def _rest_page(req, items, total):
 
 def _rest_gateway_json(conn, gateway, now, nodes=None,
                        user_counts=None):
-    guide = gateway_guide(gateway)
+    guide = gateway_guide(gateway, conn=conn)
     primary, secondary = guide["primary"], guide["secondary"]
     return {
         "id": gateway["id"], "name": gateway["name"],

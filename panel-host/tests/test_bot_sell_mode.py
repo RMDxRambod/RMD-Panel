@@ -39,10 +39,13 @@ class SellModeTest(DnsSalesTest):
         self.add_offer("main")
         self.add_offer("main", kind="reseller", max_users=5)
         bot.process_update(cb(111, "ds:rules:accept"))
-        self.assertIn("🛒 خرید اشتراک DNS", self.buttons())
-        bot.process_update(cb(111, "ds:buy"))
-        self.assertIn("🎮 خرید اشتراک DNS", self.buttons())
-        self.assertIn("👑 خرید پنل", self.buttons())
+        # Default section: DNS subscription; panel is its own
+        # section reached by the switch button.
+        self.assertIn("⚡ خرید اشتراک DNS", self.buttons())
+        self.assertIn("بخش خرید پنل", self.buttons())
+        bot.process_update(cb(111, "ds:section:panel"))
+        self.assertIn("⚡ خرید پنل", self.buttons())
+        self.assertIn("بخش خرید اشتراک DNS", self.buttons())
 
     def test_dns_only_hides_and_rejects_panel(self):
         bot = self.main_bot()
@@ -52,7 +55,8 @@ class SellModeTest(DnsSalesTest):
         self.set_mode("dns")
         bot.process_update(cb(111, "ds:rules:accept"))
         bot.process_update(cb(111, "ds:buy"))
-        self.assertNotIn("👑 خرید پنل", self.buttons())
+        self.assertNotIn("⚡ خرید پنل", self.buttons())
+        self.assertNotIn("بخش خرید پنل", self.buttons())
         # Old panel button / direct offer callback is rejected.
         bot.process_update(cb(111, "ds:offers:reseller"))
         bot.process_update(cb(111, "ds:offer:" + panel_id))
@@ -78,7 +82,8 @@ class SellModeTest(DnsSalesTest):
         self.set_mode("panel")
         bot.process_update(cb(111, "ds:rules:accept"))
         bot.process_update(cb(111, "ds:buy"))
-        self.assertNotIn("🎮 خرید اشتراک DNS", self.buttons())
+        self.assertNotIn("⚡ خرید اشتراک DNS", self.buttons())
+        self.assertNotIn("بخش خرید اشتراک DNS", self.buttons())
         bot.process_update(cb(111, "ds:offers:dns"))
         bot.process_update(cb(111, "ds:offer:" + dns_id))
         bot.process_update(photo_msg(111))
@@ -145,7 +150,8 @@ class SellModeTest(DnsSalesTest):
                                     transport=self.transport)
         bot.process_update(cb(111, "ds:rules:accept"))
         bot.process_update(cb(111, "ds:buy"))
-        self.assertNotIn("👑 خرید پنل", self.buttons())
+        self.assertNotIn("⚡ خرید پنل", self.buttons())
+        self.assertNotIn("بخش خرید پنل", self.buttons())
         bot.process_update(cb(111, "ds:offers:reseller"))
         bot.process_update(cb(111, "ds:offer:" + panel_id))
         bot.process_update(photo_msg(111))

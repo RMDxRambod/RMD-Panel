@@ -864,6 +864,16 @@ class MiniApp:
         elif user["reg_password_enc"]:
             password = master.decrypt_secret(
                 self.app, user["reg_password_enc"]) or ""
+        _node = master.get_logical_node(conn, user["node_id"]) \
+            if user["node_id"] else None
+        _gateway = master.get_gateway(
+            conn, _node["gateway_id"]) if _node else None
+        # Secondary: second node's IP, else this node's IP
+        # repeated -- never a public resolver.
+        dns_primary, dns_secondary = master.gateway_dns_pair(
+            _gateway, conn=conn,
+            reseller_id=(self.scope if self.scope != MAIN
+                         else user["reseller_id"]))
         ips = master.parse_registered_ips(user["registered_ip"]) \
             if hasattr(master, "parse_registered_ips") else \
             [i for i in (user["registered_ip"] or "").split(",") if i]
@@ -887,6 +897,8 @@ class MiniApp:
                 user["max_clients"] or 1))),
             "registered_ips": ips,
             "subscription_url": url,
+            "dns_primary": dns_primary,
+            "dns_secondary": dns_secondary,
             "reg_password": password,
             "auto_renew": bool(user["auto_renew"])
             if "auto_renew" in user.keys() else False,
@@ -3216,6 +3228,8 @@ function vSubs(){
   '<div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(ip)+'</span>'+
   '<button class="danger" aria-label="'+esc(t("deleteIpAria",{ip:ip}))+'" onclick="confirmDeleteIp(\\''+s.id+'\\',\\''+esc(ip)+'\\')">'+t("delete")+'</button></div>').join("")
   :'<p class="muted">—</p>')+
+ (s.dns_primary?'<span class="muted">Primary DNS</span><div class="mono">'+esc(s.dns_primary)+'</div>':"")+
+ (s.dns_secondary?'<span class="muted">Secondary DNS</span><div class="mono">'+esc(s.dns_secondary)+'</div>':"")+
  '<span class="muted">'+t("subLink")+'</span><div class="mono">'+esc(s.subscription_url)+'</div>'+
  '<div class="row"><button class="ghost" onclick="copySub(\\''+s.id+'\\',\\'subscription_url\\')">'+t("copyLink")+'</button>'+
  '<a class="btn-link ghost" href="'+esc(s.subscription_url)+'" target="_blank" rel="noopener">'+t("open")+'</a></div>'+

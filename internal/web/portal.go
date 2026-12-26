@@ -181,6 +181,10 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	// page would otherwise have to answer for itself — am I over my limit, and when
 	// does the allowance come back — using the daemon's own rule rather than a second
 	// copy of it in JavaScript.
+	primary, dnsSecondary := ws.dnsPairForClient(client, serverDNS)
+	if primary != "" {
+		serverDNS = primary
+	}
 	view := ws.clients.ViewClient(client)
 
 	// The view embeds the whole stored record, and two of its fields are not
@@ -218,10 +222,11 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"success":     true,
-		"client":      &view,
-		"detected_ip": clientIP,
-		"server_dns":  serverDNS,
+		"success":              true,
+		"client":               &view,
+		"detected_ip":          clientIP,
+		"server_dns":           serverDNS,
+		"server_dns_secondary": dnsSecondary,
 		// server_host is the DoT/DoH name; server_dns stays the plain-DNS address so
 		// existing consumers keep working.
 		"server_host":        serverHost,
@@ -466,21 +471,23 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 		// panel even though the account looked registered.
 		ws.bumpNodeGateway(client.NodeID)
 	}
+	dnsPrimary, dnsSecondary := ws.dnsPairForClient(client, ws.serverDNSForDisplay(r))
 	view := ws.clients.ViewClient(client)
 	// Same redaction as the read API: the operator's private note
 	// (and the write secret) never ride back to the subscriber.
 	view.RegisterSecret = ""
 	view.Note = ""
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"success":            true,
-		"already_bound":      alreadyPresent,
-		"bound_ip":           bindIP,
-		"detected_ip":        clientIP,
-		"server_dns":         ws.serverDNSForDisplay(r),
-		"client":             &view,
-		"traffic_used_bytes": view.TrafficUsedBytes,
-		"traffic_limit_gb":   view.TrafficLimitGB,
-		"quota_exceeded":     view.QuotaExceeded,
+		"success":              true,
+		"already_bound":        alreadyPresent,
+		"bound_ip":             bindIP,
+		"detected_ip":          clientIP,
+		"server_dns":           dnsPrimary,
+		"server_dns_secondary": dnsSecondary,
+		"client":               &view,
+		"traffic_used_bytes":   view.TrafficUsedBytes,
+		"traffic_limit_gb":     view.TrafficLimitGB,
+		"quota_exceeded":       view.QuotaExceeded,
 	})
 }
 
@@ -615,6 +622,9 @@ type portalData struct {
 
 	ClientIP  string
 	ServerDNS string
+	// ServerDNSSecondary is the second node's IP, or a repeat of
+	// ServerDNS — never a public resolver (secondary_dns.go).
+	ServerDNSSecondary string
 	// Title is the customer's brand line from the subscription settings
 	// ("RMD PANEL" when they never chose one), shown with their uploaded logo.
 	Title string
@@ -932,6 +942,14 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 	}
 	if data.ServerDNS == "" {
 		data.ServerDNS = "127.0.0.1"
+	}
+	// Primary/Secondary pair: second node IP, else repeat the
+	// first — a stored public resolver is corrected here on read.
+	if primary, secondary := ws.dnsPairForClient(client, data.ServerDNS); primary != "" {
+		data.ServerDNS = safeHostDisplay(primary)
+		data.ServerDNSSecondary = safeHostDisplay(secondary)
+	} else {
+		data.ServerDNSSecondary = data.ServerDNS
 	}
 
 	// A reseller-owned client NEVER sees master branding — title,
@@ -1468,9 +1486,9 @@ const portalPageHTML = `<!DOCTYPE html>
           <span class="copy-card-val">{{.ServerDNS}}</span>
         </button>
 
-        <button type="button" class="copy-card" data-copy="1.1.1.1" data-copied="{{.T.CopiedSecondary}}">
+        <button type="button" class="copy-card" data-copy="{{.ServerDNSSecondary}}" data-copied="{{.T.CopiedSecondary}}">
           <span class="copy-card-top"><span>Secondary DNS (IPv4):</span><span class="copy-card-tag"><i class="ico ico-clipboard" aria-hidden="true"></i>{{.T.BtnCopy}}</span></span>
-          <span class="copy-card-val">1.1.1.1</span>
+          <span class="copy-card-val">{{.ServerDNSSecondary}}</span>
         </button>
 
 
@@ -1511,7 +1529,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>1.1.1.1</b></div>
+            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>{{.ServerDNSSecondary}}</b></div>
           </div>
         </details>
 
@@ -1524,7 +1542,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>1.1.1.1</b></div>
+            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>{{.ServerDNSSecondary}}</b></div>
           </div>
         </details>
 
@@ -1537,7 +1555,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>1.1.1.1</b></div>
+            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>{{.ServerDNSSecondary}}</b></div>
           </div>
         </details>
 
@@ -1550,7 +1568,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            <div class="snippet">Preferred DNS: <b>{{.ServerDNS}}</b><br>Alternate DNS: <b>1.1.1.1</b></div>
+            <div class="snippet">Preferred DNS: <b>{{.ServerDNS}}</b><br>Alternate DNS: <b>{{.ServerDNSSecondary}}</b></div>
           </div>
         </details>
 
@@ -1575,7 +1593,7 @@ const portalPageHTML = `<!DOCTYPE html>
             <div class="snippet">{{.T.AndroidNoDomain}}</div>
             {{- end}}
             <p class="para">{{.T.AndroidStatic}}</p>
-            <div class="snippet">DNS 1: <b>{{.ServerDNS}}</b><br>DNS 2: <b>1.1.1.1</b></div>
+            <div class="snippet">DNS 1: <b>{{.ServerDNS}}</b><br>DNS 2: <b>{{.ServerDNSSecondary}}</b></div>
           </div>
         </details>
 
@@ -1588,7 +1606,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>1.1.1.1</b></div>
+            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>{{.ServerDNSSecondary}}</b></div>
           </div>
         </details>
 

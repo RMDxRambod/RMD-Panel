@@ -91,9 +91,17 @@ export const expiryText = (c: ClientRow, lifetime: string): string => {
   return d ? d.toLocaleString('fa-IR', { timeZone: 'Asia/Tehran' }) + ' (تهران)' : lifetime
 }
 
+// Public resolvers must never be handed out as Secondary DNS.
+const PUBLIC_RESOLVERS = new Set([
+  '1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4', '9.9.9.9', '149.112.112.112',
+  '208.67.222.222', '208.67.220.220', '94.140.14.14', '94.140.15.15',
+  '185.228.168.9', '185.228.169.9', '4.2.2.1', '4.2.2.2', '77.88.8.8',
+  '223.5.5.5', '223.6.6.6', '180.76.76.76', '185.222.222.222',
+])
+
 // Same text as generateClientTelegramMessage in web/src/app/10-clients.js; Persian on purpose,
 // it is pasted into the subscriber's chat.
-export function telegramMessage(clientId: string, profileFa: string, expStr: string, subUrl: string, regApiUrl: string, secret: string, dnsIP: string, dohLink: string): string {
+export function telegramMessage(clientId: string, profileFa: string, expStr: string, subUrl: string, regApiUrl: string, secret: string, dnsIP: string, dohLink: string, dnsSecondary?: string): string {
   const dohBlock = dohLink
     ? `
 
@@ -102,6 +110,9 @@ export function telegramMessage(clientId: string, profileFa: string, expStr: str
 ${dohLink}`
     : ''
   const serverLine = dnsIP || '(آدرس سرور تنظیم نشده است)'
+  // Secondary is the second node's IP, or a repeat of the primary —
+  // never a public resolver.
+  const secondaryLine = dnsSecondary && !PUBLIC_RESOLVERS.has(dnsSecondary) ? dnsSecondary : serverLine
   const secretLine = secret ? secret : '(رمز ثبت ندارد — در پنل دوباره بسازید)'
   return `🎮 اشتراک DNS گیمینگ شما آماده است
 
@@ -114,7 +125,7 @@ ${subUrl}
 
 📶 دی ان اس اختصاصی شما :
 🔹 Primary : ${serverLine}
-🔹 Secondary : 1.1.1.1
+🔹 Secondary : ${secondaryLine}
 
 مراحل ثبت آیپی :
 1️⃣ گوشی موبایل و کنسول بازی را به یک اینترنت مشترک وصل کنید .
@@ -139,6 +150,8 @@ export interface BackendLinks {
   portal?: string
   reg?: string
   doh?: string
+  dnsPrimary?: string
+  dnsSecondary?: string
 }
 
 // origin = subscription_origin from /api/config (falls back to where the panel is open);
@@ -150,7 +163,7 @@ export function linksFor(c: ClientRow, origin: string, dohUrl: string, publicIp:
   const base = origin || window.location.origin
   const portal = backend?.portal || `${base}/sub/${c.token}`
   const reg = backend?.reg || `${base}/ip/${c.token}`
-  let dns = publicIp
+  let dns = backend?.dnsPrimary || publicIp
   if (!dns || ['127.0.0.1', '0.0.0.0', 'localhost'].includes(dns)) {
     // Owner-domain link first: the panel hostname is the master's.
     let h = ''
@@ -166,5 +179,5 @@ export function linksFor(c: ClientRow, origin: string, dohUrl: string, publicIp:
   // never fall back to the master doh_url.
   const dohBase = (backend ? backend.doh ?? '' : dohUrl).replace(/\/+$/, '')
   const doh = dohBase && c.token && c.register_secret ? `${dohBase}/${c.token}/${c.register_secret}` : ''
-  return { portal, reg, card: (cl, lifetime) => telegramMessage(cl.id, 'گیمینگ', expiryText(cl, lifetime), portal, reg, cl.register_secret, dns, doh) }
+  return { portal, reg, card: (cl, lifetime) => telegramMessage(cl.id, 'گیمینگ', expiryText(cl, lifetime), portal, reg, cl.register_secret, dns, doh, backend?.dnsSecondary) }
 }

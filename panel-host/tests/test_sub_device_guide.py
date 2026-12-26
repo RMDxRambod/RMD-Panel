@@ -24,7 +24,8 @@ from test_panel_host import login, make_client  # noqa: E402
 DEVICES = ("ps5", "ps4", "xbox", "switch", "android", "iphone",
            "windows", "macos", "router", "tv")
 PRIMARY = "203.0.113.7"
-SECONDARY = panel.SECONDARY_DNS
+# Single node: secondary repeats the node IP.
+SECONDARY = PRIMARY
 
 
 class SubDeviceGuideTest(unittest.TestCase):
@@ -131,8 +132,10 @@ class SubDeviceGuideTest(unittest.TestCase):
         self.assertIn("mobile data", en)
         self.assertIn("این VPN نیست", fa)
         self.assertIn("برنامه‌ای نصب نمی‌کنی", fa)
-        # Both DNS values, primary first.
-        self.assertLess(fa.index(PRIMARY), fa.index(SECONDARY))
+        # Both DNS values, primary first (single node repeats
+        # the same IP as secondary).
+        self.assertGreaterEqual(fa.count(PRIMARY), 2)
+        self.assertLess(en.index("Primary"), en.index("Secondary"))
 
 
 if __name__ == "__main__":

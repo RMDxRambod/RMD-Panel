@@ -838,7 +838,7 @@ class ApiParityRound5Test(unittest.TestCase):
         # exactly what integrations/examples read
         self.assertTrue(data["subscription_url"].startswith("http"))
         self.assertEqual(data["dns_primary"], "dns.example.org")
-        self.assertEqual(data["dns_secondary"], "1.1.1.1")
+        self.assertEqual(data["dns_secondary"], "203.0.113.7")
         self.assertTrue(data["ip_password"])
         self.assertEqual(data["client_limit"], 2)
         self.assertEqual(data["max_clients"], 2)

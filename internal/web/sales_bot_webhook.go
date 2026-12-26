@@ -594,6 +594,21 @@ func (ws *WebServer) flushTelegramSends(ctx context.Context, queue *[]telegramSe
 	}
 	for _, job := range *queue {
 		if err := ws.telegramCall(ctx, job.token, job.method, job.payload, nil); err != nil {
+			if _, has := job.payload["message_effect_id"]; has {
+				// Effect refused: resend the same message
+				// without it rather than losing it.
+				retry := map[string]any{}
+				for k, v := range job.payload {
+					if k != "message_effect_id" {
+						retry[k] = v
+					}
+				}
+				if err2 := ws.telegramCall(ctx, job.token, job.method, retry, nil); err2 == nil {
+					continue
+				} else {
+					err = err2
+				}
+			}
 			log.Printf("[SalesBot] deferred %s failed: %v", job.method, err)
 		}
 	}

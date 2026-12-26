@@ -91,11 +91,14 @@ type salesShopConfig struct {
 	ReferralPercent int                            `json:"referral_percent,omitempty"`
 	WalletDisabled  bool                           `json:"wallet_disabled,omitempty"`
 
-	ExtraAdmins    []int64           `json:"extra_admins,omitempty"`
-	Features       map[string]bool   `json:"features,omitempty"`
-	AntispamMax    int               `json:"antispam_max,omitempty"`
-	AntispamWin    int               `json:"antispam_window,omitempty"`
-	Reactions      map[string]string `json:"reactions,omitempty"`
+	ExtraAdmins []int64           `json:"extra_admins,omitempty"`
+	Features    map[string]bool   `json:"features,omitempty"`
+	AntispamMax int               `json:"antispam_max,omitempty"`
+	AntispamWin int               `json:"antispam_window,omitempty"`
+	Reactions   map[string]string `json:"reactions,omitempty"`
+	// MessageEffects: section -> Telegram message_effect_id
+	// ("off" disables, absent = default; see sales_bot_effects.go).
+	MessageEffects map[string]string `json:"message_effects,omitempty"`
 	PauseDNS       bool              `json:"pause_dns,omitempty"`
 	PausePanel     bool              `json:"pause_panel,omitempty"`
 	PendingLimit   *int              `json:"pending_limit,omitempty"`
@@ -203,6 +206,11 @@ func (c *salesShopConfig) ensure() {
 	if c.Reactions == nil {
 		c.Reactions = map[string]string{}
 	}
+	c.Reactions = sanitizeReactions(c.Reactions)
+	if c.MessageEffects == nil {
+		c.MessageEffects = map[string]string{}
+	}
+	c.MessageEffects = sanitizeMessageEffects(c.MessageEffects)
 	if c.Texts == nil {
 		c.Texts = map[string]string{}
 	}
@@ -590,6 +598,7 @@ func (rt *salesBotRuntime) refundPaidOrder(order *salesBotOrder) int64 {
 func (rt *salesBotRuntime) notifyWalletCredited(order *salesBotOrder) {
 	lang := rt.langOf(order.TelegramUserID)
 	u := rt.walletUser(order.TelegramUserID)
+	rt.markEffect("topup")
 	_ = rt.sendHTML(order.TelegramUserID, fmt.Sprintf("%s\n\n%s: <b>%s</b>\n%s: <b>%s</b>",
 		shopText(lang, "👛 <b>کیف پول شما شارژ شد.</b>", "👛 <b>Your wallet was topped up.</b>"),
 		shopText(lang, "مبلغ شارژ", "Top-up amount"), sbFormatPrice(order.Price, lang),

@@ -4,7 +4,7 @@ import { ADMIN_BASE } from '../api/client'
 import CopyButton from '../components/CopyButton'
 import { errText, useConfig } from '../lib/panel'
 
-type Value = 'ip' | 'dot' | 'doh'
+type Value = 'ip' | 'ip2' | 'dot' | 'doh'
 interface Platform {
   key: string
   steps: number
@@ -53,8 +53,11 @@ export default function Guide() {
   // The DoT/DoH name is the only one the 853 certificate is guaranteed to cover.
   const dot = cfg.tls?.dot_domain || cfg.tls?.domain || ''
   const doh = cfg.doh_url ?? ''
-  const val: Record<Value, string> = { ip, dot, doh }
-  const label: Record<Value, string> = { ip: t('guide.valIp'), dot: t('guide.valDot'), doh: t('guide.valDoh') }
+  // Secondary is the second node's IP from the backend, or a repeat
+  // of the primary — never a public resolver.
+  const ip2 = cfg.dns_secondary || ip
+  const val: Record<Value, string> = { ip, ip2, dot, doh }
+  const label: Record<Value, string> = { ip: t('guide.valIp'), ip2: t('guide.valIp2'), dot: t('guide.valDot'), doh: t('guide.valDoh') }
 
   return (
     <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
@@ -67,7 +70,7 @@ export default function Guide() {
 
       <Card title={t('guide.yourValues')} size="small">
         <Space orientation="vertical" style={{ width: '100%' }}>
-          {(['ip', 'dot', 'doh'] as const).map((v) => (
+          {(['ip', 'ip2', 'dot', 'doh'] as const).map((v) => (
             <ValueRow key={v} label={label[v]} value={val[v]} missing={t(v === 'dot' ? 'guide.noDot' : 'guide.noValue')} />
           ))}
           {!dot && <Alert type="info" showIcon title={t('guide.dotHint')} />}

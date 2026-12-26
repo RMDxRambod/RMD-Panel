@@ -457,7 +457,9 @@ func (ws *WebServer) viewGateway(g *database.Gateway, now int64) gatewayView {
 	if g == nil {
 		return gatewayView{Nodes: []database.LogicalNode{}}
 	}
-	v := gatewayView{Gateway: *g}
+	gc := *g
+	ws.sanitizeGuideDNS(&gc)
+	v := gatewayView{Gateway: gc}
 	v.CredentialHash, v.PrevCredentialHash, v.ProvisionalCredentialHash = "", "", ""
 	v.ProvisionalCredential, v.PendingCredential = "", ""
 	if isInternalGateway(g) {
@@ -2203,6 +2205,7 @@ func (ws *WebServer) createGateway(in gatewayInput, owner string, now int64) (*d
 		GuideDoHURL: in.GuideDoHURL, GuidePublicIP: in.GuidePublicIP,
 		CreatedAt: now, UpdatedAt: now,
 	}
+	ws.sanitizeGuideDNS(g)
 	if err := ws.db.SaveGateway(*g); err != nil {
 		return nil, "", internalOpErr(err)
 	}
@@ -2834,6 +2837,7 @@ func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g
 			}
 			g.GuidePrimary, g.GuideSecondary = in.GuidePrimary, in.GuideSecondary
 			g.GuideDoHURL, g.GuidePublicIP = in.GuideDoHURL, in.GuidePublicIP
+			ws.sanitizeGuideDNS(g)
 			g.UpdatedAt = now
 			if err := ws.db.SaveGateway(*g); err != nil {
 				httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
@@ -2845,7 +2849,7 @@ func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g
 		if in.Enabled != nil {
 			g.Enabled = *in.Enabled
 		}
-		if ip := strings.TrimSpace(in.ServerIP); ip != "" && canonicalNodeIP(ip) == "" {
+		if ip := strings.TrimSpace(in.ServerIP); ip != "" && (canonicalNodeIP(ip) == "" || isPublicResolver(ip)) {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "server_ip is not a valid IP address")
 			return
 		}
@@ -2853,6 +2857,7 @@ func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g
 		g.ServerIP = canonicalNodeIP(in.ServerIP)
 		g.GuidePrimary, g.GuideSecondary = in.GuidePrimary, in.GuideSecondary
 		g.GuideDoHURL, g.GuidePublicIP = in.GuideDoHURL, in.GuidePublicIP
+		ws.sanitizeGuideDNS(g)
 		if err := ws.saveGatewayBump(g, now); err != nil {
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 			return

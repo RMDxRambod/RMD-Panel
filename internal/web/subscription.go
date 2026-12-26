@@ -123,7 +123,7 @@ func (ws *WebServer) subscriptionOrigin() string {
 // hardcoded 8443), and no two guesses agreed.
 func (ws *WebServer) dohURL() string {
 	ws.dnsMu.RLock()
-	if ws.dnsCfg != nil && ws.dnsCfg.PublicDoHURL != "" && !strings.Contains(strings.ToLower(ws.dnsCfg.PublicDoHURL), "example.") {
+	if ws.dnsCfg != nil && ws.dnsCfg.PublicDoHURL != "" && !strings.Contains(strings.ToLower(ws.dnsCfg.PublicDoHURL), "example.") && !isPublicResolver(ws.dnsCfg.PublicDoHURL) {
 		url := ws.dnsCfg.PublicDoHURL
 		ws.dnsMu.RUnlock()
 		return url

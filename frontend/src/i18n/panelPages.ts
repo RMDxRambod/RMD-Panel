@@ -72,7 +72,7 @@ export const enPages = {
     snippets: 'Integration snippets', copySnippet: 'Copy snippet', snippetsNote: 'Built from this panel’s address. When the API is local-only, call it from this server or through an SSH tunnel.',
   },
   guide: {
-    title: 'Connect guide', subtitle: 'Point a device at this server — no client software needed.', yourValues: 'Your server values', valIp: 'DNS server IP', valDot: 'DoT hostname', valDoh: 'DoH URL',
+    title: 'Connect guide', subtitle: 'Point a device at this server — no client software needed.', yourValues: 'Your server values', valIp: 'Primary DNS', valIp2: 'Secondary DNS', valDot: 'DoT hostname', valDoh: 'DoH URL',
     noValue: 'Not available', noDot: 'Not set — issue a DoT/DoH certificate under Settings → Certificates', dotHint: 'Android Private DNS needs a DoT hostname with a valid certificate.',
     whitelist: 'With the whitelist on, the public IP of the user’s own network must be registered on their account first.', moreHelp: 'Need the full walkthrough?',
     ps: { name: 'PlayStation', s1: 'Open Settings → Network → Settings → Set Up Internet Connection.', s2: 'Choose your Wi-Fi or LAN and pick Custom setup.', s3: 'Set IP Address to Automatic and DHCP Host Name to Do Not Specify.', s4: 'Set DNS Settings to Manual, and enter the DNS server IP below as Primary DNS. Leave Secondary empty or repeat it.', s5: 'Set MTU to Automatic, Proxy Server to Do Not Use, then Test Internet Connection.' },
@@ -155,7 +155,7 @@ export const faPages: typeof enPages = {
     snippets: 'نمونه‌کد یکپارچه‌سازی', copySnippet: 'کپی نمونه‌کد', snippetsNote: 'بر اساس آدرس همین پنل ساخته شده. اگر API فقط محلی است، از خود سرور یا با تونل SSH صدایش بزنید.',
   },
   guide: {
-    title: 'راهنمای اتصال', subtitle: 'دستگاه را به این سرور وصل کنید — بدون نصب نرم‌افزار.', yourValues: 'مقادیر سرور شما', valIp: 'IP سرور DNS', valDot: 'نام میزبان DoT', valDoh: 'URL مربوط به DoH',
+    title: 'راهنمای اتصال', subtitle: 'دستگاه را به این سرور وصل کنید — بدون نصب نرم‌افزار.', yourValues: 'مقادیر سرور شما', valIp: 'Primary DNS', valIp2: 'Secondary DNS', valDot: 'نام میزبان DoT', valDoh: 'URL مربوط به DoH',
     noValue: 'در دسترس نیست', noDot: 'تنظیم نشده — در تنظیمات ← گواهی‌ها گواهی DoT/DoH صادر کنید', dotHint: 'Android Private DNS به نام میزبان DoT با گواهی معتبر نیاز دارد.',
     whitelist: 'اگر لیست سفید فعال است، IP عمومی شبکهٔ خود کاربر باید پیش‌تر در حسابش ثبت شده باشد.', moreHelp: 'راهنمای کامل‌تر می‌خواهید؟',
     ps: { name: 'پلی‌استیشن', s1: 'به Settings ← Network ← Settings ← Set Up Internet Connection بروید.', s2: 'Wi-Fi یا LAN خود را انتخاب و Custom را بزنید.', s3: 'IP Address را روی Automatic و DHCP Host Name را روی Do Not Specify بگذارید.', s4: 'DNS Settings را Manual کنید و IP سرور DNS زیر را به‌عنوان Primary DNS وارد کنید. Secondary را خالی بگذارید یا تکرار کنید.', s5: 'MTU را Automatic و Proxy Server را Do Not Use بگذارید و Test Internet Connection را بزنید.' },

@@ -67,20 +67,23 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
         bot.process_update(msg(111, "/start"))
         bot.process_update(cb(111, "ds:rules:accept"))
         buttons = self.buttons()
-        # Main menu is short: only primary actions.
-        for label in ("🛒 خرید اشتراک DNS",
-                      "🎮 اشتراک‌ها و پنل‌های من", "👛 کیف پول و شارژ",
-                      "📚 آموزش و راهنما", "💬 پشتیبانی"):
+        # Default section is the DNS subscription section with
+        # the exact two-section rows.
+        for label in ("⚡ خرید اشتراک DNS", "اشتراک‌های من",
+                      "کیف پول", "پشتیبانی", "سرویس تست",
+                      "بخش خرید پنل", "آموزش استفاده",
+                      "سوالات متداول", "زیرمجموعه‌گیری"):
             self.assertIn(label, buttons)
-        for gone in ("🔁 تمدید", "👥 زیرمجموعه‌گیری",
-                     "💎 تعرفه اشتراک‌ها", "سفارش‌ها",
-                     "سؤالات متداول", "📜 قوانین"):
+        for gone in ("🔁 تمدید", "💎 تعرفه اشتراک‌ها",
+                     "سفارش‌ها", "📜 قوانین", "تعرفه",
+                     "چه چیزی می‌خرید؟"):
             self.assertFalse(any(gone in b for b in buttons),
                              gone)
         self.assertFalse(any("درخواست نمایندگی" in b or
                              "دریافت نمایندگی" in b for b in buttons))
-        bot.process_update(cb(111, "ds:buy"))
-        self.assertIn("👑 خرید پنل", self.buttons())
+        bot.process_update(cb(111, "ds:section:panel"))
+        self.assertIn("⚡ خرید پنل", self.buttons())
+        self.assertIn("پنل‌های من", self.buttons())
 
         rid = self.make_reseller()
         self.enable_reseller_bot(rid)
@@ -91,7 +94,9 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
         rbot.process_update(msg(222, "/start"))
         rbot.process_update(cb(222, "ds:rules:accept"))
         rbot.process_update(cb(222, "ds:buy"))
-        self.assertNotIn("👑 خرید پنل", self.buttons())
+        rbot.process_update(cb(222, "ds:section:panel"))
+        self.assertNotIn("⚡ خرید پنل", self.buttons())
+        self.assertNotIn("بخش خرید پنل", self.buttons())
         self.assertFalse(any("خرید پنل" in b for b in self.buttons()))
 
     def test_feature_centre_hides_buyer_sections(self):

@@ -1729,6 +1729,7 @@ func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		authView.LDAPBindDN, authView.LDAPServerURL = "", ""
 		authView.OTPAuthURI = ""
 	}
+	dnsPrimary, dnsSecondary := ws.dnsPairForClient(nil, ws.settings.GetPublicIP())
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"server":  serverView,
 		"tls":     tlsView,
@@ -1748,6 +1749,8 @@ func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		// the configured domain in preference to the public IP. The Connect
 		// Guide used to rebuild this from the web port and got all three wrong.
 		"doh_url":        ws.dohURL(),
+		"dns_primary":    dnsPrimary,
+		"dns_secondary":  dnsSecondary,
 		"public_doh_url": ws.publicDoHURL(),
 		// Auth state for the settings panel's 2FA prompts: the snapshot type
 		// structurally cannot carry the TOTP secret or the LDAP bind password.
@@ -2185,11 +2188,13 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		_, dnsSecondary := ws.dnsPairForClient(nil, pubIP)
 		allowedPlans, _ := ws.allowedPlans()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"clients":       ws.clientViewsFor(r, list),
 			"allow_all":     ws.clients.IsAllowAll(),
 			"public_ip":     pubIP,
+			"dns_secondary": dnsSecondary,
 			"allowed_plans": allowedPlans,
 		})
 
@@ -2818,6 +2823,10 @@ func (ws *WebServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 		publicIP := strings.TrimSpace(req.PublicIP)
 		if publicIP != "" && (net.ParseIP(publicIP) == nil || net.ParseIP(publicIP).To4() == nil) {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "public_ip must be an IPv4 address")
+			return
+		}
+		if isPublicResolver(publicIP) {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "public_ip must be this server's own IP, not a public DNS resolver")
 			return
 		}
 

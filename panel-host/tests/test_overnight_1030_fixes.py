@@ -195,16 +195,16 @@ class Fixes1030Test(unittest.TestCase):
         self.assertEqual(
             pair({"domain": "gw.example.com",
                   "server_ip": "203.0.113.5"}),
-            ("gw.example.com", "1.1.1.1"))
+            ("gw.example.com", "203.0.113.5"))
         self.assertEqual(
             pair({"domain": "", "server_ip": "203.0.113.5"}),
-            ("203.0.113.5", "1.1.1.1"))
+            ("203.0.113.5", "203.0.113.5"))
         self.assertEqual(
             pair({"domain": "gw.example.com", "server_ip": ""}),
-            ("gw.example.com", "1.1.1.1"))
+            ("gw.example.com", "gw.example.com"))
         self.assertEqual(pair({"domain": "", "server_ip": ""}),
-                         ("", "1.1.1.1"))
-        self.assertEqual(pair(None), ("", "1.1.1.1"))
+                         ("", ""))
+        self.assertEqual(pair(None), ("", ""))
         # Each candidate is stripped on its own: a
         # whitespace-only domain must not shadow the server IP,
         # and the last reported IP is the final fallback.
@@ -212,22 +212,22 @@ class Fixes1030Test(unittest.TestCase):
             pair({"domain": "  gw.example.com  ",
                   "server_ip": "203.0.113.5",
                   "last_reported_ip": "198.51.100.7"}),
-            ("gw.example.com", "1.1.1.1"))
+            ("gw.example.com", "203.0.113.5"))
         self.assertEqual(
             pair({"domain": "   ",
                   "server_ip": " 203.0.113.5 ",
                   "last_reported_ip": "198.51.100.7"}),
-            ("203.0.113.5", "1.1.1.1"))
+            ("203.0.113.5", "203.0.113.5"))
         self.assertEqual(
             pair({"domain": " ", "server_ip": None,
                   "last_reported_ip": " 198.51.100.7 "}),
-            ("198.51.100.7", "1.1.1.1"))
+            ("198.51.100.7", "198.51.100.7"))
         # Safe access: missing keys / None values in a dict, and
         # a Row whose query did not select every column.
-        self.assertEqual(pair({}), ("", "1.1.1.1"))
+        self.assertEqual(pair({}), ("", ""))
         self.assertEqual(
             pair({"last_reported_ip": "198.51.100.7"}),
-            ("198.51.100.7", "1.1.1.1"))
+            ("198.51.100.7", "198.51.100.7"))
         mem = sqlite3.connect(":memory:")
         mem.row_factory = sqlite3.Row
         try:
@@ -235,10 +235,10 @@ class Fixes1030Test(unittest.TestCase):
                 "SELECT '   ' AS domain, "
                 "' 203.0.113.9 ' AS server_ip").fetchone()
             self.assertEqual(pair(row),
-                             ("203.0.113.9", "1.1.1.1"))
+                             ("203.0.113.9", "203.0.113.9"))
             row = mem.execute(
                 "SELECT '   ' AS domain").fetchone()
-            self.assertEqual(pair(row), ("", "1.1.1.1"))
+            self.assertEqual(pair(row), ("", ""))
         finally:
             mem.close()
 
@@ -257,11 +257,14 @@ class Fixes1030Test(unittest.TestCase):
             conn, user, None,
             types.SimpleNamespace(lang="fa", ip="198.51.100.1"))
         self.assertEqual(values["dns_servers"],
-                         "198.51.100.7\n1.1.1.1")
+                         "198.51.100.7\n198.51.100.7")
         text = dns_sales.dns_delivery_text(
             self.panel_app, conn, user, "main")
         conn.close()
-        self.assertIn("DNS: <code>198.51.100.7</code>", text)
+        self.assertIn(
+            "Primary DNS: <code>198.51.100.7</code>", text)
+        self.assertIn(
+            "Secondary DNS: <code>198.51.100.7</code>", text)
 
     def test_rich_page_and_values_use_same_dns_pair(self):
         # Seeded gateway: domain gw.example.com, IP 203.0.113.5.
@@ -274,13 +277,15 @@ class Fixes1030Test(unittest.TestCase):
             conn, user, None,
             types.SimpleNamespace(lang="fa", ip="198.51.100.1"))
         self.assertEqual(values["dns_servers"],
-                         "gw.example.com\n1.1.1.1")
+                         "gw.example.com\n203.0.113.5")
         note = master._reg_password_note(
             self.panel_app, conn, user, "fa")
         conn.close()
         self.assertIn('value="gw.example.com"', note)
-        self.assertIn('value="1.1.1.1"', note)
-        self.assertNotIn("203.0.113.5", note)
+        # Secondary is the node's own IP (single node), never
+        # a public resolver.
+        self.assertIn('value="203.0.113.5"', note)
+        self.assertNotIn("1.1.1.1", note)
         page = self.client.get("/sub/" + token)
         self.assertEqual(page["status"], 200)
         self.assertIn(
@@ -288,10 +293,8 @@ class Fixes1030Test(unittest.TestCase):
             'gw.example.com</code>', page["body"])
         self.assertIn(
             '<span>Secondary</span><code dir="ltr">'
-            '1.1.1.1</code>', page["body"])
-        self.assertNotIn(
-            '<span>Secondary</span><code dir="ltr">'
             '203.0.113.5</code>', page["body"])
+        self.assertNotIn("1.1.1.1", page["body"])
 
     # 3) gateway_txn unique / atomic claim -------------------------
     def test_claim_gateway_txn_unique_scoped_and_retry(self):

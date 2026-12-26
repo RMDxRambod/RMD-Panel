@@ -112,6 +112,8 @@ export interface PanelConfig {
   auth?: AuthSnapshot
   subscription?: SubscriptionConfig
   subscription_origin?: string
+  dns_primary?: string
+  dns_secondary?: string
   doh_url?: string
   public_doh_url?: string
 }

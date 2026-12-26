@@ -12,6 +12,7 @@ import (
 // side lives in sales_shop_admin.go; money logic in sales_shop.go.
 
 func (rt *salesBotRuntime) showWallet(chatID int64, lang string, u *salesBotUser) {
+	rt.markEffect("wallet")
 	u.clearSession()
 	rt.sendBanner(chatID, "wallet")
 	lines := []string{
@@ -122,6 +123,7 @@ func abs64(v int64) int64 {
 }
 
 func (rt *salesBotRuntime) showReferral(chatID int64, lang string, u *salesBotUser) {
+	rt.markEffect("referral")
 	u.clearSession()
 	rt.sendBanner(chatID, "referral")
 	invited, earned := rt.referralStats(u.ID)
@@ -194,6 +196,7 @@ func splitShareLines(lang string, total, walletShare int64) []string {
 }
 
 func (rt *salesBotRuntime) showPayChoice(chatID int64, lang string, u *salesBotUser, plan service.SalesPlan) {
+	rt.markEffect("buy_dns")
 	due := plan.Price - rt.sessionDiscount(u.Session, plan.Price)
 	lines := []string{
 		shopText(lang, "💳 <b>پرداخت</b>", "💳 <b>Payment</b>"), "",
@@ -315,6 +318,7 @@ func (rt *salesBotRuntime) finishBotCheckout(chatID int64, lang string, u *sales
 // --- top-up screens ---------------------------------------------------------------
 
 func (rt *salesBotRuntime) showTopupAmounts(chatID int64, lang string, u *salesBotUser) {
+	rt.markEffect("topup")
 	if !rt.walletEnabled() {
 		rt.showWallet(chatID, lang, u)
 		return
@@ -343,6 +347,7 @@ func (rt *salesBotRuntime) showTopupAmounts(chatID int64, lang string, u *salesB
 }
 
 func (rt *salesBotRuntime) showTopupPayChoice(chatID int64, lang string, u *salesBotUser, amount int64) {
+	rt.markEffect("topup")
 	u.SessionState = "topup_pay_choice"
 	u.Session = salesBotSession{TopupAmount: amount}
 	rt.touchSession(u)
@@ -375,6 +380,7 @@ func (rt *salesBotRuntime) showTopupPayChoice(chatID int64, lang string, u *sale
 }
 
 func (rt *salesBotRuntime) showTopupCard(chatID int64, lang string, u *salesBotUser) {
+	rt.markEffect("topup")
 	amount := u.Session.TopupAmount
 	if lo, hi := rt.topupLimits(); amount < lo || amount > hi || !sbValidCard(rt.cfg.CardNumber) {
 		rt.presentHTML(chatID, sbTr(lang, "card_missing"), inlineKeyboard(sbMainRow(lang)))
@@ -403,6 +409,7 @@ func (rt *salesBotRuntime) showTopupCard(chatID int64, lang string, u *salesBotU
 // --- tickets screens ----------------------------------------------------------------
 
 func (rt *salesBotRuntime) showTickets(chatID int64, lang string, u *salesBotUser) {
+	rt.markEffect("ticket")
 	u.clearSession()
 	var mine []*salesTicket
 	for _, t := range rt.sortedTickets(false) {
@@ -437,6 +444,7 @@ func (rt *salesBotRuntime) showTickets(chatID int64, lang string, u *salesBotUse
 }
 
 func (rt *salesBotRuntime) showTicket(chatID int64, lang string, u *salesBotUser, id int64) {
+	rt.markEffect("ticket")
 	t, ok := rt.state.Tickets[strconv.FormatInt(id, 10)]
 	if !ok || t.TelegramUserID != u.ID {
 		rt.showTickets(chatID, lang, u)
@@ -890,6 +898,7 @@ func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *sale
 			return
 		}
 		t := rt.createTicketDept(u, sbTruncateRunes(body, 2000), dept)
+		rt.markEffect("ticket")
 		rt.presentHTML(chatID, fmt.Sprintf(shopText(lang,
 			"🎫 تیکت #%d ثبت شد؛ پاسخ همین‌جا می‌آید.", "🎫 Ticket #%d created; the reply arrives here."), t.ID),
 			inlineKeyboard(

@@ -329,7 +329,10 @@ class Advanced1032Test(unittest.TestCase):
         data = json.loads(resp["body"])
         self.assertEqual(data["status"], "active")
         self.assertEqual(data["dns"]["primary"], "dns.example.org")
-        self.assertEqual(data["dns"]["secondary"], "1.1.1.1")
+        # Single node: secondary repeats the node IP, never a
+        # public resolver.
+        self.assertEqual(data["dns"]["secondary"],
+                         "203.0.113.7")
         self.assertEqual(data["registered_ips"], ["198.51.100.5"])
         self.assertEqual(data["usage_bytes"], 1073741824)
         self.assertNotIn("sub_token", resp["body"])
@@ -489,7 +492,7 @@ class Advanced1032Test(unittest.TestCase):
         # connection guide
         resp = self.client.post_form("/admin/advanced/guide/gw1", {
             "guide_primary": "dns1.example.org",
-            "guide_secondary": "1.1.1.1",
+            "guide_secondary": "203.0.113.8",
             "guide_doh_url": "https://dns.example.org/dns-query",
             "guide_public_ip": "203.0.113.7"})
         self.assertEqual(resp["status"], 302, resp["body"][:300])

@@ -782,6 +782,7 @@ func (rt *salesBotRuntime) shopAdminInput(chatID int64, lang string, u *salesBot
 		rt.ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID})
 		u.clearSession()
 		buyerLang := rt.langOf(t.TelegramUserID)
+		rt.markEffect("ticket")
 		_ = rt.sendHTML(t.TelegramUserID, fmt.Sprintf("%s\n\n%s",
 			fmt.Sprintf(shopText(buyerLang, "🎫 <b>پاسخ تیکت #%d</b>", "🎫 <b>Reply to ticket #%d</b>"), id),
 			sbEsc(sbTruncateRunes(strings.TrimSpace(body), 2000))),

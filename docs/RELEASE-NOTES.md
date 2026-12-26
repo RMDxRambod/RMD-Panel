@@ -1,3 +1,16 @@
+# RMD PANEL v1.0.61
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.61
+
+- **چیدمان دو بخشی ربات**: منوی اصلی ربات مستر دو بخش دارد — بخش اشتراک DNS (پیش‌فرض) و بخش خرید پنل نمایندگی — و جابه‌جایی بین بخش‌ها همان پیام را درجا ویرایش می‌کند. ربات نماینده فقط بخش اشتراک را می‌بیند؛ بدون بخش پنل، بدون دکمهٔ جابه‌جایی و بدون نشت برند مستر. در حالت فروش فقط‌پنل، بخش پنل پیش‌فرض است و در حالت فقط‌DNS دکمهٔ جابه‌جایی نیست. چیدمان ذخیره‌شدهٔ قدیمی (آیتم‌های مخفی، استایل دکمه‌ها و دکمه‌های سفارشی) حفظ می‌شود و کلیدهای ناشناختهٔ قدیمی منو را نمی‌شکنند. آموزش و پرسش‌های متداول هر بخش جدا و قابل تنظیم است.
+- **افکت پیام و ری‌اکشن تلگرام**: کاتالوگ کامل ۱۲۲ افکت متحرک پیام تلگرام (۶ افکت رایگان برای همهٔ ربات‌ها و بقیه Premium) و هر ۷۳ ری‌اکشن مجاز Bot API، با انتخاب‌گر دسته‌بندی‌شده در پنل تحت وب ربات هر دو پنل و تنظیم جدا برای هر ربات (مستر و هر نماینده). پیش‌فرض منوی اصلی افکت آتش است؛ اگر تلگرام افکت Premium را برای ربات بدون Premium رد کند، همان پیام بدون افکت فرستاده می‌شود و هیچ پیامی گم نمی‌شود. شکست ری‌اکشن هم بی‌صدا رد می‌شود.
+- **اصلاح Secondary DNS در هر دو پنل**: Secondary دیگر هرگز ریزالور عمومی (مثل 1.1.1.1 یا 8.8.8.8) نیست؛ اگر نود دوم باشد IP نود دوم و اگر فقط یک نود باشد تکرار IP همان نود است، تا با یک مکث Primary مسیر گیمینگ بی‌صدا دور زده نشود. این قانون در همهٔ سطح‌ها اعمال می‌شود: کارت تحویل، پورتال اشتراک و تم‌ها، ربات، مینی‌اپ، API، تنظیمات راهنمای نود/نماینده و مقادیر ذخیره‌شدهٔ قدیمی که هنگام خواندن و ذخیره خودکار اصلاح می‌شوند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ فقط پنل آپدیت شود، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.61: two-section bot menu — the master bot's main menu now has a DNS-subscription section (default) and a reseller-panel section, switching edits the same message in place; reseller bots only ever see the subscription section (no panel section, no switch button, no master-brand leak); panel-only shops default to the panel section and DNS-only mode has no switch. Stored legacy layouts keep their hidden items, button styles and custom buttons, and unknown legacy keys no longer break the menu; education/FAQ texts are per-section. Full Telegram message effects and reactions: the complete catalogue of 122 animated message effects (6 free for every bot, the rest Premium) and all 73 Bot API reactions, with a categorized picker in both panels' bot web panel and per-bot settings (master and each reseller); the main menu defaults to the fire effect, and if Telegram refuses a Premium effect for a non-Premium bot the same message is sent without an effect so nothing is ever lost; reaction failures are silent. Secondary DNS fix in both panels: Secondary is never a public resolver (1.1.1.1, 8.8.8.8, …) anymore — it is the second node's IP when there is one and a repeat of the first node's IP when there is not, so a primary hiccup can no longer silently bypass the gaming routing; enforced on the delivery card, subscription portal and themes, bot, mini-app, API, node/reseller guide settings, and stored legacy values corrected on read and on save. The node install command is unchanged; update the panel only, no node reinstall.
+
 # RMD PANEL v1.0.60
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

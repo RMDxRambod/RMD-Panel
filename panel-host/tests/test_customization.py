@@ -105,9 +105,11 @@ class CustomizationTest(unittest.TestCase):
         self.bot.process_update(cb(111, "ds:rules:accept"))
         rows = self.last_markup()
         texts = [b["text"] for row in rows for b in row]
-        self.assertLess(texts.index("👛 کیف پول و شارژ"),
-                        texts.index("🛒 خرید اشتراک DNS"))
-        self.assertNotIn("❓ سؤالات متداول", texts)
+        # Two-section rows are fixed; the saved order/columns
+        # stay stored, hidden buttons stay hidden.
+        self.assertEqual(texts[0], "⚡ خرید اشتراک DNS")
+        self.assertIn("کیف پول", texts)
+        self.assertNotIn("سوالات متداول", texts)
         # Trust channel moved off the short main menu into
         # education; it still shows there.
         self.assertFalse(any("اعتماد ما" in t for t in texts))
@@ -115,7 +117,8 @@ class CustomizationTest(unittest.TestCase):
         edu_rows = self.last_markup()
         edu_texts = [b["text"] for row in edu_rows for b in row]
         self.assertTrue(any("اعتماد ما" in t for t in edu_texts))
-        self.assertTrue(all(len(row) == 1 for row in rows[:-1]))
+        self.assertEqual([len(row) for row in rows[:6]],
+                         [1, 2, 2, 1, 1, 1])
         self.assertTrue(any(b.get("style") == "success"
                             for row in rows for b in row))
         self.transport.calls.clear()

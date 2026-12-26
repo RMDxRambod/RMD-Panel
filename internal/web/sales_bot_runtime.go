@@ -480,6 +480,9 @@ type salesBotUser struct {
 	// Shop layer: wallet balance (toman, ledger in state.WalletTxns),
 	// the referrer who invited this buyer, and this buyer's own
 	// referral code (generated lazily, stable once set).
+	// MenuSection is the main-menu section the user last opened
+	// ("dns" default, "panel" master-only).
+	MenuSection   string `json:"menu_section,omitempty"`
 	WalletBalance int64  `json:"wallet_balance,omitempty"`
 	ReferrerID    int64  `json:"referrer_id,omitempty"`
 	RefCode       string `json:"ref_code,omitempty"`
@@ -1123,6 +1126,9 @@ type salesBotRuntime struct {
 	// sendQueue collects Telegram sends to flush outside
 	// salesBotMu (round 9); nil means send inline.
 	sendQueue *[]telegramSendJob
+	// nextEffectSection arms the next fresh send with that
+	// section's configured message effect (sales_bot_effects.go).
+	nextEffectSection string
 }
 
 // telegramSendJob is one queued Bot API send.
@@ -1143,7 +1149,21 @@ func (rt *salesBotRuntime) telegramSend(method string, payload map[string]any) e
 		})
 		return nil
 	}
-	return rt.ws.telegramCall(rt.ctx, rt.bot.Token, method, payload, nil)
+	err := rt.ws.telegramCall(rt.ctx, rt.bot.Token, method, payload, nil)
+	if err != nil {
+		if _, has := payload["message_effect_id"]; has {
+			// Effect refused (Premium effect, old client, group
+			// chat…): the message itself must still land.
+			retry := map[string]any{}
+			for k, v := range payload {
+				if k != "message_effect_id" {
+					retry[k] = v
+				}
+			}
+			return rt.ws.telegramCall(rt.ctx, rt.bot.Token, method, retry, nil)
+		}
+	}
+	return err
 }
 
 // salesBotConfigFor builds the runtime config for the current
@@ -1219,6 +1239,13 @@ func (rt *salesBotRuntime) sendMode(chatID int64, text string, keyboard any, htm
 	if keyboard != nil {
 		payload["reply_markup"] = keyboard
 	}
+	if rt.nextEffectSection != "" {
+		section := rt.nextEffectSection
+		rt.nextEffectSection = ""
+		if id := rt.shop().effectIDFor(section); id != "" {
+			payload["message_effect_id"] = id
+		}
+	}
 	return rt.telegramSend("sendMessage", payload)
 }
 
@@ -1264,6 +1291,9 @@ func (rt *salesBotRuntime) presentHTML(chatID int64, text string, keyboard any) 
 	if rt.editMsgID != 0 && rt.editChatID == chatID {
 		err := rt.editMessageMode(chatID, rt.editMsgID, text, keyboard, true)
 		if err == nil || strings.Contains(strings.ToLower(err.Error()), "not modified") {
+			// Edits carry no message effect; drop the arm so a
+			// later unrelated send does not inherit it.
+			rt.nextEffectSection = ""
 			return
 		}
 		rt.editMsgID = 0 // stale message: fall through to a fresh send
@@ -1635,10 +1665,6 @@ func (rt *salesBotRuntime) showRules(chatID int64, lang string) {
 	))
 }
 
-// mainMenuKeyboard is the clean five-entry menu: buy, my
-// subscriptions, free trial (when enabled), support, language.
-// Renewal/orders/link live inside "My subscriptions"; rules stay on
-// /rules. Admins get one extra row.
 // menuItemButton builds one main-menu entry; ok=false hides it.
 // Keys are the web panel's keyboard-layout items.
 func (rt *salesBotRuntime) menuItemButton(key, lang string, userID int64) (map[string]any, bool) {
@@ -1746,124 +1772,26 @@ func (rt *salesBotRuntime) menuItemButton(key, lang string, userID int64) (map[s
 
 var defaultMenuOrder = []string{"buy", "mysubs", "trial", "panel", "servers", "wallet", "referral", "miniapp", "support", "faq", "language", "admin"}
 
+// mainMenuKeyboard is the subscription-section keyboard (the
+// default section); showSectionMenu renders either section.
 func (rt *salesBotRuntime) mainMenuKeyboard(lang string, userID int64) map[string]any {
-	layout := rt.shop().MenuLayout
-	if len(layout.Order) == 0 {
-		// No custom layout: the historical pairing, with feature
-		// switches and custom buttons applied.
-		rows := [][]map[string]any{}
-		add := func(keys ...string) {
-			var row []map[string]any
-			for _, k := range keys {
-				if b, ok := rt.menuItemButton(k, lang, userID); ok {
-					row = append(row, b)
-				}
-			}
-			if len(row) > 0 {
-				rows = append(rows, row)
-			}
-		}
-		add("buy")
-		add("mysubs", "trial")
-		add("panel")
-		add("servers")
-		add("wallet", "referral")
-		add("miniapp")
-		// Education/trust only join the default menu when the
-		// operator configured them.
-		if len(rt.shop().Education) > 0 {
-			add("education")
-		}
-		add("trust", "donate")
-		add("support", "faq")
-		add("language")
-		for i, cb := range rt.shop().CustomButtons {
-			if !cb.Enabled {
-				continue
-			}
-			if cb.URL != "" {
-				rows = append(rows, []map[string]any{kbURLButton(cb.Label, cb.URL)})
-			} else {
-				rows = append(rows, []map[string]any{kbButton(cb.Label, "custom:"+strconv.Itoa(i))})
-			}
-		}
-		add("admin")
-		return inlineKeyboard(rows...)
+	section := menuSectionDNS
+	if rt.ws.panelSellEnabled() && !rt.ws.dnsSellEnabled() {
+		section = menuSectionPanel
 	}
-	hidden := map[string]bool{}
-	for _, h := range layout.Hidden {
-		hidden[h] = true
-	}
-	cols := layout.Columns
-	if cols < 1 || cols > 3 {
-		cols = 2
-	}
-	var flat []map[string]any
-	seen := map[string]bool{}
-	for _, key := range layout.Order {
-		seen[key] = true
-		if hidden[key] {
-			continue
-		}
-		if b, ok := rt.menuItemButton(key, lang, userID); ok {
-			flat = append(flat, b)
-		}
-	}
-	// Items the layout never mentioned (newer features) append at
-	// the end instead of vanishing.
-	for _, key := range defaultMenuOrder {
-		if seen[key] || hidden[key] {
-			continue
-		}
-		if b, ok := rt.menuItemButton(key, lang, userID); ok {
-			flat = append(flat, b)
-		}
-	}
-	for i, cb := range rt.shop().CustomButtons {
-		if !cb.Enabled {
-			continue
-		}
-		if cb.URL != "" {
-			flat = append(flat, kbURLButton(cb.Label, cb.URL))
-		} else {
-			flat = append(flat, kbButton(cb.Label, "custom:"+strconv.Itoa(i)))
-		}
-	}
-	rows := [][]map[string]any{}
-	for i := 0; i < len(flat); i += cols {
-		end := i + cols
-		if end > len(flat) {
-			end = len(flat)
-		}
-		rows = append(rows, flat[i:end])
-	}
-	return inlineKeyboard(rows...)
+	return rt.sectionKeyboard(lang, userID, section)
 }
 
 func (rt *salesBotRuntime) showMenu(chatID int64, lang string, userID int64, intro string) {
-	welcome := rt.cfg.WelcomeEN
-	if lang == "fa" {
-		welcome = rt.cfg.WelcomeFA
-	}
-	if strings.TrimSpace(welcome) == "" {
-		welcome = sbTr(lang, "welcome")
-	} else {
-		welcome = sbEsc(strings.TrimSpace(welcome))
-	}
-	text := rt.brandLine() + welcome
-	if intro != "" {
-		text = rt.brandLine() + intro + "\n\n" + welcome
-	}
-	if rt.editMsgID == 0 {
-		rt.sendBanner(chatID, "start")
-	}
-	rt.presentHTML(chatID, text, rt.mainMenuKeyboard(lang, userID))
+	u := rt.state.Users[strconv.FormatInt(userID, 10)]
+	rt.showSectionMenu(chatID, lang, userID, rt.menuSectionOf(u), intro)
 }
 
 // showProfiles is step 1 of buying/renewing: one readable card per
 // sellable profile (icon, short use, starting price), glass select
 // buttons, back/cancel. Only allowed, enabled profiles appear.
 func (rt *salesBotRuntime) showProfiles(chatID int64, lang, mode string) {
+	rt.markEffect("buy_dns")
 	if rt.salesPaused(false) && !rt.isAdmin(chatID) {
 		rt.showPaused(chatID, lang)
 		return
@@ -1926,6 +1854,7 @@ func (rt *salesBotRuntime) showProfiles(chatID int64, lang, mode string) {
 // showVariants is step 2: duration/volume options for the chosen
 // profile, with the previous selection summarised on top.
 func (rt *salesBotRuntime) showVariants(chatID int64, lang, mode, profile string) {
+	rt.markEffect("buy_dns")
 	profile = sbGamingProfile(profile)
 	plans := rt.plansForProfile(profile)
 	if len(plans) == 0 {
@@ -2156,7 +2085,7 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 		rt.showSupport(chatID, lang, u)
 		return
 	case "/faq":
-		rt.showFAQ(chatID, lang)
+		rt.showSectionFAQ(chatID, lang, rt.menuSectionOf(u))
 		return
 	case "/myorders":
 		rt.showOrders(chatID, lang, userID)
@@ -2461,6 +2390,7 @@ func (rt *salesBotRuntime) askConfirm(chatID int64, lang string, u *salesBotUser
 // send-receipt / cancel buttons. The receipt itself can be sent
 // straight away or after tapping "Send receipt".
 func (rt *salesBotRuntime) showPayment(chatID int64, lang string, u *salesBotUser, plan service.SalesPlan) {
+	rt.markEffect("buy_dns")
 	if !sbValidPlan(plan) || !sbValidCard(rt.cfg.CardNumber) {
 		u.SessionState = "awaiting_confirm"
 		rt.touchSession(u)
@@ -2534,11 +2464,13 @@ func (rt *salesBotRuntime) showPayment(chatID int64, lang string, u *salesBotUse
 }
 
 func (rt *salesBotRuntime) showReceiptPrompt(chatID int64, lang string) {
+	rt.markEffect("receipt")
 	rt.presentHTML(chatID, sbTr(lang, "receipt_prompt"),
 		inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
 }
 
 func (rt *salesBotRuntime) showSupport(chatID int64, lang string, u *salesBotUser) {
+	rt.markEffect("support")
 	if !rt.featureOn("support") && !rt.isAdmin(u.ID) {
 		rt.presentHTML(chatID, sbEsc(rt.supportText(lang)), inlineKeyboard(sbMainRow(lang)))
 		return
@@ -2603,6 +2535,7 @@ func (rt *salesBotRuntime) trialTerms() (string, int, float64) {
 }
 
 func (rt *salesBotRuntime) showTrial(chatID int64, lang string, u *salesBotUser) {
+	rt.markEffect("trial")
 	if rt.salesPaused(false) && !rt.isAdmin(u.ID) {
 		rt.showPaused(chatID, lang)
 		return
@@ -2676,6 +2609,7 @@ func sbOrderStatusIcon(status string) string {
 }
 
 func (rt *salesBotRuntime) showFAQ(chatID int64, lang string) {
+	rt.markEffect("faq")
 	rt.presentHTML(chatID, sbTr(lang, "faq_title")+"\n\n"+sbTr(lang, "faq_body"),
 		inlineKeyboard(
 			[]map[string]any{kbButton(sbTr(lang, "menu_support"), "menu:support")},
@@ -2811,6 +2745,7 @@ func (rt *salesBotRuntime) finishResendReceipt(chatID int64, lang string, u *sal
 	if !rt.notifyAdminOrder(order) {
 		text += "\n\n" + receiptNotifyWarning(lang)
 	}
+	rt.markEffect("receipt")
 	rt.presentHTML(chatID, text, inlineKeyboard(
 		[]map[string]any{kbButton(sbTr(lang, "menu_orders"), "menu:orders")},
 		sbMainRow(lang)))
@@ -2954,6 +2889,7 @@ func (rt *salesBotRuntime) subscriptionCard(lang string, sub *salesBotSubscripti
 }
 
 func (rt *salesBotRuntime) showSubscriptions(chatID int64, lang string, userID int64) {
+	rt.markEffect("my_subs")
 	rt.sendBanner(chatID, "mysubs")
 	subs := rt.ownSubscriptions(userID)
 	footer := [][]map[string]any{
@@ -3120,6 +3056,22 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 		default:
 			rt.showProfiles(chatID, lang, "buy")
 		}
+	case data == "menu:section:dns" || data == "menu:section:panel":
+		u.clearSession()
+		rt.answerCallback(cb.ID, "")
+		section := menuSectionDNS
+		if data == "menu:section:panel" {
+			section = menuSectionPanel
+		}
+		// Switching sections edits the same message in place
+		// (presentHTML via the callback's edit target).
+		rt.showSectionMenu(chatID, lang, userID, section, "")
+	case data == "menu:mypanels":
+		rt.answerCallback(cb.ID, "")
+		rt.showMyPanels(chatID, lang, u)
+	case data == "menu:paneltrial":
+		rt.answerCallback(cb.ID, "")
+		rt.showPanelTrial(chatID, lang, u)
 	case data == "menu:buy":
 		rt.answerCallback(cb.ID, "")
 		rt.sendBanner(chatID, "buy")
@@ -3130,14 +3082,14 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 	case data == "menu:servers":
 		rt.answerCallback(cb.ID, "")
 		rt.showServerStatus(chatID, lang)
-	case data == "menu:faq":
+	case data == "menu:faq" || data == "menu:faq:dns" || data == "menu:faq:panel":
 		rt.answerCallback(cb.ID, "")
 		rt.sendBanner(chatID, "faq")
-		rt.showFAQ(chatID, lang)
-	case data == "menu:education":
+		rt.showSectionFAQ(chatID, lang, strings.TrimPrefix(data, "menu:faq:"))
+	case data == "menu:education" || data == "menu:education:dns" || data == "menu:education:panel":
 		rt.answerCallback(cb.ID, "")
 		rt.sendBanner(chatID, "education")
-		rt.showEducation(chatID, lang)
+		rt.showSectionEducation(chatID, lang, strings.TrimPrefix(data, "menu:education:"))
 	case strings.HasPrefix(data, "edu:"):
 		rt.answerCallback(cb.ID, "")
 		idx, _ := strconv.Atoi(strings.TrimPrefix(data, "edu:"))
@@ -3534,6 +3486,7 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 	if !rt.notifyAdminOrder(order) {
 		text += "\n\n" + receiptNotifyWarning(lang)
 	}
+	rt.markEffect("receipt")
 	rt.presentHTML(chatID, text, inlineKeyboard(
 		[]map[string]any{kbButton(sbTr(lang, "menu_orders"), "menu:orders")},
 		sbMainRow(lang),
@@ -4145,15 +4098,18 @@ func (rt *salesBotRuntime) dnsLines(lang string, dnsClient *database.Client) []s
 	var out []string
 	seen := map[string]bool{}
 	add := func(label, value string) {
-		if value == "" || seen[value] {
+		// Dedupe per label: Secondary legitimately repeats the
+		// Primary IP when there is no second node.
+		if value == "" || seen[label+"\x00"+value] {
 			return
 		}
-		seen[value] = true
+		seen[label+"\x00"+value] = true
 		out = append(out, label+":", "<code>"+sbEsc(value)+"</code>")
 	}
-	if ip := strings.TrimSpace(rt.ws.settings.GetPublicIP()); ip != "" &&
-		net.ParseIP(ip) != nil && ip != "127.0.0.1" && ip != "0.0.0.0" {
-		add(sbTr(lang, "dns"), ip)
+	primary, secondary := rt.ws.dnsPairForClient(dnsClient, rt.ws.settings.GetPublicIP())
+	if primary != "" {
+		add("Primary DNS", primary)
+		add("Secondary DNS", secondary)
 	}
 	add("DoH", rt.ws.dohURLForClient(dnsClient))
 	host := rt.ws.resellerSubDomain(dnsClient)
@@ -4257,6 +4213,7 @@ func (rt *salesBotRuntime) deliveryKeyboard(lang, link string) map[string]any {
 }
 
 func (rt *salesBotRuntime) sendDelivery(chatID int64, lang, titleKey, profile string, months, days int, quotaGB float64, sub *salesBotSubscription, client *database.Client) error {
+	rt.markEffect("delivery_sub")
 	text, link := rt.deliveryText(lang, titleKey, profile, months, days, quotaGB, sub, client)
 	return rt.sendHTML(chatID, text, rt.deliveryKeyboard(lang, link))
 }

@@ -230,9 +230,14 @@ class DedupeBulkUserTest(PanelUxTest):
         self.transport.calls.clear()
         bot.process_update(msg(111, "/start"))
         labels = self.buttons()
-        self.assertLessEqual(len(labels), 7)
-        for gone in ("تمدید", "زیرمجموعه", "تعرفه", "سفارش",
-                     "سؤالات", "قوانین", "تست رایگان"):
+        # Exact two-section DNS rows + Mini App (+ admin row
+        # only for admins; this buyer is not one).
+        for label in ("⚡ خرید اشتراک DNS", "اشتراک‌های من",
+                      "کیف پول", "پشتیبانی", "سرویس تست",
+                      "بخش خرید پنل", "آموزش استفاده",
+                      "سوالات متداول", "زیرمجموعه‌گیری"):
+            self.assertIn(label, labels)
+        for gone in ("تمدید", "تعرفه", "سفارش", "قوانین"):
             self.assertFalse(any(gone in b for b in labels), gone)
         # Renewal inside my subs (per sub) + orders there.
         bot.process_update(cb(111, "ds:mysubs"))
@@ -254,7 +259,7 @@ class DedupeBulkUserTest(PanelUxTest):
         bot.process_update(cb(111, "ds:education"))
         labels = self.buttons()
         self.assertFalse(any("تعرفه" in b for b in labels))
-        for needle in ("سؤالات متداول", "قوانین"):
+        for needle in ("سوالات متداول", "قوانین"):
             self.assertTrue(any(needle in b for b in labels),
                             needle)
         # Old bare renew button lands in my subs.

@@ -139,14 +139,53 @@ DEFAULT_FAQ_FA = (
     "را روی دستگاه/مودم تنظیم کنید.\n"
     "• IP من عوض شد؟ همان لینک اشتراک را باز کنید و دوباره ثبت IP "
     "کنید.\n"
-    "• تمدید چطور است؟ از دکمهٔ «تمدید» در همین ربات.")
+    "• تمدید چطور است؟ از «اشتراک‌های من» در همین ربات.")
 DEFAULT_FAQ_EN = (
     "FAQ:\n"
     "• How do I connect? Open your subscription link, enter the IP "
     "registration password, press “Register my IP”, then set the "
     "shown DNS on your device/router.\n"
     "• My IP changed? Open the same link and register again.\n"
-    "• Renewal? Use the Renew button in this bot.")
+    "• Renewal? Use “My subscriptions” in this bot.")
+DEFAULT_FAQ_PANEL_FA = (
+    "سؤالات متداول پنل:\n"
+    "• پنل Pay as you go چطور حساب می‌شود؟ هزینهٔ ثابت پنل و هر "
+    "کاربر فعال، دقیقه‌ای از کیف پول پنل کم می‌شود و ترافیک "
+    "نامحدود است؛ کیف پول پنل را شارژ نگه دارید تا پنل و "
+    "کاربرانش فعال بمانند.\n"
+    "• پنل دستی چیست؟ پنل با مدت و سقف کاربر مشخص است و در "
+    "پایان مدت، از همین بخش تمدید می‌شود.\n"
+    "• ربات فروش و پلن‌ها کجا تنظیم می‌شود؟ داخل پنل "
+    "نمایندگی، بعد از ورود با اطلاعات تحویل‌شده.\n"
+    "• رمز پنل را گم کردم؟ از «پنل‌های من» رمز را بازنشانی "
+    "کنید.")
+DEFAULT_FAQ_PANEL_EN = (
+    "Panel FAQ:\n"
+    "• How is a Pay as you go panel billed? The fixed panel "
+    "cost and each active user are charged per minute from "
+    "the panel wallet, with unlimited traffic; keep the panel "
+    "wallet charged so the panel and its users stay active.\n"
+    "• What is a Manual panel? A panel with a set term and "
+    "user cap, renewed from this section at the end of the "
+    "term.\n"
+    "• Where are the sales bot and plans set up? Inside the "
+    "reseller panel, after signing in with the delivered "
+    "credentials.\n"
+    "• Lost the panel password? Reset it from “My panels”.")
+_LEGACY_FAQ_DEFAULTS = frozenset((
+    "سؤالات متداول:\n"
+    "• چطور وصل شوم؟ بعد از خرید، لینک اشتراک را باز کنید، رمز "
+    "ثبت IP را وارد کنید و «ثبت IP من» را بزنید؛ سپس DNS اعلام‌شده "
+    "را روی دستگاه/مودم تنظیم کنید.\n"
+    "• IP من عوض شد؟ همان لینک اشتراک را باز کنید و دوباره ثبت IP "
+    "کنید.\n"
+    "• تمدید چطور است؟ از دکمهٔ «تمدید» در همین ربات.",
+    "FAQ:\n"
+    "• How do I connect? Open your subscription link, enter the IP "
+    "registration password, press “Register my IP”, then set the "
+    "shown DNS on your device/router.\n"
+    "• My IP changed? Open the same link and register again.\n"
+    "• Renewal? Use the Renew button in this bot."))
 
 REJECT_REASONS = {
     "bad_receipt": ("رسید خوانا نیست", "Receipt is unreadable"),
@@ -835,9 +874,26 @@ TEXT_CATALOG = {
     "referral_intro": ("حساب", "متن زیرمجموعه‌گیری",
                        "👥 زیرمجموعه‌گیری"),
     "panel_intro": ("پنل", "متن خرید پنل",
-                    "👑 پنل نمایندگی Pay as you go"),
+                    "👑 خرید پنل نمایندگی DNS گیمینگ\n\n"
+                    "با پنل نمایندگی، اشتراک DNS گیمینگ را با "
+                    "ربات و برند خودتان می‌فروشید و مشتری، پلن، "
+                    "قیمت و پرداخت‌ها را خودتان مدیریت می‌کنید.\n\n"
+                    "دو مدل فروش دارید:\n"
+                    "• Pay as you go: هزینهٔ ثابت پنل و هر کاربر "
+                    "فعال، دقیقه‌ای از کیف پول پنل کم می‌شود و "
+                    "ترافیک نامحدود است؛ پیش‌پرداخت مدت ندارید.\n"
+                    "• دستی: پنل را با مدت و سقف کاربر مشخص "
+                    "می‌خرید و در پایان مدت تمدیدش می‌کنید.\n\n"
+                    "مدل و محصول مناسب را از دکمه‌های زیر انتخاب "
+                    "کنید؛ بعد از فعال‌سازی، اطلاعات ورود پنل "
+                    "همین‌جا تحویل داده می‌شود."),
     "trust_intro": ("اعتماد", "متن کانال اعتماد",
                     "✅ خریدهای موفق در کانال اعتماد منتشر می‌شود."),
+    "menu_dns_intro": ("شروع", "متن بخش خرید اشتراک DNS", ""),
+    "menu_panel_intro": ("شروع", "متن بخش خرید پنل", ""),
+    "education_panel_intro": ("آموزش", "متن آموزش بخش پنل",
+                              "📚 آموزش پنل نمایندگی"),
+    "faq_panel": ("پشتیبانی", "سؤالات متداول بخش پنل", ""),
 }
 # English defaults/labels for the same catalog.  Seller-written
 # custom text is never machine-translated or silently replaced; only
@@ -870,10 +926,28 @@ TEXT_CATALOG_EN = {
                         "📚 DNS setup guides"),
     "referral_intro": ("Account", "Referral text", "👥 Referral"),
     "panel_intro": ("Panel", "Buy panel text",
-                    "👑 Pay-as-you-go reseller panel"),
+                    "👑 Buy a gaming DNS reseller panel\n\n"
+                    "Sell gaming DNS subscriptions with your own "
+                    "bot and brand, and manage customers, plans, "
+                    "prices and payments yourself.\n\n"
+                    "Two models:\n"
+                    "• Pay as you go: the fixed panel cost and "
+                    "each active user are charged per minute "
+                    "from the panel wallet, with unlimited "
+                    "traffic and no prepaid term.\n"
+                    "• Manual: buy the panel for a set term and "
+                    "user cap, then renew it at the end of the "
+                    "term.\n\n"
+                    "Choose a model below; panel login details "
+                    "are delivered right here after activation."),
     "trust_intro": ("Trust", "Trust channel text",
                     "✅ Successful purchases are posted to the "
                     "trust channel."),
+    "menu_dns_intro": ("Start", "DNS section menu text", ""),
+    "menu_panel_intro": ("Start", "Panel section menu text", ""),
+    "education_panel_intro": ("Guides", "Panel guides text",
+                              "📚 Reseller panel guides"),
+    "faq_panel": ("Support", "Panel FAQ", ""),
 }
 # Stored copies of the old one-line buy default (older backups /
 # imports) follow the new default instead of pinning the old text;
@@ -881,19 +955,45 @@ TEXT_CATALOG_EN = {
 _LEGACY_BUY_INTRO_DEFAULTS = frozenset((
     "پلن مناسب DNS گیمینگ را انتخاب کنید:",
     "Choose a gaming DNS plan:"))
-# Main menu stays short: only the primary actions. Renewal lives
-# in "اشتراک‌های من", trial in buy, orders/referral in the
-# wallet and faq/rules/trust in education.
+# Two-section main menu (master bot): the DNS-subscription
+# section is the default and the panel section is one tap away
+# on the same message; a reseller bot only ever shows the DNS
+# section. Legacy layout keys (miniapp/buy/mysubs/wallet/
+# education/support) keep their meaning so a layout saved by an
+# older version still loads, hides and colours the same
+# buttons; the newer keys are added after them.
 MENU_ITEMS = ("miniapp", "buy", "mysubs", "wallet", "education",
-              "support")
+              "support", "trial", "faq", "referral",
+              "section_panel", "buy_panel", "mypanels",
+              "section_dns")
 MENU_LABELS = {
-    "miniapp": "مینی‌اپ", "buy": "خرید اشتراک DNS",
-    "mysubs": "اشتراک‌های من", "wallet": "کیف پول و شارژ",
-    "education": "آموزش و راهنما", "support": "پشتیبانی"}
+    "miniapp": "مینی‌اپ", "buy": "⚡ خرید اشتراک DNS",
+    "mysubs": "اشتراک‌های من", "wallet": "کیف پول",
+    "education": "آموزش استفاده", "support": "پشتیبانی",
+    "trial": "سرویس تست", "faq": "سوالات متداول",
+    "referral": "زیرمجموعه‌گیری",
+    "section_panel": "بخش خرید پنل",
+    "buy_panel": "⚡ خرید پنل", "mypanels": "پنل‌های من",
+    "section_dns": "بخش خرید اشتراک DNS"}
 MENU_LABELS_EN = {
-    "miniapp": "Mini App", "buy": "Buy DNS subscription",
-    "mysubs": "My subscriptions", "wallet": "Wallet & charge",
-    "education": "Guides & help", "support": "Support"}
+    "miniapp": "Mini App", "buy": "⚡ Buy DNS subscription",
+    "mysubs": "My subscriptions", "wallet": "Wallet",
+    "education": "How to use", "support": "Support",
+    "trial": "Test service", "faq": "FAQ",
+    "referral": "Referral",
+    "section_panel": "Panel section",
+    "buy_panel": "⚡ Buy panel", "mypanels": "My panels",
+    "section_dns": "DNS subscription section"}
+# Fixed two-section rows: (button key per cell). The mini-app
+# row and the admin row are appended after these rows.
+MENU_SECTION_ROWS = {
+    "dns": (("buy",), ("mysubs", "wallet"),
+            ("support", "trial"), ("section_panel",),
+            ("education", "faq"), ("referral",)),
+    "panel": (("buy_panel",), ("mypanels", "wallet"),
+              ("support", "trial"), ("section_dns",),
+              ("education", "faq"), ("referral",)),
+}
 # Reaction picker: one side is the command/section, the other is
 # the emoji. Only sections that really trigger on a user message.
 REACTION_SECTIONS = (
@@ -909,8 +1009,274 @@ REACTION_LABELS_EN = {
     "wallet": "👛 Wallet message",
     "support": "💬 Support message",
     "message": "✉️ Any other message"}
-REACTION_EMOJIS = ("❤", "🔥", "👍", "🎉", "😍", "👏", "🙏",
-                   "💯", "⚡", "🏆", "😎", "🤩")
+# Full Telegram reaction set (Bot API ReactionTypeEmoji): the
+# only emoji setMessageReaction accepts. Each entry carries a
+# Persian name and a category for the web-panel picker
+# (preview + search + category filter). Order follows the
+# official Bot API list.
+REACTION_CATALOG = (
+    ("❤", "قلب", "قلب و احساس"),
+    ("👍", "لایک", "دست و اشاره"),
+    ("👎", "دیسلایک", "دست و اشاره"),
+    ("🔥", "آتش", "محبوب"),
+    ("🥰", "عاشق", "چهره"),
+    ("👏", "تشویق", "دست و اشاره"),
+    ("😁", "خندهٔ پهن", "چهره"),
+    ("🤔", "فکر کردن", "چهره"),
+    ("🤯", "انفجار ذهن", "چهره"),
+    ("😱", "ترس شدید", "چهره"),
+    ("🤬", "فحش", "چهره"),
+    ("😢", "گریه", "چهره"),
+    ("🎉", "جشن", "جشن و نماد"),
+    ("🤩", "ستاره‌چشم", "چهره"),
+    ("🤮", "تهوع", "چهره"),
+    ("💩", "مدفوع", "جشن و نماد"),
+    ("🙏", "دعا و تشکر", "دست و اشاره"),
+    ("👌", "اوکی", "دست و اشاره"),
+    ("🕊", "کبوتر", "حیوان و طبیعت"),
+    ("🤡", "دلقک", "چهره"),
+    ("🥱", "خمیازه", "چهره"),
+    ("🥴", "گیج", "چهره"),
+    ("😍", "قلب‌چشم", "چهره"),
+    ("🐳", "نهنگ", "حیوان و طبیعت"),
+    ("❤‍🔥", "قلب آتشین", "قلب و احساس"),
+    ("🌚", "ماه", "حیوان و طبیعت"),
+    ("🌭", "هات‌داگ", "اشیا و خوراکی"),
+    ("💯", "صد", "محبوب"),
+    ("🤣", "خندهٔ غلتان", "چهره"),
+    ("⚡", "برق", "محبوب"),
+    ("🍌", "موز", "اشیا و خوراکی"),
+    ("🏆", "جام", "جشن و نماد"),
+    ("💔", "قلب شکسته", "قلب و احساس"),
+    ("🤨", "ابروی بالا", "چهره"),
+    ("😐", "بی‌حالت", "چهره"),
+    ("🍓", "توت‌فرنگی", "اشیا و خوراکی"),
+    ("🍾", "شامپاین", "جشن و نماد"),
+    ("💋", "بوسه", "قلب و احساس"),
+    ("🖕", "انگشت وسط", "دست و اشاره"),
+    ("😈", "شیطانک", "چهره"),
+    ("😴", "خواب", "چهره"),
+    ("😭", "زار زدن", "چهره"),
+    ("🤓", "درس‌خوان", "چهره"),
+    ("👻", "روح", "جشن و نماد"),
+    ("👨‍💻", "برنامه‌نویس", "اشیا و خوراکی"),
+    ("👀", "چشم‌ها", "محبوب"),
+    ("🎃", "کدو هالووین", "جشن و نماد"),
+    ("🙈", "میمون ندیدن", "حیوان و طبیعت"),
+    ("😇", "فرشته", "چهره"),
+    ("😨", "هراس", "چهره"),
+    ("🤝", "دست دادن", "دست و اشاره"),
+    ("✍", "نوشتن", "دست و اشاره"),
+    ("🤗", "بغل", "چهره"),
+    ("🫡", "احترام نظامی", "چهره"),
+    ("🎅", "بابانوئل", "جشن و نماد"),
+    ("🎄", "درخت کریسمس", "جشن و نماد"),
+    ("☃", "آدم‌برفی", "جشن و نماد"),
+    ("💅", "لاک ناخن", "دست و اشاره"),
+    ("🤪", "دیوانه‌بازی", "چهره"),
+    ("🗿", "مجسمهٔ موآی", "اشیا و خوراکی"),
+    ("🆒", "کول", "جشن و نماد"),
+    ("💘", "قلب تیرخورده", "قلب و احساس"),
+    ("🙉", "میمون نشنیدن", "حیوان و طبیعت"),
+    ("🦄", "تک‌شاخ", "حیوان و طبیعت"),
+    ("😘", "بوس فرستادن", "چهره"),
+    ("💊", "قرص", "اشیا و خوراکی"),
+    ("🙊", "میمون نگفتن", "حیوان و طبیعت"),
+    ("😎", "عینک آفتابی", "چهره"),
+    ("👾", "هیولای بازی", "جشن و نماد"),
+    ("🤷‍♂", "شانه بالا انداختن مرد", "دست و اشاره"),
+    ("🤷", "شانه بالا انداختن", "دست و اشاره"),
+    ("🤷‍♀", "شانه بالا انداختن زن", "دست و اشاره"),
+    ("😡", "عصبانی", "چهره"),
+)
+REACTION_EMOJIS = tuple(e for e, _n, _c in REACTION_CATALOG)
+REACTION_NAMES_FA = {e: n for e, n, _c in REACTION_CATALOG}
+REACTION_CATEGORIES = tuple(dict.fromkeys(
+    c for _e, _n, c in REACTION_CATALOG))
+
+# Telegram animated message effects (official effect ids, the
+# animated set clients offer in private chats). The first six
+# are the free effects every bot may send; the rest may need
+# Premium on the sending account, so sending always falls back
+# to the same message without an effect. Each entry:
+# (emoji, message_effect_id, Persian name, category).
+MESSAGE_EFFECT_CATALOG = (
+    ("🔥", "5104841245755180586", "آتش", "محبوب"),
+    ("🎉", "5046509860389126442", "جشن", "جشن و نماد"),
+    ("❤", "5159385139981059251", "قلب", "قلب و احساس"),
+    ("👍", "5107584321108051014", "لایک", "دست و اشاره"),
+    ("👎", "5104858069142078462", "دیسلایک", "دست و اشاره"),
+    ("💩", "5046589136895476101", "مدفوع", "جشن و نماد"),
+    ("🥰", "5170169077011841524", "عاشق", "چهره"),
+    ("👏", "5170166362592510656", "تشویق", "دست و اشاره"),
+    ("😁", "5048771083361059460", "خندهٔ پهن", "چهره"),
+    ("🤔", "5170257231215591956", "فکر کردن", "چهره"),
+    ("🤯", "5158936234294248618", "انفجار ذهن", "چهره"),
+    ("😱", "4967494041374556629", "ترس شدید", "چهره"),
+    ("🤬", "5170149264327704981", "فحش", "چهره"),
+    ("😢", "5046551865169281494", "گریه", "چهره"),
+    ("🤩", "5161554034041029689", "ستاره‌چشم", "چهره"),
+    ("🤮", "5125503964049048317", "تهوع", "چهره"),
+    ("🙏", "5066712811023894584", "دعا و تشکر", "دست و اشاره"),
+    ("👌", "5066947642655769508", "اوکی", "دست و اشاره"),
+    ("🕊", "5095856784057303751", "کبوتر", "حیوان و طبیعت"),
+    ("🤡", "4988252812317033130", "دلقک", "چهره"),
+    ("🥱", "4988134357119009237", "خمیازه", "چهره"),
+    ("🥴", "4927250902185673331", "گیج", "چهره"),
+    ("😍", "5066779159678682060", "قلب‌چشم", "چهره"),
+    ("🐳", "5075655057488217321", "نهنگ", "حیوان و طبیعت"),
+    ("❤‍🔥", "5066576334143095943", "قلب آتشین", "قلب و احساس"),
+    ("🌚", "4961155507164283482", "ماه", "حیوان و طبیعت"),
+    ("🌭", "4961017943656759969", "هات‌داگ", "اشیا و خوراکی"),
+    ("💯", "4962976753686414048", "صد", "محبوب"),
+    ("🤣", "5066993302453093673", "خندهٔ غلتان", "چهره"),
+    ("⚡", "5123236135417415011", "برق", "محبوب"),
+    ("🍌", "5123233223429587601", "موز", "اشیا و خوراکی"),
+    ("🏆", "5123046001510188023", "جام", "جشن و نماد"),
+    ("💔", "5123265598893064880", "قلب شکسته", "قلب و احساس"),
+    ("🤨", "5122846324185629167", "ابروی بالا", "چهره"),
+    ("😐", "5066978240002786236", "بی‌حالت", "چهره"),
+    ("🍓", "4961016393173566021", "توت‌فرنگی", "اشیا و خوراکی"),
+    ("🍾", "4961122255527478034", "شامپاین", "جشن و نماد"),
+    ("💋", "4963232093787128618", "بوسه", "قلب و احساس"),
+    ("🖕", "4961092903720977544", "انگشت وسط", "دست و اشاره"),
+    ("😈", "4960944078809203417", "شیطانک", "چهره"),
+    ("😴", "5109477370893435421", "خواب", "چهره"),
+    ("😭", "5069111056337470630", "زار زدن", "چهره"),
+    ("🤓", "5107633812016202563", "درس‌خوان", "چهره"),
+    ("👻", "5107144215809229474", "روح", "جشن و نماد"),
+    ("👨‍💻", "5107153978269893301", "برنامه‌نویس", "اشیا و خوراکی"),
+    ("👀", "5107400329004058326", "چشم‌ها", "محبوب"),
+    ("🎃", "5107491876231971605", "کدو هالووین", "جشن و نماد"),
+    ("🙈", "4913625371842183765", "میمون ندیدن", "حیوان و طبیعت"),
+    ("😇", "4913435779100836551", "فرشته", "چهره"),
+    ("😨", "4913510691920413388", "هراس", "چهره"),
+    ("🤝", "4916165059018752691", "دست دادن", "دست و اشاره"),
+    ("✍", "4913460264709391187", "نوشتن", "دست و اشاره"),
+    ("🤗", "4913445953878360935", "بغل", "چهره"),
+    ("🫡", "4913930782671635058", "احترام نظامی", "چهره"),
+    ("🎅", "4990285736302346915", "بابانوئل", "جشن و نماد"),
+    ("🎄", "5066610182780355771", "درخت کریسمس", "جشن و نماد"),
+    ("☃", "4989997728680380153", "آدم‌برفی", "جشن و نماد"),
+    ("💅", "5003596415478268711", "لاک ناخن", "دست و اشاره"),
+    ("🤪", "5006239241999483552", "دیوانه‌بازی", "چهره"),
+    ("🗿", "5006084210859967333", "مجسمهٔ موآی", "اشیا و خوراکی"),
+    ("🆒", "5006150512270115734", "کول", "جشن و نماد"),
+    ("💘", "5089139004234793667", "قلب تیرخورده", "قلب و احساس"),
+    ("🙉", "5089358816366035753", "میمون نشنیدن", "حیوان و طبیعت"),
+    ("🦄", "5089416218603946547", "تک‌شاخ", "حیوان و طبیعت"),
+    ("😘", "5159305906424382943", "بوس فرستادن", "چهره"),
+    ("💊", "5089598484131087029", "قرص", "اشیا و خوراکی"),
+    ("🙊", "5089447945527362129", "میمون نگفتن", "حیوان و طبیعت"),
+    ("😎", "4925230459375322151", "عینک آفتابی", "چهره"),
+    ("👾", "4927184970142712981", "هیولای بازی", "جشن و نماد"),
+    ("🤷", "5068838802655544199", "شانه بالا انداختن", "دست و اشاره"),
+    ("🤷‍♂", "5069188799540495289", "شانه بالا انداختن مرد", "دست و اشاره"),
+    ("🤷‍♀", "5066849184825475891", "شانه بالا انداختن زن", "دست و اشاره"),
+    ("😡", "4925068178331010095", "عصبانی", "چهره"),
+    ("😂", "5127791914602463817", "اشک شوق", "چهره"),
+    ("☝", "5071394291016795490", "انگشت بالا", "دست و اشاره"),
+    ("✅", "5087137729863484424", "تیک", "جشن و نماد"),
+    ("✌", "5067074180982244082", "پیروزی", "دست و اشاره"),
+    ("✨", "5089460564141278042", "درخشش", "جشن و نماد"),
+    ("❄", "5066795381770158548", "برف", "حیوان و طبیعت"),
+    ("🎂", "5134366251107222485", "کیک تولد", "جشن و نماد"),
+    ("🎆", "5044101728060834560", "آتش‌بازی", "جشن و نماد"),
+    ("🎈", "5046284769743077765", "بادکنک", "جشن و نماد"),
+    ("🎊", "5041819580008236993", "کنفتی", "جشن و نماد"),
+    ("🏴‍☠", "5089131707085358138", "پرچم دزد دریایی", "جشن و نماد"),
+    ("🐾", "5091878604959122376", "رد پا", "حیوان و طبیعت"),
+    ("👅", "5071259338849387492", "زبان", "چهره"),
+    ("👋", "5089234812070265877", "دست تکان دادن", "دست و اشاره"),
+    ("👑", "5089422278802801345", "تاج", "جشن و نماد"),
+    ("👮‍♂", "5026104105693611449", "پلیس", "اشیا و خوراکی"),
+    ("💃", "5026437541184668623", "رقص زن", "جشن و نماد"),
+    ("💎", "4965608262968804599", "الماس", "اشیا و خوراکی"),
+    ("💐", "5026421185949205937", "دسته‌گل", "حیوان و طبیعت"),
+    ("💥", "5121096477199827757", "انفجار", "جشن و نماد"),
+    ("💸", "5125520873335292348", "پول پرنده", "اشیا و خوراکی"),
+    ("🔝", "5089434807222403861", "بالا", "جشن و نماد"),
+    ("🔞", "5089216884876772391", "مثبت ۱۸", "جشن و نماد"),
+    ("🕺", "5026494110198924646", "رقص مرد", "جشن و نماد"),
+    ("🖖", "5091606991227323336", "سلام ولکان", "دست و اشاره"),
+    ("😊", "4965357582907606094", "لبخند", "چهره"),
+    ("😫", "5089524022283076814", "خسته", "چهره"),
+    ("😵‍💫", "5089594618660520655", "سرگیجه", "چهره"),
+    ("🤌", "5041854420782941263", "انگشت ایتالیایی", "دست و اشاره"),
+    ("🤍", "5055413967543861653", "قلب سفید", "قلب و احساس"),
+    ("🤎", "5055664432856695007", "قلب قهوه‌ای", "قلب و احساس"),
+    ("🤑", "5026331292283700185", "پول‌دوست", "چهره"),
+    ("🤒", "5071299733016806207", "بیمار", "چهره"),
+    ("🤕", "5086991627960976320", "زخمی", "چهره"),
+    ("🤘", "5071309894909428639", "شاخ راک", "دست و اشاره"),
+    ("🤥", "5066635132245378011", "دروغگو", "چهره"),
+    ("🤦‍♂", "5091342528616072685", "دست به صورت", "دست و اشاره"),
+    ("🤭", "5120906893048415743", "خندهٔ پنهان", "چهره"),
+    ("🥳", "5089343350188802996", "مهمانی", "چهره"),
+    ("🥵", "5120948558526153760", "گرما", "چهره"),
+    ("🥶", "5026486074315113392", "سرما", "چهره"),
+    ("🪩", "5136788470928245857", "توپ دیسکو", "جشن و نماد"),
+    ("🫠", "5068809425079239498", "ذوب شدن", "چهره"),
+    ("🫦", "5091663800759747631", "لب گزیدن", "چهره"),
+    ("🫨", "5089613774214660825", "لرزش", "چهره"),
+    ("🫵", "5026435775953109827", "اشاره به تو", "دست و اشاره"),
+    ("🫶", "4967721189309940952", "قلب دستی", "قلب و احساس"),
+    ("🍑", "5089178556588622814", "هلو", "اشیا و خوراکی"),
+    ("🍆", "5091705285848859672", "بادمجان", "اشیا و خوراکی"),
+)
+MESSAGE_EFFECT_IDS = frozenset(
+    eid for _e, eid, _n, _c in MESSAGE_EFFECT_CATALOG)
+MESSAGE_EFFECT_BY_ID = {
+    eid: (emoji, name, cat)
+    for emoji, eid, name, cat in MESSAGE_EFFECT_CATALOG}
+MESSAGE_EFFECT_CATEGORIES = tuple(dict.fromkeys(
+    c for _e, _i, _n, c in MESSAGE_EFFECT_CATALOG))
+# Bot sections that may carry a message effect, in web-panel
+# order. Panel-only sections never render for a reseller bot.
+EFFECT_SECTIONS = (
+    ("main_menu", "🏠 منوی اصلی", "Main menu"),
+    ("buy_dns", "⚡ خرید اشتراک DNS", "Buy DNS subscription"),
+    ("buy_panel", "⚡ خرید پنل", "Buy panel"),
+    ("my_subs", "🎮 اشتراک‌های من", "My subscriptions"),
+    ("my_panels", "👑 پنل‌های من", "My panels"),
+    ("wallet", "👛 کیف پول", "Wallet"),
+    ("trial", "🎁 سرویس تست", "Test service"),
+    ("support", "💬 پشتیبانی", "Support"),
+    ("education", "📚 آموزش استفاده", "How to use"),
+    ("faq", "❓ سوالات متداول", "FAQ"),
+    ("referral", "👥 زیرمجموعه‌گیری", "Referral"),
+    ("delivery_dns", "✅ تحویل اشتراک", "Subscription delivery"),
+    ("delivery_panel", "👑 تحویل پنل", "Panel delivery"),
+    ("charge", "➕ شارژ", "Charge"),
+    ("receipt", "🧾 رسید", "Receipt"),
+    ("ticket", "🎫 تیکت", "Ticket"),
+)
+EFFECT_PANEL_SECTIONS = frozenset(
+    ("buy_panel", "my_panels", "delivery_panel"))
+# Default: the main menu opens with the fire effect, every
+# other section has none. An explicitly saved "" turns a
+# section off (including the main menu).
+EFFECT_DEFAULTS = {"main_menu": "5104841245755180586"}
+
+
+def effect_id_for(settings, section):
+    """Configured message_effect_id for a bot section (""=off).
+
+    Unknown ids (older backup, hand-edited config) read as off
+    instead of being sent to Telegram."""
+    cfg = (settings or {}).get("config") or {}
+    saved = cfg.get("message_effects")
+    if isinstance(saved, dict) and section in saved:
+        value = str(saved.get(section) or "").strip()
+        return value if value in MESSAGE_EFFECT_IDS else ""
+    return EFFECT_DEFAULTS.get(section, "")
+
+
+def order_effect_section(kind):
+    return {"dns": "delivery_dns",
+            "reseller": "delivery_panel",
+            "wallet": "charge",
+            "panel_wallet": "charge"}.get(kind, "delivery_dns")
 PROFILE_FIELDS = ("id", "referral_code", "username", "subs",
                   "orders", "invited", "balance", "transactions")
 PROFILE_LABELS = {
@@ -977,6 +1343,11 @@ CONFIG_DEFAULTS = {
     "card_show_after_first": False,
     "ticket_departments": ["فروش", "فنی DNS", "مالی"],
     "education": [],
+    "education_panel": [],
+    # Per-section Telegram message effects; {} = defaults
+    # (main menu fire, the rest off). Saved per scope, so the
+    # master bot and every reseller bot are independent.
+    "message_effects": {},
     "report_group": {"chat": "", "topics": {}},
     "antispam": {"max_messages": 0, "window_seconds": 60,
                  "reactions": {}},
@@ -1327,6 +1698,30 @@ def normalize_bot_config(raw):
                         {"title": title, "body": body}, item,
                         ("title", "body"), budget))
     cfg["education"] = edu
+    edu_panel = []
+    if isinstance(cfg.get("education_panel"), list):
+        for item in cfg["education_panel"][:30]:
+            if isinstance(item, dict):
+                title = str(item.get("title") or "").strip()[:80]
+                body = str(item.get("body") or "").strip()[:3000]
+                if title and body:
+                    edu_panel.append(_merge_unknown_config(
+                        {"title": title, "body": body}, item,
+                        ("title", "body"), budget))
+    cfg["education_panel"] = edu_panel
+    effects_raw = cfg.get("message_effects") if isinstance(
+        cfg.get("message_effects"), dict) else {}
+    effects = {}
+    for key, _fa, _en in EFFECT_SECTIONS:
+        if key in effects_raw:
+            value = str(effects_raw.get(key) or "").strip()
+            # Keep an explicit "" (off, incl. the main menu);
+            # drop anything that is not an official effect id.
+            effects[key] = value if value in MESSAGE_EFFECT_IDS \
+                else ""
+    cfg["message_effects"] = _merge_unknown_config(
+        effects, effects_raw,
+        tuple(k for k, _f, _e in EFFECT_SECTIONS), budget)
     rg = cfg.get("report_group") if isinstance(
         cfg.get("report_group"), dict) else {}
     chat = str(rg.get("chat") or "").strip()
@@ -1351,9 +1746,8 @@ def normalize_bot_config(raw):
     if isinstance(anti.get("reactions"), dict):
         known = {key for key, _label in REACTION_SECTIONS}
         for key, value in list(anti["reactions"].items())[:20]:
-            emoji = str(value or "").strip()[:8]
-            if emoji == "❤️":
-                emoji = "❤"
+            emoji = str(value or "").strip()[:12]
+            emoji = emoji.replace("\ufe0f", "")
             if key in known and emoji in REACTION_EMOJIS:
                 reactions[str(key)] = emoji
     cfg["antispam"] = _merge_unknown_config({
@@ -2486,8 +2880,13 @@ def process_auto_receipts(app, conn, transport=None):
                 post_trust_purchase(app, conn, _order)
                 if settings.get("token") and text:
                     try:
-                        bot.send(settings["token"],
-                                 order["telegram_user_id"], text)
+                        bot.send(
+                            settings["token"],
+                            order["telegram_user_id"], text,
+                            effect_id=effect_id_for(
+                                settings,
+                                order_effect_section(
+                                    order["kind"])))
                     except Exception:
                         pass
     return done
@@ -2936,11 +3335,103 @@ def rules_text(settings, lang):
     return DEFAULT_RULES_FA if lang == "fa" else DEFAULT_RULES_EN
 
 
-def faq_text(settings, lang):
+def faq_text(settings, lang, section="dns"):
+    if section == "panel":
+        cfg = (settings or {}).get("config") or {}
+        custom = str((cfg.get("custom_texts") or {}).get(
+            "faq_panel") or "").strip()
+        if custom and custom not in (DEFAULT_FAQ_PANEL_FA,
+                                      DEFAULT_FAQ_PANEL_EN):
+            return custom
+        return (DEFAULT_FAQ_PANEL_FA if lang == "fa"
+                else DEFAULT_FAQ_PANEL_EN)
     custom = _clean_legacy_text(settings.get("faq")).strip()
-    if custom and custom not in (DEFAULT_FAQ_FA, DEFAULT_FAQ_EN):
+    if custom and custom not in (DEFAULT_FAQ_FA, DEFAULT_FAQ_EN) \
+            and custom not in _LEGACY_FAQ_DEFAULTS:
         return custom
     return DEFAULT_FAQ_FA if lang == "fa" else DEFAULT_FAQ_EN
+
+
+def menu_section_text(settings, section, lang, status_line=""):
+    """Default text of one main-menu section.
+
+    A seller-written section text (web panel → texts) wins
+    exactly as written; otherwise the professional default for
+    that section is built with the shop brand and the plain
+    server status line. The panel section never mentions
+    anything outside gaming-DNS reseller panels and names both
+    selling models."""
+    cfg = (settings or {}).get("config") or {}
+    key = "menu_panel_intro" if section == "panel" \
+        else "menu_dns_intro"
+    custom = str((cfg.get("custom_texts") or {}).get(key)
+                 or "").strip()
+    if custom:
+        return custom
+    brand = str(settings.get("brand") or "").strip()
+    if section == "panel":
+        if lang != "fa":
+            lines = ["👑 Panel section", ""]
+            if status_line:
+                lines += [status_line, ""]
+            lines += [
+                "Sell gaming DNS subscriptions with your own "
+                "bot and brand, and manage customers, plans, "
+                "prices and payments yourself.", "",
+                "Two models:",
+                "• Pay as you go: the fixed panel cost and "
+                "each active user are charged per minute from "
+                "the panel wallet, with unlimited traffic and "
+                "no prepaid term.",
+                "• Manual: buy the panel for a set term and "
+                "user cap, then renew it at the end of the "
+                "term.", "",
+                "Buy a panel below, view your panels, or try "
+                "the test service first."]
+            return "\n".join(lines)
+        lines = ["👑 بخش خرید پنل", ""]
+        if status_line:
+            lines += [status_line, ""]
+        lines += [
+            "با پنل نمایندگی، اشتراک DNS گیمینگ را با ربات و "
+            "برند خودتان می‌فروشید و مشتری، پلن، قیمت و "
+            "پرداخت‌ها را خودتان مدیریت می‌کنید.", "",
+            "دو مدل فروش دارید:",
+            "• Pay as you go: هزینهٔ ثابت پنل و هر کاربر "
+            "فعال، دقیقه‌ای از کیف پول پنل کم می‌شود و "
+            "ترافیک نامحدود است؛ پیش‌پرداخت مدت ندارید.",
+            "• دستی: پنل را با مدت و سقف کاربر مشخص می‌خرید "
+            "و در پایان مدت تمدیدش می‌کنید.", "",
+            "از دکمه‌های زیر پنل بخرید، پنل‌هایتان را ببینید "
+            "یا اول سرویس تست را امتحان کنید."]
+        return "\n".join(lines)
+    # DNS section: a seller-written welcome stays the opening
+    # line, then the section explanation follows.
+    welcome = welcome_text(settings, lang)
+    if lang != "fa":
+        lines = ["🎮 DNS subscription section", "", welcome]
+        if status_line:
+            lines += ["", status_line]
+        lines += [
+            "",
+            "A gaming DNS subscription for smoother gameplay "
+            "and a steadier connection on console, phone and "
+            "modem; no app to install, you only set the DNS "
+            "on your device.", "",
+            "Buy below, manage your subscription, or try the "
+            "test service first."]
+        return "\n".join(lines)
+    lines = ["🎮 بخش خرید اشتراک DNS", "", welcome]
+    if status_line:
+        lines += ["", status_line]
+    lines += [
+        "",
+        "اشتراک DNS گیمینگ برای بازی روان‌تر و اتصال "
+        "پایدارتر روی کنسول، گوشی و مودم است؛ برنامه‌ای "
+        "نصب نمی‌کنید و فقط DNS دستگاه را تنظیم می‌کنید.", "",
+        "از دکمه‌های زیر خرید کنید، اشتراکتان را مدیریت "
+        "کنید یا اول سرویس تست را امتحان کنید."]
+    return "\n".join(lines)
 
 
 def welcome_text(settings, lang):
@@ -2978,6 +3469,13 @@ def custom_text(settings, key, lang="fa"):
         return rules_text(settings, lang)
     if key == "faq":
         return faq_text(settings, lang)
+    if key == "faq_panel":
+        return faq_text(settings, lang, "panel")
+    if key in ("menu_dns_intro", "menu_panel_intro"):
+        return menu_section_text(
+            settings,
+            "panel" if key == "menu_panel_intro" else "dns",
+            lang)
     if key in ("support_text", "pause_message", "delivery_footer"):
         stored = str(cfg.get(key) or "").strip()
         if stored and stored != other[key][2]:
@@ -3896,8 +4394,13 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
     gateway = master.get_gateway(conn, node["gateway_id"]) \
         if node else None
     # gateway_dns_pair already falls back to last_reported_ip,
-    # so bot delivery shows the same primary as every surface.
-    dns_addr = master.gateway_dns_pair(gateway)[0]
+    # so bot delivery shows the same pair as every surface.
+    # Secondary is the second node's IP, else this node's IP
+    # repeated -- never a public resolver.
+    dns_addr, dns_secondary = master.gateway_dns_pair(
+        gateway, conn=conn,
+        reseller_id=(owner if owner and owner != MAIN
+                     else user["reseller_id"]))
     expires = fmt_jalali_ts(user["expires_at"], lang) \
         if user["expires_at"] else "—"
     cap = int(user["traffic_cap_bytes"] or 0)
@@ -3917,7 +4420,11 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
                 1, int(user["max_clients"] or 1)),
         ]
         if dns_addr:
-            lines += ["", "DNS: <code>%s</code>" % esc(dns_addr)]
+            lines += ["", "Primary DNS: <code>%s</code>"
+                      % esc(dns_addr)]
+        if dns_secondary:
+            lines += ["Secondary DNS: <code>%s</code>"
+                      % esc(dns_secondary)]
         lines += ["",
                   "لینک اشتراک را باز کنید، رمز ثبت IP را وارد کنید "
                   "و «ثبت IP من» را بزنید؛ سپس DNS را روی دستگاه "
@@ -3938,7 +4445,11 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
                 1, int(user["max_clients"] or 1)),
         ]
         if dns_addr:
-            lines += ["", "DNS: <code>%s</code>" % esc(dns_addr)]
+            lines += ["", "Primary DNS: <code>%s</code>"
+                      % esc(dns_addr)]
+        if dns_secondary:
+            lines += ["Secondary DNS: <code>%s</code>"
+                      % esc(dns_secondary)]
         lines += ["",
                   "Open the link, enter the registration password "
                   "and press “Register my IP”, then set the DNS on "
@@ -5217,7 +5728,8 @@ class DnsSalesBot:
             token, method, payload, timeout=timeout,
             transport=self.transport)
 
-    def send(self, token, chat_id, text, markup=None):
+    def send(self, token, chat_id, text, markup=None,
+             effect_id=""):
         # Buyer-copy scrubber on every outgoing message (and
         # button label): seller custom texts and broadcasts
         # ride this path, exactly like the server panel.
@@ -5226,11 +5738,28 @@ class DnsSalesBot:
                    "parse_mode": "HTML"}
         if markup is not None:
             payload["reply_markup"] = _scrub_markup(markup)
+        if effect_id and effect_id in MESSAGE_EFFECT_IDS:
+            payload["message_effect_id"] = effect_id
+            try:
+                return self.api(token, "sendMessage", payload)
+            except RuntimeError:
+                # Fallback: the same message without the
+                # effect (Premium-only effect, old client,
+                # effect rejected). Never lose the message.
+                payload.pop("message_effect_id", None)
         return self.api(token, "sendMessage", payload)
 
     def present(self, token, chat_id, text, markup=None,
-                message_id=None):
-        if message_id:
+                message_id=None, effect_id="",
+                force_edit=False):
+        # A message effect only exists on a freshly sent
+        # message; editing cannot add one. With an effect
+        # configured for the section, the screen is sent as a
+        # new message so the effect actually plays -- except
+        # when the caller forces the edit (switching between
+        # the two menu sections always edits the same
+        # message, effect or not).
+        if message_id and not (effect_id and not force_edit):
             try:
                 self.api(token, "editMessageText", {
                     "chat_id": chat_id, "message_id": message_id,
@@ -5242,7 +5771,11 @@ class DnsSalesBot:
             except RuntimeError as exc:
                 if "not modified" in str(exc).lower():
                     return
-        self.send(token, chat_id, text, markup)
+        self.send(token, chat_id, text, markup,
+                  effect_id=effect_id)
+
+    def _effect(self, settings, section):
+        return effect_id_for(settings, section)
 
     def answer(self, token, callback_id, text=""):
         try:
@@ -5308,7 +5841,11 @@ class DnsSalesBot:
         reactions = anti.get("reactions") or {}
         if section:
             label = dict(REACTION_SECTIONS).get(section, section)
-            current = reactions.get(section) or "خاموش"
+            current_emoji = reactions.get(section) or ""
+            current = ("%s %s" % (
+                current_emoji,
+                REACTION_NAMES_FA.get(current_emoji, ""))
+                if current_emoji else "خاموش")
             lines = ["😀 ری‌اکشن «%s»" % label,
                      "الان: %s" % current, "",
                      "یکی از ری‌اکشن‌ها را انتخاب کنید؛ ربات "
@@ -5342,7 +5879,8 @@ class DnsSalesBot:
         cfg = settings.get("config") or {}
         emoji = ((cfg.get("antispam") or {}).get("reactions")
                  or {}).get(section)
-        if not emoji or not message_id:
+        emoji = str(emoji or "").replace("\ufe0f", "")
+        if emoji not in REACTION_EMOJIS or not message_id:
             return
         try:
             self.api(token, "setMessageReaction", {
@@ -5583,55 +6121,95 @@ class DnsSalesBot:
         markup = kb([btn(tr(lang, "accept"), "ds:rules:accept")])
         self.present(token, chat_id, text, markup, message_id)
 
-    def menu_markup(self, conn, settings, lang, user_id):
+    def menu_section(self, conn, section="dns"):
+        """The section a menu may show for this bot.
+
+        Master (both sell modes): dns default, panel one tap
+        away. Sell-mode dns / reseller bot: dns only, no panel
+        section and no switch button. Sell-mode panel: panel
+        only."""
+        if self.scope != MAIN:
+            return "dns"
+        mode = sell_mode_for(conn, self.scope)
+        if mode == "dns":
+            return "dns"
+        if mode == "panel":
+            return "panel"
+        return "panel" if section == "panel" else "dns"
+
+    def menu_markup(self, conn, settings, lang, user_id,
+                    section="dns"):
+        section = self.menu_section(conn, section)
         cfg = settings.get("config") or {}
         layout = cfg.get("menu_layout") or {}
+        # A layout saved by an older version keeps working:
+        # its hidden buttons stay hidden and its per-button
+        # colours still apply (order/columns stay stored and
+        # editable; the two-section rows themselves are fixed).
         hidden = set(layout.get("hidden") or [])
+        labels = MENU_LABELS if lang == "fa" else MENU_LABELS_EN
+        suffix = "" if section == "dns" else ":panel"
         buttons = {}
-        if feature_on(settings, "miniapp"):
-            import miniapp as miniapp_mod
-            url = miniapp_mod.miniapp_url(self.app, conn, self.scope)
-            if url:
-                buttons["miniapp"] = {
-                    "text": miniapp_mod.miniapp_button_text(settings, lang),
-                    "web_app": {"url": url}}
-        buttons["buy"] = btn(
-            "🛒 خرید اشتراک DNS" if lang == "fa"
-            else "🛒 Buy DNS subscription", "ds:buy")
-        buttons["mysubs"] = btn(
-            ("🎮 اشتراک‌ها و پنل‌های من" if self.scope == MAIN
-             else "🎮 اشتراک‌های من") if lang == "fa" else
-            ("🎮 My subscriptions & panels"
-             if self.scope == MAIN else "🎮 My subscriptions"),
-            "ds:mysubs")
+        buttons["buy"] = btn(labels["buy"], "ds:offers:dns")
+        buttons["buy_panel"] = btn(labels["buy_panel"],
+                                   "ds:offers:reseller")
+        buttons["mysubs"] = btn(labels["mysubs"], "ds:mysubslist")
+        buttons["mypanels"] = btn(labels["mypanels"],
+                                  "ds:mypanels")
         if feature_on(settings, "wallet"):
-            buttons["wallet"] = btn(
-                "👛 کیف پول و شارژ" if lang == "fa"
-                else "👛 Wallet & charge", "ds:wallet")
-        buttons["education"] = btn(
-            "📚 آموزش و راهنما" if lang == "fa"
-            else "📚 Guides & help", "ds:education")
+            buttons["wallet"] = btn(labels["wallet"], "ds:wallet")
         if feature_on(settings, "support") and \
                 feature_on(settings, "tickets"):
-            buttons["support"] = btn(tr(lang, "support"),
-                                     "ds:support")
-        order = [key for key in layout.get("order") or MENU_ITEMS
-                 if key in buttons and key not in hidden]
-        order += [key for key in MENU_ITEMS
-                  if key in buttons and key not in order
-                  and key not in hidden]
-        if not order:
-            # Hiding every item must never leave buyers with an
-            # empty menu: core actions come back.
-            order = [key for key in ("buy", "mysubs", "education")
-                     if key in buttons]
-        columns = max(1, min(3, int(layout.get("columns") or 2)))
+            buttons["support"] = btn(labels["support"],
+                                     "ds:support" + suffix)
+        if feature_on(settings, "trial"):
+            buttons["trial"] = btn(
+                labels["trial"],
+                "ds:trial" if section == "dns"
+                else "ds:paneltrial")
+        # The section switch exists only when the other
+        # section does: master bot selling both. A reseller
+        # bot (and a single-mode master) has no switch and no
+        # trace of the other section.
+        if self.scope == MAIN and \
+                sell_mode_for(conn, self.scope) == "both":
+            buttons["section_panel"] = btn(
+                labels["section_panel"], "ds:section:panel")
+            buttons["section_dns"] = btn(
+                labels["section_dns"], "ds:section:dns")
+        buttons["education"] = btn(labels["education"],
+                                   "ds:education" + suffix)
+        buttons["faq"] = btn(labels["faq"], "ds:faq" + suffix)
+        if feature_on(settings, "referral"):
+            buttons["referral"] = btn(labels["referral"],
+                                      "ds:referral")
         rows = []
-        for idx in range(0, len(order), columns):
-            rows.append([styled_button(settings, buttons[key], key)
-                         for key in order[idx:idx + columns]])
+        for row_keys in MENU_SECTION_ROWS[section]:
+            row = [styled_button(settings, buttons[key], key)
+                   for key in row_keys
+                   if key in buttons and key not in hidden]
+            if row:
+                rows.append(row)
+        if not rows:
+            # Hiding every item must never leave buyers with
+            # an empty menu: the section core comes back.
+            core = "buy" if section == "dns" else "buy_panel"
+            rows = [[buttons[core]]]
+        # The mini app stays reachable from both sections.
+        if feature_on(settings, "miniapp") and \
+                "miniapp" not in hidden:
+            import miniapp as miniapp_mod
+            url = miniapp_mod.miniapp_url(self.app, conn,
+                                          self.scope)
+            if url:
+                rows.append([styled_button(settings, {
+                    "text": miniapp_mod.miniapp_button_text(
+                        settings, lang),
+                    "web_app": {"url": url}}, "miniapp")])
         if self.is_admin(settings, user_id, conn):
-            rows.append([btn("🛠 پنل مدیریت" if lang == "fa" else "🛠 Admin panel", "ds:adm")])
+            rows.append([btn(
+                "🛠 پنل مدیریت" if lang == "fa"
+                else "🛠 Admin panel", "ds:adm")])
         return kb(*rows)
 
     def send_section_banner(self, settings, token, chat_id,
@@ -5656,98 +6234,48 @@ class DnsSalesBot:
                 pass
 
     def show_menu(self, conn, settings, token, chat_id, lang,
-                  user_id, message_id=None, intro=""):
+                  user_id, message_id=None, intro="",
+                  section="dns"):
+        section = self.menu_section(conn, section)
         if message_id is None:
             self.send_section_banner(settings, token, chat_id,
                                      "start")
-        text = intro or esc(welcome_text(settings, lang))
-        self.present(token, chat_id, text,
-                     self.menu_markup(conn, settings, lang, user_id),
-                     message_id)
+        text = intro or esc(menu_section_text(
+            settings, section, lang,
+            self.server_status_line(conn, lang)))
+        # The main-menu effect plays on a fresh menu message
+        # (/start); returning to the menu or switching section
+        # edits the same message and never replays it.
+        self.present(
+            token, chat_id, text,
+            self.menu_markup(conn, settings, lang, user_id,
+                             section),
+            message_id,
+            effect_id=(self._effect(settings, "main_menu")
+                       if message_id is None and not intro
+                       else ""),
+            force_edit=bool(message_id))
 
     def show_buy(self, conn, settings, token, chat_id, lang,
-                 user_id, message_id=None):
-        self.send_section_banner(settings, token, chat_id, "buy")
+                 user_id, message_id=None, section="dns"):
+        # No intermediate "what are you buying" hub: each
+        # section's buy button opens that section's shop.
+        if message_id is None:
+            self.send_section_banner(settings, token, chat_id,
+                                     "buy")
         if not self.join_gate(conn, settings, token, chat_id, lang,
                               user_id, message_id):
             return
-        mode = sell_mode_for(conn, self.scope)
-        if mode == "dns":
+        section = self.menu_section(conn, section)
+        kind = "reseller" if section == "panel" else "dns"
+        if not kind_allowed(conn, self.scope, kind):
+            # Paused selling still shows the section shop page
+            # (with its pause note) instead of a dead end.
             self.show_offers(conn, settings, token, chat_id, lang,
-                             "dns", message_id, user_id=user_id)
+                             kind, message_id, user_id=user_id)
             return
-        if mode == "panel":
-            self.show_offers(conn, settings, token, chat_id, lang,
-                             "reseller", message_id,
-                             user_id=user_id)
-            return
-        dns_ok = kind_allowed(conn, self.scope, "dns")
-        panel_ok = kind_allowed(conn, self.scope, "reseller")
-        trial_ok = feature_on(settings, "trial") and dns_ok and \
-            int(settings.get("trial_days") or 0) > 0
-        if lang == "fa":
-            lines = ["🛒 خرید اشتراک",
-                     self.server_status_line(conn, lang), ""]
-            if dns_ok:
-                lines += [
-                    "🎮 اشتراک DNS گیمینگ",
-                    "برای بازی روان‌تر و اتصال پایدارتر روی "
-                    "کنسول، گوشی و مودم؛ بستهٔ مناسب مدت و "
-                    "تعداد دستگاهتان را انتخاب کنید و بعد از "
-                    "تأیید پرداخت، لینک اشتراک را همین‌جا "
-                    "تحویل بگیرید.", ""]
-            if panel_ok:
-                lines += [
-                    "👑 پنل نمایندگی",
-                    "برای فروش اشتراک با ربات و برند خودتان، "
-                    "با مدیریت کامل مشتری‌ها و قیمت‌ها.", ""]
-            if trial_ok:
-                lines += [
-                    "🎁 هنوز مطمئن نیستید؟ اول تست رایگان را "
-                    "فعال کنید و بعد با خیال راحت بخرید.", ""]
-            lines.append(
-                "📌 مسیر خریدتان را از دکمه‌های زیر انتخاب "
-                "کنید؛ قیمت و جزئیات هر بسته در قدم بعدی، "
-                "روی دکمهٔ همان بسته نوشته شده است.")
-        else:
-            lines = ["🛒 Buy a subscription",
-                     self.server_status_line(conn, lang), ""]
-            if dns_ok:
-                lines += [
-                    "🎮 Gaming DNS subscription",
-                    "For smoother gameplay and a steadier "
-                    "connection on console, phone and modem; "
-                    "pick the package that fits your play time "
-                    "and device count, and receive your "
-                    "subscription link right here once payment "
-                    "is confirmed.", ""]
-            if panel_ok:
-                lines += [
-                    "👑 Reseller panel",
-                    "Sell subscriptions with your own bot and "
-                    "brand, with full control over customers "
-                    "and prices.", ""]
-            if trial_ok:
-                lines += [
-                    "🎁 Not sure yet? Activate the free trial "
-                    "first, then buy with confidence.", ""]
-            lines.append(
-                "📌 Choose your path below; each package's "
-                "price and details are on its button in the "
-                "next step.")
-        text = "\n".join(lines)
-        rows = []
-        if dns_ok:
-            rows.append([btn(tr(lang, "buy_dns"),
-                             "ds:offers:dns")])
-        if panel_ok:
-            rows.append([btn(tr(lang, "buy_reseller"),
-                             "ds:offers:reseller")])
-        if trial_ok:
-            rows.append([btn(tr(lang, "trial"), "ds:trial")])
-        rows.append([btn(tr(lang, "back"), "ds:menu")])
-        markup = kb(*rows)
-        self.present(token, chat_id, esc(text), markup, message_id)
+        self.show_offers(conn, settings, token, chat_id, lang,
+                         kind, message_id, user_id=user_id)
 
     def server_status_line(self, conn, lang):
         if self.scope == MAIN:
@@ -5946,10 +6474,10 @@ class DnsSalesBot:
                 rows.append([btn(
                     "🎁 تست رایگان پنل" if lang == "fa"
                     else "🎁 Free panel trial", "ds:paneltrial")])
-        rows.append([btn(tr(lang, "back"),
-                         "ds:buy" if sell_mode_for(conn, self.scope)
-                         == "both" else "ds:menu")])
-        self.present(token, chat_id, text, kb(*rows), message_id)
+        rows.append([btn(tr(lang, "back"), "ds:section:panel")])
+        self.present(token, chat_id, text, kb(*rows), message_id,
+                     effect_id=self._effect(settings,
+                                            "buy_panel"))
 
     def start_panel_create(self, conn, settings, token, chat_id,
                            lang, user, message_id=None,
@@ -6000,7 +6528,9 @@ class DnsSalesBot:
                   kb([btn("➕ شارژ کیف پول پنل" if lang == "fa"
                           else "➕ Charge panel wallet",
                           "ds:panelcharge")],
-                     [btn(tr(lang, "menu"), "ds:menu")]))
+                     [btn(tr(lang, "menu"), "ds:section:panel")]),
+                  effect_id=self._effect(settings,
+                                         "delivery_panel"))
 
     def start_panel_charge(self, conn, settings, token, chat_id,
                            lang, user_id, message_id=None):
@@ -6052,7 +6582,8 @@ class DnsSalesBot:
              "Minimum charge: %s Toman"
              % (master.fmt_micro(wallet["balance_micro"]),
                 "{:,}".format(prices["min_charge"])))),
-            kb(*rows), message_id)
+            kb(*rows), message_id,
+            effect_id=self._effect(settings, "charge"))
 
     def _panel_charge_amount_message(self, conn, settings, token,
                                      chat_id, lang, user, text,
@@ -6103,6 +6634,10 @@ class DnsSalesBot:
                     conn, settings, token, chat_id, lang,
                     message_id, user_id)
                 return
+        self.send_section_banner(
+            settings, token, chat_id,
+            "renew" if (renew_user_id or renew_reseller_id)
+            else "panel" if kind == "reseller" else "buy")
         offers = [o for o in list_offers(conn, self.scope, kind,
                                          enabled_only=True)
                   if offer_sellable(
@@ -6132,9 +6667,16 @@ class DnsSalesBot:
                         "فعلاً پلنی برای فروش فعال نیست."
                         if lang == "fa" else
                         "No plan is currently on sale.")
-            self.present(token, chat_id, esc(text),
-                         kb([btn(tr(lang, "menu"), "ds:menu")]),
-                         message_id)
+            self.present(
+                token, chat_id, esc(text),
+                kb([btn(tr(lang, "menu"),
+                        "ds:section:panel" if kind == "reseller"
+                        else "ds:menu")]),
+                message_id,
+                effect_id=self._effect(
+                    settings,
+                    "buy_panel" if kind == "reseller"
+                    else "buy_dns"))
             return
         intro_key = ("renew_intro" if (renew_user_id or
                                        renew_reseller_id)
@@ -6220,13 +6762,16 @@ class DnsSalesBot:
                     int(settings.get("trial_days") or 0) > 0:
                 rows.append([btn(tr(lang, "trial"), "ds:trial")])
         rows.append([btn(tr(lang, "back"),
-                         "ds:mysubs" if (renew_user_id
-                                         or renew_reseller_id)
-                         else "ds:buy" if sell_mode_for(
-                             conn, self.scope) == "both"
-                         else "ds:menu")])
-        self.present(token, chat_id, esc(title), kb(*rows),
-                     message_id)
+                         "ds:mypanels" if renew_reseller_id
+                         else "ds:mysubslist" if renew_user_id
+                         else "ds:section:panel"
+                         if kind == "reseller" else "ds:menu")])
+        self.present(
+            token, chat_id, esc(title), kb(*rows), message_id,
+            effect_id=self._effect(
+                settings,
+                "buy_panel" if kind == "reseller"
+                else "buy_dns"))
 
     def show_payment(self, conn, settings, token, chat_id, lang,
                      offer, renew_user_id="", renew_reseller_id="",
@@ -6454,8 +6999,12 @@ class DnsSalesBot:
                 rows.append([btn(tr(lang, "discount"),
                                  "ds:discount")])
         rows.append([btn(tr(lang, "cancel"), "ds:cancel")])
-        self.present(token, chat_id, "\n".join(lines), kb(*rows),
-                     message_id)
+        self.present(
+            token, chat_id, "\n".join(lines), kb(*rows),
+            message_id,
+            effect_id=self._effect(settings, "charge")
+            if data.get("kind") in ("wallet", "panel_wallet")
+            else "")
 
     def show_card_payment(self, conn, settings, token, chat_id,
                           lang, user_id, message_id=None,
@@ -6556,9 +7105,14 @@ class DnsSalesBot:
                 % (esc(fmt_price(card_amount, lang)), split_line,
                    esc(grouped_card(settings["card_number"])),
                    esc(settings.get("card_holder") or "—")))
-        self.present(token, chat_id, text,
-                     kb([btn(tr(lang, "cancel"), "ds:cancel")]),
-                     message_id)
+        self.present(
+            token, chat_id, text,
+            kb([btn(tr(lang, "cancel"), "ds:cancel")]),
+            message_id,
+            effect_id=self._effect(
+                settings,
+                "charge" if data.get("kind") in
+                ("wallet", "panel_wallet") else "receipt"))
 
     def show_wallet(self, conn, settings, token, chat_id, lang,
                     user_id, message_id=None):
@@ -6646,10 +7200,63 @@ class DnsSalesBot:
         rows.append([btn(tr(lang, "orders"), "ds:orders")])
         rows.append([btn(tr(lang, "menu"), "ds:menu")])
         self.present(token, chat_id, "\n".join(lines), kb(*rows),
-                     message_id)
+                     message_id,
+                     effect_id=self._effect(settings, "wallet"))
 
-    def education_items(self, settings, lang="fa"):
+    def education_items(self, settings, lang="fa",
+                        section="dns"):
         cfg = settings.get("config") or {}
+        if section == "panel" and self.scope == MAIN:
+            items = list(cfg.get("education_panel") or [])
+            defaults_fa = [
+                {"title": "👑 ساخت پنل و ورود اول",
+                 "body": "از بخش خرید پنل، مدل Pay as you go یا "
+                         "دستی را انتخاب کنید؛ بعد از فعال‌سازی، "
+                         "آدرس ورود و نام کاربری و رمز پنل همین‌جا "
+                         "تحویل داده می‌شود. وارد پنل شوید و رمز "
+                         "را همان اول عوض کنید."},
+                {"title": "🤖 تنظیم ربات فروش و پلن‌ها",
+                 "body": "داخل پنل نمایندگی، ربات فروش خودتان را "
+                         "وصل کنید، پلن‌های اشتراک و قیمت‌ها را "
+                         "بسازید و روش‌های پرداخت را فعال کنید؛ "
+                         "مشتری از ربات خودتان خرید می‌کند."},
+                {"title": "👛 شارژ کیف پول پنل و تمدید",
+                 "body": "در مدل Pay as you go هزینهٔ ثابت پنل و "
+                         "هر کاربر فعال دقیقه‌ای از کیف پول پنل "
+                         "کم می‌شود؛ موجودی را شارژ نگه دارید. در "
+                         "مدل دستی، پنل را پیش از پایان مدت از "
+                         "همین ربات تمدید کنید."},
+                {"title": "👥 مدیریت مشتری و اشتراک‌ها",
+                 "body": "مشتری‌ها و اشتراک‌هایشان داخل پنل "
+                         "نمایندگی مدیریت می‌شوند؛ وضعیت، انقضا و "
+                         "تمدید هر اشتراک همان‌جا دیده می‌شود."},
+            ]
+            defaults_en = [
+                {"title": "👑 Create the panel & first sign-in",
+                 "body": "In the panel section choose Pay as "
+                         "you go or Manual; after activation the "
+                         "panel address, username and password "
+                         "are delivered here. Sign in and change "
+                         "the password first."},
+                {"title": "🤖 Set up the sales bot & plans",
+                 "body": "Inside the reseller panel connect "
+                         "your sales bot, create subscription "
+                         "plans and prices, and enable payment "
+                         "methods; customers buy from your bot."},
+                {"title": "👛 Panel wallet & renewal",
+                 "body": "With Pay as you go the fixed panel "
+                         "cost and each active user are charged "
+                         "per minute from the panel wallet; keep "
+                         "it charged. With Manual, renew before "
+                         "the term ends from this bot."},
+                {"title": "👥 Manage customers & subscriptions",
+                 "body": "Customers and their subscriptions are "
+                         "managed inside the reseller panel, "
+                         "with status, expiry and renewal there."},
+            ]
+            if items and items not in (defaults_fa, defaults_en):
+                return items
+            return defaults_fa if lang == "fa" else defaults_en
         items = list(cfg.get("education") or [])
         defaults_fa = [
             {"title": "🎮 ست‌کردن DNS روی کنسول",
@@ -6684,19 +7291,32 @@ class DnsSalesBot:
         return defaults_fa if lang == "fa" else defaults_en
 
     def show_education(self, conn, settings, token, chat_id, lang,
-                       user_id, message_id=None, index=None):
+                       user_id, message_id=None, index=None,
+                       section="dns"):
+        section = self.menu_section(conn, section)
+        suffix = "" if section == "dns" else ":panel"
         self.send_section_banner(settings, token, chat_id, "education")
-        items = self.education_items(settings, lang)
+        items = self.education_items(settings, lang, section)
         if index is not None and 0 <= index < len(items):
             item = items[index]
-            self.present(token, chat_id, esc(
-                item["title"] + "\n\n" + item["body"]),
-                kb([btn("⬅️ آموزش" if lang == "fa" else "⬅️ Guides", "ds:education")],
-                   [btn(tr(lang, "menu"), "ds:menu")]), message_id)
+            self.present(
+                token, chat_id, esc(
+                    item["title"] + "\n\n" + item["body"]),
+                kb([btn("⬅️ آموزش" if lang == "fa"
+                        else "⬅️ Guides",
+                        "ds:education" + suffix)],
+                   [btn(tr(lang, "menu"),
+                        "ds:section:panel" if section == "panel"
+                        else "ds:menu")]),
+                message_id,
+                effect_id=self._effect(settings, "education"))
             return
-        rows = [[btn(item["title"][:48], "ds:edu:%d" % i)]
+        rows = [[btn(item["title"][:48],
+                     "ds:edu:%s:%d" % (section, i))]
                 for i, item in enumerate(items)]
-        rows.append([btn(tr(lang, "faq"), "ds:faq")])
+        rows.append([btn(
+            "سوالات متداول" if lang == "fa" else "FAQ",
+            "ds:faq" + suffix)])
         if feature_on(settings, "rules"):
             rows.append([btn(tr(lang, "rules"), "ds:rules")])
         trust = trust_channel(settings)
@@ -6709,13 +7329,22 @@ class DnsSalesBot:
                     ("کانال اعتماد خرید" if lang == "fa"
                      else "Purchase trust channel")),
                 "url": trust["link"]}])
-        rows.append([btn(tr(lang, "menu"), "ds:menu")])
-        self.present(token, chat_id, esc(custom_text(settings, "education_intro", lang)), kb(*rows),
-            message_id)
+        rows.append([btn(tr(lang, "menu"),
+                         "ds:section:panel" if section == "panel"
+                         else "ds:menu")])
+        intro_key = ("education_panel_intro"
+                     if section == "panel" else "education_intro")
+        self.present(
+            token, chat_id,
+            esc(custom_text(settings, intro_key, lang)),
+            kb(*rows), message_id,
+            effect_id=self._effect(settings, "education"))
 
     def show_support_departments(self, conn, settings, token,
                                  chat_id, lang, user_id,
-                                 message_id=None):
+                                 message_id=None, section="dns"):
+        section = self.menu_section(conn, section)
+        suffix = "" if section == "dns" else ":panel"
         if not feature_on(settings, "support") or \
                 not feature_on(settings, "tickets"):
             self.present(token, chat_id, esc(
@@ -6727,12 +7356,17 @@ class DnsSalesBot:
         deps = cfg.get("ticket_departments") or ["فروش"]
         rows = [[btn("🎫 " + department_label(dep, lang), "ds:support:%d" % i)]
                 for i, dep in enumerate(deps)]
-        rows.append([btn(tr(lang, "faq"), "ds:faq")])
-        rows.append([btn(tr(lang, "menu"), "ds:menu")])
+        rows.append([btn(
+            "سوالات متداول" if lang == "fa" else "FAQ",
+            "ds:faq" + suffix)])
+        rows.append([btn(tr(lang, "menu"),
+                         "ds:section:panel" if section == "panel"
+                         else "ds:menu")])
         # Typing directly also works (default department); choosing
         # a department button overwrites this session.
         self.set_session(conn, user_id, "awaiting_support",
-                         {"department": deps[0] if deps else ""})
+                         {"department": deps[0] if deps else "",
+                          "section": section})
         conn.commit()
         custom = (cfg.get("support_text") or "").strip()
         text = ("💬 پشتیبانی\nدپارتمان را انتخاب کنید:"
@@ -6742,7 +7376,8 @@ class DnsSalesBot:
             text = custom_text(settings, "support_text", lang) + \
                 "\n\n" + text
         self.present(token, chat_id, esc(text), kb(*rows),
-                     message_id)
+                     message_id,
+                     effect_id=self._effect(settings, "support"))
 
     def show_referral(self, conn, settings, token, chat_id, lang,
                       user_id, message_id=None):
@@ -6785,7 +7420,10 @@ class DnsSalesBot:
         self.present(token, chat_id, "\n".join(
             esc(line) if "<code>" not in line else line
             for line in lines),
-            kb([btn("⬅️ کیف پول" if lang == "fa" else "⬅️ Wallet", "ds:wallet")]), message_id)
+            kb([btn("⬅️ کیف پول" if lang == "fa" else "⬅️ Wallet", "ds:wallet")],
+               [btn(tr(lang, "menu"), "ds:menu")]),
+            message_id,
+            effect_id=self._effect(settings, "referral"))
 
     def my_subs(self, conn, user_id):
         if self.scope == MAIN:
@@ -6830,7 +7468,9 @@ class DnsSalesBot:
                 [btn(tr(lang, "menu"), "ds:menu")],
             ]
             self.present(token, chat_id, text, kb(*rows),
-                         message_id)
+                         message_id,
+                         effect_id=self._effect(settings,
+                                                "my_subs"))
             return
         if view == "subs" and not subs:
             text = (("🎮 <b>اشتراک‌های من</b>\n"
@@ -6841,15 +7481,17 @@ class DnsSalesBot:
                      "You have no subscription yet.\n"
                      "Next step: buy a gaming plan or take a "
                      "free trial."))
-            rows = [[btn(tr(lang, "buy"), "ds:buy")]]
+            rows = [[btn("⚡ خرید اشتراک DNS" if lang == "fa"
+                         else "⚡ Buy DNS subscription",
+                         "ds:offers:dns")]]
             if feature_on(settings, "trial") and \
                     int(settings.get("trial_days") or 0) > 0:
                 rows.append([btn(tr(lang, "trial"), "ds:trial")])
-            rows.append([btn("⬅️ اشتراک‌ها و پنل‌های من" if lang == "fa" else "⬅️ My subscriptions & panels",
-                             "ds:mysubs")])
             rows.append([btn(tr(lang, "menu"), "ds:menu")])
             self.present(token, chat_id, text, kb(*rows),
-                         message_id)
+                         message_id,
+                         effect_id=self._effect(settings,
+                                                "my_subs"))
             return
         if view == "panels" and reseller is None:
             text = (("👑 <b>پنل‌های من</b>\n"
@@ -6863,14 +7505,19 @@ class DnsSalesBot:
             rows = []
             if kind_allowed(conn, self.scope, "reseller"):
                 rows.append([btn("👑 ساخت پنل" if lang == "fa" else "👑 Create panel", "ds:panel")])
-            rows += [[btn("⬅️ اشتراک‌ها و پنل‌های من" if lang == "fa" else "⬅️ My subscriptions & panels",
-                          "ds:mysubs")],
-                     [btn(tr(lang, "menu"), "ds:menu")]]
+            rows.append([btn(tr(lang, "menu"),
+                             "ds:section:panel")])
             self.present(token, chat_id, text, kb(*rows),
-                         message_id)
+                         message_id,
+                         effect_id=self._effect(settings,
+                                                "my_panels"))
             return
         now = self.app.now()
-        lines = ["🎮 <b>اشتراک‌ها و پنل شما</b>" if lang == "fa" else "🎮 <b>Your subscriptions & panel</b>"]
+        lines = [("👑 <b>پنل‌های من</b>" if view == "panels"
+                  else "🎮 <b>اشتراک‌های من</b>")
+                 if lang == "fa" else
+                 ("👑 <b>My panels</b>" if view == "panels"
+                  else "🎮 <b>My subscriptions</b>")]
         rows = []
         for user in (subs if view == "subs" else []):
             status = master.user_status_key(user, now)
@@ -6958,12 +7605,15 @@ class DnsSalesBot:
                 else "🔑 Reset panel password",
                 "ds:resetpw:" + reseller["id"])])
         rows.append([btn(tr(lang, "orders"), "ds:orders")])
-        if self.scope == MAIN:
-            rows.append([btn("⬅️ اشتراک‌ها و پنل‌های من" if lang == "fa" else "⬅️ My subscriptions & panels",
-                             "ds:mysubs")])
-        rows.append([btn(tr(lang, "menu"), "ds:menu")])
-        self.present(token, chat_id, "\n".join(lines), kb(*rows),
-                     message_id)
+        rows.append([btn(tr(lang, "menu"),
+                         "ds:section:panel" if view == "panels"
+                         else "ds:menu")])
+        self.present(
+            token, chat_id, "\n".join(lines), kb(*rows),
+            message_id,
+            effect_id=self._effect(
+                settings,
+                "my_panels" if view == "panels" else "my_subs"))
 
     def show_sub_details(self, conn, settings, token, chat_id,
                          lang, user_id, sub_id, message_id=None):
@@ -10391,10 +11041,14 @@ class DnsSalesBot:
             conn.commit()
         delivered = False
         try:
-            self.send(token, order["telegram_user_id"],
-                      "🧾 <code>%s</code>\n\n%s" % (
-                          esc(order_code(order["id"])), delivery),
-                      kb([btn(tr(buyer_lang, "menu"), "ds:menu")]))
+            self.send(
+                token, order["telegram_user_id"],
+                "🧾 <code>%s</code>\n\n%s" % (
+                    esc(order_code(order["id"])), delivery),
+                kb([btn(tr(buyer_lang, "menu"), "ds:menu")]),
+                effect_id=self._effect(
+                    settings,
+                    order_effect_section(order["kind"])))
             delivered = True
         except RuntimeError as exc:
             conn.execute(
@@ -10445,7 +11099,9 @@ class DnsSalesBot:
         try:
             self.send(token, order["telegram_user_id"], text,
                       kb([btn(tr(buyer_lang, "resend_receipt"),
-                              "ds:resend:" + order_id)]))
+                              "ds:resend:" + order_id)]),
+                      effect_id=self._effect(settings,
+                                             "receipt"))
         except RuntimeError:
             pass
         self.present(token, chat_id,
@@ -10461,7 +11117,8 @@ class DnsSalesBot:
             self.present(token, chat_id, esc(
                 "تست رایگان پنل فعال نیست." if lang == "fa"
                 else "Free panel trial is not enabled."),
-                kb([btn(tr(lang, "menu"), "ds:menu")]))
+                kb([btn(tr(lang, "menu"), "ds:section:panel")]),
+                effect_id=self._effect(settings, "trial"))
             return
         user_id = str(user.get("id"))
         claimed = conn.execute(
@@ -10508,7 +11165,8 @@ class DnsSalesBot:
             self.app, conn, reseller, username, password, lang)
         conn.commit()
         self.send(token, chat_id, text,
-                  kb([btn(tr(lang, "menu"), "ds:menu")]))
+                  kb([btn(tr(lang, "menu"), "ds:section:panel")]),
+                  effect_id=self._effect(settings, "trial"))
 
     def reset_panel_password(self, conn, settings, token, chat_id,
                              lang, user_id, reseller_id):
@@ -10550,7 +11208,8 @@ class DnsSalesBot:
             self.present(token, chat_id, esc(
                 "تست رایگان فعال نیست." if lang == "fa"
                 else "Free trial is not enabled."),
-                kb([btn(tr(lang, "menu"), "ds:menu")]))
+                kb([btn(tr(lang, "menu"), "ds:menu")]),
+                effect_id=self._effect(settings, "trial"))
             return
         days = int(settings.get("trial_days") or 0)
         if days <= 0:
@@ -10593,7 +11252,8 @@ class DnsSalesBot:
                                  lang)
         conn.commit()
         self.send(token, chat_id, text,
-                  kb([btn(tr(lang, "menu"), "ds:menu")]))
+                  kb([btn(tr(lang, "menu"), "ds:menu")]),
+                  effect_id=self._effect(settings, "trial"))
 
     # -- update handling -------------------------------------------------
     def process_update(self, update):
@@ -11111,7 +11771,8 @@ class DnsSalesBot:
                 % order_code(order["id"]))
         self.send(token, chat_id, esc(buyer_note),
                   kb([btn(tr(lang, "orders"), "ds:orders")],
-                     [btn(tr(lang, "menu"), "ds:menu")]))
+                     [btn(tr(lang, "menu"), "ds:menu")]),
+                  effect_id=self._effect(settings, "receipt"))
         self.report_event(
             conn, settings, token, "purchase",
             "🧾 سفارش تازه %s · %s · %s" % (
@@ -11266,7 +11927,8 @@ class DnsSalesBot:
                 "🎫 تیکت شما قبلاً ثبت شده است؛ پاسخ همین‌جا "
                 "می‌آید." if lang == "fa" else
                 "🎫 Your ticket is already registered."),
-                kb([btn(tr(lang, "menu"), "ds:menu")]))
+                kb([btn(tr(lang, "menu"), "ds:menu")]),
+                effect_id=self._effect(settings, "ticket"))
             return True
         department = str((data or {}).get("department") or "")
         head = "🎫 تیکت پشتیبانی%s از %s (<code>%s</code>)" % (
@@ -11297,7 +11959,8 @@ class DnsSalesBot:
             "🎫 تیکت شما ثبت شد؛ پاسخ همین‌جا می‌آید."
             if lang == "fa" else
             "🎫 Ticket received; the reply will arrive here."),
-            kb([btn(tr(lang, "menu"), "ds:menu")]))
+            kb([btn(tr(lang, "menu"), "ds:menu")]),
+            effect_id=self._effect(settings, "ticket"))
         return True
 
     def _admin_reply_message(self, conn, settings, token, chat_id,
@@ -11345,7 +12008,9 @@ class DnsSalesBot:
                     "parse_mode": "HTML"})
             else:
                 self.send(token, target,
-                          reply_head + "\n\n" + esc(text[:3000]))
+                          reply_head + "\n\n" + esc(text[:3000]),
+                          effect_id=self._effect(settings,
+                                                 "ticket"))
             try:
                 if ticket_id:
                     pass  # claimed before sending, above
@@ -11483,11 +12148,14 @@ class DnsSalesBot:
             (self.app.now(), order["id"]))
         conn.commit()
         post_trust_purchase(self.app, conn, order)
-        self.present(token, chat_id,
-                     "🧾 <code>%s</code>\n\n%s" % (
-                         esc(order_code(order["id"])), delivery),
-                     kb([btn(tr(lang, "menu"), "ds:menu")]),
-                     message_id)
+        self.present(
+            token, chat_id,
+            "🧾 <code>%s</code>\n\n%s" % (
+                esc(order_code(order["id"])), delivery),
+            kb([btn(tr(lang, "menu"), "ds:menu")]),
+            message_id,
+            effect_id=self._effect(
+                settings, order_effect_section(order["kind"])))
         self.notify_admin_order(conn, settings, token, order)
 
     def pay_via_gateway(self, conn, settings, token, chat_id, lang,
@@ -11740,9 +12408,19 @@ class DnsSalesBot:
                         else "✅ Your membership is confirmed."))
                 self.show_menu(conn, settings, token, chat_id,
                                lang, user_id, message_id)
+        elif action == "section":
+            # Switching section edits the same menu message.
+            self.clear_session(conn, user_id)
+            conn.commit()
+            self.show_menu(
+                conn, settings, token, chat_id, lang, user_id,
+                message_id,
+                section=parts[2] if len(parts) > 2 else "dns")
         elif action == "buy":
             self.show_buy(conn, settings, token, chat_id, lang,
-                          user_id, message_id)
+                          user_id, message_id,
+                          section=parts[2] if len(parts) > 2
+                          else "dns")
         elif action == "panel":
             # "ساخت پنل" from My panels: show the PAYG card
             # first (price/minimum), never create silently.
@@ -11942,9 +12620,12 @@ class DnsSalesBot:
                 self.show_my_subs(conn, settings, token, chat_id,
                                   lang, user_id, message_id)
             elif action == "redeliver":
-                self.send(token, chat_id, dns_delivery_text(
-                    self.app, conn, _u, self.scope, lang),
-                    kb([btn(tr(lang, "menu"), "ds:menu")]))
+                self.send(
+                    token, chat_id, dns_delivery_text(
+                        self.app, conn, _u, self.scope, lang),
+                    kb([btn(tr(lang, "menu"), "ds:menu")]),
+                    effect_id=self._effect(settings,
+                                           "delivery_dns"))
                 conn.commit()
             elif action == "resetip":
                 # Destructive: confirm first, showing what
@@ -12037,12 +12718,14 @@ class DnsSalesBot:
                 self.set_session(conn, user_id,
                                  "awaiting_charge_amount", {})
                 conn.commit()
-                self.present(token, chat_id, esc(
-                    "مبلغ شارژ را به تومان بفرستید."
-                    if lang == "fa" else
-                    "Send the charge amount in Toman."),
+                self.present(
+                    token, chat_id, esc(
+                        "مبلغ شارژ را به تومان بفرستید."
+                        if lang == "fa" else
+                        "Send the charge amount in Toman."),
                     kb([btn(tr(lang, "cancel"), "ds:cancel")]),
-                    message_id)
+                    message_id,
+                    effect_id=self._effect(settings, "charge"))
             elif parts[2].isdigit() and \
                     int(cfg.get("min_charge") or 1000) <= \
                     int(parts[2]) <= \
@@ -12099,13 +12782,26 @@ class DnsSalesBot:
                     conn, settings, token, chat_id, lang, user_id,
                     message_id)
         elif action == "education":
-            self.show_education(conn, settings, token, chat_id,
-                                lang, user_id, message_id)
-        elif action == "edu" and len(parts) > 2 and \
-                parts[2].isdigit():
-            self.show_education(conn, settings, token, chat_id,
-                                lang, user_id, message_id,
-                                int(parts[2]))
+            self.show_education(
+                conn, settings, token, chat_id, lang, user_id,
+                message_id,
+                section=parts[2] if len(parts) > 2 else "dns")
+        elif action == "edu" and len(parts) > 2:
+            # ds:edu:<section>:<index>; legacy ds:edu:<index>
+            # from old chat history still opens the DNS guide.
+            if parts[2].isdigit():
+                self.show_education(
+                    conn, settings, token, chat_id, lang,
+                    user_id, message_id, int(parts[2]))
+            elif len(parts) > 3 and parts[3].isdigit():
+                self.show_education(
+                    conn, settings, token, chat_id, lang,
+                    user_id, message_id, int(parts[3]),
+                    section=parts[2])
+            else:
+                self.show_education(
+                    conn, settings, token, chat_id, lang,
+                    user_id, message_id, section=parts[2])
         elif action == "transfer":
             if not feature_on(settings, "wallet"):
                 self.show_menu(conn, settings, token, chat_id,
@@ -12189,29 +12885,45 @@ class DnsSalesBot:
             self.present(token, chat_id, esc("\n".join(lines)),
                          kb([btn(tr(lang, "support"), "ds:support")],
                             [btn(tr(lang, "menu"), "ds:menu")]),
-                         message_id)
+                         message_id,
+                         effect_id=self._effect(settings,
+                                                "ticket"))
         elif action == "faq":
+            _section = self.menu_section(
+                conn, parts[2] if len(parts) > 2 else "dns")
+            _suffix = "" if _section == "dns" else ":panel"
             self.send_section_banner(settings, token, chat_id, "faq")
-            self.present(token, chat_id,
-                         esc(faq_text(settings, lang)[:3500]),
-                         kb([btn("⬅️ آموزش و راهنما"
-                                 if lang == "fa" else
-                                 "⬅️ Guides & help",
-                                 "ds:education")]),
-                         message_id)
+            self.present(
+                token, chat_id,
+                esc(faq_text(settings, lang, _section)[:3500]),
+                kb([btn("⬅️ آموزش استفاده"
+                        if lang == "fa" else "⬅️ How to use",
+                        "ds:education" + _suffix)],
+                   [btn(tr(lang, "menu"),
+                        "ds:section:panel" if _section == "panel"
+                        else "ds:menu")]),
+                message_id,
+                effect_id=self._effect(settings, "faq"))
         elif action == "support":
+            _section = self.menu_section(
+                conn, parts[2] if len(parts) > 2
+                and not parts[2].isdigit() else "dns")
             if not feature_on(settings, "support") or \
                     not feature_on(settings, "tickets"):
                 self.show_support_departments(
                     conn, settings, token, chat_id, lang, user_id,
-                    message_id)
+                    message_id, section=_section)
             elif len(parts) > 2 and parts[2].isdigit():
                 cfg = settings.get("config") or {}
                 deps = cfg.get("ticket_departments") or ["فروش"]
                 idx = int(parts[2])
                 department = deps[idx] if idx < len(deps) else ""
+                _state, _data = self.get_session(conn, user_id)
+                _section = self.menu_section(
+                    conn, (_data or {}).get("section") or "dns")
                 self.set_session(conn, user_id, "awaiting_support",
-                                 {"department": department})
+                                 {"department": department,
+                                  "section": _section})
                 conn.commit()
                 self.present(token, chat_id, esc(
                     ("🎫 تیکت [%s]\nپیام پشتیبانی را همین‌جا "
@@ -12223,11 +12935,12 @@ class DnsSalesBot:
                      "in this bot."
                      % department_label(department, lang))),
                     kb([btn(tr(lang, "cancel"), "ds:cancel")]),
-                    message_id)
+                    message_id,
+                    effect_id=self._effect(settings, "ticket"))
             else:
                 self.show_support_departments(
                     conn, settings, token, chat_id, lang, user_id,
-                    message_id)
+                    message_id, section=_section)
         elif action == "rules":
             if not feature_on(settings, "rules"):
                 self.show_menu(conn, settings, token, chat_id, lang,
@@ -14267,7 +14980,10 @@ def _deliver_from_panel(app, conn, owner, order, delivery):
         bot.send(settings["token"], order["telegram_user_id"],
                  "🧾 <code>%s</code>\n\n%s" % (
                      esc(order_code(order["id"])), delivery),
-                 kb([btn(tr(lang, "menu"), "ds:menu")]))
+                 kb([btn(tr(lang, "menu"), "ds:menu")]),
+                 effect_id=effect_id_for(
+                     settings,
+                     order_effect_section(order["kind"])))
     except RuntimeError as exc:
         conn.execute(
             "UPDATE sales_orders SET delivery_error=? WHERE id=?",
@@ -15267,7 +15983,11 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
                          "🧾 <code>%s</code>\n\n%s" % (
                              esc(order_code(order["id"])),
                              delivery),
-                         kb([btn(tr(lang, "menu"), "ds:menu")]))
+                         kb([btn(tr(lang, "menu"), "ds:menu")]),
+                         effect_id=effect_id_for(
+                             settings,
+                             order_effect_section(
+                                 order["kind"])))
             except RuntimeError:
                 # Send failed: release the claim so a later
                 # callback / admin redelivery can deliver.
@@ -16496,23 +17216,71 @@ def _handle_sales_section_post(app, req, conn, scope, base,
         reactions = {}
         for key, _label in REACTION_SECTIONS:
             emoji = (form.get("reaction_" + key) or "").strip()
-            if emoji == "❤️":
-                emoji = "❤"
+            emoji = emoji.replace("\ufe0f", "")
             if emoji in REACTION_EMOJIS:
                 reactions[key] = emoji
         anti["reactions"] = reactions
-        update_bot_config(conn, scope, {
+        changes = {
             "features": feats,
             "miniapp_enabled": feats["miniapp"],
             "pay_wallet": feats["wallet"],
-            "antispam": anti}, now=app.now())
+            "antispam": anti}
+        # Message effects save only when the picker was on the
+        # form, so an older/partial features post never resets
+        # them (the main-menu fire default included). A
+        # reseller bot has no panel sections: those keys are
+        # neither shown nor accepted from its form.
+        if any(("effect_" + key) in form
+               for key, _f, _e in EFFECT_SECTIONS):
+            effects = dict(cfg.get("message_effects") or {})
+            for key, _f, _e in EFFECT_SECTIONS:
+                if scope != MAIN and key in EFFECT_PANEL_SECTIONS:
+                    continue
+                value = (form.get("effect_" + key)
+                         or "").strip()
+                effects[key] = value \
+                    if value in MESSAGE_EFFECT_IDS else ""
+            changes["message_effects"] = effects
+        update_bot_config(conn, scope, changes, now=app.now())
         log_admin(conn, scope, actor, "features", now=app.now())
         conn.commit()
         return back("features")
 
     if section == "education":
+        # Panel-section guides are master-only and stored
+        # separately from the DNS guides.
+        if action.startswith("panel_") and scope == MAIN:
+            items = list(cfg.get("education_panel") or [])
+            if action == "panel_add":
+                title = (form.get("edu_title") or "").strip()[:80]
+                body = (form.get("edu_body") or "").strip()[:3000]
+                if title and body:
+                    items.append({"title": title, "body": body})
+            elif action.startswith("panel_remove:"):
+                try:
+                    items.pop(int(action.split(":")[1]))
+                except (ValueError, IndexError):
+                    pass
+            elif action.startswith("panel_edit:"):
+                try:
+                    idx = int(action.split(":")[1])
+                    title = (form.get("edu_title")
+                             or "").strip()[:80]
+                    body = (form.get("edu_body")
+                            or "").strip()[:3000]
+                    if title and body and idx < len(items):
+                        items[idx] = {"title": title, "body": body}
+                except ValueError:
+                    pass
+            update_bot_config(
+                conn, scope, {"education_panel": items},
+                now=app.now())
+            log_admin(conn, scope, actor, "education_panel",
+                      action, now=app.now())
+            conn.commit()
+            return back("education")
         items = list(cfg.get("education") or [])
-        if action == "add":
+        if action in ("add", ""):
             title = (form.get("edu_title") or "").strip()[:80]
             body = (form.get("edu_body") or "").strip()[:3000]
             if title and body:
@@ -16638,7 +17406,8 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                     ("💬 پاسخ پشتیبانی" if buyer_lang(
                         conn, scope, row["telegram_user_id"]) == "fa"
                      else "💬 Support reply")
-                    + "\n\n" + esc(text))
+                    + "\n\n" + esc(text),
+                    effect_id=effect_id_for(settings, "ticket"))
             except RuntimeError:
                 conn.execute(
                     "UPDATE sales_tickets SET status='open',"
@@ -17027,7 +17796,11 @@ def _dashboard_html(app, conn, lang, scope):
             method_rows or '<tr><td class="muted">—</td></tr>'))
 
 
-def _texts_html(settings, cfg, base, csrf, en):
+PANEL_TEXT_KEYS = ("menu_panel_intro", "faq_panel",
+                   "education_panel_intro", "panel_intro")
+
+
+def _texts_html(settings, cfg, base, csrf, en, scope=MAIN):
     def L(fa, en_text):
         return en_text if en else fa
     inner = ('<style>.text-item{border-top:1px solid #22313a;'
@@ -17038,6 +17811,8 @@ def _texts_html(settings, cfg, base, csrf, en):
                  L("نام یا دسته متن…", "Text name or category…")))
     catalog = TEXT_CATALOG_EN if en else TEXT_CATALOG
     for key, (category, label, _default) in catalog.items():
+        if scope != MAIN and key in PANEL_TEXT_KEYS:
+            continue
         value = custom_text(settings, key)
         inner += (
             '<div class="text-item" data-search="%s %s %s">'
@@ -17153,11 +17928,18 @@ def _layout_rows(prefix, allowed, labels, layout, styles=None,
     return rows + "</div>"
 
 
-def _appearance_html(settings, cfg, base, csrf, en, sub=""):
+def _appearance_html(settings, cfg, base, csrf, en, sub="",
+                     scope=MAIN):
     def L(fa, en_text):
         return en_text if en else fa
     appearance = cfg.get("appearance") or {}
     menu = cfg.get("menu_layout") or {}
+    # A reseller bot has only the DNS section: its layout
+    # editor never shows panel-section buttons.
+    menu_items = MENU_ITEMS if scope == MAIN else tuple(
+        key for key in MENU_ITEMS if key not in (
+            "buy_panel", "mypanels", "section_panel",
+            "section_dns"))
     profile = cfg.get("profile_layout") or {}
     trust = cfg.get("trust_channel") or {}
     misc = cfg.get("misc") or {}
@@ -17194,12 +17976,18 @@ def _appearance_html(settings, cfg, base, csrf, en, sub=""):
             else "دکمه‌های منوی خریدار",
             "Buyer menu keyboard layout")
         inner += ('<p class="muted small">%s</p>' % L(
-            "دکمه‌ها را با دست بکشید و رها کنید (با موس یا لمس)؛ "
-            "نمایش هر دکمه همین‌جاست و پیش‌نمایش زنده پایین است.",
-            "Drag buttons to reorder; visibility here, live "
-            "preview below."))
+            "منوی ربات دو بخش دارد: بخش خرید اشتراک DNS "
+            "(پیش‌فرض) و بخش خرید پنل؛ ربات نماینده فقط بخش "
+            "اشتراک را دارد. ردیف‌های هر بخش ثابت‌اند؛ نمایش "
+            "و رنگ هر دکمه از همین‌جا تنظیم می‌شود و چیدمان "
+            "ذخیره‌شدهٔ قبلی (ترتیب و ستون) حفظ می‌شود.",
+            "The bot menu has two sections: DNS subscription "
+            "(default) and panel; a reseller bot only has the "
+            "DNS section. Section rows are fixed; button "
+            "visibility and colour are set here and a "
+            "previously saved layout (order/columns) is kept."))
         inner += _layout_rows(
-            "menu", MENU_ITEMS,
+            "menu", menu_items,
             MENU_LABELS_EN if en else MENU_LABELS, menu,
             appearance.get("button_styles"), en)
         inner += _field(L("تعداد ستون منو (۱ تا ۳)",
@@ -17242,7 +18030,7 @@ def _appearance_html(settings, cfg, base, csrf, en, sub=""):
             "رنگ هر دکمه جدا از چیدمان کیبورد انتخاب می‌شود.",
             "Per-button colors are picked in keyboard layout."))
         inner += _layout_rows(
-            "menu", MENU_ITEMS,
+            "menu", menu_items,
             MENU_LABELS_EN if en else MENU_LABELS, menu,
             appearance.get("button_styles"), en)
     if part in ("all", "look"):
@@ -17367,6 +18155,159 @@ document.addEventListener('change',draw);draw()})();
                          csrf, "appearance", inner, en)
 
 
+def _emoji_picker_tools(kind, categories, en):
+    """Search + category filter shared by the effect and
+    reaction pickers in the bot web panel."""
+    def L(fa, en_text):
+        return en_text if en else fa
+    opts = '<option value="">%s</option>' % L(
+        "همهٔ دسته‌ها", "All categories")
+    opts += "".join(
+        '<option value="%s">%s</option>' % (esc(c), esc(c))
+        for c in categories)
+    return (
+        '<div class="grid2" style="margin:8px 0">'
+        '<div><label>%s</label>'
+        '<input type="search" id="%s-search" placeholder="%s">'
+        '</div><div><label>%s</label>'
+        '<select id="%s-cat">%s</select></div></div>' % (
+            L("جست‌وجو", "Search"), kind,
+            L("نام فارسی یا ایموجی…", "Name or emoji…"),
+            L("دسته‌بندی", "Category"), kind, opts))
+
+
+def _emoji_select_html(name, current, entries, en, kind):
+    """One picker row select: preview + Persian name options.
+
+    entries: (value, emoji, persian_name, category)."""
+    def L(fa, en_text):
+        return en_text if en else fa
+    options = '<option value="" data-name="" data-cat="" '\
+        'data-emoji="">🚫 %s</option>' % L("خاموش", "Off")
+    preview = "🚫 " + L("خاموش", "Off")
+    for value, emoji, fa_name, category in entries:
+        selected = " selected" if current == value else ""
+        if selected:
+            preview = "%s %s" % (emoji, fa_name)
+        options += (
+            '<option value="%s" data-name="%s" data-cat="%s" '
+            'data-emoji="%s"%s>%s %s · %s</option>' % (
+                esc(value), esc(fa_name), esc(category),
+                esc(emoji), selected, esc(emoji), esc(fa_name),
+                esc(category)))
+    return (
+        '<span class="%s-preview" data-for="%s" '
+        'style="font-size:20px;min-width:120px">%s</span>'
+        '<select name="%s" class="%s-select" '
+        'style="min-width:190px;max-width:60vw">%s</select>' % (
+            kind, esc(name), esc(preview), esc(name), kind,
+            options))
+
+
+def _emoji_picker_js(kind):
+    return (
+        "<script>(function(){"
+        "var q=document.getElementById('" + kind + "-search');"
+        "var c=document.getElementById('" + kind + "-cat');"
+        "var sels=[].slice.call(document.querySelectorAll("
+        "'." + kind + "-select'));"
+        "function preview(sel){"
+        "var o=sel.options[sel.selectedIndex];"
+        "var p=document.querySelector('." + kind +
+        "-preview[data-for=\"'+sel.name+'\"]');"
+        "if(p&&o)p.textContent=o.value?"
+        "(o.dataset.emoji+' '+o.dataset.name):o.textContent;}"
+        "function draw(){var query=q?q.value.trim():'';"
+        "var cat=c?c.value:'';"
+        "sels.forEach(function(sel){"
+        "[].slice.call(sel.options).forEach(function(o){"
+        "var show=!o.value||((!query||"
+        "o.dataset.name.indexOf(query)>-1||"
+        "o.dataset.emoji.indexOf(query)>-1)&&"
+        "(!cat||o.dataset.cat===cat));"
+        "o.hidden=!show;o.disabled=!show&&!o.selected;});"
+        "preview(sel);});}"
+        "sels.forEach(function(sel){"
+        "sel.addEventListener('change',function(){"
+        "preview(sel);});});"
+        "if(q)q.addEventListener('input',draw);"
+        "if(c)c.addEventListener('change',draw);draw();"
+        "})();</script>")
+
+
+def _effects_picker_html(settings, scope, en):
+    def L(fa, en_text):
+        return en_text if en else fa
+    entries = [(eid, emoji, name, cat)
+               for emoji, eid, name, cat in
+               MESSAGE_EFFECT_CATALOG]
+    rows = ""
+    for key, label_fa, label_en in EFFECT_SECTIONS:
+        if scope != MAIN and key in EFFECT_PANEL_SECTIONS:
+            continue
+        rows += (
+            '<div style="display:flex;gap:10px;flex-wrap:wrap;'
+            'align-items:center;justify-content:space-between;'
+            'padding:7px 0;border-top:'
+            '1px solid rgba(128,128,128,.25)">'
+            '<span>%s</span>%s</div>' % (
+                esc(label_en if en else label_fa),
+                _emoji_select_html(
+                    "effect_" + key,
+                    effect_id_for(settings, key),
+                    entries, en, "effect")))
+    return (
+        '<div class="card" style="margin-top:10px">'
+        '<b>%s</b><p class="muted">%s</p>%s%s</div>%s' % (
+            L("✨ افکت پیام تلگرام", "✨ Telegram message effects"),
+            L("برای هر بخش یک افکت انتخاب کنید یا خاموش "
+              "بگذارید؛ پیش‌فرض منوی اصلی 🔥 آتش است و بقیه "
+              "بدون افکت‌اند. اگر تلگرام افکتی را قبول نکند، "
+              "همان پیام بدون افکت ارسال می‌شود. تنظیم این "
+              "ربات جدا از ربات‌های دیگر است.",
+              "Pick an effect per section or leave it off; "
+              "the main menu defaults to 🔥 fire and the rest "
+              "have none. If Telegram rejects an effect, the "
+              "same message is sent without it. This bot's "
+              "setting is independent of other bots."),
+            _emoji_picker_tools(
+                "effect", MESSAGE_EFFECT_CATEGORIES, en),
+            rows, _emoji_picker_js("effect")))
+
+
+def _reactions_picker_html(reactions_now, en):
+    def L(fa, en_text):
+        return en_text if en else fa
+    entries = [(emoji, emoji, name, cat)
+               for emoji, name, cat in REACTION_CATALOG]
+    rows = ""
+    for key, label in REACTION_SECTIONS:
+        rows += (
+            '<div style="display:flex;gap:10px;flex-wrap:wrap;'
+            'align-items:center;justify-content:space-between;'
+            'padding:7px 0;border-top:'
+            '1px solid rgba(128,128,128,.25)">'
+            '<span>%s</span>%s</div>' % (
+                esc(REACTION_LABELS_EN[key] if en else label),
+                _emoji_select_html(
+                    "reaction_" + key,
+                    reactions_now.get(key) or "",
+                    entries, en, "reaction")))
+    return (
+        '<div class="card" style="margin-top:10px">'
+        '<b>%s</b><p class="muted">%s</p>%s%s</div>%s' % (
+            L("😀 ری‌اکشن‌ها", "😀 Reactions"),
+            L("برای هر دستور/بخش یک ری‌اکشن از فهرست کامل "
+              "مجاز تلگرام انتخاب کنید؛ ربات روی پیام کاربر "
+              "همان ایموجی را می‌گذارد.",
+              "Pick one reaction per command/section from "
+              "Telegram's full allowed list; the bot puts "
+              "that emoji on the user message."),
+            _emoji_picker_tools(
+                "reaction", REACTION_CATEGORIES, en),
+            rows, _emoji_picker_js("reaction")))
+
+
 def _render_sales_page(app, req, conn, scope, base, reseller=None,
                        form_error="", form_values=None,
                        form_target="", status=200):
@@ -17484,8 +18425,10 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None,
                      L("آموزش‌های خریدار", "Buyer guides"),
                      edu_rows))
         body += _section_card(
-            L("افزودن/ویرایش آموزش", "Add/edit guide"), base, csrf,
+            L("افزودن/ویرایش آموزش بخش اشتراک DNS",
+              "Add/edit DNS-section guide"), base, csrf,
             "education",
+            '<input type="hidden" name="action" value="add">' +
             _field(L("عنوان", "Title"), "edu_title", "",
                    kind="text") +
             '<label>%s</label><textarea name="edu_body" '
@@ -17496,6 +18439,37 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None,
                 "می‌شود.",
                 "Add and delete here; edit also in bot admin."),
             en, save_label=L("افزودن آموزش", "Add guide"))
+        if scope == MAIN:
+            panel_rows = "".join(
+                '<tr><td>%s</td><td>%s</td><td>'
+                '<form method="post" action="%s">%s'
+                '<input type="hidden" name="section" '
+                'value="education"><button class="btn small ghost" '
+                'name="action" value="panel_remove:%d">%s</button>'
+                '</form></td></tr>' % (
+                    esc(item["title"]), esc(item["body"][:160]),
+                    base, master.csrf_field(csrf), idx,
+                    L("حذف", "Delete"))
+                for idx, item in enumerate(
+                    bot.education_items(settings, lang, "panel")))
+            body += ('<div class="card"><h2>%s</h2>'
+                     '<table class="tbl">%s</table></div>' % (
+                         L("آموزش‌های بخش پنل",
+                           "Panel-section guides"),
+                         panel_rows))
+            body += _section_card(
+                L("افزودن آموزش بخش پنل",
+                  "Add panel-section guide"), base, csrf,
+                "education",
+                '<input type="hidden" name="action" '
+                'value="panel_add">' +
+                _field(L("عنوان", "Title"), "edu_title", "",
+                       kind="text") +
+                '<label>%s</label><textarea name="edu_body" '
+                'rows="4"></textarea>' % L("متن آموزش",
+                                           "Guide text"),
+                en, save_label=L("افزودن آموزش پنل",
+                                 "Add panel guide"))
     elif tab == "features":
         inner = ""
         for key, label in (
@@ -17520,37 +18494,8 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None,
                    "antispam_window",
                    anti.get("window_seconds") or 60)))
         reactions_now = anti.get("reactions") or {}
-        inner += (
-            '<div class="card" style="margin-top:10px">'
-            '<b>%s</b><p class="muted">%s</p>%s</div>' % (
-                L("😀 ری‌اکشن‌ها", "😀 Reactions"),
-                L("برای هر دستور/بخش یک ری‌اکشن انتخاب کنید؛ "
-                  "ربات روی پیام کاربر همان ایموجی را "
-                  "می‌گذارد.",
-                  "Pick one reaction per command/section; the "
-                  "bot puts that emoji on the user message."),
-                "".join(
-                    '<div style="display:flex;gap:10px;'
-                    'align-items:center;justify-content:'
-                    'space-between;padding:7px 0;border-top:'
-                    '1px solid rgba(128,128,128,.25)">'
-                    '<span>%s</span>'
-                    '<select name="reaction_%s" '
-                    'style="min-width:110px;font-size:18px">'
-                    '<option value="">🚫 %s</option>%s'
-                    '</select></div>' % (
-                        esc(label), key, L("خاموش", "Off"),
-                        "".join(
-                            '<option value="%s"%s>%s</option>' % (
-                                emoji,
-                                " selected" if reactions_now.get(
-                                    key) == emoji else "",
-                                emoji)
-                            for emoji in REACTION_EMOJIS))
-                    for key, label in (
-                        (k, REACTION_LABELS_EN[k]) if en
-                        else (k, label)
-                        for k, label in REACTION_SECTIONS))))
+        inner += _effects_picker_html(settings, scope, en)
+        inner += _reactions_picker_html(reactions_now, en)
         body += _section_card(
             L("مرکز وضعیت قابلیت‌ها", "Feature centre"), base,
             csrf, "features", inner, en)
@@ -18007,9 +18952,9 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None,
             save_label=L("افزودن", "Add"))
 
     elif tab == "texts":
-        body += _texts_html(settings, cfg, base, csrf, en)
+        body += _texts_html(settings, cfg, base, csrf, en, scope)
     elif tab == "appearance":
-        body += _appearance_html(settings, cfg, base, csrf, en, sub)
+        body += _appearance_html(settings, cfg, base, csrf, en, sub, scope)
     elif tab == "join":
         rows_html = ""
         for idx, channel in enumerate(cfg.get("join_channels")

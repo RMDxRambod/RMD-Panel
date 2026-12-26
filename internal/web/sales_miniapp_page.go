@@ -741,6 +741,8 @@ function render(){
       sb.used_gb.toFixed(2)+" / "+esc(sb.limit_gb||"∞")+" "+t("gb")+"</div>"+
       (sb.link? "<code>"+esc(sb.link)+"</code>"+
         '<button class="ghost" data-copy-link="'+esc(sb.link)+'">'+esc(t("copyLink"))+'</button>':"")+
+      (sb.dns_primary? '<div class="muted">Primary DNS</div><code>'+esc(sb.dns_primary)+"</code>"+
+        '<div class="muted">Secondary DNS</div><code>'+esc(sb.dns_secondary||sb.dns_primary)+"</code>":"")+
       (sb.register_secret? '<div class="muted">'+esc(t("secretLabel"))+'</div><code>'+esc(sb.register_secret)+"</code>"+
         '<button class="ghost" data-copy-secret="'+esc(sb.register_secret)+'">'+esc(t("copySecret"))+'</button>':"")+
       // Lifetime: renewal would cap it — disabled, labelled lifetime.

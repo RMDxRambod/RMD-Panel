@@ -67,18 +67,27 @@ class BuyTextNoTariffTest(unittest.TestCase):
         self.bot.process_update(msg(111, "/start"))
         self.bot.process_update(cb(111, "ds:rules:accept"))
         self.transport.calls.clear()
-        # Chooser (DNS + panel): no «چه چیزی می‌خرید؟», status
-        # line only, both paths explained, no tariff button.
+        # Two sections, no chooser page and no
+        # «چه چیزی می‌خرید؟»: buy goes straight to the DNS
+        # offers; the panel section explains both models.
+        self.bot.process_update(cb(111, "ds:section:panel"))
+        text = "\n".join(self.sent_texts())
+        self.assertNotIn("چه چیزی می‌خرید؟", text)
+        self.assertIn("👑 بخش خرید پنل", text)
+        self.assertTrue("سرور: آفلاین" in text or
+                        "سرورها: آفلاین" in text, text)
+        self.assertIn("پنل نمایندگی", text)
+        self.assertIn("Pay as you go", text)
+        self.assertIn("دستی", text)
+        self.assertNotIn("VPN", text)
+        self.assertNotIn("کانفیگ", text)
+        self.assertIn("⚡ خرید پنل", self.buttons())
+        self.assert_no_tariff()
+        self.transport.calls.clear()
         self.bot.process_update(cb(111, "ds:buy"))
         text = "\n".join(self.sent_texts())
         self.assertNotIn("چه چیزی می‌خرید؟", text)
         self.assertIn("🛒 خرید اشتراک", text)
-        self.assertTrue("سرور: آفلاین" in text or
-                        "سرورها: آفلاین" in text, text)
-        self.assertIn("🎮 اشتراک DNS گیمینگ", text)
-        self.assertIn("👑 پنل نمایندگی", text)
-        self.assertIn("تست رایگان", text)
-        self.assertIn("🎮 خرید اشتراک DNS", self.buttons())
         self.assert_no_tariff()
         # DNS packages page: full buying guide + status.
         self.transport.calls.clear()
@@ -95,7 +104,7 @@ class BuyTextNoTariffTest(unittest.TestCase):
         # Education keyboard: faq stays, tariff is gone.
         self.transport.calls.clear()
         self.bot.process_update(cb(111, "ds:education"))
-        self.assertTrue(any("سؤالات متداول" in b
+        self.assertTrue(any("سوالات متداول" in b
                             for b in self.buttons()))
         self.assert_no_tariff()
 
@@ -168,7 +177,7 @@ class BuyTextNoTariffTest(unittest.TestCase):
         self.bot.process_update(cb(111, "ds:rules:accept"))
         self.transport.calls.clear()
         self.bot.process_update(cb(111, "ds:tariff"))
-        self.assertIn("🛒 خرید اشتراک DNS", self.buttons())
+        self.assertIn("⚡ خرید اشتراک DNS", self.buttons())
         self.assert_no_tariff()
 
     def test_catalogs_web_panel_and_miniapp_have_no_tariff(self):

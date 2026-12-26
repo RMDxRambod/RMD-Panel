@@ -28,6 +28,7 @@ import ReauthModal, { type Reauth } from '../components/ReauthModal'
 import { PageHeader } from '../components/ui'
 import { errText } from '../lib/panel'
 import { SALES_TREE, salesHref } from '../lib/salesTree'
+import { EFFECT_CATEGORIES, EFFECT_SECTIONS, TELEGRAM_EFFECTS, TELEGRAM_REACTIONS } from '../lib/telegramEffects'
 import { fmtNum, fmtUnixDateTime, localeNumberProps, statusLabel } from '../lib/locale'
 import SalesBotSection from './settings/panelSections/SalesBotSection'
 import CapInput from '../components/CapInput'
@@ -2075,12 +2076,183 @@ const REACTION_SECTIONS: Array<[string, string, string]> = [
   ['support', 'Support', 'پشتیبانی'],
   ['message', 'Any message', 'هر پیام'],
 ]
-const REACTIONS = ['', '❤', '👍', '🔥', '🎉', '👏', '😍', '🤩', '🙏', '💯', '⚡']
+
+// EffectPicker: per-section Telegram message effect, chosen from
+// the full official animated-effect list (122) plus off/default,
+// with search, category filter and a live preview. Premium effects
+// may be refused for a non-Premium bot owner; the bot then sends
+// the same message without the effect.
+function EffectPicker({ ctx }: { ctx: Ctx }) {
+  const { L, fa } = ctx
+  const effects: Record<string, string> = ctx.shop.message_effects ?? {}
+  const [q, setQ] = useState('')
+  const [cat, setCat] = useState('')
+  const visible = TELEGRAM_EFFECTS.filter(
+    (e) => (!cat || e.cat === cat) && (!q || e.fa.includes(q) || e.emoji.includes(q) || e.id.includes(q)),
+  )
+  const setEffect = (section: string, v: string) => {
+    const next = { ...effects }
+    if (v === '__default') delete next[section]
+    else next[section] = v
+    ctx.set({ message_effects: next })
+  }
+  return (
+    <>
+      <Typography.Text strong>{L('Message effects (per section)', 'افکت پیام تلگرام (برای هر بخش)')}</Typography.Text>
+      <Typography.Text type="secondary">
+        {L(
+          'Default: fire on the main menu, off elsewhere. Premium effects need Telegram Premium on the bot owner account; if Telegram refuses one, the message is sent without the effect.',
+          'پیش‌فرض: منوی اصلی 🔥 آتش و بقیهٔ بخش‌ها خاموش. افکت‌های پریمیوم به تلگرام پریمیوم صاحب ربات نیاز دارند؛ اگر تلگرام رد کند، پیام بدون افکت ارسال می‌شود.',
+        )}
+      </Typography.Text>
+      <Space wrap>
+        <Input.Search
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder={L('Search effects…', 'جست‌وجوی افکت…')}
+          aria-label={L('Search effects', 'جست‌وجوی افکت')}
+          style={{ width: 220 }}
+        />
+        <Select
+          value={cat}
+          onChange={setCat}
+          style={{ width: 180 }}
+          aria-label={L('Effect category', 'دسته‌بندی افکت')}
+          options={[
+            { value: '', label: L('All categories', 'همهٔ دسته‌ها') },
+            ...Object.entries(EFFECT_CATEGORIES).map(([k, v]) => ({ value: k, label: fa ? v : k })),
+          ]}
+        />
+        <Typography.Text type="secondary">
+          {visible.length} / {TELEGRAM_EFFECTS.length}
+        </Typography.Text>
+      </Space>
+      {grid(
+        <>
+          {EFFECT_SECTIONS.map(([k, en, faText]) => {
+            const stored = effects[k]
+            const value = stored === undefined ? '__default' : stored
+            const current =
+              stored && stored !== 'off'
+                ? TELEGRAM_EFFECTS.find((e) => e.id === stored)
+                : stored === undefined && k === 'main_menu'
+                  ? TELEGRAM_EFFECTS[0]
+                  : undefined
+            return (
+              <Field key={k} label={fa ? faText : en}>
+                <Space orientation="vertical" size={4} style={{ width: '100%' }}>
+                  <Select
+                    value={value}
+                    onChange={(v) => setEffect(k, v)}
+                    style={{ width: '100%' }}
+                    showSearch
+                    optionFilterProp="label"
+                    aria-label={fa ? faText : en}
+                    options={[
+                      {
+                        value: '__default',
+                        label:
+                          k === 'main_menu'
+                            ? L('Default (🔥 Fire)', 'پیش‌فرض (🔥 آتش)')
+                            : L('Default (off)', 'پیش‌فرض (خاموش)'),
+                      },
+                      { value: 'off', label: L('Off', 'خاموش') },
+                      ...visible.map((e) => ({
+                        value: e.id,
+                        label: `${e.emoji} ${fa ? e.fa : e.fa} · ${fa ? EFFECT_CATEGORIES[e.cat] : e.cat}${e.free ? '' : ' · Premium'}`,
+                      })),
+                    ]}
+                  />
+                  <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+                    {current
+                      ? `${L('Preview', 'پیش‌نمایش')}: ${current.emoji} ${current.fa}${current.free ? '' : ' · Premium'}`
+                      : `${L('Preview', 'پیش‌نمایش')}: ${L('no effect', 'بدون افکت')}`}
+                  </Typography.Text>
+                </Space>
+              </Field>
+            )
+          })}
+        </>,
+      )}
+    </>
+  )
+}
+
+// ReactionPicker: the full ReactionTypeEmoji list (73) with search,
+// category filter, Persian names and preview.
+function ReactionPicker({ ctx }: { ctx: Ctx }) {
+  const { L, fa } = ctx
+  const reactions: Record<string, string> = ctx.shop.reactions ?? {}
+  const [q, setQ] = useState('')
+  const [cat, setCat] = useState('')
+  const visible = TELEGRAM_REACTIONS.filter(
+    (r) => (!cat || r.cat === cat) && (!q || r.fa.includes(q) || r.emoji.includes(q)),
+  )
+  return (
+    <>
+      <Typography.Text strong>{L('Reactions on user messages', 'ری‌اکشن ربات روی پیام کاربر')}</Typography.Text>
+      <Space wrap>
+        <Input.Search
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder={L('Search reactions…', 'جست‌وجوی ری‌اکشن…')}
+          aria-label={L('Search reactions', 'جست‌وجوی ری‌اکشن')}
+          style={{ width: 220 }}
+        />
+        <Select
+          value={cat}
+          onChange={setCat}
+          style={{ width: 180 }}
+          aria-label={L('Reaction category', 'دسته‌بندی ری‌اکشن')}
+          options={[
+            { value: '', label: L('All categories', 'همهٔ دسته‌ها') },
+            ...Object.entries(EFFECT_CATEGORIES).map(([k, v]) => ({ value: k, label: fa ? v : k })),
+          ]}
+        />
+        <Typography.Text type="secondary">
+          {visible.length} / {TELEGRAM_REACTIONS.length}
+        </Typography.Text>
+      </Space>
+      {grid(
+        <>
+          {REACTION_SECTIONS.map(([k, en, faText]) => {
+            const current = TELEGRAM_REACTIONS.find((r) => r.emoji === reactions[k])
+            return (
+              <Field key={k} label={fa ? faText : en}>
+                <Space orientation="vertical" size={4} style={{ width: '100%' }}>
+                  <Select
+                    value={reactions[k] ?? ''}
+                    onChange={(v) => ctx.set({ reactions: { ...reactions, [k]: v } })}
+                    style={{ width: '100%' }}
+                    showSearch
+                    optionFilterProp="label"
+                    aria-label={fa ? faText : en}
+                    options={[
+                      { value: '', label: L('None', 'هیچ‌کدام') },
+                      ...visible.map((r) => ({
+                        value: r.emoji,
+                        label: `${r.emoji} ${r.fa} · ${fa ? EFFECT_CATEGORIES[r.cat] : r.cat}`,
+                      })),
+                    ]}
+                  />
+                  <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
+                    {current
+                      ? `${L('Preview', 'پیش‌نمایش')}: ${current.emoji} ${current.fa}`
+                      : `${L('Preview', 'پیش‌نمایش')}: ${L('no reaction', 'بدون ری‌اکشن')}`}
+                  </Typography.Text>
+                </Space>
+              </Field>
+            )
+          })}
+        </>,
+      )}
+    </>
+  )
+}
 
 function Features({ ctx }: { ctx: Ctx }) {
   const { L, fa } = ctx
   const features = ctx.shop.features ?? {}
-  const reactions = ctx.shop.reactions ?? {}
   return (
     <Card>
       <Space orientation="vertical" size={16} style={{ width: '100%' }}>
@@ -2104,21 +2276,8 @@ function Features({ ctx }: { ctx: Ctx }) {
             <Num ctx={ctx} k="antispam_window" label={L('Antispam: window (seconds)', 'آنتی‌اسپم: بازه (ثانیه)')} min={0} />
           </>,
         )}
-        <Typography.Text strong>{L('Reactions', 'ری‌اکشن‌ها')}</Typography.Text>
-        {grid(
-          <>
-            {REACTION_SECTIONS.map(([k, en, faText]) => (
-              <Field key={k} label={fa ? faText : en}>
-                <Select
-                  value={reactions[k] ?? ''}
-                  onChange={(v) => ctx.set({ reactions: { ...reactions, [k]: v } })}
-                  style={{ width: '100%' }}
-                  options={REACTIONS.map((r) => ({ value: r, label: r || L('None', 'هیچ‌کدام') }))}
-                />
-              </Field>
-            ))}
-          </>,
-        )}
+        <EffectPicker ctx={ctx} />
+        <ReactionPicker ctx={ctx} />
         <SaveBar ctx={ctx} />
       </Space>
     </Card>
@@ -2271,6 +2430,8 @@ const TEXT_CATALOG: Array<[string, string, string]> = [
   ['panel_intro', 'Panel intro', 'مقدمهٔ پنل'],
   ['trust_intro', 'Trust intro', 'مقدمهٔ کانال اعتماد'],
   ['delivery_footer', 'Delivery footer', 'پانویس تحویل'],
+  ['menu_dns_text', 'DNS section menu text', 'متن بخش خرید اشتراک DNS'],
+  ['menu_panel_text', 'Panel section menu text', 'متن بخش خرید پنل'],
 ]
 
 function Texts({ ctx }: { ctx: Ctx }) {
@@ -2370,9 +2531,27 @@ function LayoutPage({ ctx, kind, hideSave }: { ctx: Ctx; kind: 'menu' | 'profile
     })
   const visible = order.filter((k) => !hidden.includes(k))
   const cols = layout.columns ?? 2
+  const sectionRows: string[][] = [
+    ['buy'],
+    ['mysubs', 'wallet'],
+    ['support', 'trial'],
+    ['panel'],
+    ['education', 'faq'],
+    ['referral'],
+    ['miniapp'],
+    ['language'],
+  ]
   return (
     <Card>
       <Space orientation="vertical" size={14} style={{ width: '100%' }}>
+        {kind === 'menu' && (
+          <Typography.Text type="secondary">
+            {L(
+              'The main menu has two fixed sections (DNS subscription by default, panel section one tap away; reseller bots show only the subscription section). A stored legacy order/columns value is kept but no longer reshuffles these rows; hidden items and button styles still apply.',
+              'منوی اصلی دو بخش ثابت دارد (پیش‌فرض بخش خرید اشتراک DNS و بخش خرید پنل با یک لمس؛ ربات نماینده فقط بخش اشتراک را نشان می‌دهد). ترتیب/ستون ذخیره‌شدهٔ قدیمی حفظ می‌شود ولی دیگر این ردیف‌ها را جابه‌جا نمی‌کند؛ آیتم‌های مخفی و استایل دکمه‌ها همچنان اعمال می‌شوند.',
+            )}
+          </Typography.Text>
+        )}
         {kind === 'menu' && (
           <Field label={L('Columns', 'تعداد ستون')}>
             <Select
@@ -2397,6 +2576,30 @@ function LayoutPage({ ctx, kind, hideSave }: { ctx: Ctx; kind: 'menu' | 'profile
         ))}
         <div>
           <Typography.Text type="secondary">{L('Live preview', 'پیش‌نمایش زنده')}</Typography.Text>
+          {kind === 'menu' && (
+            <div style={{ display: 'grid', gap: 8, marginTop: 8, maxWidth: 520 }}>
+              {sectionRows.map((row, ri) => (
+                <div key={ri} style={{ display: 'grid', gridTemplateColumns: `repeat(${row.length}, 1fr)`, gap: 8 }}>
+                  {row
+                    .filter((k) => !hidden.includes(k))
+                    .map((k) => (
+                      <div
+                        key={k}
+                        style={{
+                          border: '1px solid rgba(148,163,184,0.4)',
+                          borderRadius: 10,
+                          padding: '8px 10px',
+                          textAlign: 'center',
+                        }}
+                      >
+                        {k === 'buy' ? '⚡ ' : ''}
+                        {labelOf(k)}
+                      </div>
+                    ))}
+                </div>
+              ))}
+            </div>
+          )}
           <div
             style={{
               display: 'grid',

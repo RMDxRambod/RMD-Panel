@@ -1149,6 +1149,10 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		if secret := rt.deliveryRegisterSecret(client); secret != "" {
 			entry["register_secret"] = secret
 		}
+		if primary, secondary := rt.ws.dnsPairForClient(client, rt.ws.settings.GetPublicIP()); primary != "" {
+			entry["dns_primary"] = primary
+			entry["dns_secondary"] = secondary
+		}
 		entry["registered_ips"] = client.AllowedIPs
 		entry["auto_renew"] = sub.AutoRenew
 		entry["auto_renew_max_amount"] = sub.AutoRenewMaxAmount

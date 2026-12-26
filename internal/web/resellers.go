@@ -140,6 +140,10 @@ type resellerView struct {
 	// ManualTrafficUsedBytes is the manual term's consumed
 	// volume (cap: traffic_cap_bytes, 0 = unlimited).
 	ManualTrafficUsedBytes int64 `json:"manual_traffic_used_bytes"`
+	// The reseller bot's own message effects / reactions (separate
+	// from the master bot's; stored in its scoped shop config).
+	BotMessageEffects map[string]string `json:"bot_message_effects,omitempty"`
+	BotReactions      map[string]string `json:"bot_reactions,omitempty"`
 }
 
 func (ws *WebServer) viewReseller(r *database.Reseller, now int64) resellerView {
@@ -159,7 +163,13 @@ func (ws *WebServer) viewReseller(r *database.Reseller, now int64) resellerView 
 			}
 		}
 	}
-	return buildResellerView(r, wallet, active, users, ws.loadPaygSettings())
+	v := buildResellerView(r, wallet, active, users, ws.loadPaygSettings())
+	if st := ws.loadSalesBotStateForScope(r.ID); st != nil {
+		st.Shop.ensure()
+		v.BotMessageEffects = st.Shop.MessageEffects
+		v.BotReactions = st.Shop.Reactions
+	}
+	return v
 }
 
 func buildResellerView(r *database.Reseller, wallet *database.ResellerWallet, active bool, users int, prices paygSettings) resellerView {
@@ -1793,27 +1803,29 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 // --- reseller brand / bot settings ----------------------------------------------
 
 type resellerSettingsInput struct {
-	BrandName          string `json:"brand_name"`
-	NeonColor          string `json:"neon_color"`
-	SubSlogan          string `json:"sub_slogan"`
-	SubDomain          string `json:"sub_domain"`
-	SubThemeMode       string `json:"sub_theme_mode"`
-	SubBgColor         string `json:"sub_bg_color"`
-	SubThemeID         string `json:"sub_theme_id"`
-	BotToken           string `json:"bot_token"`
-	ClearBotToken      bool   `json:"clear_bot_token"`
-	BotEnabled         *bool  `json:"bot_enabled"`
-	BotAdminTelegramID string `json:"bot_admin_telegram_id"`
-	BotCardNumber      string `json:"bot_card_number"`
-	BotCardHolder      string `json:"bot_card_holder"`
-	BotSupport         string `json:"bot_support"`
-	BotWelcome         string `json:"bot_welcome"`
-	BotRules           string `json:"bot_rules"`
-	BotFAQ             string `json:"bot_faq"`
-	BotTrialDays       int    `json:"bot_trial_days"`
-	BotReferralPercent int    `json:"bot_referral_percent"`
-	BotBanner          string `json:"bot_banner"`
-	BotPauseDNS        *bool  `json:"bot_pause_dns"`
+	BrandName          string            `json:"brand_name"`
+	NeonColor          string            `json:"neon_color"`
+	SubSlogan          string            `json:"sub_slogan"`
+	SubDomain          string            `json:"sub_domain"`
+	SubThemeMode       string            `json:"sub_theme_mode"`
+	SubBgColor         string            `json:"sub_bg_color"`
+	SubThemeID         string            `json:"sub_theme_id"`
+	BotToken           string            `json:"bot_token"`
+	ClearBotToken      bool              `json:"clear_bot_token"`
+	BotEnabled         *bool             `json:"bot_enabled"`
+	BotAdminTelegramID string            `json:"bot_admin_telegram_id"`
+	BotCardNumber      string            `json:"bot_card_number"`
+	BotCardHolder      string            `json:"bot_card_holder"`
+	BotSupport         string            `json:"bot_support"`
+	BotWelcome         string            `json:"bot_welcome"`
+	BotRules           string            `json:"bot_rules"`
+	BotFAQ             string            `json:"bot_faq"`
+	BotTrialDays       int               `json:"bot_trial_days"`
+	BotReferralPercent int               `json:"bot_referral_percent"`
+	BotBanner          string            `json:"bot_banner"`
+	BotPauseDNS        *bool             `json:"bot_pause_dns"`
+	BotMessageEffects  map[string]string `json:"bot_message_effects"`
+	BotReactions       map[string]string `json:"bot_reactions"`
 	// NodeMode in a reseller payload is deliberately ignored: the
 	// server mode is master-admin only, the buyer never chooses it.
 	NodeMode string `json:"node_mode"`
@@ -1987,6 +1999,22 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 		if saveErr != nil {
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, saveErr)
 			return
+		}
+		if present("bot_message_effects") || present("bot_reactions") {
+			// The reseller bot's own effects/reactions live in its
+			// scoped shop config, separate from the master bot.
+			ws.salesBotMu.Lock()
+			if st, err := ws.loadSalesBotStateForScopeErr(reseller.ID); err == nil && st != nil {
+				st.Shop.ensure()
+				if present("bot_message_effects") {
+					st.Shop.MessageEffects = sanitizeMessageEffects(in.BotMessageEffects)
+				}
+				if present("bot_reactions") {
+					st.Shop.Reactions = sanitizeReactions(in.BotReactions)
+				}
+				_ = ws.saveSalesBotStateForScope(reseller.ID, st)
+			}
+			ws.salesBotMu.Unlock()
 		}
 		if tokenChanged || reseller.BotEnabled {
 			ws.reconcileResellerBot(r.Context(), reseller)

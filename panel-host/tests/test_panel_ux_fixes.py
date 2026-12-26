@@ -224,10 +224,10 @@ class PanelUxTest(unittest.TestCase):
         bot.process_update(cb(999, "ds:adm:sec:shop",
                               username="admin"))
         self.assertIn("ds:adm", self.callbacks())
-        # Buyer: offers back to buy chooser in both mode.
+        # Buyer: DNS offers back to the DNS section menu.
         self.accept(bot)
         bot.process_update(cb(111, "ds:offers:dns"))
-        self.assertIn("ds:buy", self.callbacks())
+        self.assertIn("ds:menu", self.callbacks())
 
     def test_appearance_only_web_drag_upload_colors(self):
         bot = self.main_bot()

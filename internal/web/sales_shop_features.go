@@ -588,14 +588,9 @@ func (rt *salesBotRuntime) antispamBlocked(userID int64) bool {
 	return len(hits) > shop.AntispamMax
 }
 
-var allowedReactions = map[string]bool{
-	"❤": true, "👍": true, "🔥": true, "🎉": true, "👏": true,
-	"😍": true, "🤩": true, "🙏": true, "💯": true, "⚡": true,
-}
-
 func (rt *salesBotRuntime) react(chatID, messageID int64, section string) {
-	emoji := strings.TrimSpace(rt.shop().Reactions[section])
-	if emoji == "" || !allowedReactions[emoji] || messageID == 0 {
+	emoji := normalizeReactionEmoji(rt.shop().Reactions[section])
+	if emoji == "" || messageID == 0 {
 		return
 	}
 	_ = rt.telegramSend("setMessageReaction", map[string]any{
@@ -969,6 +964,7 @@ func (ws *WebServer) sendPhotoBytes(ctx context.Context, token string, chatID in
 // --- education / custom buttons ---------------------------------------------
 
 func (rt *salesBotRuntime) showEducation(chatID int64, lang string) {
+	rt.markEffect("education")
 	lines := []string{"📚 <b>" + sbEsc(rt.catalogText("education_intro", lang)) + "</b>", ""}
 	rows := [][]map[string]any{}
 	for i, g := range rt.shop().Education {

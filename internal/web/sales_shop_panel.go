@@ -1591,6 +1591,7 @@ func (rt *salesBotRuntime) settlePanelOrder(order *salesBotOrder) error {
 		order.PanelClientID = reseller.ID
 		order.UpdatedAt = rt.now
 		rt.saveState()
+		rt.markEffect("delivery_panel")
 		_ = rt.sendHTML(order.TelegramUserID, rt.panelDeliveryText(lang, reseller, ""),
 			inlineKeyboard(sbMainRow(lang)))
 		return nil
@@ -1613,6 +1614,7 @@ func (rt *salesBotRuntime) settlePanelOrder(order *salesBotOrder) error {
 		order.PanelClientID = reseller.ID
 		order.UpdatedAt = rt.now
 		rt.saveState()
+		rt.markEffect("delivery_panel")
 		_ = rt.sendHTML(order.TelegramUserID, rt.panelDeliveryText(lang, reseller, password),
 			inlineKeyboard(sbMainRow(lang)))
 		return nil
@@ -1911,6 +1913,9 @@ func (rt *salesBotRuntime) createPanelOrderProductCoupon(u *salesBotUser, kind, 
 // --- panel screens / callbacks (master bot) -----------------------------------
 
 func (rt *salesBotRuntime) showPanel(chatID int64, lang string, u *salesBotUser) {
+	if rt.nextEffectSection == "" {
+		rt.markEffect("buy_panel")
+	}
 	u.clearSession()
 	if rt.salesPaused(true) && !rt.isAdmin(u.ID) && rt.ws.resellerByTelegramID(u.ID) == nil {
 		rt.showPaused(chatID, lang)
@@ -2025,6 +2030,7 @@ func (rt *salesBotRuntime) showPanel(chatID int64, lang string, u *salesBotUser)
 }
 
 func (rt *salesBotRuntime) showPanelPayChoice(chatID int64, lang string, u *salesBotUser, kind, productID string, amount int64) {
+	rt.markEffect("buy_panel")
 	u.SessionState = "panel_pay_choice"
 	u.Session = salesBotSession{Kind: kind, TopupAmount: amount, PanelProductID: productID}
 	rt.touchSession(u)

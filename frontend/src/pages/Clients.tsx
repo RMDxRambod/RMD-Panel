@@ -423,7 +423,7 @@ export default function Clients() {
     // client there is no local fallback: copying nothing beats
     // leaking the master domain.
     copyClient: async (c, kind) => {
-      let backend: { portal?: string; reg?: string; doh?: string } | undefined
+      let backend: { portal?: string; reg?: string; doh?: string; dnsPrimary?: string; dnsSecondary?: string } | undefined
       try {
         // The dashboard session rides along: the backend serves the
         // per-client owner links to an owner session even when the
@@ -433,8 +433,8 @@ export default function Clients() {
           headers: { Authorization: `Bearer ${getToken()}` },
         })
         if (res.ok) {
-          const data = (await res.json()) as { subscription_link?: string; register_link?: string; doh_url?: string }
-          backend = { portal: data.subscription_link, reg: data.register_link, doh: data.doh_url }
+          const data = (await res.json()) as { subscription_link?: string; register_link?: string; doh_url?: string; server_dns?: string; server_dns_secondary?: string }
+          backend = { portal: data.subscription_link, reg: data.register_link, doh: data.doh_url, dnsPrimary: data.server_dns, dnsSecondary: data.server_dns_secondary }
         }
       } catch {
         backend = undefined

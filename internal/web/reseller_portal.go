@@ -52,7 +52,7 @@ func (ws *WebServer) serveResellerPortal(w http.ResponseWriter, r *http.Request,
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write([]byte(resellerPortalPage))
+		_, _ = w.Write([]byte(strings.Replace(resellerPortalPage, "__TG_CATALOG__", telegramCatalogJSON(true), 1)))
 		return true
 	case strings.HasPrefix(p, "/reseller/api/"):
 		suffix := strings.TrimPrefix(p, "/reseller/api/")
@@ -171,7 +171,7 @@ domainHttpsOk:'دامنه به HTTPS پاسخ داد.',domainHttpsFail:'دامن
 themeMode:'حالت تم اشتراک',dark:'تیره',light:'روشن',bgColor:'رنگ پس‌زمینهٔ اشتراک',theme:'تم صفحهٔ اشتراک',themeDefault:'پیش‌فرض پنل',locked:'برند اشتراک شما توسط مدیر قفل شده و قابل تغییر نیست؛ تنظیمات ربات همچنان قابل ویرایش است.',
 bot:'ربات فروش شما',botEnabled:'ربات فعال',botToken:'توکن ربات (فقط برای ثبت/تعویض؛ خالی یعنی بدون تغییر)',hasToken:'توکن ثبت شده است',noToken:'توکنی ثبت نشده است',clearToken:'حذف توکن ربات',
 botAdmin:'آیدی عددی تلگرام مدیر ربات',cardNumber:'شمارهٔ کارت',cardHolder:'نام صاحب کارت',support:'پشتیبانی (آیدی یا متن)',welcome:'متن خوش‌آمد',rules:'قوانین',faq:'پرسش‌های پرتکرار',
-trialDays:'روز تست رایگان ربات',referral:'درصد کمیسیون زیرمجموعه',banner:'بنر (متن/لینک)',pauseDns:'توقف فروش DNS در ربات',saveSettings:'ذخیرهٔ تنظیمات',saved:'ذخیره شد',
+trialDays:'روز تست رایگان ربات',referral:'درصد کمیسیون زیرمجموعه',banner:'بنر (متن/لینک)',pauseDns:'توقف فروش DNS در ربات',effects:'افکت پیام تلگرام (هر بخش)',reactions:'ری‌اکشن ربات روی پیام کاربر',searchFx:'جست‌وجو…',allCats:'همهٔ دسته‌ها',fxOff:'خاموش',fxDefault:'پیش‌فرض',fxNone:'هیچ‌کدام',fxPreview:'پیش‌نمایش',fxNote:'پیش‌فرض منوی اصلی 🔥 آتش و بقیه خاموش است. اگر تلگرام افکت پریمیوم را رد کند پیام بدون افکت ارسال می‌شود.',saveSettings:'ذخیرهٔ تنظیمات',saved:'ذخیره شد',
 salesUsers:'کاربران ربات',orders:'سفارش‌ها',noOrders:'هنوز سفارشی نیست.',orderKind:'نوع',orderStatus:'وضعیت',price:'مبلغ',buyer:'خریدار (تلگرام)',totalOrders:'مجموع سفارش‌ها',botOff:'ربات فروش فعال نیست؛ از تنظیمات توکن را ثبت و فعالش کنید.',botOn:'ربات فعال است',goSettings:'رفتن به تنظیمات ربات',
 renewal:'تمدید',purchase:'خرید',other:'سایر'},
 en:{login:'Panel sign-in',username:'Username',password:'Password',enter:'Sign in',badLogin:'Wrong username or password.',netErr:'Connection failed; try again.',panel:'Your panel',refresh:'Refresh',logout:'Sign out',lang:'فارسی',
@@ -211,7 +211,7 @@ domainHttpsOk:'The domain answered over HTTPS.',domainHttpsFail:'The domain does
 themeMode:'Subscription theme mode',dark:'Dark',light:'Light',bgColor:'Subscription background colour',theme:'Subscription page theme',themeDefault:'Panel default',locked:'Your subscription brand is locked by the admin; bot settings stay editable.',
 bot:'Your sales bot',botEnabled:'Bot enabled',botToken:'Bot token (only to set/replace; empty = unchanged)',hasToken:'A token is registered',noToken:'No token registered',clearToken:'Remove bot token',
 botAdmin:'Bot admin Telegram numeric ID',cardNumber:'Card number',cardHolder:'Card holder name',support:'Support (ID or text)',welcome:'Welcome text',rules:'Rules',faq:'FAQ',
-trialDays:'Bot free-trial days',referral:'Referral commission percent',banner:'Banner (text/link)',pauseDns:'Pause DNS sales in the bot',saveSettings:'Save settings',saved:'Saved',
+trialDays:'Bot free-trial days',referral:'Referral commission percent',banner:'Banner (text/link)',pauseDns:'Pause DNS sales in the bot',effects:'Telegram message effects (per section)',reactions:'Bot reactions on user messages',searchFx:'Search…',allCats:'All categories',fxOff:'Off',fxDefault:'Default',fxNone:'None',fxPreview:'Preview',fxNote:'Default: fire on the main menu, off elsewhere. If Telegram refuses a Premium effect, the message is sent without it.',saveSettings:'Save settings',saved:'Saved',
 salesUsers:'Bot users',orders:'Orders',noOrders:'No orders yet.',orderKind:'Kind',orderStatus:'Status',price:'Amount',buyer:'Buyer (Telegram)',totalOrders:'Orders total',botOff:'The sales bot is not enabled; register the token and enable it in Settings.',botOn:'Bot is enabled',goSettings:'Go to bot settings',
 renewal:'Renewal',purchase:'Purchase',other:'Other'}
 };
@@ -455,6 +455,32 @@ function nodesHtml(){var mode=(S.nodes&&S.nodes.node_mode)||reseller().node_mode
   '<button type="submit" '+(S.busy?'disabled':'')+'>'+t('createGw')+'</button></form></div>';
   h+=gateways().length?gateways().map(gatewayCard).join(''):'<div class="card muted">'+t('noGateways')+'</div>';
   return h;}
+
+var TG=__TG_CATALOG__;
+var fxFilter={q:'',cat:''};
+function fxVisible(list){return list.filter(function(x){return(!fxFilter.cat||x.cat===fxFilter.cat)&&(!fxFilter.q||x.fa.indexOf(fxFilter.q)>=0||x.emoji.indexOf(fxFilter.q)>=0);});}
+function fxCatOpts(){var h='<option value="">'+t('allCats')+'</option>';for(var k in TG.categories)h+='<option value="'+k+'"'+(fxFilter.cat===k?' selected':'')+'>'+esc(S.lang==='en'?k:TG.categories[k])+'</option>';return h;}
+function fxFilterHtml(){return '<div class="row"><span><input id="fx-q" placeholder="'+t('searchFx')+'" value="'+esc(fxFilter.q)+'"></span><span><select id="fx-cat">'+fxCatOpts()+'</select></span></div>';}
+function effectsHtml(s){var cur=s.bot_message_effects||{};var vis=fxVisible(TG.effects);
+  var h='<h3>'+t('effects')+'</h3><p class="muted">'+t('fxNote')+'</p>'+fxFilterHtml()+'<div class="row">';
+  TG.sections.forEach(function(sec){var stored=cur[sec.key];var val=stored===undefined?'__default':stored;
+    var curItem=null;TG.effects.forEach(function(e){if(e.id===stored)curItem=e;});
+    if(!curItem&&stored===undefined&&sec.key==='main_menu')curItem=TG.effects[0];
+    h+='<span><label for="fx-'+sec.key+'">'+esc(S.lang==='en'?sec.en:sec.fa)+'</label><select id="fx-'+sec.key+'" data-fx="'+sec.key+'">'+
+    '<option value="__default"'+(val==='__default'?' selected':'')+'>'+t('fxDefault')+(sec.key==='main_menu'?' (🔥)':'')+'</option>'+
+    '<option value="off"'+(val==='off'?' selected':'')+'>'+t('fxOff')+'</option>'+
+    vis.map(function(e){return '<option value="'+e.id+'"'+(val===e.id?' selected':'')+'>'+e.emoji+' '+esc(e.fa)+' · '+esc(S.lang==='en'?e.cat:TG.categories[e.cat])+(e.free?'':' · Premium')+'</option>';}).join('')+
+    '</select><span class="muted">'+t('fxPreview')+': '+(curItem?curItem.emoji+' '+esc(curItem.fa):t('fxOff'))+'</span></span>';});
+  return h+'</div>';}
+function reactionsHtml(s){var cur=s.bot_reactions||{};var vis=fxVisible(TG.reactions);
+  var h='<h3>'+t('reactions')+'</h3><div class="row">';
+  TG.reaction_sections.forEach(function(sec){var val=cur[sec.key]||'';var curItem=null;
+    TG.reactions.forEach(function(r){if(r.emoji===val)curItem=r;});
+    h+='<span><label for="rx-'+sec.key+'">'+esc(S.lang==='en'?sec.en:sec.fa)+'</label><select id="rx-'+sec.key+'" data-rx="'+sec.key+'">'+
+    '<option value=""'+(!val?' selected':'')+'>'+t('fxNone')+'</option>'+
+    vis.map(function(r){return '<option value="'+r.emoji+'"'+(val===r.emoji?' selected':'')+'>'+r.emoji+' '+esc(r.fa)+' · '+esc(S.lang==='en'?r.cat:TG.categories[r.cat])+'</option>';}).join('')+
+    '</select><span class="muted">'+t('fxPreview')+': '+(curItem?curItem.emoji+' '+esc(curItem.fa):t('fxNone'))+'</span></span>';});
+  return h+'</div>';}
 function settingsHtml(){var s=S.settings||reseller();var locked=!!s.sub_locked;var dis=locked?' disabled':'';
   var themeOpts=THEMES.map(function(x){var label=x[0]===''?t('themeDefault'):x[1];
     return '<option value="'+esc(x[0])+'"'+(x[0]===(s.sub_theme_id||'')?' selected':'')+'>'+esc(label)+'</option>';}).join('');
@@ -485,6 +511,7 @@ function settingsHtml(){var s=S.settings||reseller();var locked=!!s.sub_locked;v
   '<label for="s-welcome">'+t('welcome')+'</label><textarea id="s-welcome">'+esc(s.bot_welcome||'')+'</textarea>'+
   '<label for="s-rules">'+t('rules')+'</label><textarea id="s-rules">'+esc(s.bot_rules||'')+'</textarea>'+
   '<label for="s-faq">'+t('faq')+'</label><textarea id="s-faq">'+esc(s.bot_faq||'')+'</textarea>'+
+  effectsHtml(s)+reactionsHtml(s)+
   '<button type="submit" '+(S.busy?'disabled':'')+'>'+t('saveSettings')+'</button></div></form>';}
 function salesHtml(){var s=S.sales||{};var orders=s.orders||[];
   var total=orders.reduce(function(a,o){return a+(o.price||0);},0);
@@ -510,8 +537,19 @@ function after(r,msg){if(r.ok){say(msg||t('done'));return loadAll();}
   say(errText(r),true);render(true);return Promise.resolve();}
 function val(id){var el=document.getElementById(id);return el?el.value.trim():'';}
 function numVal(id){return Number(val(id))||0;}
-document.addEventListener('input',function(e){if(e.target&&e.target.getAttribute&&e.target.getAttribute('data-search')){S.search=e.target.value;
+function fxRefilter(){var visE=fxVisible(TG.effects),visR=fxVisible(TG.reactions);
+  document.querySelectorAll('[data-fx]').forEach(function(el){var v=el.value;var sec=el.getAttribute('data-fx');
+    el.innerHTML='<option value="__default">'+t('fxDefault')+(sec==='main_menu'?' (🔥)':'')+'</option><option value="off">'+t('fxOff')+'</option>'+
+    visE.map(function(e){return '<option value="'+e.id+'">'+e.emoji+' '+esc(e.fa)+' · '+esc(S.lang==='en'?e.cat:TG.categories[e.cat])+(e.free?'':' · Premium')+'</option>';}).join('');
+    el.value=[].some.call(el.options,function(o){return o.value===v;})?v:'__default';});
+  document.querySelectorAll('[data-rx]').forEach(function(el){var v=el.value;
+    el.innerHTML='<option value="">'+t('fxNone')+'</option>'+
+    visR.map(function(r){return '<option value="'+r.emoji+'">'+r.emoji+' '+esc(r.fa)+' · '+esc(S.lang==='en'?r.cat:TG.categories[r.cat])+'</option>';}).join('');
+    el.value=[].some.call(el.options,function(o){return o.value===v;})?v:'';});}
+document.addEventListener('input',function(e){if(e.target&&e.target.id==='fx-q'){fxFilter.q=e.target.value;fxRefilter();return;}
+  if(e.target&&e.target.getAttribute&&e.target.getAttribute('data-search')){S.search=e.target.value;
   var pos=e.target.selectionStart;render(true);var q=document.getElementById('q');if(q){q.focus();try{q.setSelectionRange(pos,pos);}catch(_){}}}});
+document.addEventListener('change',function(e){if(e.target&&e.target.id==='fx-cat'){fxFilter.cat=e.target.value;fxRefilter();}});
 document.addEventListener('submit',function(e){var f=e.target;if(!f.getAttribute||!f.getAttribute('data-form'))return;e.preventDefault();
   var kind=f.getAttribute('data-form'),id=f.getAttribute('data-id')||'';S.busy=true;
   var done=function(p){return p.then(function(){S.busy=false;render(true);},function(){S.busy=false;say(t('netErr'),true);render(true);});};
@@ -540,6 +578,8 @@ document.addEventListener('submit',function(e){var f=e.target;if(!f.getAttribute
     bot_admin_telegram_id:val('s-botadmin'),bot_card_number:val('s-card'),bot_card_holder:val('s-holder'),bot_support:val('s-support'),
     bot_welcome:val('s-welcome'),bot_rules:val('s-rules'),bot_faq:val('s-faq'),bot_trial_days:numVal('s-trial'),
     bot_referral_percent:numVal('s-ref'),bot_banner:val('s-banner')};
+    b.bot_message_effects={};document.querySelectorAll('[data-fx]').forEach(function(el){if(el.value!=='__default')b.bot_message_effects[el.getAttribute('data-fx')]=el.value;});
+    b.bot_reactions={};document.querySelectorAll('[data-rx]').forEach(function(el){if(el.value)b.bot_reactions[el.getAttribute('data-rx')]=el.value;});
     if(!s.sub_locked){b.brand_name=val('s-brand');b.sub_slogan=val('s-slogan');b.sub_domain=val('s-domain').toLowerCase();
       // Colour inputs always carry a value: an unset stored colour
       // left at the picker default stays unset, so a bot-only save
