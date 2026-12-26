@@ -1748,10 +1748,10 @@ func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		// The DoH endpoint as the daemon serves it — its own port, https, and
 		// the configured domain in preference to the public IP. The Connect
 		// Guide used to rebuild this from the web port and got all three wrong.
-		"doh_url":        ws.dohURL(),
-		"dns_primary":    dnsPrimary,
-		"dns_secondary":  dnsSecondary,
-		"public_doh_url": ws.publicDoHURL(),
+		"doh_url":                 ws.dohURL(),
+		"dns_primary":             dnsPrimary,
+		"dns_secondary":           dnsSecondary,
+		"public_doh_url":          ws.publicDoHURL(),
 		"ip_register_no_password": func() bool { var v bool; _ = ws.db.GetSetting("ip_register_no_password", &v); return v }(),
 		// Auth state for the settings panel's 2FA prompts: the snapshot type
 		// structurally cannot carry the TOTP secret or the LDAP bind password.
@@ -2783,17 +2783,17 @@ func (ws *WebServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 		var noPassword bool
 		_ = ws.db.GetSetting("ip_register_no_password", &noPassword)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"server": view,
-			"tls":    ws.tlsSettings.Snapshot(),
+			"server":                  view,
+			"tls":                     ws.tlsSettings.Snapshot(),
 			"ip_register_no_password": noPassword,
 		})
 	case http.MethodPost:
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		var req struct {
-			PublicIP           string `json:"public_ip"`
-			APIBind            string `json:"api_bind"`
-			SessionIdleMinutes *int   `json:"session_idle_minutes"`
-			IPRegisterNoPassword *bool `json:"ip_register_no_password"`
+			PublicIP             string `json:"public_ip"`
+			APIBind              string `json:"api_bind"`
+			SessionIdleMinutes   *int   `json:"session_idle_minutes"`
+			IPRegisterNoPassword *bool  `json:"ip_register_no_password"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			// Swallowing this used to make a malformed body look like a successful
