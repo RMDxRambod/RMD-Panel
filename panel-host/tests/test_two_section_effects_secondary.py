@@ -3,6 +3,7 @@
 own-node Secondary DNS (never a public resolver)."""
 import os
 import sys
+import time
 import types
 import unittest
 
@@ -19,7 +20,8 @@ from test_panel_host import FakeTelegramTransport  # noqa: E402
 DNS_ROWS = [
     ["⚡ خرید اشتراک DNS"],
     ["اشتراک‌های من", "کیف پول"],
-    ["پشتیبانی", "سرویس تست"],
+    # DNS trial defaults to 0 days: no dead test button.
+    ["پشتیبانی"],
     ["بخش خرید پنل"],
     ["آموزش استفاده", "سوالات متداول"],
     ["زیرمجموعه‌گیری"],
@@ -290,7 +292,9 @@ class EffectsReactionsTest(TwoSectionBase):
         self.assertIn('id="reaction-search"', body)
         self.assertIn('id="reaction-cat"', body)
         self.assertIn("آتش", body)          # Persian name
-        self.assertIn('data-cat=', body)    # category filter
+        # Catalog ships once as JSON; selects populate from it.
+        self.assertIn('dataset.cat', body)  # category filter
+        self.assertLess(len(body.encode()), 200000)
         self.assertIn("effect-preview", body)
         self.assertIn("reaction-preview", body)
         # Reseller picker has no panel sections.
@@ -348,9 +352,10 @@ class SecondaryDnsTest(TwoSectionBase):
         conn.execute(
             "INSERT INTO gateways(id,name,enabled,"
             "approval_status,owner_reseller_id,domain,server_ip,"
-            "created_at,updated_at) VALUES(?,?,1,'approved',?,"
-            "?,?,?,?)",
-            (gid, gid, owner, domain, ip, now, now))
+            "created_at,updated_at,last_heartbeat_at) "
+            "VALUES(?,?,1,'approved',?,?,?,?,?,?)",
+            (gid, gid, owner, domain, ip, now, now,
+             int(time.time())))
         conn.commit()
         gw = master.get_gateway(conn, gid)
         conn.close()

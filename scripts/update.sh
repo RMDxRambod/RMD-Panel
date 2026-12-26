@@ -22,6 +22,83 @@ atomic_replace() { # atomic_replace <tmp> <dest>
 }
 info() { printf '%s\n' "$*"; }
 
+# fsync_archive <file> (round 18): fsync the archive file AND its
+# parent directory, strictly. An archive that is only in the page
+# cache is not a backup: a power cut after the source tree is
+# deleted can resurrect a truncated (or missing) archive as the
+# only copy of the old data. python3 when present, else GNU sync
+# on the paths (syncfs); non-zero when durability cannot be
+# proven, and callers must then delete nothing.
+fsync_archive() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os,sys
+for path in sys.argv[1:]:
+    fd=os.open(path, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)' "$1" "$(dirname "$1")" 2>/dev/null && return 0
+    fi
+    sync "$1" "$(dirname "$1")" 2>/dev/null
+}
+# pick_binary_download_dir (round 18): print a directory the
+# downloaded binary can really be executed from, with room for
+# it. /tmp is noexec on hardened hosts (the -version probe then
+# dies as "wrong arch") and a small tmpfs on others (the download
+# fills RAM / ENOSPC mid-transfer). Candidates in order: an
+# explicit TMPDIR (operator's choice, accepted when usable),
+# /tmp, /var/tmp, /root; a non-tmpfs directory is preferred over
+# a tmpfs one. Usable = exists, writable, an exec probe really
+# runs, and >=96MB free. Prints nothing and returns 1 when no
+# candidate qualifies.
+pick_binary_download_dir() {
+    local cand probe free_kb fstype tmpfs_fallback=""
+    for cand in ${TMPDIR:+"${TMPDIR}"} /tmp /var/tmp /root; do
+        [ -d "${cand}" ] && [ -w "${cand}" ] || continue
+        probe="$(mktemp "${cand}/.rmd-exec-probe.XXXXXX" 2>/dev/null || true)"
+        [ -n "${probe}" ] || continue
+        printf '#!/bin/sh\nexit 0\n' > "${probe}" 2>/dev/null || { rm -f "${probe}"; continue; }
+        chmod 0700 "${probe}" 2>/dev/null || { rm -f "${probe}"; continue; }
+        if ! "${probe}" >/dev/null 2>&1; then
+            rm -f "${probe}"
+            continue
+        fi
+        rm -f "${probe}"
+        free_kb="$(df -Pk "${cand}" 2>/dev/null | awk 'NR==2 {print $4}')"
+        case "${free_kb}" in
+            ''|*[!0-9]*) : ;;
+            *) [ "${free_kb}" -ge 98304 ] || continue ;;
+        esac
+        if [ -n "${TMPDIR:-}" ] && [ "${cand}" = "${TMPDIR}" ]; then
+            printf '%s' "${cand}"
+            return 0
+        fi
+        fstype="$(df -PT "${cand}" 2>/dev/null | awk 'NR==2 {print $2}')"
+        if [ "${fstype}" = "tmpfs" ]; then
+            [ -n "${tmpfs_fallback}" ] || tmpfs_fallback="${cand}"
+            continue
+        fi
+        printf '%s' "${cand}"
+        return 0
+    done
+    if [ -n "${tmpfs_fallback}" ]; then
+        printf '%s' "${tmpfs_fallback}"
+        return 0
+    fi
+    return 1
+}
+# old_binary_version <path> (round 18): the legacy binary is
+# service-writable and untrusted; never execute it as root and
+# never without a timeout (a hung or hostile old binary used to
+# hang the migration holding the install lock, or run as root).
+# Prints its first -version line, or nothing when it cannot be
+# probed safely (no timeout/runuser/nobody, symlink, unreadable).
+old_binary_version() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ] || return 0
+    command -v timeout >/dev/null 2>&1 || return 0
+    command -v runuser >/dev/null 2>&1 || return 0
+    id nobody >/dev/null 2>&1 || return 0
+    runuser -u nobody -- timeout 5 "$1" -version 2>/dev/null | head -n 1 || true
+}
+
 # secure_lock_open <fd> <path> [root|any]: open the lock file
 # on <fd> without following a symlink and without truncating
 # anything (round 15). The lock path is predictable in a
@@ -151,7 +228,9 @@ RELEASE_BASE="${RELEASE_BASE%/}"
 RAW_BASE="${RAW_BASE%/}"
 ASSET="rmd-panel-linux-${ARCH}"
 
-DOWNLOAD_DIR="$(mktemp -d /tmp/whiteprivatedns-update.XXXXXXXX)"
+DL_DIR="$(pick_binary_download_dir || true)"
+[ -n "${DL_DIR}" ] || die 'No usable download directory: /tmp, /var/tmp and /root are all noexec, unwritable or nearly full. Free space or set TMPDIR to an executable directory with >=96MB free; existing installation was not touched.'
+DOWNLOAD_DIR="$(mktemp -d "${DL_DIR}/whiteprivatedns-update.XXXXXXXX")"
 STAGE_DIR=''
 BACKUP_ARCHIVE=''
 # Round 14: rollback journal. Extracting the backup tar over
@@ -285,7 +364,7 @@ EXPECTED_SHA="$(awk -v name="$ASSET" '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, ""
 ACTUAL_SHA="$(sha256sum "$DOWNLOAD_DIR/binary" | awk '{ print $1 }')"
 [[ "$EXPECTED_SHA" =~ ^[A-Fa-f0-9]{64}$ && "${EXPECTED_SHA,,}" == "${ACTUAL_SHA,,}" ]] || die 'Binary SHA-256 mismatch. Existing installation was not touched.'
 chmod 0700 "$DOWNLOAD_DIR/binary"
-VERSION_OUTPUT="$("$DOWNLOAD_DIR/binary" -version)" || die 'Downloaded binary failed its version check.'
+VERSION_OUTPUT="$(timeout 5 "$DOWNLOAD_DIR/binary" -version)" || die 'Downloaded binary failed its version check.'
 [[ "$VERSION_OUTPUT" == "WhitePrivateDns $REF (hash:"* ]] || die "Downloaded binary reports '$VERSION_OUTPUT', expected $REF."
 META_VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DOWNLOAD_DIR/version.json" | head -n 1)"
 META_CHANNEL="$(sed -n 's/.*"channel"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DOWNLOAD_DIR/version.json" | head -n 1)"
@@ -355,6 +434,7 @@ if (( WAS_ACTIVE )); then
 fi
 tar -C "$(dirname "$INSTALL_DIR")" -czf "$BACKUP_ARCHIVE" -- "$(basename "$INSTALL_DIR")" || die 'Backup failed; no files were replaced.'
 tar -tzf "$BACKUP_ARCHIVE" >/dev/null || die 'Backup verification failed; no files were replaced.'
+fsync_archive "$BACKUP_ARCHIVE" || die 'Backup could not be fsynced; no files were replaced.'
 # Round 10: a manual start DURING the backup (service was
 # inactive, so we never stopped it) made the archive an
 # inconsistent live copy, and the still-running old process
@@ -372,6 +452,7 @@ if (( SERVICE_TOUCHED == 0 )) && systemctl is-active --quiet "$SERVICE"; then
     fi
     tar -C "$(dirname "$INSTALL_DIR")" -czf "$BACKUP_ARCHIVE" -- "$(basename "$INSTALL_DIR")" || die 'Backup failed; no files were replaced.'
     tar -tzf "$BACKUP_ARCHIVE" >/dev/null || die 'Backup verification failed; no files were replaced.'
+    fsync_archive "$BACKUP_ARCHIVE" || die 'Backup could not be fsynced; no files were replaced.'
 fi
 BACKUP_READY=1
 info "Backup: $BACKUP_ARCHIVE"

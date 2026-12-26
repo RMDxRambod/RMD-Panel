@@ -129,7 +129,9 @@ class NodeInstallerTests(unittest.TestCase):
         self.assertIn("config_path_contained()", text)
         self.assertIn("require_contained_config_path", text)
         load = extract_function(text, "load_panels")
-        self.assertIn("require_contained_config_path", load)
+        # Round 16: load goes through the nonreserved wrapper,
+        # which itself calls require_contained_config_path.
+        self.assertIn("require_nonreserved_config_path", load)
 
     def test_stop_verified_before_config_and_join_mutation(self):
         text = read("scripts/install-rmd-node.sh")
@@ -262,9 +264,12 @@ class RmdPortTests(unittest.TestCase):
         set_port = extract_function(text, "set_port")
         self.assertNotIn("RMD_RESERVED_PORTS", text)
         self.assertNotIn("port_occupied", text)
-        # Rollback restores the old port.
+        # Rollback restores the old port (round 16: its own
+        # rmd_port_rollback function, armed by set_port).
         self.assertIn("rollback", set_port)
-        self.assertGreaterEqual(set_port.count("control_call PUT"), 2)
+        rollback = extract_function(text, "rmd_port_rollback")
+        self.assertGreaterEqual(rollback.count("control_call PUT"), 2)
+        self.assertGreaterEqual(set_port.count("control_call PUT"), 1)
 
     def run_rmd_port(self, port, ss_output=""):
         with tempfile.TemporaryDirectory() as td:

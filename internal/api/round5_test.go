@@ -24,8 +24,11 @@ func round5Req(t *testing.T, mux *http.ServeMux, method, path, body string) (int
 // The documented create example {username, days, client_limit} works
 // on both versions and the response carries the delivery fields.
 func TestRound5CreateUserContract(t *testing.T) {
-	apiInst, _, _, cleanup := setupTestAPI(t)
+	apiInst, _, settings, cleanup := setupTestAPI(t)
 	defer cleanup()
+	// Round 18: plain DNS is a usable IP or empty — the harness
+	// loopback public IP advertises nothing, so configure one.
+	settings.PublicIP = "203.0.113.10"
 	mux := http.NewServeMux()
 	apiInst.RegisterRoutes(mux)
 

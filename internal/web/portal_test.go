@@ -555,6 +555,9 @@ func TestPortalUnknownTokenAnswers404(t *testing.T) {
 func TestPortalDeviceGuideAccordion(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
+	// Round 18: the guide snippets show the DNS pair only when a
+	// usable plain-DNS address exists (127.0.0.1 never counts).
+	ws.settings.PublicIP = "203.0.113.10"
 
 	client, err := ws.clients.CreateClient("Guide Reader", 30, "10.0.0.31")
 	if err != nil {

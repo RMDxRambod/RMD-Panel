@@ -138,6 +138,7 @@ func TestRound14GatewayWebhookURLScoped(t *testing.T) {
 // scope and returns it.
 func r14ScopedOrder(t *testing.T, h *shopHarness, r *database.Reseller) *salesBotOrder {
 	t.Helper()
+	r18ServingNode(t, h.ws, r.ID) // round 18: own-mode sale needs a node
 	scoped := h.ws.loadSalesBotStateForScope(r.ID)
 	scoped.Users["222"] = &salesBotUser{ID: 222, Username: "buyer", Lang: "fa"}
 	if scoped.Shop.Gateways == nil {

@@ -1291,13 +1291,18 @@ backup() {
   # Panel was not active: still arm so an interrupt removes
   # the partial archive instead of leaving a fake backup.
   [ "$was_active" = "1" ] || rmd_txn_arm rmd_backup_rollback
+  # Round 18: archive file + parent dir fsync before the backup
+  # counts (and before old backups are pruned below); python3
+  # when present, else GNU sync on the paths -- a page-cache-only
+  # archive can vanish in the power cut it was made for.
   if ! tar -czf "$f" -C "$PANEL_DIR" "${parts[@]}" 2>/dev/null \
       || ! tar -tzf "$f" >/dev/null 2>&1 \
-      || ! python3 -c 'import os,sys
+      || ! { { command -v python3 >/dev/null 2>&1 && python3 -c 'import os,sys
 for path in sys.argv[1:]:
     fd=os.open(path, os.O_RDONLY)
     try: os.fsync(fd)
-    finally: os.close(fd)' "$f" "$d" 2>/dev/null; then
+    finally: os.close(fd)' "$f" "$d" 2>/dev/null; } \
+          || sync "$f" "$d" 2>/dev/null; }; then
     rmd_txn_disarm
     rm -f "$f"
     [ "$was_active" = "1" ] && systemctl start rmd-panel 2>/dev/null

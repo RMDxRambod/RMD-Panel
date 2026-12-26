@@ -312,17 +312,25 @@ func TestSecondaryDNSNeverPublicResolver(t *testing.T) {
 	if g.GuideDoHURL != "" || isPublicResolver(g.GuidePublicIP) {
 		t.Fatalf("guide doh/public ip not repaired: %q %q", g.GuideDoHURL, g.GuidePublicIP)
 	}
-	// An operator's own valid secondary is preserved.
-	if got := sanitizeSecondaryDNS("203.0.113.10", "198.51.100.7", ""); got != "198.51.100.7" {
-		t.Fatalf("own secondary replaced: %q", got)
+	// Round 18: a stored secondary is kept only when it is the
+	// serving node's alternate address (or the primary itself);
+	// any other node's address is replaced by a repeat.
+	if got := sanitizeSecondaryDNS("203.0.113.10", "198.51.100.7", "198.51.100.7"); got != "198.51.100.7" {
+		t.Fatalf("serving-node alternate secondary replaced: %q", got)
+	}
+	if got := sanitizeSecondaryDNS("203.0.113.10", "198.51.100.7", ""); got != "203.0.113.10" {
+		t.Fatalf("foreign secondary not replaced by repeat: %q", got)
 	}
 	if got := sanitizeSecondaryDNS("203.0.113.10", "8.8.4.4", "198.51.100.7"); got != "198.51.100.7" {
-		t.Fatalf("public secondary not replaced by second node: %q", got)
+		t.Fatalf("public secondary not replaced by alternate: %q", got)
 	}
 }
 
 func TestPortalAndDeliverySecondary(t *testing.T) {
 	ws, rt := sectionRuntime(t, "")
+	// Round 18: 127.0.0.1 is never advertised as plain DNS, so
+	// the delivery card needs a real public IP to show a pair.
+	ws.settings.PublicIP = "203.0.113.10"
 	client, err := ws.clients.CreateClient("Buyer", 30, "")
 	if err != nil {
 		t.Fatal(err)

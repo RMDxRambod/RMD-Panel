@@ -333,11 +333,10 @@ func sanitizeReportedIPs(raw []string, capIPs int) []string {
 	return out
 }
 
-// canonicalNodeIP validates a node-reported public IP; "" when the
-// report is not an IP literal at all.
+// canonicalNodeIP validates a node-reported public IP; "" when
+// the report is not a usable plain-DNS address at all (round
+// 18): a private/LAN, CGNAT, link-local, loopback or
+// public-resolver report is never stored as the node's address.
 func canonicalNodeIP(raw string) string {
-	if ip := net.ParseIP(strings.TrimSpace(raw)); ip != nil {
-		return ip.String()
-	}
-	return ""
+	return usableNodeIP(raw)
 }

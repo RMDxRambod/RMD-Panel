@@ -31,7 +31,7 @@ const (
 	// created O_EXCL before snapshot/apply/rollback and removed
 	// only when the operation really ends (helper/installer
 	// completion or MarkHealthy), so a second operation is
-	// refused for the whole 1800s helper window, across the
+	// refused for the whole helper window, across the
 	// daemon restart the update itself causes.
 	operationStateName = ".update-operation.json"
 	// HealthWindow is how long a started update may stay unconfirmed
@@ -103,7 +103,7 @@ func (c *Checker) withOperationLock(fn func() error) error {
 
 // operationActive reports the recorded operation when it still
 // blocks a new one. A record older than operationWindow is dead
-// (helper timeout is 1800s) and a request that sat unclaimed
+// (helper timeout is 3600s + stop tail) and a request that sat unclaimed
 // past claimWindow with the helper service not running is lost
 // (watcher dead): both recover by clearing the guard (and the
 // stale request) instead of wedging updates forever.
@@ -628,7 +628,7 @@ func (c *Checker) Rollback() error {
 		}
 	}
 	// Cross-process guard for the whole rollback (helper window
-	// up to 1800s), not the old 10-minute in-memory window.
+	// up to 3600s + stop tail), not the old 10-minute in-memory window.
 	release, err := c.acquireOperation("rollback", "")
 	if err != nil {
 		return err

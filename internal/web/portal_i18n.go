@@ -137,6 +137,10 @@ type portalText struct {
 	HintTapCopy     string
 	CopiedPrimary   string
 	CopiedSecondary string
+	// EndpointsNotReady replaces the copy cards when no usable
+	// plain-DNS address may be advertised (round 18): an honest
+	// "not ready" instead of 127.0.0.1 or a hostname.
+	EndpointsNotReady string
 
 	// Setup guide. One slice per device, one element per numbered step; the DNS values
 	// live in a .snippet block after the list rather than mid-sentence, which is what
@@ -289,10 +293,11 @@ var portalFa = portalText{
 	PolicyAll:    "همهٔ بازی‌های فعال سرور",
 	PolicyNone:   "هیچ بازی‌ای فعال نیست",
 
-	CardEndpoints:   "آدرس‌های اختصاصی سرور DNS شما",
-	HintTapCopy:     "روی هر آدرس بزنید تا کپی شود",
-	CopiedPrimary:   "Primary DNS کپی شد!",
-	CopiedSecondary: "Secondary DNS کپی شد!",
+	CardEndpoints:     "آدرس‌های اختصاصی سرور DNS شما",
+	HintTapCopy:       "روی هر آدرس بزنید تا کپی شود",
+	CopiedPrimary:     "Primary DNS کپی شد!",
+	CopiedSecondary:   "Secondary DNS کپی شد!",
+	EndpointsNotReady: "آدرس DNS هنوز آماده نیست؛ کمی بعد دوباره سر بزنید یا به فروشنده پیام بدهید.",
 
 	CardGuide: "راهنمای تنظیم، قدم‌به‌قدم",
 	GuideSteps: []string{
@@ -459,10 +464,11 @@ var portalEn = portalText{
 	PolicyAll:    "All games enabled on the server",
 	PolicyNone:   "No game is enabled",
 
-	CardEndpoints:   "Your dedicated DNS endpoints",
-	HintTapCopy:     "tap any address to copy it",
-	CopiedPrimary:   "Primary DNS copied.",
-	CopiedSecondary: "Secondary DNS copied.",
+	CardEndpoints:     "Your dedicated DNS endpoints",
+	HintTapCopy:       "tap any address to copy it",
+	CopiedPrimary:     "Primary DNS copied.",
+	CopiedSecondary:   "Secondary DNS copied.",
+	EndpointsNotReady: "Your DNS address is not ready yet; check back shortly or message your seller.",
 
 	CardGuide: "Setup guide, step by step",
 	GuideSteps: []string{

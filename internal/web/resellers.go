@@ -256,6 +256,14 @@ func walletView(w *database.ResellerWallet, prices paygSettings) map[string]any 
 func (ws *WebServer) allowedNodeIDsFor(reseller *database.Reseller) []string {
 	nodes, _ := ws.db.ListLogicalNodes("")
 	gateways, _ := ws.db.ListGateways()
+	return allowedNodeIDsFrom(reseller, nodes, gateways)
+}
+
+// allowedNodeIDsFrom is allowedNodeIDsFor over a preloaded
+// snapshot, so callers that already listed gateways/nodes (mini
+// app server status, reseller node views) never scan twice
+// (round 18, Go8).
+func allowedNodeIDsFrom(reseller *database.Reseller, nodes []database.LogicalNode, gateways []database.Gateway) []string {
 	owner := map[string]string{}
 	for _, g := range gateways {
 		owner[g.ID] = g.OwnerResellerID
@@ -279,6 +287,60 @@ func (ws *WebServer) allowedNodeIDsFor(reseller *database.Reseller) []string {
 		}
 	}
 	return out
+}
+
+// resellerServingNodeIDs is allowedNodeIDsFor filtered to nodes
+// that can actually serve a buyer right now: logical node
+// enabled, gateway enabled and (external) approved.
+func (ws *WebServer) resellerServingNodeIDs(reseller *database.Reseller) []string {
+	if ws.db == nil || reseller == nil {
+		return nil
+	}
+	nodes, _ := ws.db.ListLogicalNodes("")
+	gateways, _ := ws.db.ListGateways()
+	byID := map[string]*database.Gateway{}
+	for i := range gateways {
+		byID[gateways[i].ID] = &gateways[i]
+	}
+	allowed := map[string]bool{}
+	for _, id := range allowedNodeIDsFrom(reseller, nodes, gateways) {
+		allowed[id] = true
+	}
+	var out []string
+	for i := range nodes {
+		n := &nodes[i]
+		if allowed[n.ID] && n.Enabled && gatewayAdvertisable(byID[n.GatewayID]) {
+			out = append(out, n.ID)
+		}
+	}
+	return out
+}
+
+// ownNodeMissing reports whether the current sales scope is an
+// own-mode reseller with no serving node of its own (round 18,
+// Go4). Such a shop must not sell or deliver a paid subscription:
+// there is no node to serve the buyer, and the old flow took the
+// money and delivered a client riding the master node.
+func (ws *WebServer) ownNodeMissing() bool {
+	if ws.salesScope == "" || ws.db == nil {
+		return false
+	}
+	reseller, err := ws.db.GetReseller(ws.salesScope)
+	if err != nil || reseller == nil {
+		return true // fail closed: an unreadable tenant sells nothing
+	}
+	if database.NormalizeNodeMode(reseller.NodeMode) != database.NodeModeOwn {
+		return false
+	}
+	return len(ws.resellerServingNodeIDs(reseller)) == 0
+}
+
+// ownNodeWarningText is the buyer/operator-facing "add a node
+// first" warning shown in the buy path, education and FAQ.
+func ownNodeWarningText(lang string) string {
+	return shopText(lang,
+		"⚠️ این فروشگاه هنوز نود ندارد و فروش اشتراک ممکن نیست؛ اول نود بزن (مدیر فروشگاه: از داخل پنل، بخش نودها، سرور خودتان را وصل کنید) و بعد خرید کنید. مبلغی از شما گرفته نشده است.",
+		"⚠️ This shop has no node yet, so subscriptions cannot be sold; add a node first (shop owner: connect your server from the panel's Nodes section), then buy. No money was taken.")
 }
 
 func (ws *WebServer) resellerAllowedPlans(reseller *database.Reseller) []string {
@@ -2003,8 +2065,15 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 		if present("bot_message_effects") || present("bot_reactions") {
 			// The reseller bot's own effects/reactions live in its
 			// scoped shop config, separate from the master bot.
+			// A load/save failure is reported, never dressed as
+			// success (round 18, Go7): the old code swallowed both
+			// errors and answered 200 with the old values.
 			ws.salesBotMu.Lock()
-			if st, err := ws.loadSalesBotStateForScopeErr(reseller.ID); err == nil && st != nil {
+			st, err := ws.loadSalesBotStateForScopeErr(reseller.ID)
+			if err == nil && st == nil {
+				err = fmt.Errorf("reseller bot state unavailable")
+			}
+			if err == nil {
 				st.Shop.ensure()
 				if present("bot_message_effects") {
 					st.Shop.MessageEffects = sanitizeMessageEffects(in.BotMessageEffects)
@@ -2012,9 +2081,14 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 				if present("bot_reactions") {
 					st.Shop.Reactions = sanitizeReactions(in.BotReactions)
 				}
-				_ = ws.saveSalesBotStateForScope(reseller.ID, st)
+				err = ws.saveSalesBotStateForScope(reseller.ID, st)
 			}
 			ws.salesBotMu.Unlock()
+			if err != nil {
+				httpx.WriteJSONError(w, http.StatusInternalServerError,
+					"ذخیرهٔ افکت/ری‌اکشن ربات انجام نشد؛ دوباره تلاش کنید / Saving bot effects/reactions failed; please retry")
+				return
+			}
 		}
 		if tokenChanged || reseller.BotEnabled {
 			ws.reconcileResellerBot(r.Context(), reseller)

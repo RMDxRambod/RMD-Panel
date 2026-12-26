@@ -588,7 +588,14 @@ func (rt *salesBotRuntime) antispamBlocked(userID int64) bool {
 	return len(hits) > shop.AntispamMax
 }
 
-func (rt *salesBotRuntime) react(chatID, messageID int64, section string) {
+// react puts the section's configured reaction on the user's
+// message. A blocked user never gets a reaction (round 18, Go6):
+// the old call ran before the blocked check, so a blocked buyer
+// still collected reactions on every message.
+func (rt *salesBotRuntime) react(chatID, messageID, userID int64, section string) {
+	if rt.isBlocked(userID) && !rt.isAdmin(userID) {
+		return
+	}
 	emoji := normalizeReactionEmoji(rt.shop().Reactions[section])
 	if emoji == "" || messageID == 0 {
 		return

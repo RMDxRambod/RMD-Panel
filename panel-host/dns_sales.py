@@ -1344,6 +1344,10 @@ CONFIG_DEFAULTS = {
     "ticket_departments": ["فروش", "فنی DNS", "مالی"],
     "education": [],
     "education_panel": [],
+    # True once the seller edited the guides: an emptied list
+    # then stays empty instead of resurrecting the defaults.
+    "education_customized": False,
+    "education_panel_customized": False,
     # Per-section Telegram message effects; {} = defaults
     # (main menu fire, the rest off). Saved per scope, so the
     # master bot and every reseller bot are independent.
@@ -1709,6 +1713,10 @@ def normalize_bot_config(raw):
                         {"title": title, "body": body}, item,
                         ("title", "body"), budget))
     cfg["education_panel"] = edu_panel
+    cfg["education_customized"] = bool(
+        cfg.get("education_customized"))
+    cfg["education_panel_customized"] = bool(
+        cfg.get("education_panel_customized"))
     effects_raw = cfg.get("message_effects") if isinstance(
         cfg.get("message_effects"), dict) else {}
     effects = {}
@@ -1765,7 +1773,8 @@ def normalize_bot_config(raw):
     # The tariff page/button is gone; a stored tariff text from
     # an older config is dropped, never shown again.
     cfg["custom_texts"].pop("tariff_intro", None)
-    def _layout(raw, allowed, columns=False):
+    def _layout(raw, allowed, columns=False,
+                never_hidden=()):
         raw = raw if isinstance(raw, dict) else {}
         order = []
         for item in raw.get("order") or []:
@@ -1773,14 +1782,16 @@ def normalize_bot_config(raw):
                 order.append(item)
         order += [item for item in allowed if item not in order]
         hidden = [item for item in raw.get("hidden") or []
-                  if item in allowed]
+                  if item in allowed
+                  and item not in never_hidden]
         out = {"order": order, "hidden": hidden}
         if columns:
             out["columns"] = _int(raw.get("columns"), 2, 1, 3)
         return _merge_unknown_config(
             out, raw, ("order", "hidden", "columns"), budget)
-    cfg["menu_layout"] = _layout(cfg.get("menu_layout"),
-                                 MENU_ITEMS, columns=True)
+    cfg["menu_layout"] = _layout(
+        cfg.get("menu_layout"), MENU_ITEMS, columns=True,
+        never_hidden=("section_panel", "section_dns"))
     cfg["profile_layout"] = _layout(cfg.get("profile_layout"),
                                     PROFILE_FIELDS)
     app_raw = cfg.get("appearance") if isinstance(
@@ -3352,23 +3363,30 @@ def faq_text(settings, lang, section="dns"):
     return DEFAULT_FAQ_FA if lang == "fa" else DEFAULT_FAQ_EN
 
 
-def menu_section_text(settings, section, lang, status_line=""):
-    """Default text of one main-menu section.
+def _strip_status_lines(text):
+    """Text without the plain server-status line(s)."""
+    kept = [line for line in str(text or "").splitlines()
+            if not re.fullmatch(
+                r"(سرور|سرورها): (آنلاین|آفلاین)|"
+                r"Servers?: (online|offline)", line.strip())]
+    return re.sub(r"\n{3,}", "\n\n",
+                  "\n".join(kept)).strip()
 
-    A seller-written section text (web panel → texts) wins
-    exactly as written; otherwise the professional default for
-    that section is built with the shop brand and the plain
-    server status line. The panel section never mentions
-    anything outside gaming-DNS reseller panels and names both
-    selling models."""
-    cfg = (settings or {}).get("config") or {}
-    key = "menu_panel_intro" if section == "panel" \
-        else "menu_dns_intro"
-    custom = str((cfg.get("custom_texts") or {}).get(key)
-                 or "").strip()
-    if custom:
-        return custom
-    brand = str(settings.get("brand") or "").strip()
+
+def _trial_available(settings, section):
+    if not feature_on(settings, "trial"):
+        return False
+    key = "panel_trial_days" if section == "panel" \
+        else "trial_days"
+    try:
+        return int((settings or {}).get(key) or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _menu_section_default(settings, section, lang,
+                          status_line=""):
+    brand = str((settings or {}).get("brand") or "").strip()
     if section == "panel":
         if lang != "fa":
             lines = ["👑 Panel section", ""]
@@ -3387,7 +3405,9 @@ def menu_section_text(settings, section, lang, status_line=""):
                 "user cap, then renew it at the end of the "
                 "term.", "",
                 "Buy a panel below, view your panels, or try "
-                "the test service first."]
+                "the test service first."
+                if _trial_available(settings, "panel") else
+                "Buy a panel below or view your panels."]
             return "\n".join(lines)
         lines = ["👑 بخش خرید پنل", ""]
         if status_line:
@@ -3403,7 +3423,10 @@ def menu_section_text(settings, section, lang, status_line=""):
             "• دستی: پنل را با مدت و سقف کاربر مشخص می‌خرید "
             "و در پایان مدت تمدیدش می‌کنید.", "",
             "از دکمه‌های زیر پنل بخرید، پنل‌هایتان را ببینید "
-            "یا اول سرویس تست را امتحان کنید."]
+            "یا اول سرویس تست را امتحان کنید."
+            if _trial_available(settings, "panel") else
+            "از دکمه‌های زیر پنل بخرید یا پنل‌هایتان را "
+            "ببینید."]
         return "\n".join(lines)
     # DNS section: a seller-written welcome stays the opening
     # line, then the section explanation follows.
@@ -3419,7 +3442,9 @@ def menu_section_text(settings, section, lang, status_line=""):
             "modem; no app to install, you only set the DNS "
             "on your device.", "",
             "Buy below, manage your subscription, or try the "
-            "test service first."]
+            "test service first."
+            if _trial_available(settings, "dns") else
+            "Buy below or manage your subscription."]
         return "\n".join(lines)
     lines = ["🎮 بخش خرید اشتراک DNS", "", welcome]
     if status_line:
@@ -3430,8 +3455,67 @@ def menu_section_text(settings, section, lang, status_line=""):
         "پایدارتر روی کنسول، گوشی و مودم است؛ برنامه‌ای "
         "نصب نمی‌کنید و فقط DNS دستگاه را تنظیم می‌کنید.", "",
         "از دکمه‌های زیر خرید کنید، اشتراکتان را مدیریت "
-        "کنید یا اول سرویس تست را امتحان کنید."]
+        "کنید یا اول سرویس تست را امتحان کنید."
+        if _trial_available(settings, "dns") else
+        "از دکمه‌های زیر خرید کنید یا اشتراکتان را مدیریت "
+        "کنید."]
     return "\n".join(lines)
+
+
+def menu_section_text(settings, section, lang, status_line=""):
+    """Text of one main-menu section.
+
+    A seller-written section text wins, but the plain server
+    status line is always kept (saving the texts form used to
+    freeze the prefilled default -- without the status line --
+    as a custom text, deleting the line forever). A stored
+    copy of the built-in default is still the default: it
+    follows brand/language/trial changes and carries the live
+    status line."""
+    cfg = (settings or {}).get("config") or {}
+    key = "menu_panel_intro" if section == "panel" \
+        else "menu_dns_intro"
+    custom = str((cfg.get("custom_texts") or {}).get(key)
+                 or "").strip()
+    if custom:
+        defaults = {
+            _strip_status_lines(_menu_section_default(
+                settings, section, other))
+            for other in ("fa", "en")}
+        if _strip_status_lines(custom) not in defaults:
+            if status_line and status_line not in custom:
+                return status_line + "\n\n" + custom
+            return custom
+    return _menu_section_default(settings, section, lang,
+                                 status_line)
+
+
+def default_text_variants(settings, key):
+    """Every built-in default a texts-form value may equal
+    (both languages); saving one stores no custom text."""
+    variants = {TEXT_CATALOG.get(key, ("", "", ""))[2],
+                TEXT_CATALOG_EN.get(key, ("", "", ""))[2]}
+    brand = str((settings or {}).get("brand") or "")
+    if key == "welcome":
+        variants |= {
+            "سلام! به ربات فروش %s خوش آمدید." % brand,
+            "Hello! Welcome to the %s sales bot." % brand}
+    elif key == "rules":
+        variants |= {DEFAULT_RULES_FA, DEFAULT_RULES_EN}
+    elif key == "faq":
+        variants |= {DEFAULT_FAQ_FA, DEFAULT_FAQ_EN} | \
+            set(_LEGACY_FAQ_DEFAULTS)
+    elif key == "faq_panel":
+        variants |= {DEFAULT_FAQ_PANEL_FA, DEFAULT_FAQ_PANEL_EN}
+    elif key in ("menu_dns_intro", "menu_panel_intro"):
+        section = "panel" if key == "menu_panel_intro" \
+            else "dns"
+        for other in ("fa", "en"):
+            variants.add(_menu_section_default(
+                settings, section, other))
+    elif key == "buy_intro":
+        variants |= set(_LEGACY_BUY_INTRO_DEFAULTS)
+    return {str(v).strip() for v in variants if str(v).strip()}
 
 
 def welcome_text(settings, lang):
@@ -3454,15 +3538,16 @@ def custom_text(settings, key, lang="fa"):
     catalog = TEXT_CATALOG if lang == "fa" else TEXT_CATALOG_EN
     other = TEXT_CATALOG_EN if lang == "fa" else TEXT_CATALOG
     if value:
-        if key == "buy_intro" and \
-                value in _LEGACY_BUY_INTRO_DEFAULTS:
-            return catalog[key][2]
-        # A stored built-in default follows the buyer language;
-        # seller-written text is returned exactly as written.
-        if value == other.get(key, ("", "", ""))[2] and \
-                catalog.get(key, ("", "", ""))[2]:
-            return catalog[key][2]
-        return value
+        # A stored built-in default (either language, incl. a
+        # menu default frozen by an old texts save) follows
+        # the buyer language; seller-written text is returned
+        # exactly as written.
+        if _strip_status_lines(value) in {
+                _strip_status_lines(v)
+                for v in default_text_variants(settings, key)}:
+            value = ""
+        else:
+            return value
     if key == "welcome":
         return welcome_text(settings, lang)
     if key == "rules":
@@ -3478,7 +3563,8 @@ def custom_text(settings, key, lang="fa"):
             lang)
     if key in ("support_text", "pause_message", "delivery_footer"):
         stored = str(cfg.get(key) or "").strip()
-        if stored and stored != other[key][2]:
+        if stored and stored not in default_text_variants(
+                settings, key):
             return stored
         return catalog[key][2]
     return catalog.get(key, ("", "", ""))[2]
@@ -5708,6 +5794,21 @@ def tr(lang, key):
     return fa if lang == "fa" else en
 
 
+
+def _localize_education(items, defaults_fa, defaults_en, lang):
+    """Known built-in guides follow the buyer language even
+    after the list was materialised by a first edit in the
+    web panel (which may be in the other language); seller
+    guides pass through untouched."""
+    target = defaults_fa if lang == "fa" else defaults_en
+    mapping = {}
+    for source in (defaults_fa, defaults_en):
+        for item, localized in zip(source, target):
+            mapping[(item["title"], item["body"])] = localized
+    return [dict(mapping.get((item.get("title"),
+                               item.get("body")), item))
+            for item in items]
+
 class DnsSalesBot:
     """Sales bot for one scope ('main' or a reseller id)."""
 
@@ -5728,6 +5829,22 @@ class DnsSalesBot:
             token, method, payload, timeout=timeout,
             transport=self.transport)
 
+    @staticmethod
+    def _effect_rejected(exc):
+        """True only for Telegram explicitly refusing the
+        message effect. A timeout/429/network failure is not
+        proof the message was not sent: resending it without
+        the effect would duplicate it (and double the lock
+        time), so those propagate instead of falling back."""
+        description = str(getattr(exc, "description", "") or "")
+        if not description:
+            return False
+        code = int(getattr(exc, "error_code", 0) or 0)
+        if code not in (0, 400):
+            return False
+        text = description.lower()
+        return "effect" in text
+
     def send(self, token, chat_id, text, markup=None,
              effect_id=""):
         # Buyer-copy scrubber on every outgoing message (and
@@ -5741,13 +5858,34 @@ class DnsSalesBot:
         if effect_id and effect_id in MESSAGE_EFFECT_IDS:
             payload["message_effect_id"] = effect_id
             try:
-                return self.api(token, "sendMessage", payload)
-            except RuntimeError:
+                # Short first attempt: effect + fallback must
+                # stay inside the same ~8s budget as a plain
+                # send, never 8+8s holding the write lock.
+                return self.api(token, "sendMessage", payload,
+                                timeout=3)
+            except RuntimeError as exc:
+                if not self._effect_rejected(exc):
+                    raise
                 # Fallback: the same message without the
                 # effect (Premium-only effect, old client,
                 # effect rejected). Never lose the message.
                 payload.pop("message_effect_id", None)
+                return self.api(token, "sendMessage", payload,
+                                timeout=4)
         return self.api(token, "sendMessage", payload)
+
+    def _strip_keyboard(self, token, chat_id, message_id):
+        """Remove a stale page's buttons (best effort, short
+        timeout so it cannot stretch the write lock)."""
+        if not message_id:
+            return
+        try:
+            self.api(token, "editMessageReplyMarkup", {
+                "chat_id": chat_id, "message_id": message_id,
+                "reply_markup": {"inline_keyboard": []}},
+                timeout=2)
+        except RuntimeError:
+            pass
 
     def present(self, token, chat_id, text, markup=None,
                 message_id=None, effect_id="",
@@ -5758,7 +5896,10 @@ class DnsSalesBot:
         # new message so the effect actually plays -- except
         # when the caller forces the edit (switching between
         # the two menu sections always edits the same
-        # message, effect or not).
+        # message, effect or not). The old page must not stay
+        # behind with live buttons: its keyboard is stripped
+        # once the new screen is out, so a stale tap cannot
+        # restart/clear the flow the new screen started.
         if message_id and not (effect_id and not force_edit):
             try:
                 self.api(token, "editMessageText", {
@@ -5771,8 +5912,26 @@ class DnsSalesBot:
             except RuntimeError as exc:
                 if "not modified" in str(exc).lower():
                     return
-        self.send(token, chat_id, text, markup,
-                  effect_id=effect_id)
+                description = str(getattr(
+                    exc, "description", "") or "").lower()
+                if not any(marker in description for marker in (
+                        "message to edit not found",
+                        "message_id_invalid",
+                        "message can't be edited",
+                        "message can not be edited",
+                        "there is no text in the message")):
+                    # Timeout/429/network: the edit may have
+                    # landed; sending a second copy would
+                    # duplicate the screen. Propagate.
+                    raise
+        result = self.send(token, chat_id, text, markup,
+                           effect_id=effect_id)
+        if message_id:
+            new_id = result.get("message_id") \
+                if isinstance(result, dict) else None
+            if new_id != message_id:
+                self._strip_keyboard(token, chat_id, message_id)
+        return result
 
     def _effect(self, settings, section):
         return effect_id_for(settings, section)
@@ -6147,6 +6306,10 @@ class DnsSalesBot:
         # colours still apply (order/columns stay stored and
         # editable; the two-section rows themselves are fixed).
         hidden = set(layout.get("hidden") or [])
+        # The section switch can never be hidden: hiding it
+        # trapped buyers in one section with no way back.
+        hidden.discard("section_panel")
+        hidden.discard("section_dns")
         labels = MENU_LABELS if lang == "fa" else MENU_LABELS_EN
         suffix = "" if section == "dns" else ":panel"
         buttons = {}
@@ -6162,7 +6325,10 @@ class DnsSalesBot:
                 feature_on(settings, "tickets"):
             buttons["support"] = btn(labels["support"],
                                      "ds:support" + suffix)
-        if feature_on(settings, "trial"):
+        # No dead test-service button by default: it only
+        # appears when a trial is actually configured for
+        # this section (days > 0).
+        if _trial_available(settings, section):
             buttons["trial"] = btn(
                 labels["trial"],
                 "ds:trial" if section == "dns"
@@ -6260,9 +6426,8 @@ class DnsSalesBot:
                  user_id, message_id=None, section="dns"):
         # No intermediate "what are you buying" hub: each
         # section's buy button opens that section's shop.
-        if message_id is None:
-            self.send_section_banner(settings, token, chat_id,
-                                     "buy")
+        # show_offers sends the section banner itself; sending
+        # one here too duplicated it on every shop entry.
         if not self.join_gate(conn, settings, token, chat_id, lang,
                               user_id, message_id):
             return
@@ -6278,31 +6443,37 @@ class DnsSalesBot:
                          kind, message_id, user_id=user_id)
 
     def server_status_line(self, conn, lang):
+        # Light scan: only the columns health needs, and one
+        # aggregate nodes query for the whole fleet instead
+        # of a query per gateway on every menu render.
+        cols = ("id,enabled,approval_status,last_heartbeat_at,"
+                "last_health_status,last_error,owner_reseller_id")
         if self.scope == MAIN:
             rows = conn.execute(
-                "SELECT * FROM gateways WHERE enabled=1 AND "
+                "SELECT %s FROM gateways WHERE enabled=1 AND "
                 "approval_status='approved' AND "
-                "owner_reseller_id=''").fetchall()
+                "owner_reseller_id=''" % cols).fetchall()
         else:
             # A reseller bot reports only its own/assigned
             # servers, never the upstream fleet.
             rows = conn.execute(
-                "SELECT DISTINCT g.* FROM gateways g JOIN "
+                "SELECT DISTINCT %s FROM gateways g JOIN "
                 "nodes n ON n.gateway_id=g.id JOIN "
                 "reseller_nodes rn ON rn.node_id=n.id WHERE "
                 "rn.reseller_id=? AND g.enabled=1 AND "
-                "g.approval_status='approved'",
+                "g.approval_status='approved'"
+                % ",".join("g." + c for c in cols.split(",")),
                 (self.scope,)).fetchall()
             own = conn.execute(
-                "SELECT * FROM gateways WHERE enabled=1 AND "
+                "SELECT %s FROM gateways WHERE enabled=1 AND "
                 "approval_status='approved' AND "
-                "owner_reseller_id=?", (self.scope,)).fetchall()
+                "owner_reseller_id=?" % cols,
+                (self.scope,)).fetchall()
             rows = list(rows) + [g for g in own if g["id"] not
                                  in {r["id"] for r in rows}]
-        online = any(master.gateway_serving(
-            conn, g, self.app.now(),
+        online = master.gateways_any_serving(
+            conn, rows, self.app.now(),
             "" if self.scope == MAIN else self.scope)
-            for g in rows)
         if lang == "fa":
             word = "سرورها" if len(rows) != 1 else "سرور"
             return "%s: %s" % (word, "آنلاین" if online
@@ -6634,10 +6805,13 @@ class DnsSalesBot:
                     conn, settings, token, chat_id, lang,
                     message_id, user_id)
                 return
-        self.send_section_banner(
-            settings, token, chat_id,
-            "renew" if (renew_user_id or renew_reseller_id)
-            else "panel" if kind == "reseller" else "buy")
+        if page == 0:
+            # Pagination edits the offers page in place; the
+            # banner is sent once on entry, not per page.
+            self.send_section_banner(
+                settings, token, chat_id,
+                "renew" if (renew_user_id or renew_reseller_id)
+                else "panel" if kind == "reseller" else "buy")
         offers = [o for o in list_offers(conn, self.scope, kind,
                                          enabled_only=True)
                   if offer_sellable(
@@ -7254,8 +7428,12 @@ class DnsSalesBot:
                          "managed inside the reseller panel, "
                          "with status, expiry and renewal there."},
             ]
+            if cfg.get("education_panel_customized"):
+                return _localize_education(
+                    items, defaults_fa, defaults_en, lang)
             if items and items not in (defaults_fa, defaults_en):
-                return items
+                return _localize_education(
+                    items, defaults_fa, defaults_en, lang)
             return defaults_fa if lang == "fa" else defaults_en
         items = list(cfg.get("education") or [])
         defaults_fa = [
@@ -7286,8 +7464,12 @@ class DnsSalesBot:
                      "IP configuration and enter your subscription "
                      "DNS in the DNS field."},
         ]
+        if cfg.get("education_customized"):
+            return _localize_education(
+                items, defaults_fa, defaults_en, lang)
         if items and items not in (defaults_fa, defaults_en):
-            return items
+            return _localize_education(
+                items, defaults_fa, defaults_en, lang)
         return defaults_fa if lang == "fa" else defaults_en
 
     def show_education(self, conn, settings, token, chat_id, lang,
@@ -10085,7 +10267,8 @@ class DnsSalesBot:
                 if idx < len(items):
                     removed = items.pop(idx)
                     update_bot_config(
-                        conn, self.scope, {"education": items},
+                        conn, self.scope, {"education": items,
+                         "education_customized": True},
                         now=self.app.now())
                     self._log(conn, user_id, "education_delete",
                               removed.get("title", ""))
@@ -10597,9 +10780,11 @@ class DnsSalesBot:
                 items[idx] = item
             else:
                 items.append(item)
-            update_bot_config(conn, self.scope,
-                              {"education": items},
-                              now=self.app.now())
+            update_bot_config(
+                conn, self.scope,
+                {"education": items,
+                 "education_customized": True},
+                now=self.app.now())
             self._log(conn, user_id, "education_save",
                       item["title"])
             return finish("education", "✅ آموزش ذخیره شد.")
@@ -12376,6 +12561,34 @@ class DnsSalesBot:
         parts = data.split(":")
         # ds:<action>[:args...]
         action = parts[1] if len(parts) > 1 else ""
+        # A stale page (sent before an effect screen replaced
+        # it, tap already queued) must not clear/overwrite a
+        # live buy flow. The current buy screens only carry
+        # pay/discount/support/cancel buttons, so any other
+        # navigation tap while choosing payment or awaiting a
+        # receipt is stale: strip that old keyboard, remind,
+        # and keep the session exactly as it was. Cancel on
+        # the current screen remains the way out.
+        if not data.startswith("ds:adm"):
+            _state, _data = self.get_session(conn, user_id)
+            if _state in ("choosing_payment",
+                          "awaiting_receipt",
+                          "awaiting_resend",
+                          "awaiting_discount") and \
+                    action not in ("cancel", "pay", "discount",
+                                   "paymethods", "joincheck"):
+                self._strip_keyboard(token, chat_id, message_id)
+                self.send(token, chat_id, esc(
+                    "🧾 شما وسط خرید هستید؛ خریدتان گم نشده "
+                    "است. پرداخت را ادامه دهید یا با دکمهٔ "
+                    "لغو در صفحهٔ خرید آن را لغو کنید."
+                    if lang == "fa" else
+                    "🧾 You are in the middle of a purchase; "
+                    "it is not lost. Continue paying or cancel "
+                    "it from the purchase screen."),
+                    kb([btn(tr(lang, "cancel"), "ds:cancel")]))
+                conn.commit()
+                return True
         if action == "menu" or data == "ds:cancel":
             self.clear_session(conn, user_id)
             conn.commit()
@@ -15475,6 +15688,12 @@ def _parse_gateway_form(form, current, only_ids=None):
     for gateway_id, (_fa, _en, fields) in gw.GATEWAYS.items():
         if only_ids and gateway_id not in only_ids:
             continue
+        if not any(key.startswith("gw_" + gateway_id + "_")
+                   for key in form):
+            # Not on this form (the main pay tab no longer
+            # renders every gateway): keep it untouched
+            # instead of disabling it.
+            continue
         entry = dict(config.get(gateway_id) or {})
         entry["enabled"] = bool(form.get("gw_%s_enabled" % gateway_id))
         for field, _ffa, _fen, secret in fields:
@@ -15498,6 +15717,39 @@ def _parse_gateway_form(form, current, only_ids=None):
     return config
 
 
+
+def _gateways_summary_html(lang, config, base):
+    """Main pay tab: one status row per gateway linking to
+    its own sub-tab, instead of rendering (and scanning)
+    every gateway credential form on the main tab."""
+    import gateways as gw
+    en = lang == "en"
+    rows = ""
+    for gateway_id, (label_fa, label_en, _fields) in \
+            gw.GATEWAYS.items():
+        entry = (config or {}).get(gateway_id) or {}
+        on = bool(entry.get("enabled"))
+        rows += (
+            '<div style="display:flex;gap:10px;flex-wrap:wrap;'
+            'align-items:center;justify-content:space-between;'
+            'padding:7px 0;border-top:'
+            '1px solid rgba(128,128,128,.25)">'
+            '<span>%s %s</span>'
+            '<a class="btn small ghost" '
+            'href="%s?tab=pay&amp;sub=%s">%s</a></div>' % (
+                "🟢" if on else "⚪",
+                esc(label_en if en else label_fa),
+                esc(base), esc(gateway_id),
+                ("Configure" if en else "تنظیم")))
+    return ('<h3>%s</h3><p class="muted small">%s</p>%s' % (
+        "Payment gateways (optional)" if en else
+        "درگاه‌های پرداخت (اختیاری)",
+        "Each gateway has its own page; open it to enter "
+        "credentials and enable it." if en else
+        "هر درگاه صفحهٔ خودش را دارد؛ برای وارد کردن مرچنت و "
+        "روشن‌کردنش همان را باز کنید.", rows))
+
+
 def _gateways_html(lang, config, only_ids=None):
     import gateways as gw
     en = lang == "en"
@@ -15515,11 +15767,16 @@ def _gateways_html(lang, config, only_ids=None):
             placeholder = ("unchanged" if en else "بدون تغییر") \
                 if secret and entry.get(field) else ""
             inputs.append(
-                '<div><label>%s</label><input type="%s" '
+                '<div><label for="gw-%s-%s">%s</label>'
+                '<input type="%s" id="gw-%s-%s" '
+                'aria-label="%s" '
                 'name="gw_%s_%s" dir="ltr" autocomplete="off" '
                 'value="%s" placeholder="%s"></div>'
-                % (esc(fen if en else ffa),
+                % (gateway_id, field,
+                   esc(fen if en else ffa),
                    "password" if secret else "text",
+                   gateway_id, field,
+                   esc(fen if en else ffa),
                    gateway_id, field, value, placeholder))
             if secret and entry.get(field):
                 inputs.append(
@@ -16967,30 +17224,55 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             bot._save_seller(conn, "banner", "")
         elif banner_data:
             bot._save_seller(conn, "banner", banner_data)
+        # Saving the prefilled form must not freeze a built-in
+        # default (either language) as a custom text, and a
+        # partial post must not wipe texts it did not carry.
         for key, limit in (("welcome", 2000), ("rules", 8000),
                            ("faq", 8000), ("support", 120)):
             value = form.get("text_" + key)
             if value is None:
-                value = form.get(key) or ""
-            bot._save_seller(conn, key, value.strip()[:limit])
-        donate = (form.get("donate_url") or "").strip()[:300]
+                value = form.get(key)
+            if value is None:
+                continue
+            value = value.strip()[:limit]
+            if key in TEXT_CATALOG and _strip_status_lines(
+                    value) in {_strip_status_lines(v) for v in
+                               default_text_variants(
+                                   settings, key)}:
+                value = ""
+            bot._save_seller(conn, key, value)
+        donate = (form.get("donate_url") or "").strip()[:300] \
+            if "donate_url" in form else \
+            (cfg.get("donate_url") or "")
         if donate and not donate.startswith(
                 ("https://", "http://")):
             return back("texts",
                         err="لینک حمایت باید با https:// شروع شود.")
-        custom = {}
+        custom = dict(cfg.get("custom_texts") or {})
         for key in TEXT_CATALOG:
             if key in ("welcome", "rules", "faq", "support_text",
                        "pause_message", "delivery_footer"):
                 continue
+            if ("text_" + key) not in form:
+                continue
             value = (form.get("text_" + key) or "").strip()[:8000]
-            if value and value != TEXT_CATALOG[key][2]:
+            if value and _strip_status_lines(value) not in {
+                    _strip_status_lines(v) for v in
+                    default_text_variants(settings, key)}:
                 custom[key] = value
-        changes = {key: (form.get("text_" + key)
-                         if form.get("text_" + key) is not None
-                         else form.get(key) or "").strip()[:2000]
-                   for key in ("support_text", "pause_message",
-                               "delivery_footer")}
+            else:
+                custom.pop(key, None)
+        changes = {}
+        for key in ("support_text", "pause_message",
+                    "delivery_footer"):
+            raw = form.get("text_" + key)
+            if raw is None:
+                raw = form.get(key)
+            if raw is None:
+                continue
+            value = raw.strip()[:2000]
+            changes[key] = "" if value in \
+                default_text_variants(settings, key) else value
         changes["donate_url"] = donate
         changes["custom_texts"] = custom
         update_bot_config(conn, scope, changes, now=app.now())
@@ -17015,7 +17297,9 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             order += [key for key in allowed
                       if key not in order]
             hidden = [key for key in allowed
-                      if not form.get(prefix + "_show_" + key)]
+                      if not form.get(prefix + "_show_" + key)
+                      and not (prefix == "menu" and key in (
+                          "section_panel", "section_dns"))]
             return {"order": order, "hidden": hidden}
 
         changes = {}
@@ -17206,40 +17490,56 @@ def _handle_sales_section_post(app, req, conn, scope, base,
         return back("join")
 
     if section == "features":
-        feats = {key: bool(form.get("feat_" + key))
-                 for key in CONFIG_DEFAULTS["features"]}
+        # Per-field save: a partial/older features post only
+        # changes the fields it actually carries. Rebuilding
+        # reactions/effects from missing fields used to wipe
+        # every configured reaction/effect.
+        feats = dict(cfg.get("features") or {})
+        full_form = bool(form.get("features_form"))
+        for key in CONFIG_DEFAULTS["features"]:
+            if ("feat_" + key) in form or full_form:
+                feats[key] = bool(form.get("feat_" + key))
+            else:
+                feats.setdefault(
+                    key, CONFIG_DEFAULTS["features"][key])
         anti = dict(cfg.get("antispam") or {})
-        anti["max_messages"] = _fint(
-            form, "antispam_max", 0, 0, 1000)
-        anti["window_seconds"] = _fint(
-            form, "antispam_window", 60, 5, 86400)
-        reactions = {}
+        if "antispam_max" in form:
+            anti["max_messages"] = _fint(
+                form, "antispam_max", 0, 0, 1000)
+        if "antispam_window" in form:
+            anti["window_seconds"] = _fint(
+                form, "antispam_window", 60, 5, 86400)
+        reactions = dict(anti.get("reactions") or {})
         for key, _label in REACTION_SECTIONS:
+            if ("reaction_" + key) not in form:
+                continue
             emoji = (form.get("reaction_" + key) or "").strip()
             emoji = emoji.replace("\ufe0f", "")
             if emoji in REACTION_EMOJIS:
                 reactions[key] = emoji
+            else:
+                reactions.pop(key, None)
         anti["reactions"] = reactions
         changes = {
             "features": feats,
             "miniapp_enabled": feats["miniapp"],
             "pay_wallet": feats["wallet"],
             "antispam": anti}
-        # Message effects save only when the picker was on the
-        # form, so an older/partial features post never resets
-        # them (the main-menu fire default included). A
-        # reseller bot has no panel sections: those keys are
+        # A reseller bot has no panel sections: those keys are
         # neither shown nor accepted from its form.
-        if any(("effect_" + key) in form
-               for key, _f, _e in EFFECT_SECTIONS):
-            effects = dict(cfg.get("message_effects") or {})
-            for key, _f, _e in EFFECT_SECTIONS:
-                if scope != MAIN and key in EFFECT_PANEL_SECTIONS:
-                    continue
-                value = (form.get("effect_" + key)
-                         or "").strip()
-                effects[key] = value \
-                    if value in MESSAGE_EFFECT_IDS else ""
+        effects = dict(cfg.get("message_effects") or {})
+        effects_changed = False
+        for key, _f, _e in EFFECT_SECTIONS:
+            if scope != MAIN and key in EFFECT_PANEL_SECTIONS:
+                continue
+            if ("effect_" + key) not in form:
+                continue
+            value = (form.get("effect_" + key)
+                     or "").strip()
+            effects[key] = value \
+                if value in MESSAGE_EFFECT_IDS else ""
+            effects_changed = True
+        if effects_changed:
             changes["message_effects"] = effects
         update_bot_config(conn, scope, changes, now=app.now())
         log_admin(conn, scope, actor, "features", now=app.now())
@@ -17248,62 +17548,55 @@ def _handle_sales_section_post(app, req, conn, scope, base,
 
     if section == "education":
         # Panel-section guides are master-only and stored
-        # separately from the DNS guides.
-        if action.startswith("panel_") and scope == MAIN:
-            items = list(cfg.get("education_panel") or [])
-            if action == "panel_add":
-                title = (form.get("edu_title") or "").strip()[:80]
-                body = (form.get("edu_body") or "").strip()[:3000]
-                if title and body:
-                    items.append({"title": title, "body": body})
-            elif action.startswith("panel_remove:"):
-                try:
-                    items.pop(int(action.split(":")[1]))
-                except (ValueError, IndexError):
-                    pass
-            elif action.startswith("panel_edit:"):
-                try:
-                    idx = int(action.split(":")[1])
-                    title = (form.get("edu_title")
-                             or "").strip()[:80]
-                    body = (form.get("edu_body")
-                            or "").strip()[:3000]
-                    if title and body and idx < len(items):
-                        items[idx] = {"title": title, "body": body}
-                except ValueError:
-                    pass
-            update_bot_config(
-                conn, scope, {"education_panel": items},
-                now=app.now())
-            log_admin(conn, scope, actor, "education_panel",
-                      action, now=app.now())
-            conn.commit()
-            return back("education")
-        items = list(cfg.get("education") or [])
-        if action in ("add", ""):
+        # separately from the DNS guides. The admin list shows
+        # the built-in defaults before anything is stored, so
+        # the first add/remove/edit must start from those
+        # defaults (materialise them): adding the first guide
+        # used to replace every default, and deleting a
+        # default did nothing. Once edited, the list is the
+        # seller's own -- empty stays empty.
+        panel_guides = action.startswith("panel_") \
+            and scope == MAIN
+        guide_section = "panel" if panel_guides else "dns"
+        store_key = "education_panel" if panel_guides \
+            else "education"
+        flag_key = store_key + "_customized"
+        items = [dict(item) for item in bot.education_items(
+            settings, lang, guide_section)]
+        verb = action[len("panel_"):] if panel_guides else action
+        changed = False
+        if verb in ("add", ""):
             title = (form.get("edu_title") or "").strip()[:80]
             body = (form.get("edu_body") or "").strip()[:3000]
             if title and body:
                 items.append({"title": title, "body": body})
-        elif action.startswith("remove:"):
+                changed = True
+        elif verb.startswith("remove:"):
             try:
-                items.pop(int(action.split(":")[1]))
-            except (ValueError, IndexError):
-                pass
-        elif action.startswith("edit:"):
-            try:
-                idx = int(action.split(":")[1])
-                title = (form.get("edu_title") or "").strip()[:80]
-                body = (form.get("edu_body") or "").strip()[:3000]
-                if title and body and idx < len(items):
-                    items[idx] = {"title": title, "body": body}
+                idx = int(verb.split(":")[1])
             except ValueError:
-                pass
-        update_bot_config(conn, scope, {"education": items},
-                          now=app.now())
-        log_admin(conn, scope, actor, "education", action,
-                  now=app.now())
-        conn.commit()
+                idx = -1
+            if 0 <= idx < len(items):
+                items.pop(idx)
+                changed = True
+        elif verb.startswith("edit:"):
+            try:
+                idx = int(verb.split(":")[1])
+            except ValueError:
+                idx = -1
+            title = (form.get("edu_title") or "").strip()[:80]
+            body = (form.get("edu_body") or "").strip()[:3000]
+            if title and body and 0 <= idx < len(items):
+                items[idx] = {"title": title, "body": body}
+                changed = True
+        if changed:
+            update_bot_config(
+                conn, scope,
+                {store_key: items, flag_key: True},
+                now=app.now())
+            log_admin(conn, scope, store_key, action,
+                      now=app.now())
+            conn.commit()
         return back("education")
 
     if section == "bcast":
@@ -17805,25 +18098,30 @@ def _texts_html(settings, cfg, base, csrf, en, scope=MAIN):
         return en_text if en else fa
     inner = ('<style>.text-item{border-top:1px solid #22313a;'
              'padding:10px 0}</style>'
-             '<label>%s</label><input type="search" '
-             'id="text-search" placeholder="%s">' % (
+             '<label for="text-search">%s</label>'
+             '<input type="search" id="text-search" '
+             'aria-label="%s" placeholder="%s">' % (
+                 L("جستجو در متن‌ها", "Search texts"),
                  L("جستجو در متن‌ها", "Search texts"),
                  L("نام یا دسته متن…", "Text name or category…")))
     catalog = TEXT_CATALOG_EN if en else TEXT_CATALOG
     for key, (category, label, _default) in catalog.items():
         if scope != MAIN and key in PANEL_TEXT_KEYS:
             continue
-        value = custom_text(settings, key)
+        value = custom_text(settings, key,
+                            "en" if en else "fa")
         inner += (
             '<div class="text-item" data-search="%s %s %s">'
-            '<label>%s · %s</label>'
-            '<textarea name="text_%s" rows="%d">%s</textarea>'
+            '<label for="text-%s">%s · %s</label>'
+            '<textarea id="text-%s" name="text_%s" '
+            'aria-label="%s · %s" rows="%d">%s</textarea>'
             '<details><summary>%s</summary><div class="card">%s'
             '</div></details>'
             '<button class="btn small ghost" type="submit" '
             'name="action" value="reset:%s">%s</button></div>' % (
-                esc(category), esc(label), esc(key), esc(category),
-                esc(label), key,
+                esc(category), esc(label), esc(key), esc(key),
+                esc(category), esc(label), esc(key), esc(key),
+                esc(category), esc(label),
                 8 if key == "buy_intro" else
                 5 if key in ("rules", "faq") else 2,
                 esc(value), L("پیش‌نمایش", "Preview"),
@@ -17837,8 +18135,10 @@ def _texts_html(settings, cfg, base, csrf, en, scope=MAIN):
     inner += _field(L("لینک حمایت مالی (دونیت)", "Donation link"),
                     "donate_url", cfg.get("donate_url") or "",
                     kind="text")
-    inner += ("<script>document.getElementById('text-search')"
-              ".addEventListener('input',function(){var q=this.value"
+    inner += ("<script>var ts=document.getElementById('text-search');"
+              "ts.addEventListener('keydown',function(e){"
+              "if(e.key==='Enter')e.preventDefault()});"
+              "ts.addEventListener('input',function(){var q=this.value"
               ".trim();document.querySelectorAll('.text-item')"
               ".forEach(function(el){el.style.display="
               "(!q||el.dataset.search.indexOf(q)>-1)?'':'none'})});"
@@ -17910,9 +18210,10 @@ def _layout_rows(prefix, allowed, labels, layout, styles=None,
                     ("success", "🟢 Green" if en else "🟢 سبز"),
                     ("danger", "🔴 Red" if en else "🔴 قرمز")))
             color = ('<select name="menu_style_%s" '
-                     'aria-label="%s">%s</select>' % (
-                         key, "Button color" if en else "رنگ دکمه",
-                         opts))
+                     'aria-label="%s: %s">%s</select>' % (
+                         key,
+                         "Button color" if en else "رنگ دکمه",
+                         esc(labels[key]), opts))
         rows += (
             '<div class="layout-row" draggable="true" '
             'data-key="%s" data-label="%s">'
@@ -17922,9 +18223,16 @@ def _layout_rows(prefix, allowed, labels, layout, styles=None,
                 key, esc(labels[key]),
                 "Drag" if en else "بکشید", prefix, key,
                 esc(labels[key]), color,
-                _check(prefix + "_show_" + key,
-                       "Show" if en else "نمایش",
-                       key not in hidden)))
+                ('<label class="check"><input type="checkbox" '
+                 'name="%s" value="1" checked disabled>'
+                 '<span>%s</span></label>' % (
+                     prefix + "_show_" + key,
+                     "Always shown" if en else "همیشه نمایش")
+                 if prefix == "menu" and key in (
+                     "section_panel", "section_dns") else
+                 _check(prefix + "_show_" + key,
+                        "Show" if en else "نمایش",
+                        key not in hidden))))
     return rows + "</div>"
 
 
@@ -17994,8 +18302,52 @@ def _appearance_html(settings, cfg, base, csrf, en, sub="",
                           "Menu columns"),
                         "menu_columns", menu.get("columns") or 2,
                         attrs='min="1" max="3"')
+        # Exact preview data: the real two-section fixed rows
+        # with only the buttons this bot actually shows
+        # (features, trial days, sell mode), never every
+        # layout item in drag order/columns.
+        _labels = MENU_LABELS_EN if en else MENU_LABELS
+        _mode = settings.get("sell_mode") or "both"
+        _sections = []
+        for _sec in ("dns", "panel"):
+            if scope != MAIN and _sec == "panel":
+                continue
+            if scope == MAIN and _mode not in ("both", _sec):
+                continue
+            _avail = {"buy", "buy_panel", "mysubs", "mypanels",
+                      "education", "faq"}
+            if feature_on(settings, "wallet"):
+                _avail.add("wallet")
+            if feature_on(settings, "support") and \
+                    feature_on(settings, "tickets"):
+                _avail.add("support")
+            if _trial_available(settings, _sec):
+                _avail.add("trial")
+            if feature_on(settings, "referral"):
+                _avail.add("referral")
+            if scope == MAIN and _mode == "both":
+                _avail |= {"section_panel", "section_dns"}
+            _rows = [[{"key": k, "label": _labels[k]}
+                      for k in row if k in _avail]
+                     for row in MENU_SECTION_ROWS[_sec]]
+            _rows = [r for r in _rows if r]
+            if feature_on(settings, "miniapp"):
+                _rows.append([{
+                    "key": "miniapp",
+                    "label": cfg.get("miniapp_button_text")
+                    or _labels["miniapp"]}])
+            _sections.append({
+                "title": L("بخش خرید اشتراک DNS",
+                           "DNS subscription section")
+                if _sec == "dns" else
+                L("بخش خرید پنل", "Panel section"),
+                "core": "buy" if _sec == "dns" else "buy_panel",
+                "rows": _rows})
         inner += ('<div id="menu-preview" class="card" '
-                  'style="display:grid;gap:6px"></div>')
+                  'style="display:grid;gap:6px"></div>'
+                  '<script>window.__menuPreview=%s;</script>'
+                  % json.dumps(_sections, ensure_ascii=False)
+                  .replace("</", "<\\/"))
     if part in ("all", "account"):
         inner += "<h3>%s</h3>" % L("چیدمان حساب/پروفایل",
                                    "Account/profile layout")
@@ -18106,17 +18458,42 @@ function draw(){
 if(!box)return;
 var list=document.querySelector('.drag-list[data-prefix=menu]');
 if(!list)return;
-var colsEl=document.querySelector('[name=menu_columns]');
-var cols=colsEl?+colsEl.value||2:2;
-box.style.gridTemplateColumns='repeat('+cols+',1fr)';box.innerHTML='';
+var state={};
 [].slice.call(list.querySelectorAll('.layout-row')).forEach(function(r){
-if(!r.querySelector('input[type=checkbox]').checked)return;
+var cb=r.querySelector('input[type=checkbox]');
+var sel=r.querySelector('select');
+state[r.dataset.key]={show:!cb||cb.checked||cb.disabled,
+style:sel?sel.value:''}});
+box.innerHTML='';
+(window.__menuPreview||[]).forEach(function(sec){
+var h=document.createElement('b');h.textContent=sec.title;
+box.appendChild(h);
+var shown=0;
+sec.rows.forEach(function(row){
+var cells=row.filter(function(c){
+return !state[c.key]||state[c.key].show});
+if(!cells.length)return;
+shown+=cells.length;
+var div=document.createElement('div');
+div.style.display='flex';div.style.gap='6px';
+cells.forEach(function(c){
 var b=document.createElement('button');b.type='button';
-b.className='btn ghost';b.textContent=r.dataset.label;
-var sel=r.querySelector('select');var st=sel?sel.value:'';
+b.className='btn ghost';b.textContent=c.label;
+b.style.flex='1';
+var st=state[c.key]?state[c.key].style:'';
 if(colors[st]){b.style.background=colors[st];b.style.color='#fff';
 b.style.borderColor=colors[st]}
-box.appendChild(b)})}
+div.appendChild(b)});
+box.appendChild(div)});
+if(!shown){
+var core=null;
+sec.rows.forEach(function(row){row.forEach(function(c){
+if(c.key===sec.core)core=c})});
+if(core){var div2=document.createElement('div');
+div2.style.display='flex';
+var b2=document.createElement('button');b2.type='button';
+b2.className='btn ghost';b2.textContent=core.label;
+b2.style.flex='1';div2.appendChild(b2);box.appendChild(div2)}}})}
 document.querySelectorAll('.drag-list').forEach(function(list){
 var drag=null;
 list.addEventListener('dragstart',function(e){
@@ -18155,6 +18532,148 @@ document.addEventListener('change',draw);draw()})();
                          csrf, "appearance", inner, en)
 
 
+EMOJI_NAME_EN = {
+    'آتش': 'Fire',
+    'جشن': 'Party',
+    'قلب': 'Heart',
+    'لایک': 'Thumbs up',
+    'دیسلایک': 'Thumbs down',
+    'مدفوع': 'Poop',
+    'عاشق': 'In love',
+    'تشویق': 'Applause',
+    'خندهٔ پهن': 'Grin',
+    'فکر کردن': 'Thinking',
+    'انفجار ذهن': 'Mind blown',
+    'ترس شدید': 'Scream',
+    'فحش': 'Swearing',
+    'گریه': 'Cry',
+    'ستاره\u200cچشم': 'Star-struck',
+    'تهوع': 'Vomit',
+    'دعا و تشکر': 'Prayer / thanks',
+    'اوکی': 'OK hand',
+    'کبوتر': 'Dove',
+    'دلقک': 'Clown',
+    'خمیازه': 'Yawn',
+    'گیج': 'Woozy',
+    'قلب\u200cچشم': 'Heart eyes',
+    'نهنگ': 'Whale',
+    'قلب آتشین': 'Heart on fire',
+    'ماه': 'Moon',
+    'هات\u200cداگ': 'Hot dog',
+    'صد': 'Hundred',
+    'خندهٔ غلتان': 'Rolling laugh',
+    'برق': 'Lightning',
+    'موز': 'Banana',
+    'جام': 'Trophy',
+    'قلب شکسته': 'Broken heart',
+    'ابروی بالا': 'Raised eyebrow',
+    'بی\u200cحالت': 'Neutral face',
+    'توت\u200cفرنگی': 'Strawberry',
+    'شامپاین': 'Champagne',
+    'بوسه': 'Kiss',
+    'انگشت وسط': 'Middle finger',
+    'شیطانک': 'Devil',
+    'خواب': 'Sleep',
+    'زار زدن': 'Sobbing',
+    'درس\u200cخوان': 'Nerd',
+    'روح': 'Ghost',
+    'برنامه\u200cنویس': 'Programmer',
+    'چشم\u200cها': 'Eyes',
+    'کدو هالووین': 'Halloween pumpkin',
+    'میمون ندیدن': 'See-no-evil monkey',
+    'فرشته': 'Angel',
+    'هراس': 'Fear',
+    'دست دادن': 'Handshake',
+    'نوشتن': 'Writing',
+    'بغل': 'Hug',
+    'احترام نظامی': 'Salute',
+    'بابانوئل': 'Santa',
+    'درخت کریسمس': 'Christmas tree',
+    'آدم\u200cبرفی': 'Snowman',
+    'لاک ناخن': 'Nail polish',
+    'دیوانه\u200cبازی': 'Zany face',
+    'مجسمهٔ موآی': 'Moai statue',
+    'کول': 'Cool',
+    'قلب تیرخورده': 'Heart with arrow',
+    'میمون نشنیدن': 'Hear-no-evil monkey',
+    'تک\u200cشاخ': 'Unicorn',
+    'بوس فرستادن': 'Blowing a kiss',
+    'قرص': 'Pill',
+    'میمون نگفتن': 'Speak-no-evil monkey',
+    'عینک آفتابی': 'Sunglasses',
+    'هیولای بازی': 'Game monster',
+    'شانه بالا انداختن': 'Shrug',
+    'شانه بالا انداختن مرد': 'Man shrugging',
+    'شانه بالا انداختن زن': 'Woman shrugging',
+    'عصبانی': 'Angry',
+    'اشک شوق': 'Tears of joy',
+    'انگشت بالا': 'Point up',
+    'تیک': 'Check mark',
+    'پیروزی': 'Victory',
+    'درخشش': 'Sparkles',
+    'برف': 'Snow',
+    'کیک تولد': 'Birthday cake',
+    'آتش\u200cبازی': 'Fireworks',
+    'بادکنک': 'Balloon',
+    'کنفتی': 'Confetti',
+    'پرچم دزد دریایی': 'Pirate flag',
+    'رد پا': 'Paw prints',
+    'زبان': 'Tongue',
+    'دست تکان دادن': 'Waving hand',
+    'تاج': 'Crown',
+    'پلیس': 'Police officer',
+    'رقص زن': 'Woman dancing',
+    'الماس': 'Diamond',
+    'دسته\u200cگل': 'Bouquet',
+    'انفجار': 'Explosion',
+    'پول پرنده': 'Flying money',
+    'بالا': 'Top',
+    'مثبت ۱۸': '18+',
+    'رقص مرد': 'Man dancing',
+    'سلام ولکان': 'Vulcan salute',
+    'لبخند': 'Smile',
+    'خسته': 'Tired',
+    'سرگیجه': 'Dizzy',
+    'انگشت ایتالیایی': 'Italian gesture',
+    'قلب سفید': 'White heart',
+    'قلب قهوه\u200cای': 'Brown heart',
+    'پول\u200cدوست': 'Money face',
+    'بیمار': 'Sick',
+    'زخمی': 'Injured',
+    'شاخ راک': 'Rock horns',
+    'دروغگو': 'Liar',
+    'دست به صورت': 'Facepalm',
+    'خندهٔ پنهان': 'Giggle',
+    'مهمانی': 'Partying',
+    'گرما': 'Hot',
+    'سرما': 'Cold',
+    'توپ دیسکو': 'Disco ball',
+    'ذوب شدن': 'Melting',
+    'لب گزیدن': 'Biting lip',
+    'لرزش': 'Shaking',
+    'اشاره به تو': 'Pointing at you',
+    'قلب دستی': 'Heart hands',
+    'هلو': 'Peach',
+    'بادمجان': 'Eggplant',
+}
+EMOJI_CATEGORY_EN = {
+    "محبوب": "Popular", "جشن و نماد": "Celebration & symbols",
+    "قلب و احساس": "Hearts & feelings",
+    "دست و اشاره": "Hands & gestures", "چهره": "Faces",
+    "حیوان و طبیعت": "Animals & nature",
+    "اشیا و خوراکی": "Objects & food",
+}
+
+
+def _emoji_name(name, en):
+    return EMOJI_NAME_EN.get(name, name) if en else name
+
+
+def _emoji_category(category, en):
+    return EMOJI_CATEGORY_EN.get(category, category) \
+        if en else category
+
+
 def _emoji_picker_tools(kind, categories, en):
     """Search + category filter shared by the effect and
     reaction pickers in the bot web panel."""
@@ -18163,66 +18682,102 @@ def _emoji_picker_tools(kind, categories, en):
     opts = '<option value="">%s</option>' % L(
         "همهٔ دسته‌ها", "All categories")
     opts += "".join(
-        '<option value="%s">%s</option>' % (esc(c), esc(c))
+        '<option value="%s">%s</option>' % (
+            esc(c), esc(_emoji_category(c, en)))
         for c in categories)
     return (
         '<div class="grid2" style="margin:8px 0">'
-        '<div><label>%s</label>'
-        '<input type="search" id="%s-search" placeholder="%s">'
-        '</div><div><label>%s</label>'
-        '<select id="%s-cat">%s</select></div></div>' % (
-            L("جست‌وجو", "Search"), kind,
-            L("نام فارسی یا ایموجی…", "Name or emoji…"),
-            L("دسته‌بندی", "Category"), kind, opts))
+        '<div><label for="%s-search">%s</label>'
+        '<input type="search" id="%s-search" aria-label="%s" '
+        'placeholder="%s"></div>'
+        '<div><label for="%s-cat">%s</label>'
+        '<select id="%s-cat" aria-label="%s">%s</select>'
+        '</div></div>' % (
+            kind, L("جست‌وجو", "Search"), kind,
+            L("جست‌وجوی ایموجی", "Search emoji"),
+            L("نام یا ایموجی…", "Name or emoji…"),
+            kind, L("دسته‌بندی", "Category"), kind,
+            L("دسته‌بندی ایموجی", "Emoji category"), opts))
 
 
-def _emoji_select_html(name, current, entries, en, kind):
-    """One picker row select: preview + Persian name options.
+def _emoji_select_html(name, current, entries, en, kind,
+                       label=""):
+    """One picker row select.
 
-    entries: (value, emoji, persian_name, category)."""
+    The full catalog is shipped once as JSON (see
+    _emoji_picker_js) and every select is populated from it;
+    rendering all options into every select made the features
+    page ~383KB. Server-side each select carries only Off
+    plus its current value, so a no-JS save keeps the current
+    choice instead of clearing it."""
     def L(fa, en_text):
         return en_text if en else fa
-    options = '<option value="" data-name="" data-cat="" '\
-        'data-emoji="">🚫 %s</option>' % L("خاموش", "Off")
+    options = '<option value="">🚫 %s</option>' % L(
+        "خاموش", "Off")
     preview = "🚫 " + L("خاموش", "Off")
     for value, emoji, fa_name, category in entries:
-        selected = " selected" if current == value else ""
-        if selected:
-            preview = "%s %s" % (emoji, fa_name)
-        options += (
-            '<option value="%s" data-name="%s" data-cat="%s" '
-            'data-emoji="%s"%s>%s %s · %s</option>' % (
-                esc(value), esc(fa_name), esc(category),
-                esc(emoji), selected, esc(emoji), esc(fa_name),
-                esc(category)))
+        if current == value:
+            preview = "%s %s" % (
+                emoji, _emoji_name(fa_name, en))
+            options += (
+                '<option value="%s" selected>%s %s · %s</option>'
+                % (esc(value), esc(emoji),
+                   esc(_emoji_name(fa_name, en)),
+                   esc(_emoji_category(category, en))))
+            break
     return (
         '<span class="%s-preview" data-for="%s" '
         'style="font-size:20px;min-width:120px">%s</span>'
-        '<select name="%s" class="%s-select" '
+        '<select name="%s" class="%s-select" aria-label="%s" '
+        'data-current="%s" '
         'style="min-width:190px;max-width:60vw">%s</select>' % (
             kind, esc(name), esc(preview), esc(name), kind,
-            options))
+            esc(label or name), esc(current or ""), options))
 
 
-def _emoji_picker_js(kind):
+def _emoji_picker_js(kind, entries, en):
+    catalog = [[value, emoji, _emoji_name(fa_name, en),
+                category, _emoji_category(category, en),
+                fa_name]
+               for value, emoji, fa_name, category in entries]
+    off = "🚫 Off" if en else "🚫 خاموش"
     return (
         "<script>(function(){"
+        "var CAT=" + json.dumps(catalog, ensure_ascii=False)
+        .replace("</", "<\\/") + ";"
+        "var OFF=" + json.dumps(off, ensure_ascii=False) + ";"
         "var q=document.getElementById('" + kind + "-search');"
         "var c=document.getElementById('" + kind + "-cat');"
         "var sels=[].slice.call(document.querySelectorAll("
         "'." + kind + "-select'));"
+        "sels.forEach(function(sel){"
+        "var cur=sel.dataset.current||'';"
+        "sel.innerHTML='';"
+        "var o0=document.createElement('option');"
+        "o0.value='';o0.textContent=OFF;"
+        "o0.dataset.name='';o0.dataset.cat='';"
+        "o0.dataset.emoji='';o0.dataset.fa='';"
+        "sel.appendChild(o0);"
+        "CAT.forEach(function(e){"
+        "var o=document.createElement('option');"
+        "o.value=e[0];o.textContent=e[1]+' '+e[2]+' · '+e[4];"
+        "o.dataset.name=e[2];o.dataset.cat=e[3];"
+        "o.dataset.emoji=e[1];o.dataset.fa=e[5];"
+        "sel.appendChild(o);});"
+        "sel.value=cur;});"
         "function preview(sel){"
         "var o=sel.options[sel.selectedIndex];"
         "var p=document.querySelector('." + kind +
         "-preview[data-for=\"'+sel.name+'\"]');"
         "if(p&&o)p.textContent=o.value?"
         "(o.dataset.emoji+' '+o.dataset.name):o.textContent;}"
-        "function draw(){var query=q?q.value.trim():'';"
+        "function draw(){var query=q?q.value.trim().toLowerCase():'';"
         "var cat=c?c.value:'';"
         "sels.forEach(function(sel){"
         "[].slice.call(sel.options).forEach(function(o){"
         "var show=!o.value||((!query||"
-        "o.dataset.name.indexOf(query)>-1||"
+        "o.dataset.name.toLowerCase().indexOf(query)>-1||"
+        "o.dataset.fa.indexOf(query)>-1||"
         "o.dataset.emoji.indexOf(query)>-1)&&"
         "(!cat||o.dataset.cat===cat));"
         "o.hidden=!show;o.disabled=!show&&!o.selected;});"
@@ -18230,7 +18785,9 @@ def _emoji_picker_js(kind):
         "sels.forEach(function(sel){"
         "sel.addEventListener('change',function(){"
         "preview(sel);});});"
-        "if(q)q.addEventListener('input',draw);"
+        "if(q){q.addEventListener('input',draw);"
+        "q.addEventListener('keydown',function(e){"
+        "if(e.key==='Enter')e.preventDefault();});}"
         "if(c)c.addEventListener('change',draw);draw();"
         "})();</script>")
 
@@ -18255,7 +18812,8 @@ def _effects_picker_html(settings, scope, en):
                 _emoji_select_html(
                     "effect_" + key,
                     effect_id_for(settings, key),
-                    entries, en, "effect")))
+                    entries, en, "effect",
+                    label_en if en else label_fa)))
     return (
         '<div class="card" style="margin-top:10px">'
         '<b>%s</b><p class="muted">%s</p>%s%s</div>%s' % (
@@ -18272,7 +18830,7 @@ def _effects_picker_html(settings, scope, en):
               "setting is independent of other bots."),
             _emoji_picker_tools(
                 "effect", MESSAGE_EFFECT_CATEGORIES, en),
-            rows, _emoji_picker_js("effect")))
+            rows, _emoji_picker_js("effect", entries, en)))
 
 
 def _reactions_picker_html(reactions_now, en):
@@ -18292,7 +18850,8 @@ def _reactions_picker_html(reactions_now, en):
                 _emoji_select_html(
                     "reaction_" + key,
                     reactions_now.get(key) or "",
-                    entries, en, "reaction")))
+                    entries, en, "reaction",
+                    REACTION_LABELS_EN[key] if en else label)))
     return (
         '<div class="card" style="margin-top:10px">'
         '<b>%s</b><p class="muted">%s</p>%s%s</div>%s' % (
@@ -18305,7 +18864,7 @@ def _reactions_picker_html(reactions_now, en):
               "that emoji on the user message."),
             _emoji_picker_tools(
                 "reaction", REACTION_CATEGORIES, en),
-            rows, _emoji_picker_js("reaction")))
+            rows, _emoji_picker_js("reaction", entries, en)))
 
 
 def _render_sales_page(app, req, conn, scope, base, reseller=None,
@@ -18431,8 +18990,11 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None,
             '<input type="hidden" name="action" value="add">' +
             _field(L("عنوان", "Title"), "edu_title", "",
                    kind="text") +
-            '<label>%s</label><textarea name="edu_body" '
-            'rows="4"></textarea>' % L("متن آموزش", "Guide text") +
+            '<label for="edu-body">%s</label>'
+            '<textarea id="edu-body" name="edu_body" '
+            'aria-label="%s" rows="4"></textarea>' % (
+                L("متن آموزش", "Guide text"),
+                L("متن آموزش", "Guide text")) +
             '<p class="muted small">%s</p>' % L(
                 "برای ویرایش، دکمه ذخیره با action ویرایش در "
                 "مدیریت ربات هم هست؛ اینجا افزودن و حذف انجام "
@@ -18465,13 +19027,18 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None,
                 'value="panel_add">' +
                 _field(L("عنوان", "Title"), "edu_title", "",
                        kind="text") +
-                '<label>%s</label><textarea name="edu_body" '
-                'rows="4"></textarea>' % L("متن آموزش",
-                                           "Guide text"),
+                '<label for="edu-body-panel">%s</label>'
+                '<textarea id="edu-body-panel" name="edu_body" '
+                'aria-label="%s" rows="4"></textarea>' % (
+                    L("متن آموزش", "Guide text"),
+                    L("متن آموزش", "Guide text")),
                 en, save_label=L("افزودن آموزش پنل",
                                  "Add panel guide"))
     elif tab == "features":
-        inner = ""
+        # Marker distinguishes the full form (unchecked
+        # checkbox = off) from a partial post (absent field
+        # = keep), so features can still be switched off.
+        inner = '<input type="hidden" name="features_form" value="1">'
         for key, label in (
                 ("rules", L("قوانین", "Rules")),
                 ("trial", L("تست رایگان", "Free trial")),
@@ -18721,13 +19288,14 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None,
             L("نمایش شماره کارت فقط بعد از اولین پرداخت موفق",
               "Show card only after first successful payment"),
             cfg.get("card_show_after_first"))
-        inner += _gateways_html(lang, settings.get("gateways")
-                                or {})
+        inner += _gateways_summary_html(
+            lang, settings.get("gateways") or {}, base)
         body += _section_card(
             L("روش‌های پرداخت و درگاه‌ها",
               "Payment methods & gateways"), base, csrf, "pay",
             inner, en)
         import gateways as gw
+        _gw_cfg = settings.get("gateways") or {}
         test_rows = "".join(
             '<form method="post" action="%s" '
             'style="display:inline-block;margin:4px">%s'
@@ -18738,7 +19306,13 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None,
                 base, master.csrf_field(csrf), gw_id,
                 L("تست", "Test"), esc(label))
             for gw_id, (_fa, _en, _f) in gw.GATEWAYS.items()
-            for label in [_en if en else _fa])
+            if (_gw_cfg.get(gw_id) or {}).get("enabled")
+            for label in [_en if en else _fa]) or (
+            '<p class="muted small">%s</p>' % L(
+                "درگاه فعالی نیست؛ اول یک درگاه را از صفحهٔ "
+                "خودش روشن کنید.",
+                "No gateway is enabled yet; enable one from "
+                "its own page first."))
         body += ('<div class="card"><h2>%s</h2>'
                  '<p class="muted small">%s</p>%s</div>' % (
                      L("تست درگاه", "Gateway test"),

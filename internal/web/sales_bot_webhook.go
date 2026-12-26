@@ -187,6 +187,24 @@ const (
 type telegramError struct {
 	msg          string
 	unauthorized bool
+	// status is the Bot API HTTP status (0 for a transport
+	// failure: timeout, DNS, connection reset — the message may
+	// or may not have landed).
+	status int
+}
+
+// effectRefused reports whether err is Telegram explicitly
+// refusing the message effect itself (round 18, Go5): a 400
+// whose description names the effect. Only then may the caller
+// resend without the effect. A timeout or 429 must never
+// trigger the resend — the first message may already have
+// landed, and the retry would duplicate it.
+func effectRefused(err error) bool {
+	var te *telegramError
+	if !errorAsTelegram(err, &te) || te.status != http.StatusBadRequest {
+		return false
+	}
+	return strings.Contains(strings.ToLower(te.msg), "effect")
 }
 
 func (e *telegramError) Error() string { return e.msg }
@@ -238,6 +256,7 @@ func (ws *WebServer) telegramCall(ctx context.Context, token, method string, pay
 		return &telegramError{
 			msg:          desc,
 			unauthorized: resp.StatusCode == http.StatusUnauthorized || strings.Contains(strings.ToLower(desc), "unauthorized"),
+			status:       resp.StatusCode,
 		}
 	}
 	if out != nil && len(answer.Result) > 0 {
@@ -594,9 +613,10 @@ func (ws *WebServer) flushTelegramSends(ctx context.Context, queue *[]telegramSe
 	}
 	for _, job := range *queue {
 		if err := ws.telegramCall(ctx, job.token, job.method, job.payload, nil); err != nil {
-			if _, has := job.payload["message_effect_id"]; has {
-				// Effect refused: resend the same message
-				// without it rather than losing it.
+			if _, has := job.payload["message_effect_id"]; has && effectRefused(err) {
+				// Effect explicitly refused: resend the same
+				// message without it rather than losing it.
+				// Timeout/429 never resends (duplicate risk).
 				retry := map[string]any{}
 				for k, v := range job.payload {
 					if k != "message_effect_id" {

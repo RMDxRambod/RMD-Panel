@@ -61,6 +61,7 @@ label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
   <section id="tab-buy" role="tabpanel" aria-labelledby="tabbtn-buy">
     <div class="card" id="guideCard"><b data-i18n="guideTitle"></b><div class="muted" data-i18n="buyIntro" style="margin-top:6px"></div><ol id="guideSteps" style="margin:8px 0;padding-inline-start:22px"></ol></div>
     <div class="card" id="serversCard"><b data-i18n="servers"></b> <span id="serversStatus"></span></div>
+    <div class="card hide" id="noNodeCard" role="alert"><b data-i18n="noNode"></b></div>
     <div class="banner hide" id="renewBanner"><span id="renewText"></span>
       <button class="ghost" id="renewCancel" data-i18n="cancelRenew"></button></div>
     <div id="plans" role="radiogroup" aria-label="plans"></div>
@@ -199,7 +200,7 @@ const parseAmountFa = v => {
 let LANG = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user &&
   /^en/i.test(tg.initDataUnsafe.user.language_code || "")) ? "en" : "fa";
 const STR = {
-fa:{shop:"فروشگاه",balance:"موجودی کیف پول: ",guideTitle:"🛒 خرید اشتراک DNS گیمینگ",buyIntro:"برای بازی آنلاین، یک اشتراک آماده و بی‌دردسر بگیرید؛ بسته را انتخاب کنید، پرداخت کنید و لینک اشتراک در ربات برایتان ارسال می‌شود.",servers:"سرورها:",online:"آنلاین",offline:"آفلاین",
+fa:{shop:"فروشگاه",balance:"موجودی کیف پول: ",guideTitle:"🛒 خرید اشتراک DNS گیمینگ",buyIntro:"برای بازی آنلاین، یک اشتراک آماده و بی‌دردسر بگیرید؛ بسته را انتخاب کنید، پرداخت کنید و لینک اشتراک در ربات برایتان ارسال می‌شود.",servers:"سرورها:",online:"آنلاین",offline:"آفلاین",noNode:"⚠️ این فروشگاه هنوز نود ندارد و فروش اشتراک ممکن نیست؛ اول نود بزن (مدیر فروشگاه: از پنل، بخش نودها، سرور را وصل کنید). مبلغی گرفته نمی‌شود.",copyPrimary:"📋 کپی Primary DNS",copySecondary:"📋 کپی Secondary DNS",dnsCopied:"آدرس DNS کپی شد.",
 cancelRenew:"لغو تمدید",renewing:"در حال تمدید اشتراک «{name}» — بسته را انتخاب و پرداخت را کامل کنید؛ این خرید جدید نیست.",
 renewConfirm:"تمدید اشتراک «{name}» انجام شود؟",renewOff:"فروش و تمدید اشتراک DNS فعلاً غیرفعال است؛ برای تمدید با پشتیبانی تماس بگیرید.",selectPlan:"اول یک پلن انتخاب کنید.",noPay:"روش پرداختی فعال نیست؛ برای خرید با پشتیبانی تماس بگیرید.",
 noPlan:"پلنی برای فروش فعال نیست.",days:"روز",lifetime:"مادام‌العمر",gb:"گیگ",unlimited:"نامحدود",
@@ -244,7 +245,7 @@ autoRenewOn:"🔁 تمدید خودکار: روشن (سقف {amount}) — خام
 autoRenewConfirm:"نزدیک انقضا {amount} از کیف پول کم و اشتراک تمدید شود؟ اگر قیمت بیشتر شود، تمدید خودکار متوقف می‌شود و مبلغی کم نمی‌شود.",
 registerIP:"📍 ثبت آی‌پی فعلی",resetIP:"🧹 بازنشانی آی‌پی",registeredIPs:"آی‌پی‌های ثبت‌شده: ",
 continuePay:"🌐 ادامه پرداخت",resendReceipt:"🧾 ارسال مجدد رسید",resendPrompt:"متن رسید جدید را بنویسید",onlyLatestLink:"فقط آخرین لینک پرداخت را پرداخت کنید."},
-en:{shop:"Shop",balance:"Wallet balance: ",guideTitle:"🛒 Buy a gaming DNS subscription",buyIntro:"Get set up for online gaming in a few taps: pick a package, pay, and your subscription link is sent in the bot.",servers:"Servers:",online:"Online",offline:"Offline",
+en:{shop:"Shop",balance:"Wallet balance: ",guideTitle:"🛒 Buy a gaming DNS subscription",buyIntro:"Get set up for online gaming in a few taps: pick a package, pay, and your subscription link is sent in the bot.",servers:"Servers:",online:"Online",offline:"Offline",noNode:"⚠️ This shop has no node yet, so subscriptions cannot be sold; add a node first (shop owner: connect your server from the panel Nodes section). No money is taken.",copyPrimary:"📋 Copy Primary DNS",copySecondary:"📋 Copy Secondary DNS",dnsCopied:"DNS address copied.",
 cancelRenew:"Cancel renewal",renewing:"Renewing subscription “{name}” — pick a package and complete the payment; this is not a new purchase.",
 renewConfirm:"Renew subscription “{name}”?",renewOff:"DNS subscription sales and renewal are currently unavailable; please contact support to renew.",selectPlan:"Select a plan first.",noPay:"No payment method is available; please contact support to buy.",
 noPlan:"No plan is available for sale.",days:"days",lifetime:"Lifetime",gb:"GB",unlimited:"Unlimited",
@@ -697,8 +698,10 @@ function render(){
   const srv = S.servers||{};
   $("serversStatus").textContent = srv.any_online ? t("online") : t("offline");
   $("serversStatus").className = "tag " + (srv.any_online ? "on" : "off");
-  $("plans").classList.toggle("hide", dnsOff);
-  $("dnsCard").classList.toggle("hide", dnsOff);
+  const noNode = !!S.no_node;
+  $("noNodeCard").classList.toggle("hide", !noNode || dnsOff);
+  $("plans").classList.toggle("hide", dnsOff || noNode);
+  $("dnsCard").classList.toggle("hide", dnsOff || noNode);
   // Panel-only shop: the DNS buying guide and the servers card
   // describe a product this shop does not sell — hide both.
   $("guideCard").classList.toggle("hide", dnsOff);
@@ -742,7 +745,9 @@ function render(){
       (sb.link? "<code>"+esc(sb.link)+"</code>"+
         '<button class="ghost" data-copy-link="'+esc(sb.link)+'">'+esc(t("copyLink"))+'</button>':"")+
       (sb.dns_primary? '<div class="muted">Primary DNS</div><code>'+esc(sb.dns_primary)+"</code>"+
-        '<div class="muted">Secondary DNS</div><code>'+esc(sb.dns_secondary||sb.dns_primary)+"</code>":"")+
+        '<button class="ghost" data-copy-dns="'+esc(sb.dns_primary)+'">'+esc(t("copyPrimary"))+'</button>'+
+        '<div class="muted">Secondary DNS</div><code>'+esc(sb.dns_secondary||sb.dns_primary)+"</code>"+
+        '<button class="ghost" data-copy-dns="'+esc(sb.dns_secondary||sb.dns_primary)+'">'+esc(t("copySecondary"))+'</button>':"")+
       (sb.register_secret? '<div class="muted">'+esc(t("secretLabel"))+'</div><code>'+esc(sb.register_secret)+"</code>"+
         '<button class="ghost" data-copy-secret="'+esc(sb.register_secret)+'">'+esc(t("copySecret"))+'</button>':"")+
       // Lifetime: renewal would cap it — disabled, labelled lifetime.
@@ -765,6 +770,9 @@ function render(){
   });
   document.querySelectorAll("[data-copy-secret]").forEach(el=>el.onclick=()=>{
     copyText(el.dataset.copySecret, t("secretCopied"));
+  });
+  document.querySelectorAll("[data-copy-dns]").forEach(el=>el.onclick=()=>{
+    copyText(el.dataset.copyDns, t("dnsCopied"));
   });
   document.querySelectorAll("[data-renew]").forEach(el=>el.onclick=()=>{
     if (S.dns_enabled === false){ msg(t("renewOff")); return; }

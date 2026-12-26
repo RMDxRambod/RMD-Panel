@@ -3228,8 +3228,8 @@ function vSubs(){
   '<div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(ip)+'</span>'+
   '<button class="danger" aria-label="'+esc(t("deleteIpAria",{ip:ip}))+'" onclick="confirmDeleteIp(\\''+s.id+'\\',\\''+esc(ip)+'\\')">'+t("delete")+'</button></div>').join("")
   :'<p class="muted">—</p>')+
- (s.dns_primary?'<span class="muted">Primary DNS</span><div class="mono">'+esc(s.dns_primary)+'</div>':"")+
- (s.dns_secondary?'<span class="muted">Secondary DNS</span><div class="mono">'+esc(s.dns_secondary)+'</div>':"")+
+ (s.dns_primary?'<span class="muted">Primary DNS</span><div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(s.dns_primary)+'</span><button class="ghost" aria-label="Copy Primary DNS" onclick="copySub(\\''+s.id+'\\',\\'dns_primary\\')">'+t("copyLink")+'</button></div>':"")+
+ (s.dns_secondary?'<span class="muted">Secondary DNS</span><div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(s.dns_secondary)+'</span><button class="ghost" aria-label="Copy Secondary DNS" onclick="copySub(\\''+s.id+'\\',\\'dns_secondary\\')">'+t("copyLink")+'</button></div>':"")+
  '<span class="muted">'+t("subLink")+'</span><div class="mono">'+esc(s.subscription_url)+'</div>'+
  '<div class="row"><button class="ghost" onclick="copySub(\\''+s.id+'\\',\\'subscription_url\\')">'+t("copyLink")+'</button>'+
  '<a class="btn-link ghost" href="'+esc(s.subscription_url)+'" target="_blank" rel="noopener">'+t("open")+'</a></div>'+

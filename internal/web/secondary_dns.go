@@ -3,7 +3,6 @@ package web
 import (
 	"net"
 	"net/url"
-	"sort"
 	"strings"
 
 	"whiteprivatedns/internal/database"
@@ -15,9 +14,12 @@ import (
 // The rule everywhere a Primary/Secondary pair is shown or stored
 // (delivery card, portal + themes, bot, mini-app, API, node /
 // reseller guide settings, install defaults and stored data read
-// back): Secondary is the second node's IP when there is one, and
-// a repeat of the first node's IP when there is not. Existing
-// stored public-resolver values are corrected on read and on save.
+// back), round 18: Secondary is an alternate address of the SAME
+// node that serves this client, or a repeat of the Primary. It is
+// never another node's address (that node does not serve this
+// client), never the master panel's address handed to a reseller
+// own-node buyer, and never a public resolver. Existing stored
+// values that break the rule are corrected on read and on save.
 
 // publicResolverIPs / publicResolverHosts are the well-known public
 // resolvers that must never be handed out as this service's DNS.
@@ -99,17 +101,28 @@ func isPublicResolver(value string) bool {
 	return false
 }
 
-// usableNodeIP returns the canonical IP when value is a real node
-// address we may hand out: parseable, not loopback/unspecified and
-// never a public resolver.
+// usableNodeIP returns the canonical IP when value is a real,
+// publicly routable node address we may hand out as plain DNS:
+// parseable, not loopback/unspecified/multicast, not private/LAN
+// (RFC 1918, ULA), not link-local, not CGNAT shared space
+// (100.64.0.0/10), not 0.0.0.0/8, and never a public resolver.
+// A hostname is not a plain-DNS address and returns "".
 func usableNodeIP(value string) string {
 	v := strings.TrimSpace(value)
 	if host, _, err := net.SplitHostPort(v); err == nil {
 		v = host
 	}
 	ip := net.ParseIP(strings.Trim(v, "[]"))
-	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return ""
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		// CGNAT 100.64.0.0/10 and "this network" 0.0.0.0/8 are
+		// not addresses a subscriber can point DNS at.
+		if ip4[0] == 0 || (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) {
+			return ""
+		}
 	}
 	if publicResolverIPs[ip.String()] {
 		return ""
@@ -117,169 +130,221 @@ func usableNodeIP(value string) string {
 	return ip.String()
 }
 
-// sanitizeSecondaryDNS resolves one stored Secondary value against
-// the primary and the second node's IP: a valid own secondary is
-// kept; a public resolver / empty / invalid value is replaced by
-// the second node, or by repeating the primary when there is none.
-func sanitizeSecondaryDNS(primary, secondary, secondNodeIP string) string {
-	if s := usableNodeIP(secondary); s != "" {
-		return s
+// gatewayAdvertisable reports whether a gateway may be handed out
+// as a client's DNS at all: enabled, and — for an external node —
+// approved. A disabled ("خاموش") or unapproved node is never
+// advertised, however good its stored IP looks. Heartbeat
+// freshness is deliberately NOT required: the address is the only
+// one that can serve the client, and the buyer-facing server
+// status line already says online/offline honestly.
+func gatewayAdvertisable(g *database.Gateway) bool {
+	if g == nil || !g.Enabled {
+		return false
 	}
-	if s := strings.TrimSpace(secondary); s != "" && !isPublicResolver(s) &&
-		net.ParseIP(strings.Trim(s, "[]")) == nil && !strings.ContainsAny(s, " \t/") {
-		// An operator's own hostname secondary (their second node
-		// by name) is theirs to keep.
-		return s
+	if isInternalGateway(g) {
+		return true
 	}
-	if second := usableNodeIP(secondNodeIP); second != "" && second != usableNodeIP(primary) {
-		return second
-	}
-	if p := usableNodeIP(primary); p != "" {
-		return p
-	}
-	return strings.TrimSpace(primary)
+	return g.ApprovalStatus == database.GatewayApproved
 }
 
-// nodeIPsForOwner lists hand-out node IPs in a stable order for one
-// owner scope ("" = master): the client's own node first when
-// given, then the internal node (the panel's public IP), then the
-// owner's other enabled+approved gateways by creation time.
-// Public-resolver / loopback values in stored records are skipped,
-// which is also the read-time correction for old data.
-func (ws *WebServer) nodeIPsForOwner(owner string, client *database.Client) []string {
-	var out []string
+// gatewayDNSPair is the Primary/Secondary pair for ONE serving
+// gateway: its first usable address, then an alternate usable
+// address of the same gateway, else a repeat of the primary.
+// ("", "") when the gateway may not be advertised or has no
+// usable address.
+func gatewayDNSPair(g *database.Gateway) (string, string) {
+	if !gatewayAdvertisable(g) {
+		return "", ""
+	}
+	var ips []string
 	seen := map[string]bool{}
-	add := func(v string) {
+	for _, v := range []string{g.ServerIP, g.LastReportedIP, g.GuidePrimary} {
 		if ip := usableNodeIP(v); ip != "" && !seen[ip] {
 			seen[ip] = true
-			out = append(out, ip)
+			ips = append(ips, ip)
 		}
 	}
-	if ws == nil || ws.db == nil {
-		if ws != nil && ws.settings != nil {
-			add(ws.settings.GetPublicIP())
+	if len(ips) == 0 {
+		return "", ""
+	}
+	secondary := ips[0]
+	if len(ips) > 1 {
+		secondary = ips[1]
+	}
+	return ips[0], secondary
+}
+
+// sanitizeSecondaryDNS resolves one stored Secondary value against
+// the primary and the serving node's alternate address: the stored
+// value is kept only when it IS the primary or that alternate
+// address; anything else (public resolver, another node, the
+// master, a hostname, junk) is replaced by the alternate, or by
+// repeating the primary when there is none.
+func sanitizeSecondaryDNS(primary, secondary, alternateIP string) string {
+	p := usableNodeIP(primary)
+	alt := usableNodeIP(alternateIP)
+	if s := usableNodeIP(secondary); s != "" && (s == p || (alt != "" && s == alt)) {
+		return s
+	}
+	if alt != "" && alt != p {
+		return alt
+	}
+	return p
+}
+
+// dnsPairResolver resolves Primary/Secondary for many clients
+// against one snapshot of gateways + logical nodes, so list
+// surfaces (mini-app subs, node list) never rescan the store per
+// client (round 18, Go8).
+type dnsPairResolver struct {
+	gateways map[string]*database.Gateway
+	nodes    map[string]*database.LogicalNode
+	// modes: reseller id -> node mode, for the owner filter. An
+	// own-mode reseller's client is only ever handed its own
+	// gateway — the internal/master node an unassigned client
+	// was migrated onto must not leak the master address into
+	// an own-node shop (round 18, Go1/Go4).
+	modes    map[string]string
+	fallback string // master public IP, master-owned/no client only
+}
+
+func (ws *WebServer) newDNSPairResolver(fallbackPrimary string) *dnsPairResolver {
+	r := &dnsPairResolver{
+		gateways: map[string]*database.Gateway{},
+		nodes:    map[string]*database.LogicalNode{},
+		modes:    map[string]string{},
+		fallback: fallbackPrimary,
+	}
+	if ws != nil && ws.db != nil {
+		if gateways, err := ws.db.ListGateways(); err == nil {
+			for i := range gateways {
+				r.gateways[gateways[i].ID] = &gateways[i]
+			}
 		}
-		return out
-	}
-	gateways, _ := ws.db.ListGateways()
-	byID := map[string]*database.Gateway{}
-	for i := range gateways {
-		byID[gateways[i].ID] = &gateways[i]
-	}
-	if client != nil && client.NodeID != "" {
-		if node, err := ws.db.GetLogicalNode(client.NodeID); err == nil && node != nil {
-			if g := byID[node.GatewayID]; g != nil {
-				add(g.ServerIP)
-				add(g.LastReportedIP)
-				if g.GuidePrimary != "" {
-					add(g.GuidePrimary)
-				}
+		if nodes, err := ws.db.ListLogicalNodes(""); err == nil {
+			for i := range nodes {
+				r.nodes[nodes[i].ID] = &nodes[i]
+			}
+		}
+		if resellers, err := ws.db.ListResellers(); err == nil {
+			for i := range resellers {
+				r.modes[resellers[i].ID] = database.NormalizeNodeMode(resellers[i].NodeMode)
 			}
 		}
 	}
-	// Internal node = this panel itself.
-	if ws.settings != nil {
-		add(ws.settings.GetPublicIP())
-	}
-	var rest []*database.Gateway
-	for i := range gateways {
-		g := &gateways[i]
-		if g.OwnerResellerID != owner || !g.Enabled {
-			continue
-		}
-		if !isInternalGateway(g) && g.ApprovalStatus != database.GatewayApproved {
-			continue
-		}
-		rest = append(rest, g)
-	}
-	sort.Slice(rest, func(i, j int) bool {
-		if rest[i].CreatedAt != rest[j].CreatedAt {
-			return rest[i].CreatedAt < rest[j].CreatedAt
-		}
-		return rest[i].ID < rest[j].ID
-	})
-	for _, g := range rest {
-		add(g.ServerIP)
-		add(g.LastReportedIP)
-	}
-	return out
+	return r
 }
 
-// dnsPairForClient is the one Primary/Secondary resolution for a
-// subscriber: first node IP, then the second node's IP or a repeat
-// of the first. fallbackPrimary (settings public IP / request host
-// on the portal) is used only when no node IP is known, and never
-// when it names a public resolver.
+// pair is the one Primary/Secondary resolution for a subscriber.
+//
+//   - Client assigned to a node: that node's pair only. Disabled /
+//     unapproved / deleted node, or a disabled logical node, means
+//     no address is advertised ("", "") — never a silent swap to
+//     the master or another tenant's node.
+//   - Reseller-owned client with no node (own-mode shop that never
+//     added one): ("", ""). The master address must not leak into
+//     an own-node shop's delivery.
+//   - Master-owned client with no node, or no client (panel guide
+//     values): the fallback (panel public IP) when it is a usable
+//     plain-DNS address, repeated as Secondary. A hostname or
+//     127.0.0.1 fallback is not plain DNS and yields ("", "").
+func (r *dnsPairResolver) pair(client *database.Client) (string, string) {
+	if client != nil && client.NodeID != "" {
+		node := r.nodes[client.NodeID]
+		if node == nil || !node.Enabled {
+			return "", ""
+		}
+		g := r.gateways[node.GatewayID]
+		if g == nil {
+			return "", ""
+		}
+		// Owner filter, mode-aware: an own-mode reseller's
+		// client only ever gets its own gateway (never the
+		// master/internal node, never another reseller's); a
+		// master-mode reseller's client only gets master
+		// gateways. A missing reseller record fails closed.
+		if client.OwnerResellerID != "" {
+			switch r.modes[client.OwnerResellerID] {
+			case database.NodeModeOwn:
+				if g.OwnerResellerID != client.OwnerResellerID {
+					return "", ""
+				}
+			case database.NodeModeMaster:
+				if g.OwnerResellerID != "" {
+					return "", ""
+				}
+			default:
+				return "", ""
+			}
+		}
+		return gatewayDNSPair(g)
+	}
+	if client != nil && client.OwnerResellerID != "" {
+		return "", ""
+	}
+	if p := usableNodeIP(r.fallback); p != "" {
+		return p, p
+	}
+	return "", ""
+}
+
+// dnsPairForClient resolves one client's pair (single-client
+// surfaces). fallbackPrimary is used only for master-owned /
+// unassigned-master clients, and only when it is a usable
+// plain-DNS IP.
 func (ws *WebServer) dnsPairForClient(client *database.Client, fallbackPrimary string) (string, string) {
-	owner := ""
-	if client != nil {
-		owner = client.OwnerResellerID
+	if client == nil || client.NodeID == "" {
+		// No node lookup needed for the fallback path.
+		return (&dnsPairResolver{fallback: fallbackPrimary}).pair(client)
 	}
-	ips := ws.nodeIPsForOwner(owner, client)
-	primary := ""
-	if len(ips) > 0 {
-		primary = ips[0]
-	}
-	if primary == "" {
-		if p := usableNodeIP(fallbackPrimary); p != "" {
-			primary = p
-		} else if fb := strings.TrimSpace(fallbackPrimary); fb != "" && !isPublicResolver(fb) {
-			primary = fb
-		}
-	}
-	secondary := primary
-	for _, ip := range ips {
-		if ip != primary {
-			secondary = ip
-			break
-		}
-	}
-	return primary, secondary
-}
-
-// secondNodeIPForGateway finds another node's IP for the same
-// owner (guide-settings correction), or "" when this gateway is
-// the only node.
-func (ws *WebServer) secondNodeIPForGateway(g *database.Gateway) string {
-	if g == nil {
-		return ""
-	}
-	own := usableNodeIP(g.ServerIP)
-	if own == "" {
-		own = usableNodeIP(g.GuidePrimary)
-	}
-	for _, ip := range ws.nodeIPsForOwner(g.OwnerResellerID, nil) {
-		if ip != own {
-			return ip
-		}
-	}
-	return ""
+	return ws.newDNSPairResolver(fallbackPrimary).pair(client)
 }
 
 // sanitizeGuideDNS corrects a gateway's stored guide pair in
-// place: a public-resolver primary falls back to the node's own
-// IP, and the secondary follows the second-node-or-repeat rule.
+// place: the primary must be a usable address of THIS gateway
+// (a public resolver / private / hostname value falls back to the
+// node's own IP), and the secondary follows the
+// same-node-alternate-or-repeat rule. No store scan: the pair is
+// derived from the gateway record alone (round 18, Go8).
 func (ws *WebServer) sanitizeGuideDNS(g *database.Gateway) {
 	if g == nil {
 		return
 	}
-	if isPublicResolver(g.GuidePrimary) {
-		g.GuidePrimary = usableNodeIP(g.ServerIP)
-		if g.GuidePrimary == "" {
-			g.GuidePrimary = usableNodeIP(g.LastReportedIP)
+	ownPrimary, ownSecondary := "", ""
+	seen := map[string]bool{}
+	for _, v := range []string{g.ServerIP, g.LastReportedIP} {
+		if ip := usableNodeIP(v); ip != "" && !seen[ip] {
+			seen[ip] = true
+			if ownPrimary == "" {
+				ownPrimary = ip
+			} else if ownSecondary == "" {
+				ownSecondary = ip
+			}
 		}
 	}
-	primary := g.GuidePrimary
-	if primary == "" {
-		primary = usableNodeIP(g.ServerIP)
+	if usableNodeIP(g.GuidePrimary) == "" {
+		g.GuidePrimary = ownPrimary
+	} else {
+		g.GuidePrimary = usableNodeIP(g.GuidePrimary)
 	}
-	if g.GuideSecondary != "" || primary != "" {
-		g.GuideSecondary = sanitizeSecondaryDNS(primary, g.GuideSecondary, ws.secondNodeIPForGateway(g))
+	// Alternate = the gateway's other address when the guide
+	// primary is one of its own; a guide primary the operator
+	// set to a different usable address repeats itself.
+	alternate := ""
+	if g.GuidePrimary == ownPrimary {
+		alternate = ownSecondary
+	} else if g.GuidePrimary != "" && ownPrimary != "" && g.GuidePrimary != ownPrimary {
+		alternate = ownPrimary
+	}
+	if g.GuideSecondary != "" || g.GuidePrimary != "" {
+		g.GuideSecondary = sanitizeSecondaryDNS(g.GuidePrimary, g.GuideSecondary, alternate)
 	}
 	if isPublicResolver(g.GuideDoHURL) {
 		g.GuideDoHURL = ""
 	}
-	if isPublicResolver(g.GuidePublicIP) {
-		g.GuidePublicIP = usableNodeIP(g.ServerIP)
+	if usableNodeIP(g.GuidePublicIP) == "" {
+		g.GuidePublicIP = ownPrimary
+	} else {
+		g.GuidePublicIP = usableNodeIP(g.GuidePublicIP)
 	}
 }

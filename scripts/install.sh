@@ -30,6 +30,83 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="/opt/whiteprivatedns"
 
+# fsync_archive <file> (round 18): fsync the archive file AND its
+# parent directory, strictly. An archive that is only in the page
+# cache is not a backup: a power cut after the source tree is
+# deleted can resurrect a truncated (or missing) archive as the
+# only copy of the old data. python3 when present, else GNU sync
+# on the paths (syncfs); non-zero when durability cannot be
+# proven, and callers must then delete nothing.
+fsync_archive() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os,sys
+for path in sys.argv[1:]:
+    fd=os.open(path, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)' "$1" "$(dirname "$1")" 2>/dev/null && return 0
+    fi
+    sync "$1" "$(dirname "$1")" 2>/dev/null
+}
+# pick_binary_download_dir (round 18): print a directory the
+# downloaded binary can really be executed from, with room for
+# it. /tmp is noexec on hardened hosts (the -version probe then
+# dies as "wrong arch") and a small tmpfs on others (the download
+# fills RAM / ENOSPC mid-transfer). Candidates in order: an
+# explicit TMPDIR (operator's choice, accepted when usable),
+# /tmp, /var/tmp, /root; a non-tmpfs directory is preferred over
+# a tmpfs one. Usable = exists, writable, an exec probe really
+# runs, and >=96MB free. Prints nothing and returns 1 when no
+# candidate qualifies.
+pick_binary_download_dir() {
+    local cand probe free_kb fstype tmpfs_fallback=""
+    for cand in ${TMPDIR:+"${TMPDIR}"} /tmp /var/tmp /root; do
+        [ -d "${cand}" ] && [ -w "${cand}" ] || continue
+        probe="$(mktemp "${cand}/.rmd-exec-probe.XXXXXX" 2>/dev/null || true)"
+        [ -n "${probe}" ] || continue
+        printf '#!/bin/sh\nexit 0\n' > "${probe}" 2>/dev/null || { rm -f "${probe}"; continue; }
+        chmod 0700 "${probe}" 2>/dev/null || { rm -f "${probe}"; continue; }
+        if ! "${probe}" >/dev/null 2>&1; then
+            rm -f "${probe}"
+            continue
+        fi
+        rm -f "${probe}"
+        free_kb="$(df -Pk "${cand}" 2>/dev/null | awk 'NR==2 {print $4}')"
+        case "${free_kb}" in
+            ''|*[!0-9]*) : ;;
+            *) [ "${free_kb}" -ge 98304 ] || continue ;;
+        esac
+        if [ -n "${TMPDIR:-}" ] && [ "${cand}" = "${TMPDIR}" ]; then
+            printf '%s' "${cand}"
+            return 0
+        fi
+        fstype="$(df -PT "${cand}" 2>/dev/null | awk 'NR==2 {print $2}')"
+        if [ "${fstype}" = "tmpfs" ]; then
+            [ -n "${tmpfs_fallback}" ] || tmpfs_fallback="${cand}"
+            continue
+        fi
+        printf '%s' "${cand}"
+        return 0
+    done
+    if [ -n "${tmpfs_fallback}" ]; then
+        printf '%s' "${tmpfs_fallback}"
+        return 0
+    fi
+    return 1
+}
+# old_binary_version <path> (round 18): the legacy binary is
+# service-writable and untrusted; never execute it as root and
+# never without a timeout (a hung or hostile old binary used to
+# hang the migration holding the install lock, or run as root).
+# Prints its first -version line, or nothing when it cannot be
+# probed safely (no timeout/runuser/nobody, symlink, unreadable).
+old_binary_version() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ] || return 0
+    command -v timeout >/dev/null 2>&1 || return 0
+    command -v runuser >/dev/null 2>&1 || return 0
+    id nobody >/dev/null 2>&1 || return 0
+    runuser -u nobody -- timeout 5 "$1" -version 2>/dev/null | head -n 1 || true
+}
+
 # secure_lock_open <fd> <path> [root|any]: open the lock file
 # on <fd> without following a symlink and without truncating
 # anything (round 15). The lock path is predictable in a
@@ -476,7 +553,12 @@ else
     fi
     RAW_BASE="https://raw.githubusercontent.com/${WHITEPRIVATEDNS_REPOSITORY}/${WHITEPRIVATEDNS_REF}"
     RELEASE_BASE="https://github.com/${WHITEPRIVATEDNS_REPOSITORY}/releases/download/${WHITEPRIVATEDNS_REF}"
-    DL_BIN="$(mktemp /tmp/whiteprivatedns-bin.XXXXXX)"
+    DL_DIR="$(pick_binary_download_dir || true)"
+    if [ -z "${DL_DIR}" ]; then
+        echo -e "${RED}[Error] No usable download directory: /tmp, /var/tmp and /root are all noexec, unwritable or nearly full. Free space or set TMPDIR to an executable directory with >=96MB free; nothing was installed.${NC}"
+        exit 1
+    fi
+    DL_BIN="$(mktemp "${DL_DIR}/whiteprivatedns-bin.XXXXXX")"
     if curl -fL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 900 --max-filesize 268435456 --speed-limit 1024 --speed-time 60 "${RELEASE_BASE}/rmd-panel-linux-${BIN_ARCH}" -o "${DL_BIN}" 2>/dev/null && [ -s "${DL_BIN}" ]; then
         if ! curl -fsL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 120 --max-filesize 1048576 "${RELEASE_BASE}/SHA256SUMS.txt" -o "${ONLINE_CHECKSUMS}" || [ ! -s "${ONLINE_CHECKSUMS}" ]; then
             echo -e "${RED}[Error] Could not download release checksums.${NC}"
@@ -531,7 +613,7 @@ if [ -n "${WHITEPRIVATEDNS_REF:-}" ] && [ "${META_REF}" != "${WHITEPRIVATEDNS_RE
     exit 1
 fi
 META_HASH="$(printf '{"channel":"%s","codename":"%s","version":"%s"}' "${META_CHANNEL}" "${META_CODENAME}" "${META_VERSION}" | sha256sum | cut -c 1-8)"
-BIN_VERSION_OUT="$("${SRC_BIN}" -version 2>/dev/null | head -n 1 || true)"
+BIN_VERSION_OUT="$(timeout 5 "${SRC_BIN}" -version 2>/dev/null | head -n 1 || true)"
 case "${BIN_VERSION_OUT}" in
     "WhitePrivateDns ${META_REF} (hash:${META_HASH})"*) : ;;
     *)
@@ -553,10 +635,10 @@ preflight_domain_email_port
 
 if [ -f "${INSTALL_DIR}/whiteprivatedns" ] || [ -f "${INSTALL_DIR}/config.json" ] || [ -f "${INSTALL_DIR}/data.db" ] || [ -f "${INSTALL_DIR}/master.key" ] || systemctl is-active --quiet whiteprivatedns 2>/dev/null || systemctl is-enabled --quiet whiteprivatedns 2>/dev/null; then
     if [ -x "${INSTALL_DIR}/whiteprivatedns" ]; then
-        PREV_VERSION="$("${INSTALL_DIR}/whiteprivatedns" -version 2>/dev/null | head -n1 || true)"
+        PREV_VERSION="$(old_binary_version "${INSTALL_DIR}/whiteprivatedns")"
     fi
     [ -z "${PREV_VERSION}" ] && PREV_VERSION="unknown (pre-2.2.0)"
-    TARGET_VERSION="$("${SRC_BIN}" -version 2>/dev/null | head -n1 || true)"
+    TARGET_VERSION="$(timeout 5 "${SRC_BIN}" -version 2>/dev/null | head -n1 || true)"
     [ -z "${TARGET_VERSION}" ] && TARGET_VERSION="${WHITEPRIVATEDNS_REF}"
 
     echo -e "${YELLOW}${BOLD}\u250c${NC}"
@@ -616,7 +698,7 @@ if [ -f "${INSTALL_DIR}/whiteprivatedns" ] || [ -f "${INSTALL_DIR}/config.json" 
 
     # A unique archive holds the complete installation, including the database,
     # master key, config, and certificates. Verify it before removing anything.
-    if tar czf "${ARCHIVE}" -C / opt/whiteprivatedns && [ -s "${ARCHIVE}" ] && tar tzf "${ARCHIVE}" >/dev/null; then
+    if tar czf "${ARCHIVE}" -C / opt/whiteprivatedns && [ -s "${ARCHIVE}" ] && tar tzf "${ARCHIVE}" >/dev/null && fsync_archive "${ARCHIVE}"; then
         echo -e "  ${GREEN}✓ Previous install archived to: ${ARCHIVE}${NC}"
         echo -e "  ${GREEN}  archive sha256: $(sha256sum "${ARCHIVE}" | awk '{print $1}')${NC}"
         echo -e "  ${YELLOW}  This is the ONLY copy of the old data once this installer finishes.${NC}"
@@ -1235,7 +1317,7 @@ fi
 # Missing admin path or port is a FAILURE, never a skip.
 HEALTH_OK=true
 HEALTH_DETAIL=""
-EXPECTED_VERSION="$("${INSTALL_DIR}/whiteprivatedns" -version 2>/dev/null \
+EXPECTED_VERSION="$(timeout 5 "${INSTALL_DIR}/whiteprivatedns" -version 2>/dev/null \
     | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
 identity_probe() {
     # $1 = base URL (no trailing slash), extra curl args in "$@"

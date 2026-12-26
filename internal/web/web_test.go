@@ -197,14 +197,22 @@ func TestWebServer_AutoRegisterIP(t *testing.T) {
 		t.Errorf("expected IP to be registered to Sorena Pro")
 	}
 
-	// The page still displays the server address inferred from the Host header.
+	// Round 18: the caller-controlled Host header is never
+	// advertised as plain DNS; only the configured usable
+	// public IP is.
 	req3 := httptest.NewRequest(http.MethodGet, "/sub/"+client.Token, nil)
 	req3.Host = "95.179.140.241:8080"
 	req3.RemoteAddr = "198.51.100.43:12345"
 	w3 := httptest.NewRecorder()
 	handler.ServeHTTP(w3, req3)
-	if !strings.Contains(w3.Body.String(), "95.179.140.241") {
-		t.Errorf("expected sub page to display server public IP '95.179.140.241' instead of 127.0.0.1")
+	if strings.Contains(w3.Body.String(), "95.179.140.241") {
+		t.Errorf("sub page advertised caller-controlled Host as DNS")
+	}
+	ws.settings.PublicIP = "203.0.113.10"
+	w4 := httptest.NewRecorder()
+	handler.ServeHTTP(w4, httptest.NewRequest(http.MethodGet, "/sub/"+client.Token, nil))
+	if !strings.Contains(w4.Body.String(), "203.0.113.10") {
+		t.Errorf("expected sub page to display configured server public IP")
 	}
 }
 

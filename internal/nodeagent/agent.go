@@ -1737,7 +1737,7 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 		// probes this connection's effective upstreams only, one
 		// run at a time instance-wide, deduped by id (see
 		// benchmark.go).
-		a.handleBenchmarkDirective(ctx, conn, cred, resp.Benchmark)
+		a.handleBenchmarkDirectiveAt(ctx, conn, cred, resp.Benchmark, resp.ServerTime)
 	}
 	// Retry listener start if a previous bind failure left the
 	// gateway degraded while some tenant is servable (e.g. the

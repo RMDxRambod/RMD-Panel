@@ -98,7 +98,12 @@ const (
 	reinstallUnclaimedTimeout = 10 * time.Minute
 	// A claimed reinstall with no result after this long is
 	// reported failed/unknown rather than running forever.
-	reinstallRunningTimeout = 45 * time.Minute
+	// Round 18: covers the whole helper unit window
+	// (TimeoutStartSec 2400s incl. flock + installer download +
+	// run + TERM rollback grace) plus its TimeoutStopSec tail,
+	// so the agent never declares unknown while a rollback the
+	// budget paid for is still finishing.
+	reinstallRunningTimeout = 55 * time.Minute
 )
 
 var reinstallIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$`)

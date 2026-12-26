@@ -202,8 +202,9 @@ func (a *API) handleV2Clients(w http.ResponseWriter, r *http.Request) {
 		}
 		page := clients[start:end]
 		items := make([]v2ClientDTO, 0, len(page))
+		res := a.newDeliveryResolver()
 		for _, c := range page {
-			items = append(items, a.v2ViewToDTO(r, c))
+			items = append(items, a.v2ViewToDTOWith(r, c, res))
 		}
 		var next string
 		if end < len(clients) {
@@ -602,6 +603,10 @@ func (a *API) handleV2FlushCache(w http.ResponseWriter, r *http.Request) {
 // viewer session gets the redacted view first, so token, note and
 // register_secret arrive empty (the DTO carries no UUID at all).
 func (a *API) v2ViewToDTO(r *http.Request, c service.ClientView) v2ClientDTO {
+	return a.v2ViewToDTOWith(r, c, nil)
+}
+
+func (a *API) v2ViewToDTOWith(r *http.Request, c service.ClientView, res *deliveryResolver) v2ClientDTO {
 	c = redactViewForRole(r, c)
 	dto := v2ClientDTO{
 		ID:               c.ID,
@@ -623,7 +628,7 @@ func (a *API) v2ViewToDTO(r *http.Request, c service.ClientView) v2ClientDTO {
 		dto.ExpiresAt = c.ExpiresAt.UTC().Format(timeFormatRFC3339)
 	}
 	dto.SubscriptionURL, dto.DNSPrimary, dto.DNSSecondary, dto.IPPassword =
-		a.deliveryFields(r, &c.Client)
+		a.deliveryFieldsWith(r, &c.Client, res)
 	dto.Username = c.Name
 	dto.ClientLimit = c.MaxClients
 	return dto

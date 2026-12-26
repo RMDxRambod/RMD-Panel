@@ -72,15 +72,16 @@ const (
 	// applyWindow is the in-process anti-repeat window. The real
 	// cross-process guard is the operation state file (see
 	// operation.go logic in rollback.go): an update/rollback may
-	// run up to the helper unit's 1800s timeout, far past any
+	// run up to the helper unit's 3600s timeout, far past any
 	// in-memory window, and the daemon restarts during it.
 	applyWindow = 10 * time.Minute
 	// operationWindow bounds how long a recorded operation blocks
-	// a new one: helper TimeoutStartSec (1800s) plus margin for
-	// the health/rollback tail. Past it the operation is dead
+	// a new one: helper TimeoutStartSec (3600s, round 18 worst-
+	// case accounting) plus its TimeoutStopSec rollback tail
+	// (900s) plus margin. Past it the operation is dead
 	// (killed/power cut) and the guard recovers instead of
 	// wedging updates forever.
-	operationWindow = 35 * time.Minute
+	operationWindow = 80 * time.Minute
 	// claimWindow bounds how long a request file may sit
 	// unclaimed while the helper service is not running before
 	// it is treated as lost (watcher dead) and recovered.
@@ -337,7 +338,7 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 	// this daemon after its restart) until the operation really
 	// ends — helper/installer completion, MarkHealthy, or the
 	// operationWindow expiry. The old 10-minute in-memory window
-	// expired mid-operation (helper timeout is 1800s) and a
+	// expired mid-operation (helper timeout is 3600s + stop tail) and a
 	// second update could interleave with the first.
 	release, err := c.acquireOperation("update", tag)
 	if err != nil {

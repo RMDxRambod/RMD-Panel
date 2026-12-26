@@ -147,7 +147,7 @@ cleanup() {
     # The operation guard is acquired BEFORE the early validation
     # (OS/arch/dependencies/domain/download), long before arm_txn:
     # an early failure used to leave it behind for the whole
-    # 35-minute operation window, blocking every in-panel update
+    # 80-minute operation window, blocking every in-panel update
     # even though nothing was changed. The operation is over on
     # every exit path, so lift exactly the guard record this run
     # snapshotted (compare-delete: a newer operation's guard has
@@ -188,6 +188,69 @@ atomic_replace() {
     fsync_path "$1"
     mv -f "$1" "$2" || return 1
     fsync_path "$(dirname "$2")"
+}
+# fsync_archive <file> (round 18): fsync the archive file AND its
+# parent directory, strictly. An archive that is only in the page
+# cache is not a backup: a power cut after the source tree is
+# deleted can resurrect a truncated (or missing) archive as the
+# only copy of the old data. python3 when present, else GNU sync
+# on the paths (syncfs); non-zero when durability cannot be
+# proven, and callers must then delete nothing.
+fsync_archive() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os,sys
+for path in sys.argv[1:]:
+    fd=os.open(path, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)' "$1" "$(dirname "$1")" 2>/dev/null && return 0
+    fi
+    sync "$1" "$(dirname "$1")" 2>/dev/null
+}
+# pick_binary_download_dir (round 18): print a directory the
+# downloaded binary can really be executed from, with room for
+# it. /tmp is noexec on hardened hosts (the -version probe then
+# dies as "wrong arch") and a small tmpfs on others (the download
+# fills RAM / ENOSPC mid-transfer). Candidates in order: an
+# explicit TMPDIR (operator's choice, accepted when usable),
+# /tmp, /var/tmp, /root; a non-tmpfs directory is preferred over
+# a tmpfs one. Usable = exists, writable, an exec probe really
+# runs, and >=96MB free. Prints nothing and returns 1 when no
+# candidate qualifies.
+pick_binary_download_dir() {
+    local cand probe free_kb fstype tmpfs_fallback=""
+    for cand in ${TMPDIR:+"${TMPDIR}"} /tmp /var/tmp /root; do
+        [ -d "${cand}" ] && [ -w "${cand}" ] || continue
+        probe="$(mktemp "${cand}/.rmd-exec-probe.XXXXXX" 2>/dev/null || true)"
+        [ -n "${probe}" ] || continue
+        printf '#!/bin/sh\nexit 0\n' > "${probe}" 2>/dev/null || { rm -f "${probe}"; continue; }
+        chmod 0700 "${probe}" 2>/dev/null || { rm -f "${probe}"; continue; }
+        if ! "${probe}" >/dev/null 2>&1; then
+            rm -f "${probe}"
+            continue
+        fi
+        rm -f "${probe}"
+        free_kb="$(df -Pk "${cand}" 2>/dev/null | awk 'NR==2 {print $4}')"
+        case "${free_kb}" in
+            ''|*[!0-9]*) : ;;
+            *) [ "${free_kb}" -ge 98304 ] || continue ;;
+        esac
+        if [ -n "${TMPDIR:-}" ] && [ "${cand}" = "${TMPDIR}" ]; then
+            printf '%s' "${cand}"
+            return 0
+        fi
+        fstype="$(df -PT "${cand}" 2>/dev/null | awk 'NR==2 {print $2}')"
+        if [ "${fstype}" = "tmpfs" ]; then
+            [ -n "${tmpfs_fallback}" ] || tmpfs_fallback="${cand}"
+            continue
+        fi
+        printf '%s' "${cand}"
+        return 0
+    done
+    if [ -n "${tmpfs_fallback}" ]; then
+        printf '%s' "${tmpfs_fallback}"
+        return 0
+    fi
+    return 1
 }
 # Safe writes into the service-writable INSTALL_DIR (round 9):
 # the daemon user can plant symlinks at predictable names
@@ -832,6 +895,18 @@ EOF_CERT
 # می‌شوند و نصب برای گواهی معطل نمی‌ماند.
 wait_for_ip_cert_status() {
     load_ip_cert_status || true
+    # Round 18: never poll past the helper's shared deadline.
+    case "${RMD_PANEL_INSTALL_DEADLINE_EPOCH:-}" in
+        ''|*[!0-9]*) : ;;
+        *)
+            local _remain=$((RMD_PANEL_INSTALL_DEADLINE_EPOCH - $(date +%s)))
+            if [ "${_remain}" -lt 90 ]; then
+                IP_CERT_POLL_ATTEMPTS=0
+                [ "${_remain}" -gt 0 ] \
+                    && IP_CERT_POLL_ATTEMPTS=$((_remain / 3))
+            fi
+            ;;
+    esac
     local attempt=0
     while [ "${IP_CERT_STATE}" = "pending" ] \
         && [ "${IP_CERT_HTTPS}" != "true" ] \
@@ -1056,6 +1131,20 @@ panel_health_check() { # panel_health_check [expected_version]
     local expected="${1:-${EXPECTED_PANEL_VERSION:-}}"
     local deadline_sec="${RMD_PANEL_HEALTH_DEADLINE_SEC:-390}"
     case "${deadline_sec}" in *[!0-9]*|"") deadline_sec=390 ;; esac
+    # Round 18: under the update helper's shared deadline, cap
+    # this health window so the rollback tail (stop + rollback
+    # health + margin, 450s) still fits inside the budget the
+    # helper unit paid for. Without a deadline nothing changes.
+    case "${RMD_PANEL_INSTALL_DEADLINE_EPOCH:-}" in
+        ''|*[!0-9]*) : ;;
+        *)
+            local _remain=$((RMD_PANEL_INSTALL_DEADLINE_EPOCH - $(date +%s)))
+            if [ "${_remain}" -gt 510 ] \
+                && [ "${deadline_sec}" -gt $((_remain - 450)) ]; then
+                deadline_sec=$((_remain - 450))
+            fi
+            ;;
+    esac
     local need="${RMD_PANEL_HEALTH_PROBES:-3}"
     case "${need}" in *[!0-9]*|"") need=3 ;; esac
     [ "${need}" -ge 1 ] || need=3
@@ -1587,7 +1676,26 @@ secure_lock_open 9 /run/lock/rmd-panel-install.lock root || {
     echo "rmd-panel update helper: install lock file is unsafe (symlink, wrong owner/permissions or unwritable); refusing to continue without a lock" >&2
     exit 1
 }
+# Time budget (round 18, worst case): the unit's
+# TimeoutStartSec=3600 must cover flock wait 900 + installer/
+# sums downloads 120+120 + the installer run, whose binary
+# download is capped by the shared deadline below minus its
+# 900s swap/health/rollback reserve + tail. The old 1800s unit
+# timeout was below that sum (flock 900 + downloads 600 alone
+# nearly filled it, and the installer's download retries had a
+# multi-hour worst case), so systemd SIGTERMed/SIGKILLed the
+# helper mid-install. HELPER_DEADLINE is start+3300 (300s tail
+# margin inside the unit timeout); every phase below caps
+# itself by the time left to it. TimeoutStopSec=900 pays for
+# the rollback tail when systemd stops the helper.
+HELPER_DEADLINE=$(( $(date +%s) + 3300 ))
 flock -w 900 9 || exit 1
+# RESUMED=1 when this run re-claims an orphaned .processing
+# left by a killed helper (round 18): the operation may already
+# have landed (binary swapped, health not yet recorded), so the
+# update/rollback paths health-check and complete or roll back
+# instead of refusing the replay as not-newer/not-older.
+RESUMED=0
 # Resume an orphaned claim (round 12): this helper holds the
 # install lock, so a .processing file here can only belong to a
 # helper that was killed after claiming (SIGKILL, power cut,
@@ -1668,6 +1776,7 @@ if [ -f "${PROCESSING}" ] && [ ! -L "${PROCESSING}" ]; then
     fi
     if [ ! -e "${REQUEST}" ]; then
         echo "rmd-panel update helper: resuming claimed request left by an interrupted helper" >&2
+        RESUMED=1
         mv -f "${PROCESSING}" "${REQUEST}" || exit 1
     fi
 elif [ -f "${QUEUED}" ] && [ ! -L "${QUEUED}" ]; then
@@ -2001,51 +2110,15 @@ restore_file() { # restore_file <src> <dest> <mode>
     chmod "$3" "${tmp}"
     atomic_replace "${tmp}" "$2"
 }
-case "${action}" in
-update)
-    # Exact release-tag shape (mirrors the daemon's tagRe): the
-    # tag becomes a URL path segment, so nothing looser is safe.
-    if ! printf '%s' "${tag}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$'; then
-        fail "invalid update tag in request"
-    fi
-    current_version="$(binary_version_as_service "${INSTALL_DIR}/rmd-panel")"
-    case "${current_version}" in
-        v[0-9]*.[0-9]*.[0-9]*) : ;;
-        *) fail "cannot verify the running panel version; refusing the update request (run the panel installer manually)" ;;
-    esac
-    if ! version_newer "${tag}" "${current_version}"; then
-        fail "update ${tag} is not newer than running ${current_version}; downgrade/replay refused"
-    fi
-    work="$(mktemp -d /tmp/rmd-panel-update.XXXXXX)" || fail "mktemp failed"
-    trap 'rm -rf "${work}"' EXIT
-    base="https://github.com/RMDxRambod/RMD-Panel/releases/download/${tag}"
-    curl -fsSL --connect-timeout 15 --max-time 300 --proto '=https' \
-        --max-filesize 1048576 \
-        -o "${work}/SHA256SUMS.txt" "${base}/SHA256SUMS.txt" \
-        || fail "could not download SHA256SUMS.txt for ${tag}"
-    curl -fsSL --connect-timeout 15 --max-time 300 --proto '=https' \
-        --max-filesize 1048576 \
-        -o "${work}/install-rmd-panel.sh" "${base}/install-rmd-panel.sh" \
-        || fail "could not download installer for ${tag}"
-    want="$(awk '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == "install-rmd-panel.sh") print $1 }' "${work}/SHA256SUMS.txt" | head -n 1)"
-    got="$(sha256sum "${work}/install-rmd-panel.sh" | awk '{print $1}')"
-    [ "${#want}" -eq 64 ] && [ "${got}" = "${want}" ] \
-        || fail "installer checksum mismatch for ${tag}; nothing ran"
-    bash -n "${work}/install-rmd-panel.sh" \
-        || fail "installer for ${tag} is not valid bash; nothing ran"
-    # The installer preserves config/data, backs up, health-
-    # checks and rolls back itself. No arguments: domain/IP mode
-    # of the existing install is kept. This helper already holds
-    # the shared install lock, so the installer must not retake it.
-    if RMD_PANEL_LOCK_HELD=1 bash "${work}/install-rmd-panel.sh"; then
-        rm -f "${PROCESSING}"
-        clear_operation
-        restore_queued
-        exit 0
-    fi
-    fail "installer for ${tag} failed (see journal); previous version handling is the installer's"
-    ;;
-rollback)
+# do_rollback: the full rollback set swap + health + rescue.
+# A function (round 18) so a resumed update whose new binary is
+# already in place but unhealthy rolls back through exactly the
+# same path as a rollback request.
+do_rollback() {
+    # A systemd stop during the swap/health/rescue must not
+    # strand a half-swapped set: ignore TERM and finish inside
+    # TimeoutStopSec (health 390 + rescue stop/health ~405).
+    trap '' TERM INT
     prev="${INSTALL_DIR}/rmd-panel.prev"
     bin="${INSTALL_DIR}/rmd-panel"
     [ -f "${prev}" ] && [ ! -L "${prev}" ] \
@@ -2083,13 +2156,27 @@ rollback)
     # replayed rollback after it already landed (current ==
     # prev) or after a later update must not restart the panel
     # onto the old set again.
+    ROLLBACK_ALREADY_APPLIED=0
     if [ -n "${prev_version}" ]; then
         case "${current_version}" in
             v[0-9]*.[0-9]*.[0-9]*) : ;;
             *) fail "cannot verify the running panel version; refusing the rollback request (run the panel installer manually)" ;;
         esac
         if ! version_newer "${current_version}" "${prev_version}"; then
-            fail "rollback target ${prev_version} is not older than running ${current_version}; rollback replay refused"
+            # Round 18 resume: a helper killed after the rollback
+            # swap (before the health verdict / state sync)
+            # leaves current == prev. Refusing that as a replay
+            # stranded a possibly stopped panel. Skip the swap,
+            # health-check what is in place, complete on healthy
+            # and rescue from the orphaned pre-rollback snapshot
+            # on unhealthy (below).
+            if [ "${RESUMED}" = "1" ] \
+                && [ "${current_version}" = "${prev_version}" ]; then
+                ROLLBACK_ALREADY_APPLIED=1
+                echo "rmd-panel update helper: resumed rollback ${prev_version} already in place; health-checking it" >&2
+            else
+                fail "rollback target ${prev_version} is not older than running ${current_version}; rollback replay refused"
+            fi
         fi
     fi
     # Full rollback set: binary + config/env/default-node marker
@@ -2132,25 +2219,46 @@ rollback)
             esac
         fi
     fi
-    keep_dir="$(mktemp -d "${ENV_DIR}/.pre-rollback.XXXXXX")" \
-        || fail "mktemp failed"
-    chmod 0700 "${keep_dir}"
-    # Snapshot the CURRENT set first so an unhealthy rollback can
-    # restore exactly what was running.
-    cp -f "${bin}" "${keep_dir}/rmd-panel" && chmod 0755 "${keep_dir}/rmd-panel" \
-        || { rm -rf "${keep_dir}"; fail "could not snapshot current binary"; }
-    for pair in "config.json:${INSTALL_DIR}/config.json" \
-                "rmd-panel.env:${ENV_DIR}/rmd-panel.env" \
-                "default-node.desired:${INSTALL_DIR}/default-node.desired" \
-                "tls-mode.desired:${INSTALL_DIR}/tls-mode.desired" \
-                "tls-mode.current:${INSTALL_DIR}/tls-mode.current" \
-                "rmd-panel.service:/etc/systemd/system/rmd-panel.service"; do
-        src="${pair#*:}"
-        if [ -f "${src}" ] && [ ! -L "${src}" ]; then
-            cp -f "${src}" "${keep_dir}/${pair%%:*}" \
-                || { rm -rf "${keep_dir}"; fail "could not snapshot current ${pair%%:*}"; }
+    keep_dir=""
+    if [ "${ROLLBACK_ALREADY_APPLIED}" = "1" ]; then
+        # The rescue set is the orphaned snapshot the killed
+        # helper took before its swap (newest .pre-rollback.*
+        # holding a binary). Its binary version is the version
+        # rolled back FROM, for the rescue health verdict.
+        for cand in $(ls -dt "${ENV_DIR}"/.pre-rollback.* 2>/dev/null); do
+            if [ -d "${cand}" ] && [ ! -L "${cand}" ] \
+                && [ -f "${cand}/rmd-panel" ] && [ ! -L "${cand}/rmd-panel" ]; then
+                keep_dir="${cand}"
+                break
+            fi
+        done
+        if [ -n "${keep_dir}" ]; then
+            keep_version="$(binary_version_as_service "${keep_dir}/rmd-panel")"
+            case "${keep_version}" in
+                v[0-9]*.[0-9]*.[0-9]*) current_version="${keep_version}" ;;
+            esac
         fi
-    done
+    else
+        keep_dir="$(mktemp -d "${ENV_DIR}/.pre-rollback.XXXXXX")" \
+            || fail "mktemp failed"
+        chmod 0700 "${keep_dir}"
+        # Snapshot the CURRENT set first so an unhealthy rollback can
+        # restore exactly what was running.
+        cp -f "${bin}" "${keep_dir}/rmd-panel" && chmod 0755 "${keep_dir}/rmd-panel" \
+            || { rm -rf "${keep_dir}"; fail "could not snapshot current binary"; }
+        for pair in "config.json:${INSTALL_DIR}/config.json" \
+                    "rmd-panel.env:${ENV_DIR}/rmd-panel.env" \
+                    "default-node.desired:${INSTALL_DIR}/default-node.desired" \
+                    "tls-mode.desired:${INSTALL_DIR}/tls-mode.desired" \
+                    "tls-mode.current:${INSTALL_DIR}/tls-mode.current" \
+                    "rmd-panel.service:/etc/systemd/system/rmd-panel.service"; do
+            src="${pair#*:}"
+            if [ -f "${src}" ] && [ ! -L "${src}" ]; then
+                cp -f "${src}" "${keep_dir}/${pair%%:*}" \
+                    || { rm -rf "${keep_dir}"; fail "could not snapshot current ${pair%%:*}"; }
+            fi
+        done
+    fi
     # Rescue (round 11): any failure after the stop restores
     # the set that was running and restarts it. keep_dir is
     # deleted only after a healthy rescue; if the rescue
@@ -2159,6 +2267,9 @@ rollback)
     # leaving a stopped panel, a half-swapped set and no
     # recovery copy.
     rescue_keep() {
+        if [ -z "${keep_dir}" ] || [ ! -d "${keep_dir}" ]; then
+            fail "$1; no rescue snapshot is available, manual recovery needed (the previous binary is in place at ${bin}; check systemctl status rmd-panel)"
+        fi
         echo "rmd-panel update helper: $1; restoring the set that was running" >&2
         systemctl stop rmd-panel >/dev/null 2>&1 || true
         local attempt=0 ok=1
@@ -2201,6 +2312,7 @@ rollback)
         fi
         fail "$1; rescue incomplete; manual recovery set kept at ${keep_dir}"
     }
+    if [ "${ROLLBACK_ALREADY_APPLIED}" != "1" ]; then
     staged="$(mktemp "${INSTALL_DIR}/.rollback.XXXXXX")" || { rm -rf "${keep_dir}"; fail "mktemp failed"; }
     cp -f "${prev}" "${staged}" && chmod 0755 "${staged}" \
         || { rm -f "${staged}"; rm -rf "${keep_dir}"; fail "could not stage previous binary"; }
@@ -2256,6 +2368,7 @@ rollback)
             || rescue_keep "could not restore previous unit"
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
+    fi
     systemctl restart rmd-panel >/dev/null 2>&1 || true
     if health "${prev_version}"; then
         # Sync .update-state.json with the preserved .prev (the
@@ -2284,6 +2397,106 @@ rollback)
         exit 0
     fi
     rescue_keep "rollback did not become healthy"
+}
+
+case "${action}" in
+update)
+    # Exact release-tag shape (mirrors the daemon's tagRe): the
+    # tag becomes a URL path segment, so nothing looser is safe.
+    if ! printf '%s' "${tag}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$'; then
+        fail "invalid update tag in request"
+    fi
+    current_version="$(binary_version_as_service "${INSTALL_DIR}/rmd-panel")"
+    case "${current_version}" in
+        v[0-9]*.[0-9]*.[0-9]*) : ;;
+        *) fail "cannot verify the running panel version; refusing the update request (run the panel installer manually)" ;;
+    esac
+    if ! version_newer "${tag}" "${current_version}"; then
+        # Round 18 resume: a helper killed after the installer
+        # swapped the binary (but before recording success)
+        # leaves current == tag. Refusing that as a replay left
+        # a possibly stopped/unhealthy panel with the operation
+        # guard lifted and no health verdict. Health-check the
+        # landed version: healthy completes the operation,
+        # unhealthy rolls back to the pinned .prev set.
+        if [ "${RESUMED}" = "1" ] && [ "${current_version}" = "${tag}" ]; then
+            echo "rmd-panel update helper: resumed update ${tag} already in place; health-checking it" >&2
+            if health "${tag}" \
+                || { systemctl restart rmd-panel >/dev/null 2>&1; health "${tag}"; }; then
+                rm -f "${PROCESSING}"
+                clear_operation
+                restore_queued
+                exit 0
+            fi
+            echo "rmd-panel update helper: resumed update ${tag} is not healthy; rolling back" >&2
+            do_rollback
+            exit 1
+        fi
+        fail "update ${tag} is not newer than running ${current_version}; downgrade/replay refused"
+    fi
+    work="$(mktemp -d /tmp/rmd-panel-update.XXXXXX)" || fail "mktemp failed"
+    trap 'rm -rf "${work}"' EXIT
+    base="https://github.com/RMDxRambod/RMD-Panel/releases/download/${tag}"
+    # Downloads share the helper budget (round 18): 120s each
+    # worst case, less when the flock wait already ate into the
+    # deadline; the installer still needs its reserve after us.
+    dl_timeout=$((HELPER_DEADLINE - $(date +%s) - 1200))
+    [ "${dl_timeout}" -gt 120 ] && dl_timeout=120
+    if [ "${dl_timeout}" -lt 10 ]; then
+        fail "update time budget exhausted before downloading the installer; nothing ran, ask for the update again"
+    fi
+    curl -fsSL --connect-timeout 15 --max-time "${dl_timeout}" \
+        --speed-limit 1024 --speed-time 30 --proto '=https' \
+        --max-filesize 1048576 \
+        -o "${work}/SHA256SUMS.txt" "${base}/SHA256SUMS.txt" \
+        || fail "could not download SHA256SUMS.txt for ${tag}"
+    dl_timeout=$((HELPER_DEADLINE - $(date +%s) - 1200))
+    [ "${dl_timeout}" -gt 120 ] && dl_timeout=120
+    if [ "${dl_timeout}" -lt 10 ]; then
+        fail "update time budget exhausted before downloading the installer; nothing ran, ask for the update again"
+    fi
+    curl -fsSL --connect-timeout 15 --max-time "${dl_timeout}" \
+        --speed-limit 1024 --speed-time 30 --proto '=https' \
+        --max-filesize 1048576 \
+        -o "${work}/install-rmd-panel.sh" "${base}/install-rmd-panel.sh" \
+        || fail "could not download installer for ${tag}"
+    want="$(awk '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == "install-rmd-panel.sh") print $1 }' "${work}/SHA256SUMS.txt" | head -n 1)"
+    got="$(sha256sum "${work}/install-rmd-panel.sh" | awk '{print $1}')"
+    [ "${#want}" -eq 64 ] && [ "${got}" = "${want}" ] \
+        || fail "installer checksum mismatch for ${tag}; nothing ran"
+    bash -n "${work}/install-rmd-panel.sh" \
+        || fail "installer for ${tag} is not valid bash; nothing ran"
+    # The installer preserves config/data, backs up, health-
+    # checks and rolls back itself. No arguments: domain/IP mode
+    # of the existing install is kept. This helper already holds
+    # the shared install lock, so the installer must not retake it.
+    # Run the installer as a waited child with TERM forwarding
+    # (round 18): a systemd stop must reach the installer's own
+    # TERM trap (rollback) and this helper must wait for that
+    # rollback inside TimeoutStopSec instead of dying first and
+    # leaving the outcome unrecorded. The shared deadline caps
+    # the installer's download/health phases (see installer).
+    RMD_PANEL_LOCK_HELD=1 \
+        RMD_PANEL_INSTALL_DEADLINE_EPOCH="${HELPER_DEADLINE}" \
+        bash "${work}/install-rmd-panel.sh" &
+    installer_pid=$!
+    trap 'kill -TERM "${installer_pid}" 2>/dev/null || true' TERM INT
+    installer_rc=0
+    while :; do
+        wait "${installer_pid}" && installer_rc=0 || installer_rc=$?
+        kill -0 "${installer_pid}" 2>/dev/null || break
+    done
+    trap - TERM INT
+    if [ "${installer_rc}" = "0" ]; then
+        rm -f "${PROCESSING}"
+        clear_operation
+        restore_queued
+        exit 0
+    fi
+    fail "installer for ${tag} failed (see journal); previous version handling is the installer's"
+    ;;
+rollback)
+    do_rollback
     ;;
 *)
     fail "unknown update action in request"
@@ -2304,7 +2517,8 @@ StartLimitBurst=5
 [Service]
 Type=oneshot
 ExecStart=/bin/bash ${UPDATE_HELPER_FILE}
-TimeoutStartSec=1800s
+TimeoutStartSec=3600s
+TimeoutStopSec=900s
 SyslogIdentifier=rmd-panel-update
 
 [Install]
@@ -2788,7 +3002,12 @@ if [ "${DRY_RUN}" = "1" ]; then
 fi
 
 # ۴) دانلود/دریافت باینری -------------------------------------------------------
-TMP_BIN="$(mktemp /tmp/rmd-panel-bin.XXXXXX)"
+# Round 18: /tmp may be noexec (the -version probe dies as a
+# fake wrong-arch) or a small tmpfs (download fills RAM).
+# Pick a directory that really executes and has room.
+DL_DIR="$(pick_binary_download_dir || true)"
+[ -n "${DL_DIR}" ] || die "پوشهٔ قابل‌اجرا با فضای کافی برای دانلود باینری پیدا نشد (/tmp و /var/tmp و /root یا noexec‌اند یا پر). فضا آزاد کنید یا TMPDIR را به پوشه‌ای قابل‌اجرا با حداقل ۹۶MB فضای آزاد بدهید؛ چیزی تغییر نکرد."
+TMP_BIN="$(mktemp "${DL_DIR}/rmd-panel-bin.XXXXXX")"
 case "${RELEASE_URL}" in
     https://*) : ;;
     *) die "آدرس دانلود باید با https:// شروع شود." ;;
@@ -2811,10 +3030,28 @@ ACTUAL_SHA=""
 _dl_attempt=0
 while [ "${_dl_attempt}" -lt 3 ]; do
     _dl_attempt=$((_dl_attempt + 1))
+    # Round 18 shared budget: under the update helper, every
+    # attempt's curl (retries included, via --retry-max-time)
+    # is capped by the time left to the helper deadline minus
+    # the 900s swap/health/rollback reserve, so the helper unit
+    # timeout can never SIGKILL the installer mid-swap. Manual
+    # runs keep a 900s per-attempt ceiling instead of the old
+    # 3-retries-x-900s worst case.
+    _dl_budget=900
+    case "${RMD_PANEL_INSTALL_DEADLINE_EPOCH:-}" in
+        ''|*[!0-9]*) : ;;
+        *)
+            _dl_budget=$((RMD_PANEL_INSTALL_DEADLINE_EPOCH - $(date +%s) - 900))
+            if [ "${_dl_budget}" -lt 30 ]; then
+                die "بودجهٔ زمانی آپدیت برای دانلود باینری تمام شده است؛ پنل فعلی دست‌نخورده ماند و چیزی جایگزین نشد. دوباره از پنل درخواست آپدیت بدهید."
+            fi
+            [ "${_dl_budget}" -gt 900 ] && _dl_budget=900
+            ;;
+    esac
     _dl_tag="${RELEASE_TAG}"
     if [ -z "${_dl_tag}" ]; then
-        _ver_json="$(mktemp /tmp/rmd-version.XXXXXX)"
-        if curl -fsSL --connect-timeout 15 --max-time 60 \
+        _ver_json="$(mktemp "${DL_DIR}/rmd-version.XXXXXX")"
+        if curl -fsSL --connect-timeout 15 --max-time "$([ "${_dl_budget}" -lt 60 ] && echo "${_dl_budget}" || echo 60)" \
                 --max-filesize 1048576 --proto '=https' --tlsv1.2 \
                 -o "${_ver_json}" \
                 "https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/panel-version.json" 2>/dev/null; then
@@ -2832,7 +3069,8 @@ while [ "${_dl_attempt}" -lt 3 ]; do
             DOWNLOAD_URL="${RELEASE_URL//\{arch\}/${ARCH}}" ;;
     esac
     info "در حال دانلود پنل (${ARCH}${_dl_tag:+، ریلیز ${_dl_tag}})…"
-    curl -fL --retry 3 --connect-timeout 15 --max-time 900 \
+    curl -fL --retry 3 --retry-max-time "${_dl_budget}" \
+        --connect-timeout 15 --max-time "${_dl_budget}" \
         --max-filesize 268435456 \
         --speed-limit 1024 --speed-time 60 \
         --proto '=https' --tlsv1.2 \

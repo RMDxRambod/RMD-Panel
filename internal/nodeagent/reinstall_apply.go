@@ -51,17 +51,24 @@ var reinstallTransport http.RoundTripper
 
 const (
 	maxReinstallInstallerBytes = 8 << 20
-	// Timeout accounting (round 17), one budget per phase and
-	// the phases sum inside the systemd unit's TimeoutStartSec:
-	// helper flock wait 240s (shell) + installer+SHA256SUMS
-	// download 180s (ONE deadline for both files) + installer
-	// run 1500s + staged-update queue 15s + tail < 2400s unit.
-	// The agent's 45m running expiry likewise covers flock +
-	// download + run with margin, and expiry defers while the
-	// instance operation lock is held (queued behind a manual
-	// operation) up to twice that.
+	// Timeout accounting (rounds 17+18), one budget per phase
+	// and the phases sum inside the systemd unit's
+	// TimeoutStartSec: helper flock wait 240s (shell) +
+	// installer+SHA256SUMS download 180s (ONE deadline for both
+	// files, counted in the same budget) + installer run 1500s
+	// + TERM rollback grace 360s (round 18: cancel is SIGTERM
+	// first so the installer trap can roll back a mid-swap
+	// reinstall; SIGKILL only after the grace) + staged-update
+	// queue 15s + tail < 2400s unit. The installer's own binary
+	// download shares the run budget via
+	// RMD_NODE_INSTALLER_DEADLINE_EPOCH instead of its unbounded
+	// retry worst case. The agent's running expiry covers the
+	// whole unit window plus its TimeoutStopSec tail, and expiry
+	// defers while the instance operation lock is held (queued
+	// behind a manual operation) up to twice that.
 	reinstallDownloadTimeout = 3 * time.Minute
 	reinstallRunTimeout      = 25 * time.Minute
+	reinstallKillGrace       = 360 * time.Second
 	reinstallHelperFlockWait = 240 * time.Second
 	reinstallUnitTimeout     = 2400 * time.Second
 )
@@ -84,7 +91,7 @@ type reinstallApplier struct {
 
 func defaultReinstallRunner(ctx context.Context, env []string, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	prepareCommandKill(cmd)
+	prepareCommandKill(cmd, reinstallKillGrace)
 	cmd.Env = env
 	var buf bytes.Buffer
 	cmd.Stdout = &tailWriter{buf: &buf, max: 256 << 10}
@@ -285,7 +292,15 @@ func (a *reinstallApplier) apply(ctx context.Context) error {
 	}
 	a.ran = true
 	rctx, cancel := context.WithTimeout(ctx, a.timeout)
-	output, runErr := a.run(rctx, reinstallChildEnv(), "/bin/bash", args...)
+	// One shared deadline for the installer child (round 18):
+	// its binary download (3 attempts x curl retries) used to
+	// have a worst case far past this run timeout, so the
+	// applier killed it mid-download -- or, on a slow-but-
+	// progressing download, mid-swap. The installer caps every
+	// download phase by the time left to this deadline minus
+	// its swap/health/rollback reserve.
+	deadline := a.now().Add(a.timeout).Unix()
+	output, runErr := a.run(rctx, reinstallChildEnv(deadline), "/bin/bash", args...)
 	cancel()
 	// Installer output to the journal (it never prints tokens);
 	// the panel only ever sees the fixed message below.
@@ -401,7 +416,7 @@ func (a *reinstallApplier) queueStagedUpdate(ctx context.Context) {
 	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	unit := "rmd-node-" + a.instanceName() + "-update.service"
-	_, _ = a.run(rctx, reinstallChildEnv(), "systemctl",
+	_, _ = a.run(rctx, reinstallChildEnv(0), "systemctl",
 		"start", "--no-block", unit)
 }
 
@@ -411,11 +426,13 @@ func (a *reinstallApplier) queueStagedUpdate(ctx context.Context) {
 // end of the install is skipped (this process queues it), and
 // join-code/panel/fake-root variables from any ambient environment
 // can never redirect a panel reinstall.
-func reinstallChildEnv() []string {
+func reinstallChildEnv(deadlineEpoch int64) []string {
 	drop := map[string]bool{
 		"RMD_NODE_JOIN_CODE": true, "RMD_NODE_JOIN_TOKEN": true,
 		"RMD_PANEL_URL": true, "RMD_NODE_ROOT": true,
 		"RMD_NODE_JOIN_WAIT_SECONDS": true,
+		// The deadline is ours to set, never ambient.
+		"RMD_NODE_INSTALLER_DEADLINE_EPOCH": true,
 	}
 	env := []string{}
 	for _, kv := range os.Environ() {
@@ -425,10 +442,15 @@ func reinstallChildEnv() []string {
 		}
 		env = append(env, kv)
 	}
-	return append(env,
+	env = append(env,
 		"RMD_NODE_INSTALLER_LOCK_HELD=1",
 		"RMD_NODE_SKIP_UPDATE_WATCHER_START=1",
 	)
+	if deadlineEpoch > 0 {
+		env = append(env, fmt.Sprintf(
+			"RMD_NODE_INSTALLER_DEADLINE_EPOCH=%d", deadlineEpoch))
+	}
+	return env
 }
 
 // downloadInstaller fetches the official installer into the

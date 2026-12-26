@@ -99,6 +99,21 @@ const PUBLIC_RESOLVERS = new Set([
   '223.5.5.5', '223.6.6.6', '180.76.76.76', '185.222.222.222',
 ])
 
+// usableDnsIP: a plain-DNS address is a publicly routable IP or
+// nothing — no hostname, loopback, private/LAN, CGNAT, link-local
+// or public resolver (round 18, mirrors the backend rule).
+export function usableDnsIP(v?: string): string {
+  const ip = (v ?? '').trim()
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip)
+  if (!m || PUBLIC_RESOLVERS.has(ip)) return ''
+  const [a, b] = [Number(m[1]), Number(m[2])]
+  if ([a, b, Number(m[3]), Number(m[4])].some((n) => n > 255)) return ''
+  if (a === 0 || a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) || (a === 169 && b === 254) ||
+    (a === 100 && b >= 64 && b <= 127)) return ''
+  return ip
+}
+
 // Same text as generateClientTelegramMessage in web/src/app/10-clients.js; Persian on purpose,
 // it is pasted into the subscriber's chat.
 export function telegramMessage(clientId: string, profileFa: string, expStr: string, subUrl: string, regApiUrl: string, secret: string, dnsIP: string, dohLink: string, dnsSecondary?: string): string {
@@ -109,10 +124,10 @@ export function telegramMessage(clientId: string, profileFa: string, expStr: str
 این آدرس DoH اختصاصی را در تنظیمات «DNS امن» مرورگر یا سیستم‌عامل وارد کنید تا ثبت آیپی خودکار انجام شود و دیگر لازم نباشد دوباره ثبت کنید. این لینک محرمانه است؛ آن را برای کسی نفرستید:
 ${dohLink}`
     : ''
-  const serverLine = dnsIP || '(آدرس سرور تنظیم نشده است)'
-  // Secondary is the second node's IP, or a repeat of the primary —
-  // never a public resolver.
-  const secondaryLine = dnsSecondary && !PUBLIC_RESOLVERS.has(dnsSecondary) ? dnsSecondary : serverLine
+  const serverLine = usableDnsIP(dnsIP) || '(آدرس سرور تنظیم نشده است)'
+  // Secondary is the serving node's alternate IP, or a repeat of
+  // the primary — never a public resolver or another node.
+  const secondaryLine = usableDnsIP(dnsSecondary) || serverLine
   const secretLine = secret ? secret : '(رمز ثبت ندارد — در پنل دوباره بسازید)'
   return `🎮 اشتراک DNS گیمینگ شما آماده است
 
@@ -163,18 +178,13 @@ export function linksFor(c: ClientRow, origin: string, dohUrl: string, publicIp:
   const base = origin || window.location.origin
   const portal = backend?.portal || `${base}/sub/${c.token}`
   const reg = backend?.reg || `${base}/ip/${c.token}`
-  let dns = backend?.dnsPrimary || publicIp
-  if (!dns || ['127.0.0.1', '0.0.0.0', 'localhost'].includes(dns)) {
-    // Owner-domain link first: the panel hostname is the master's.
-    let h = ''
-    try {
-      h = backend?.portal ? new URL(backend.portal).hostname : ''
-    } catch {
-      h = ''
-    }
-    if (!h && !c.owner_reseller_id) h = window.location.hostname
-    dns = h && h !== '127.0.0.1' && h !== 'localhost' ? h : publicIp || '127.0.0.1'
-  }
+  // Plain DNS is an IP or nothing (round 18): never fall back
+  // to a hostname (the panel's or the owner's) or 127.0.0.1.
+  // For a reseller-owned client only the backend-resolved
+  // serving-node address counts — the master public IP must not
+  // leak into an own-node shop's card.
+  const dns = usableDnsIP(backend?.dnsPrimary) ||
+    (c.owner_reseller_id ? '' : usableDnsIP(publicIp))
   // Backend links present: an empty DoH means none for this owner —
   // never fall back to the master doh_url.
   const dohBase = (backend ? backend.doh ?? '' : dohUrl).replace(/\/+$/, '')

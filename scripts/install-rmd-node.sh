@@ -377,8 +377,8 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
   --no-domain           دامنهٔ تشخیص‌داده‌شده استفاده نشود
   --dry-run             فقط preflight (در install و reinstall)؛ هیچ
                         فایل/سرویسی تغییر نمی‌کند و کد پرسیده/مصرف نمی‌شود
-  --memory-max <سقف>    سقف RAM نمونه، مثل 768M یا 1G (پیش‌فرض 768M)
-  --cpu-quota <درصد>    سقف CPU نمونه، مثل 100% (پیش‌فرض 100%)
+  --memory-max <سقف>    سقف RAM نمونه، مثل 768M یا 1G (پیش‌فرض 768M، حداقل 256M)
+  --cpu-quota <درصد>    سقف CPU نمونه، مثل 100% (پیش‌فرض 100%، حداقل 25%)
   --disable-extra-ports فقط 53/80/443؛ پورت‌های 853/8443/5222/5223/2099/8393
                         گرفته نمی‌شوند
   --keep-data           در uninstall دادهٔ همان نود/نمونه بماند و نصب
@@ -1970,7 +1970,7 @@ load_manifest_fields() {
     # loaded, before any consumer writes them into node.json,
     # a unit, the manifest again or a certificate SAN.
     validate_identity_fields
-    validate_resource_limits
+    validate_resource_limits 1 1
     case "${IP_SOURCE}" in *[!A-Za-z0-9._-]*) IP_SOURCE="existing" ;; esac
     case "${DOMAIN_SOURCE}" in *[!A-Za-z0-9._-]*) DOMAIN_SOURCE="existing" ;; esac
 }
@@ -2016,26 +2016,177 @@ preflight_existing_instance() {
     [ -f "${ROOT}/opt/rmd-node-${NAME}/.rmd-node-instance" ]
 }
 
+# cgroup_limits (round 18): the real resource ceiling inside an
+# LXC/container is the cgroup limit, not the host's /proc. A
+# 512MB container on a 64GB host passed the old preflight, then
+# the node's MemoryMax=768M sat above the container cap and the
+# OOM killer took the node (or the installer) at the parent
+# level. Prints "<mem_max_kb> <mem_avail_kb> <cpu_cores_x100>"
+# with "-" placeholders for unlimited/unknown. Reads cgroup v2
+# (memory.max/current, cpu.max, walking up from our own cgroup
+# path) and v1 (memory.limit_in_bytes/usage, cpu.cfs quota),
+# all under ${ROOT} so fake-root tests can stage them.
+cgroup_limits() {
+    local mem_max_kb="" mem_avail_kb="" cpu_x100=""
+    local cg_path="" line dir val cur quota period
+    if [ -r "${ROOT}/proc/self/cgroup" ]; then
+        cg_path="$(sed -n 's|^0::||p' "${ROOT}/proc/self/cgroup" 2>/dev/null | head -n 1)"
+    fi
+    # v2: walk from our cgroup up to the root; the tightest
+    # finite memory.max and the smallest headroom win.
+    dir="${ROOT}/sys/fs/cgroup${cg_path}"
+    while :; do
+        if [ -r "${dir}/memory.max" ]; then
+            val="$(cat "${dir}/memory.max" 2>/dev/null || true)"
+            case "${val}" in
+                ''|*[!0-9]*) : ;;
+                *)
+                    val=$((val / 1024))
+                    if [ -z "${mem_max_kb}" ] || [ "${val}" -lt "${mem_max_kb}" ]; then
+                        mem_max_kb="${val}"
+                    fi
+                    cur=0
+                    if [ -r "${dir}/memory.current" ]; then
+                        cur="$(cat "${dir}/memory.current" 2>/dev/null || echo 0)"
+                        case "${cur}" in ''|*[!0-9]*) cur=0 ;; esac
+                        cur=$((cur / 1024))
+                    fi
+                    val=$((val - cur))
+                    [ "${val}" -lt 0 ] && val=0
+                    if [ -z "${mem_avail_kb}" ] || [ "${val}" -lt "${mem_avail_kb}" ]; then
+                        mem_avail_kb="${val}"
+                    fi
+                    ;;
+            esac
+        fi
+        if [ -r "${dir}/cpu.max" ]; then
+            read -r quota period < "${dir}/cpu.max" 2>/dev/null || true
+            case "${quota}" in
+                ''|*[!0-9]*) : ;;
+                *)
+                    case "${period}" in ''|*[!0-9]*|0) period=100000 ;; esac
+                    val=$((quota * 100 / period))
+                    if [ -z "${cpu_x100}" ] || [ "${val}" -lt "${cpu_x100}" ]; then
+                        cpu_x100="${val}"
+                    fi
+                    ;;
+            esac
+        fi
+        [ "${dir}" = "${ROOT}/sys/fs/cgroup" ] && break
+        dir="$(dirname "${dir}")"
+        case "${dir}" in
+            "${ROOT}/sys/fs/cgroup"|"${ROOT}/sys/fs/cgroup/"*) : ;;
+            *) break ;;
+        esac
+    done
+    # v1 fallback when v2 gave nothing.
+    if [ -z "${mem_max_kb}" ] \
+        && [ -r "${ROOT}/sys/fs/cgroup/memory/memory.limit_in_bytes" ]; then
+        val="$(cat "${ROOT}/sys/fs/cgroup/memory/memory.limit_in_bytes" 2>/dev/null || true)"
+        case "${val}" in
+            ''|*[!0-9]*) : ;;
+            *)
+                # v1 "unlimited" is a huge sentinel near 2^63.
+                if [ "${val}" -lt 1125899906842624 ]; then
+                    mem_max_kb=$((val / 1024))
+                    cur=0
+                    if [ -r "${ROOT}/sys/fs/cgroup/memory/memory.usage_in_bytes" ]; then
+                        cur="$(cat "${ROOT}/sys/fs/cgroup/memory/memory.usage_in_bytes" 2>/dev/null || echo 0)"
+                        case "${cur}" in ''|*[!0-9]*) cur=0 ;; esac
+                        cur=$((cur / 1024))
+                    fi
+                    mem_avail_kb=$((mem_max_kb - cur))
+                    [ "${mem_avail_kb}" -lt 0 ] && mem_avail_kb=0
+                fi
+                ;;
+        esac
+    fi
+    if [ -z "${cpu_x100}" ] \
+        && [ -r "${ROOT}/sys/fs/cgroup/cpu/cpu.cfs_quota_us" ]; then
+        quota="$(cat "${ROOT}/sys/fs/cgroup/cpu/cpu.cfs_quota_us" 2>/dev/null || true)"
+        period="$(cat "${ROOT}/sys/fs/cgroup/cpu/cpu.cfs_period_us" 2>/dev/null || echo 100000)"
+        case "${quota}" in
+            ''|*[!0-9]*) : ;;
+            *)
+                case "${period}" in ''|*[!0-9]*|0) period=100000 ;; esac
+                [ "${quota}" -gt 0 ] && cpu_x100=$((quota * 100 / period))
+                ;;
+        esac
+    fi
+    # '-' placeholders: empty fields would collapse in the
+    # caller's read and shift cpu into the memory slot.
+    printf '%s %s %s' "${mem_max_kb:--}" "${mem_avail_kb:--}" \
+        "${cpu_x100:--}"
+}
+# container_kind: lxc/docker/etc when detectable, else empty.
+container_kind() {
+    local kind=""
+    if [ -z "${ROOT}" ] && command -v systemd-detect-virt >/dev/null 2>&1; then
+        kind="$(systemd-detect-virt --container 2>/dev/null || true)"
+        [ "${kind}" = "none" ] && kind=""
+    fi
+    if [ -z "${kind}" ] && [ -r "${ROOT}/proc/1/environ" ]; then
+        kind="$(tr '\0' '\n' < "${ROOT}/proc/1/environ" 2>/dev/null \
+            | sed -n 's/^container=//p' | head -n 1)"
+    fi
+    case "${kind}" in *[!a-z0-9_-]*|"") printf '' ;; *) printf '%s' "${kind}" ;; esac
+}
 resources_report() {
     # منابع: RAM/CPU فقط خوانده می‌شود؛ کمبود شدید قبل از هر تغییری
-    # متوقف می‌کند، کمبود خفیف فقط هشدار است.
+    # متوقف می‌کند، کمبود خفیف فقط هشدار است. Round 18: the
+    # effective ceiling is min(host, cgroup) -- inside LXC the
+    # host numbers are fiction.
     local mem_kb="" cpus=""
     if [ -r "${ROOT}/proc/meminfo" ]; then
         mem_kb="$(awk '/^MemAvailable:/ {print $2}' "${ROOT}/proc/meminfo" 2>/dev/null || true)"
     fi
-    case "${mem_kb}" in
+    local cg_mem_max="" cg_mem_avail="" cg_cpu_x100="" ckind=""
+    read -r cg_mem_max cg_mem_avail cg_cpu_x100 <<EOF_CG
+$(cgroup_limits)
+EOF_CG
+    [ "${cg_mem_max}" = "-" ] && cg_mem_max=""
+    [ "${cg_mem_avail}" = "-" ] && cg_mem_avail=""
+    [ "${cg_cpu_x100}" = "-" ] && cg_cpu_x100=""
+    ckind="$(container_kind)"
+    if [ -n "${ckind}" ]; then
+        info "محیط کانتینر تشخیص داده شد: ${ckind}؛ سقف منابع از cgroup خوانده می‌شود، نه از هاست."
+    fi
+    local eff_kb="${mem_kb}"
+    case "${cg_mem_avail}" in
+        ''|*[!0-9]*) : ;;
+        *)
+            info "سقف حافظهٔ cgroup: $((cg_mem_max / 1024))MB (آزاد مؤثر: $((cg_mem_avail / 1024))MB)"
+            case "${eff_kb}" in
+                ''|*[!0-9]*) eff_kb="${cg_mem_avail}" ;;
+                *) [ "${cg_mem_avail}" -lt "${eff_kb}" ] && eff_kb="${cg_mem_avail}" ;;
+            esac
+            # The unit cap above the container cap never binds;
+            # the parent OOM killer does. Say so before install.
+            local unit_kb=""
+            unit_kb="$(memory_max_kb 2>/dev/null || true)"
+            case "${unit_kb}" in
+                ''|*[!0-9]*) : ;;
+                *)
+                    if [ "${unit_kb}" -gt "${cg_mem_max}" ]; then
+                        warn "سقف حافظهٔ نود (${MEMORY_MAX}) از سقف cgroup کانتینر ($((cg_mem_max / 1024))MB) بیشتر است و عملاً سقف کانتینر حاکم است؛ برای رفتار قابل‌پیش‌بینی --memory-max را حداکثر $((cg_mem_max / 1024))M بدهید یا سقف کانتینر را بالا ببرید."
+                    fi
+                    ;;
+            esac
+            ;;
+    esac
+    case "${eff_kb}" in
         ""|*[!0-9]*) warn "RAM آزاد خوانده نشد." ;;
         *)
-            info "RAM آزاد: $((mem_kb / 1024))MB"
-            if [ "${mem_kb}" -lt 262144 ]; then
+            info "RAM آزاد مؤثر: $((eff_kb / 1024))MB"
+            if [ "${eff_kb}" -lt 262144 ]; then
                 if preflight_existing_instance; then
-                    warn "RAM آزاد کمتر از 256MB است؛ چون این نصب مجدد نمونهٔ موجود است ادامه می‌دهیم (سرور شلوغ است و خود نود هم RAM گرفته)؛ اگر وسط کار کم آورد، rollback خودکار برمی‌گردد."
+                    warn "RAM آزاد مؤثر کمتر از 256MB است؛ چون این نصب مجدد نمونهٔ موجود است ادامه می‌دهیم (سرور شلوغ است و خود نود هم RAM گرفته)؛ اگر وسط کار کم آورد، rollback خودکار برمی‌گردد."
                 else
-                    die "RAM آزاد کمتر از 256MB است؛ نصب متوقف شد و چیزی تغییر نکرد."
+                    die "RAM آزاد مؤثر کمتر از 256MB است (با احتساب سقف cgroup/LXC)؛ نصب متوقف شد و چیزی تغییر نکرد. سقف حافظهٔ کانتینر/سرور را بالا ببرید."
                 fi
             fi
-            if [ "${mem_kb}" -lt 524288 ]; then
-                warn "RAM آزاد کمتر از 512MB است؛ کنار پنل‌های دیگر ممکن است کند شود."
+            if [ "${eff_kb}" -lt 524288 ]; then
+                warn "RAM آزاد مؤثر کمتر از 512MB است؛ کنار پنل‌های دیگر ممکن است کند شود."
             fi
             ;;
     esac
@@ -2043,6 +2194,19 @@ resources_report() {
     case "${cpus}" in
         ""|*[!0-9]*) : ;;
         *) info "هستهٔ CPU: ${cpus}" ;;
+    esac
+    case "${cg_cpu_x100}" in
+        ''|*[!0-9]*) : ;;
+        *)
+            info "سقف CPU مؤثر cgroup: $((cg_cpu_x100 / 100)).$(printf '%02d' $((cg_cpu_x100 % 100))) هسته"
+            if [ "${cg_cpu_x100}" -lt 25 ]; then
+                if preflight_existing_instance; then
+                    warn "سقف CPU کانتینر کمتر از ۰٫۲۵ هسته است؛ نصب مجدد نمونهٔ موجود ادامه پیدا می‌کند ولی نود کند می‌شود."
+                else
+                    die "سقف CPU کانتینر (cgroup) کمتر از ۰٫۲۵ هسته است؛ نود روی آن قابل‌اتکا بالا نمی‌آید. سقف CPU کانتینر را بالا ببرید؛ نصب متوقف شد و چیزی تغییر نکرد."
+                fi
+            fi
+            ;;
     esac
     if [ -r "${ROOT}/proc/loadavg" ]; then
         info "Load میانگین: $(cut -d' ' -f1-3 "${ROOT}/proc/loadavg" 2>/dev/null || true)"
@@ -2202,7 +2366,11 @@ EOF_SCAN
 # برای منبع یا checksum وجود ندارد.
 # ------------------------------------------------------------------------------
 fetch_binary() {
-    TMP_BIN="$(mktemp "${TMPDIR:-/tmp}/rmd-node-bin.XXXXXX")"
+    # Round 18: exec-probed download dir (noexec/small-tmpfs
+    # /tmp fallback to /var/tmp, /root).
+    DL_DIR="$(pick_binary_download_dir || true)"
+    [ -n "${DL_DIR}" ] || die "پوشهٔ قابل‌اجرا با فضای کافی برای دانلود باینری پیدا نشد (/tmp و /var/tmp و /root یا noexec‌اند یا پر). فضا آزاد کنید یا TMPDIR را به پوشه‌ای قابل‌اجرا با حداقل ۹۶MB فضای آزاد بدهید؛ چیزی تغییر نکرد."
+    TMP_BIN="$(mktemp "${DL_DIR}/rmd-node-bin.XXXXXX")"
     if [ "${FAKE_ROOT}" = "1" ] && [ -n "${RMD_NODE_TEST_BINARY:-}" ]; then
         # فقط در fake root تست: باینری آزمایشی محلی. در حالت واقعی این مسیر
         # وجود ندارد و دانلود با checksum اجباری انجام می‌شود.
@@ -2224,11 +2392,30 @@ fetch_binary() {
     local attempt=0 tag="" url="" actual=""
     while [ "${attempt}" -lt 3 ]; do
         attempt=$((attempt + 1))
+        # Round 18 shared budget: under a panel reinstall the
+        # applier passes RMD_NODE_INSTALLER_DEADLINE_EPOCH; every
+        # attempt (resolve + curl retries) is capped by the time
+        # left minus the 480s swap/health/join/rollback reserve,
+        # so the applier never has to kill the installer
+        # mid-swap. Manual runs keep a 900s per-attempt ceiling
+        # instead of the old 3-retries-x-900s worst case.
+        local dl_budget=900
+        case "${RMD_NODE_INSTALLER_DEADLINE_EPOCH:-}" in
+            ''|*[!0-9]*) : ;;
+            *)
+                dl_budget=$((RMD_NODE_INSTALLER_DEADLINE_EPOCH - $(date +%s) - 480))
+                if [ "${dl_budget}" -lt 30 ]; then
+                    die "بودجهٔ زمانی نصب مجدد برای دانلود باینری تمام شده است؛ نود فعلی دست‌نخورده ماند و چیزی جایگزین نشد. دوباره از پنل درخواست نصب مجدد بدهید."
+                fi
+                [ "${dl_budget}" -gt 900 ] && dl_budget=900
+                ;;
+        esac
         tag="${RELEASE_TAG}"
         if [ -z "${tag}" ]; then
             local version_json version
-            version_json="$(mktemp "${TMPDIR:-/tmp}/rmd-version.XXXXXX")" || break
-            if curl -fsSL --connect-timeout 15 --max-time 60 \
+            version_json="$(mktemp "${DL_DIR}/rmd-version.XXXXXX")" || break
+            if curl -fsSL --connect-timeout 15 \
+                    --max-time "$([ "${dl_budget}" -lt 60 ] && echo "${dl_budget}" || echo 60)" \
                     --max-filesize 1048576 --proto '=https' --tlsv1.2 \
                     -o "${version_json}" \
                     "https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/panel-version.json" 2>/dev/null; then
@@ -2246,7 +2433,8 @@ fetch_binary() {
                 url="${RELEASE_URL//\{arch\}/${ARCH}}" ;;
         esac
         info "در حال دانلود باینری نود (${ARCH}${tag:+، ریلیز ${tag}})…"
-        if ! curl -fL --retry 3 --connect-timeout 15 --max-time 900 \
+        if ! curl -fL --retry 3 --retry-max-time "${dl_budget}" \
+                --connect-timeout 15 --max-time "${dl_budget}" \
                 --max-filesize 268435456 \
                 --speed-limit 1024 --speed-time 60 \
                 --proto '=https' --tlsv1.2 \
@@ -3010,11 +3198,15 @@ HELPER
     # extra paths are exactly what the official installer child
     # of a panel reinstall writes (this instance's units, the rmd
     # CLI, the instance system user); nothing else is writable.
-    # TimeoutStartSec=2400 (round 16): worst case is flock wait
-    # 240s + installer+SHA256SUMS download 180s (one deadline,
-    # round 17) + reinstall run 1500s + staged-update queue 15s
-    # + tail -- the old 1800s could kill a healthy panel
-    # reinstall that had queued behind a manual operation.
+    # TimeoutStartSec=2400 (rounds 16-18): worst case is flock
+    # wait 240s + installer+SHA256SUMS download 180s (one
+    # deadline, counted in the same budget) + reinstall run
+    # 1500s (the installer's own binary download shares that
+    # budget via a deadline, round 18) + TERM rollback grace
+    # 360s + staged-update queue 15s + tail. TimeoutStopSec=660
+    # pays for the installer's TERM-trap rollback when systemd
+    # stops the unit, so a mid-swap reinstall is never SIGKILLed
+    # before it can restore the running set.
     # StartLimit (round 17): a permanently failing helper (bad
     # checksum record, unsafe lock, unparkable request) must not
     # hot-loop on the .path unit's PathExists; 10 starts per
@@ -3033,6 +3225,7 @@ StartLimitBurst=10
 Type=oneshot
 ExecStart=/bin/bash $(systemd_escape_path "${INST_UPDATE_HELPER_REAL}")
 TimeoutStartSec=2400s
+TimeoutStopSec=660s
 SyslogIdentifier=rmd-node-${INST_NAME}-update
 ProtectSystem=strict
 ReadWritePaths=$(systemd_escape_path "${INST_DIR_REAL}") $(systemd_escape_path "${INST_ETC_REAL}") /run/lock /etc/systemd/system -/usr/local/bin -/etc/passwd -/etc/group -/etc/shadow -/etc/gshadow
@@ -3161,14 +3354,98 @@ scrub_join_code_env() {
 # Copy with byte validation + rename: a copy truncated by a full
 # disk must never become the backup a rollback restores over a
 # healthy config. Returns nonzero on any failure.
-# fsync a file or directory when python3 is available (bash has
-# no fsync builtin); best-effort durability for renames/backups.
+# fsync a file or directory (bash has no fsync builtin):
+# python3 when present, else GNU sync on the path (round 18 --
+# a node without python3 used to get no durability at all).
+# Best-effort for renames/backups; fsync_archive below is the
+# strict variant for archive-before-delete.
 fsync_path() { # fsync_path <path>
-    command -v python3 >/dev/null 2>&1 || return 0
-    python3 -c 'import os,sys
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os,sys
 fd=os.open(sys.argv[1], os.O_RDONLY)
 try: os.fsync(fd)
-finally: os.close(fd)' "$1" 2>/dev/null || true
+finally: os.close(fd)' "$1" 2>/dev/null && return 0
+    fi
+    sync "$1" 2>/dev/null || true
+}
+# fsync_archive <file> (round 18): strict fsync of the archive
+# file AND its parent directory. The pre-delete archive is the
+# only copy once the instance tree is gone; a page-cache-only
+# archive can vanish in the same power cut. Non-zero when
+# durability cannot be proven -- callers delete nothing then.
+fsync_archive() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os,sys
+for path in sys.argv[1:]:
+    fd=os.open(path, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)' "$1" "$(dirname "$1")" 2>/dev/null && return 0
+    fi
+    sync "$1" "$(dirname "$1")" 2>/dev/null
+}
+# fsync_tree <dir> (round 18): fsync every file and directory
+# in a snapshot tree, strictly. The COMPLETE marker fsync alone
+# never flushed the copied data files beside it.
+fsync_tree() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os,sys
+root=sys.argv[1]
+for dirpath,dirnames,filenames in os.walk(root):
+    for name in filenames:
+        fd=os.open(os.path.join(dirpath,name), os.O_RDONLY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+    fd=os.open(dirpath, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)' "$1" 2>/dev/null && return 0
+    fi
+    sync "$1" 2>/dev/null
+}
+# pick_binary_download_dir (round 18): print a directory the
+# downloaded binary can really be executed from, with room for
+# it. /tmp is noexec on hardened hosts (the -version probe then
+# dies as a fake wrong-arch) and a small tmpfs on others.
+# Candidates: explicit TMPDIR (operator choice), then
+# ${ROOT}/tmp, ${ROOT}/var/tmp, ${ROOT}/root; non-tmpfs is
+# preferred over tmpfs. Usable = writable, exec probe runs,
+# >=96MB free.
+pick_binary_download_dir() {
+    local cand probe free_kb fstype tmpfs_fallback=""
+    for cand in ${TMPDIR:+"${TMPDIR}"} "${ROOT}/tmp" \
+            "${ROOT}/var/tmp" "${ROOT}/root"; do
+        [ -d "${cand}" ] && [ -w "${cand}" ] || continue
+        probe="$(mktemp "${cand}/.rmd-exec-probe.XXXXXX" 2>/dev/null || true)"
+        [ -n "${probe}" ] || continue
+        printf '#!/bin/sh\nexit 0\n' > "${probe}" 2>/dev/null \
+            || { rm -f "${probe}"; continue; }
+        chmod 0700 "${probe}" 2>/dev/null || { rm -f "${probe}"; continue; }
+        if ! "${probe}" >/dev/null 2>&1; then
+            rm -f "${probe}"
+            continue
+        fi
+        rm -f "${probe}"
+        free_kb="$(df -Pk "${cand}" 2>/dev/null | awk 'NR==2 {print $4}')"
+        case "${free_kb}" in
+            ''|*[!0-9]*) : ;;
+            *) [ "${free_kb}" -ge 98304 ] || continue ;;
+        esac
+        if [ -n "${TMPDIR:-}" ] && [ "${cand}" = "${TMPDIR}" ]; then
+            printf '%s' "${cand}"
+            return 0
+        fi
+        fstype="$(df -PT "${cand}" 2>/dev/null | awk 'NR==2 {print $2}')"
+        if [ "${fstype}" = "tmpfs" ]; then
+            [ -n "${tmpfs_fallback}" ] || tmpfs_fallback="${cand}"
+            continue
+        fi
+        printf '%s' "${cand}"
+        return 0
+    done
+    if [ -n "${tmpfs_fallback}" ]; then
+        printf '%s' "${tmpfs_fallback}"
+        return 0
+    fi
+    return 1
 }
 
 # The backups directory itself must be a real directory inside
@@ -3475,6 +3752,9 @@ reinstall_snapshot_data() {
     done <<EOF_REINSTALL_DIRS
 $(reinstall_data_dirs)
 EOF_REINSTALL_DIRS
+    # Round 18: every copied data file durable before COMPLETE
+    # marks the snapshot usable for a rollback after a power cut.
+    fsync_tree "${tmp}" || { rm -rf "${tmp}"; return 1; }
     printf 'complete\n' > "${tmp}/COMPLETE" || { rm -rf "${tmp}"; return 1; }
     chmod 0600 "${tmp}/COMPLETE"
     fsync_path "${tmp}/COMPLETE"
@@ -4280,7 +4560,28 @@ add_or_join_connection() { # add_or_join_connection <instance> <node-name>
     info "  مصرف نودها: bash install-rmd-node.sh usage (لیست شماره‌دار می‌آید و شماره را انتخاب می‌کنید)"
 }
 
+# memory_max_kb: MEMORY_MAX in KiB, empty when unparseable.
+memory_max_kb() {
+    local num="${MEMORY_MAX%[KMG]}" unit="${MEMORY_MAX##*[0-9]}"
+    case "${num}" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#num}" -le 7 ] || return 1
+    case "${unit}" in
+        K) printf '%s' "$((10#${num}))" ;;
+        M) printf '%s' "$((10#${num} * 1024))" ;;
+        G) printf '%s' "$((10#${num} * 1048576))" ;;
+        *) return 1 ;;
+    esac
+}
+# validate_resource_limits [clamp_memory] [clamp_cpu] (round 18):
+# a real floor, not just >0. MemoryMax=1K / CPUQuota=1% passed
+# before and the node OOM/thrash-looped through health checks.
+# The floor is the preflight minimum (256MB) and a quarter core.
+# Values loaded from an existing manifest clamp UP to the floor
+# with a warning (a panel reinstall must not die on a legacy
+# tiny cap); values the operator just gave die with the floor
+# named.
 validate_resource_limits() {
+    local clamp_mem="${1:-0}" clamp_cpu="${2:-0}"
     case "${MEMORY_MAX}" in
         *[!0-9KMG]*|"") die "سقف حافظه معتبر نیست؛ مثل 768M یا 1G بدهید." ;;
     esac
@@ -4288,8 +4589,20 @@ validate_resource_limits() {
         [0-9]*[KMG]) ;;
         *) die "سقف حافظه معتبر نیست؛ مثل 768M یا 1G بدهید." ;;
     esac
-    [ "$((10#${MEMORY_MAX%[KMG]}))" -gt 0 ] 2>/dev/null \
-        || die "سقف حافظه باید بزرگ‌تر از صفر باشد؛ مثل 768M یا 1G بدهید."
+    local mem_kb=""
+    mem_kb="$(memory_max_kb || true)"
+    case "${mem_kb}" in
+        ''|*[!0-9]*)
+            die "سقف حافظه معتبر نیست؛ مثل 768M یا 1G بدهید." ;;
+    esac
+    if [ "${mem_kb}" -lt 262144 ]; then
+        if [ "${clamp_mem}" = "1" ]; then
+            warn "سقف حافظهٔ ثبت‌شدهٔ نمونه (${MEMORY_MAX}) کمتر از حداقل واقعی 256M بود و به 256M بالا برده شد؛ برای تغییرش install با --memory-max بزنید."
+            MEMORY_MAX="256M"
+        else
+            die "سقف حافظه باید حداقل 256M باشد (پیش‌فرض 768M)؛ سقف کمتر نود را وسط کار OOM می‌کند. مثل --memory-max 768M بدهید؛ چیزی تغییر نکرد."
+        fi
+    fi
     case "${CPU_QUOTA}" in
         *[!0-9%]*|"") die "سقف CPU معتبر نیست؛ مثل 100% بدهید." ;;
     esac
@@ -4297,8 +4610,17 @@ validate_resource_limits() {
         [0-9]*%) ;;
         *) die "سقف CPU معتبر نیست؛ مثل 100% بدهید." ;;
     esac
-    [ "$((10#${CPU_QUOTA%\%}))" -gt 0 ] 2>/dev/null \
-        || die "سقف CPU باید بزرگ‌تر از صفر باشد؛ مثل 100% بدهید."
+    local cpu_num="${CPU_QUOTA%\%}"
+    [ "${#cpu_num}" -le 5 ] \
+        || die "سقف CPU معتبر نیست؛ مثل 100% بدهید."
+    if [ "$((10#${cpu_num}))" -lt 25 ]; then
+        if [ "${clamp_cpu}" = "1" ]; then
+            warn "سقف CPU ثبت‌شدهٔ نمونه (${CPU_QUOTA}) کمتر از حداقل واقعی 25% بود و به 25% بالا برده شد؛ برای تغییرش install با --cpu-quota بزنید."
+            CPU_QUOTA="25%"
+        else
+            die "سقف CPU باید حداقل 25% باشد (پیش‌فرض 100%)؛ سقف کمتر نود را گرسنه نگه می‌دارد. مثل --cpu-quota 100% بدهید؛ چیزی تغییر نکرد."
+        fi
+    fi
 }
 
 cmd_install() {
@@ -4447,7 +4769,9 @@ cmd_install() {
         if [ "${CPU_GIVEN}" != "1" ] && [ -n "$(manifest_get "${manifest_src}" cpu_quota)" ]; then
             CPU_QUOTA="$(manifest_get "${manifest_src}" cpu_quota)"
         fi
-        validate_resource_limits
+        validate_resource_limits \
+            "$([ "${MEMORY_GIVEN}" = "1" ] && echo 0 || echo 1)" \
+            "$([ "${CPU_GIVEN}" = "1" ] && echo 0 || echo 1)"
         # Bind IP changed without an explicit public IP: the old
         # public_ip is stale and must follow the new address.
         if [ -n "${old_ip}" ] && [ -n "${BIND_IP}" ] && [ "${BIND_IP}" != "${old_ip}" ] \
@@ -4928,12 +5252,23 @@ EOF_REINSTALL_DISK
         fi
         REINSTALL_ROTATION_STARTED=1
         local rotate_rc=0
+        # Round 18: rotation shares the panel-reinstall deadline;
+        # cap it so the health/rollback tail still fits.
+        local rotate_budget=300
+        case "${RMD_NODE_INSTALLER_DEADLINE_EPOCH:-}" in
+            ''|*[!0-9]*) : ;;
+            *)
+                rotate_budget=$((RMD_NODE_INSTALLER_DEADLINE_EPOCH - $(date +%s) - 180))
+                [ "${rotate_budget}" -gt 300 ] && rotate_budget=300
+                [ "${rotate_budget}" -lt 30 ] && rotate_budget=30
+                ;;
+        esac
         if [ -n "${NEW_TOKEN_PANEL}" ]; then
-            run_instance_binary_timeout 300 node rotate-credential \
+            run_instance_binary_timeout "${rotate_budget}" node rotate-credential \
                 -config "${INST_CONFIG}" -panel "${NEW_TOKEN_PANEL}" \
                 || rotate_rc=$?
         else
-            run_instance_binary_timeout 300 node rotate-credential \
+            run_instance_binary_timeout "${rotate_budget}" node rotate-credential \
                 -config "${INST_CONFIG}" || rotate_rc=$?
         fi
         case "${rotate_rc}" in
@@ -6641,9 +6976,12 @@ cmd_uninstall() {
                     --exclude='*/join-code' --exclude='join-code' \
                     --exclude='*/panel-join-code' --exclude='panel-join-code' \
                     -C "${ROOT:-/}" "${archive_members[@]}" 2>/dev/null \
-                && tar -tzf "${archive_file}" >/dev/null 2>&1; then
+                && tar -tzf "${archive_file}" >/dev/null 2>&1 \
+                && fsync_archive "${archive_file}"; then
+                # Round 18: archive file + parent dir durable
+                # BEFORE anything is deleted (strict, and without
+                # python3 too via sync).
                 archive_ok=1
-                fsync_path "${archive_file}"
             fi
         fi
         if [ "${archive_ok}" != "1" ]; then

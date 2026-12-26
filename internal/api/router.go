@@ -1232,38 +1232,152 @@ type clientWire struct {
 	ClientLimit     int    `json:"client_limit"`
 }
 
+// apiPublicResolverIPs mirrors internal/web's public-resolver set
+// (this package cannot import web): a public resolver is never
+// handed out as this service's DNS, primary or secondary.
+var apiPublicResolverIPs = map[string]bool{"1.1.1.1": true, "1.0.0.1": true, "1.1.1.2": true, "1.0.0.2": true, "1.1.1.3": true, "1.0.0.3": true, "2606:4700:4700::1111": true, "2606:4700:4700::1001": true, "2606:4700:4700::1112": true, "2606:4700:4700::1002": true, "2606:4700:4700::1113": true, "2606:4700:4700::1003": true, "8.8.8.8": true, "8.8.4.4": true, "2001:4860:4860::8888": true, "2001:4860:4860::8844": true, "9.9.9.9": true, "149.112.112.112": true, "9.9.9.10": true, "149.112.112.10": true, "9.9.9.11": true, "149.112.112.11": true, "2620:fe::fe": true, "2620:fe::9": true, "208.67.222.222": true, "208.67.220.220": true, "208.67.222.123": true, "208.67.220.123": true, "2620:119:35::35": true, "2620:119:53::53": true, "94.140.14.14": true, "94.140.15.15": true, "94.140.14.15": true, "94.140.15.16": true, "2a10:50c0::ad1:ff": true, "2a10:50c0::ad2:ff": true, "185.228.168.9": true, "185.228.169.9": true, "185.228.168.10": true, "185.228.169.10": true, "185.228.168.168": true, "185.228.169.168": true, "8.26.56.26": true, "8.20.247.20": true, "4.2.2.1": true, "4.2.2.2": true, "4.2.2.3": true, "4.2.2.4": true, "4.2.2.5": true, "4.2.2.6": true, "77.88.8.8": true, "77.88.8.1": true, "77.88.8.2": true, "77.88.8.3": true, "77.88.8.7": true, "223.5.5.5": true, "223.6.6.6": true, "180.76.76.76": true, "185.222.222.222": true, "45.11.45.11": true, "76.76.2.0": true, "76.76.10.0": true, "45.90.28.0": true, "45.90.30.0": true, "194.242.2.2": true, "84.200.69.80": true, "84.200.70.40": true, "156.154.70.1": true, "156.154.71.1": true, "195.46.39.39": true, "195.46.39.40": true, "1.2.4.8": true, "210.2.4.8": true, "114.114.114.114": true, "114.114.115.115": true}
+
+// apiUsableNodeIP is web.usableNodeIP's rule for the API surface:
+// a publicly routable plain-DNS address only — no private/LAN,
+// link-local, CGNAT, loopback, hostname or public resolver.
+func apiUsableNodeIP(value string) string {
+	v := strings.TrimSpace(value)
+	if host, _, err := net.SplitHostPort(v); err == nil {
+		v = host
+	}
+	ip := net.ParseIP(strings.Trim(v, "[]"))
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return ""
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 0 || (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) {
+			return ""
+		}
+	}
+	if apiPublicResolverIPs[ip.String()] {
+		return ""
+	}
+	return ip.String()
+}
+
+// deliveryResolver resolves delivery DNS for many clients against
+// one snapshot of gateways + logical nodes (round 18): list
+// surfaces never rescan the store per client.
+type deliveryResolver struct {
+	gateways map[string]*database.Gateway
+	nodes    map[string]*database.LogicalNode
+	// modes: reseller id -> node mode (owner filter, round 18).
+	modes    map[string]string
+	fallback string // master public IP; master-owned/no-node only
+}
+
+func (a *API) newDeliveryResolver() *deliveryResolver {
+	r := &deliveryResolver{
+		gateways: map[string]*database.Gateway{},
+		nodes:    map[string]*database.LogicalNode{},
+		modes:    map[string]string{},
+	}
+	if a.settings != nil {
+		r.fallback, _ = a.settings.Endpoint()
+	}
+	if a.db != nil {
+		if gateways, err := a.db.ListGateways(); err == nil {
+			for i := range gateways {
+				r.gateways[gateways[i].ID] = &gateways[i]
+			}
+		}
+		if nodes, err := a.db.ListLogicalNodes(""); err == nil {
+			for i := range nodes {
+				r.nodes[nodes[i].ID] = &nodes[i]
+			}
+		}
+		if resellers, err := a.db.ListResellers(); err == nil {
+			for i := range resellers {
+				r.modes[resellers[i].ID] = database.NormalizeNodeMode(resellers[i].NodeMode)
+			}
+		}
+	}
+	return r
+}
+
+// pair applies the one Secondary rule (round 18, same as
+// internal/web dnsPairResolver): Secondary is an alternate
+// address of the SAME node serving this client, or a repeat of
+// the Primary — never another node's address, never the master
+// address for a reseller-owned client, never a public resolver
+// or a private/LAN address. A disabled/unapproved serving node
+// (or a disabled logical node, or another reseller's node) is
+// not advertised at all.
+func (r *deliveryResolver) pair(c *database.Client) (string, string) {
+	if c != nil && c.NodeID != "" {
+		node := r.nodes[c.NodeID]
+		if node == nil || !node.Enabled {
+			return "", ""
+		}
+		g := r.gateways[node.GatewayID]
+		if g == nil || !g.Enabled {
+			return "", ""
+		}
+		if !g.IsInternal && !database.IsDefaultInternalGateway(g.ID) &&
+			g.ApprovalStatus != database.GatewayApproved {
+			return "", ""
+		}
+		if c.OwnerResellerID != "" {
+			switch r.modes[c.OwnerResellerID] {
+			case database.NodeModeOwn:
+				if g.OwnerResellerID != c.OwnerResellerID {
+					return "", ""
+				}
+			case database.NodeModeMaster:
+				if g.OwnerResellerID != "" {
+					return "", ""
+				}
+			default:
+				return "", ""
+			}
+		}
+		var ips []string
+		seen := map[string]bool{}
+		for _, v := range []string{g.ServerIP, g.LastReportedIP, g.GuidePrimary} {
+			if ip := apiUsableNodeIP(v); ip != "" && !seen[ip] {
+				seen[ip] = true
+				ips = append(ips, ip)
+			}
+		}
+		if len(ips) == 0 {
+			return "", ""
+		}
+		secondary := ips[0]
+		if len(ips) > 1 {
+			secondary = ips[1]
+		}
+		return ips[0], secondary
+	}
+	if c != nil && c.OwnerResellerID != "" {
+		return "", ""
+	}
+	if p := apiUsableNodeIP(r.fallback); p != "" {
+		return p, p
+	}
+	return "", ""
+}
+
 func (a *API) deliveryFields(r *http.Request, c *database.Client) (subURL, primary, secondary, ipPassword string) {
+	return a.deliveryFieldsWith(r, c, nil)
+}
+
+func (a *API) deliveryFieldsWith(r *http.Request, c *database.Client, res *deliveryResolver) (subURL, primary, secondary, ipPassword string) {
 	if c == nil {
 		return "", "", "", ""
 	}
 	if base := a.subscriptionBaseURL(r); base != "" && c.Token != "" {
 		subURL = base + "/sub/" + c.Token
 	}
-	if a.db != nil && c.NodeID != "" {
-		if node, err := a.db.GetLogicalNode(c.NodeID); err == nil && node != nil {
-			if gw, err := a.db.GetGateway(node.GatewayID); err == nil && gw != nil {
-				primary = gw.ServerIP
-				if primary == "" {
-					primary = gw.Domain
-				}
-			}
-		}
+	if res == nil {
+		res = a.newDeliveryResolver()
 	}
-	if primary == "" && a.settings != nil {
-		primary, _ = a.settings.Endpoint()
-	}
-	secondary = primary
-	if a.db != nil {
-		if gateways, err := a.db.ListGateways(); err == nil {
-			for _, gw := range gateways {
-				if gw.Enabled && gw.ApprovalStatus == database.GatewayApproved &&
-					gw.ServerIP != "" && gw.ServerIP != primary {
-					secondary = gw.ServerIP
-					break
-				}
-			}
-		}
-	}
+	primary, secondary = res.pair(c)
 	ipPassword = c.RegisterSecret
 	if requestRole(r) == "viewer" || scopedReadOnly(r, publicapi.ScopeClientsWrite) {
 		subURL, ipPassword = "", ""
@@ -1272,8 +1386,12 @@ func (a *API) deliveryFields(r *http.Request, c *database.Client) (subURL, prima
 }
 
 func (a *API) wireClient(r *http.Request, view service.ClientView) clientWire {
+	return a.wireClientWith(r, view, nil)
+}
+
+func (a *API) wireClientWith(r *http.Request, view service.ClientView, res *deliveryResolver) clientWire {
 	view = redactViewForRole(r, view)
-	subURL, primary, secondary, ipPassword := a.deliveryFields(r, &view.Client)
+	subURL, primary, secondary, ipPassword := a.deliveryFieldsWith(r, &view.Client, res)
 	return clientWire{
 		ClientView: view, SubscriptionURL: subURL,
 		DNSPrimary: primary, DNSSecondary: secondary,
@@ -1283,9 +1401,10 @@ func (a *API) wireClient(r *http.Request, view service.ClientView) clientWire {
 }
 
 func (a *API) wireClients(r *http.Request, views []service.ClientView) []clientWire {
+	res := a.newDeliveryResolver()
 	out := make([]clientWire, 0, len(views))
 	for _, v := range views {
-		out = append(out, a.wireClient(r, v))
+		out = append(out, a.wireClientWith(r, v, res))
 	}
 	return out
 }

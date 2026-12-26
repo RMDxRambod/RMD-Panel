@@ -1151,9 +1151,11 @@ func (rt *salesBotRuntime) telegramSend(method string, payload map[string]any) e
 	}
 	err := rt.ws.telegramCall(rt.ctx, rt.bot.Token, method, payload, nil)
 	if err != nil {
-		if _, has := payload["message_effect_id"]; has {
-			// Effect refused (Premium effect, old client, group
-			// chat…): the message itself must still land.
+		if _, has := payload["message_effect_id"]; has && effectRefused(err) {
+			// Effect explicitly refused (Premium effect, old
+			// client, group chat…): the message itself must
+			// still land. Timeout/429 never resends: the first
+			// attempt may have landed (round 18, Go5).
 			retry := map[string]any{}
 			for k, v := range payload {
 				if k != "message_effect_id" {
@@ -1796,6 +1798,10 @@ func (rt *salesBotRuntime) showProfiles(chatID int64, lang, mode string) {
 		rt.showPaused(chatID, lang)
 		return
 	}
+	if rt.ws.ownNodeMissing() {
+		rt.presentHTML(chatID, ownNodeWarningText(lang), inlineKeyboard(sbMainRow(lang)))
+		return
+	}
 	if mode == "buy" && !rt.joinGateOK(chatID, lang, chatID, "menu:buy") {
 		return
 	}
@@ -1985,13 +1991,15 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 	if rt.antispamBlocked(userID) {
 		return
 	}
-	rt.react(chatID, msg.MessageID, "message")
 	text := strings.TrimSpace(msg.Text)
 	command := sbCommand(text)
 	if rt.isBlocked(userID) && !rt.isAdmin(userID) {
 		_ = rt.send(chatID, sbTr(lang, "blocked"), nil)
 		return
 	}
+	// Reaction after the blocked gate, on the section the
+	// message belongs to (round 18, Go6).
+	rt.react(chatID, msg.MessageID, userID, reactionSectionForCommand(command))
 	if rt.sessionExpired(u) {
 		u.clearSession()
 	}
@@ -2610,7 +2618,11 @@ func sbOrderStatusIcon(status string) string {
 
 func (rt *salesBotRuntime) showFAQ(chatID int64, lang string) {
 	rt.markEffect("faq")
-	rt.presentHTML(chatID, sbTr(lang, "faq_title")+"\n\n"+sbTr(lang, "faq_body"),
+	body := sbTr(lang, "faq_title") + "\n\n" + sbTr(lang, "faq_body")
+	if rt.ws.ownNodeMissing() {
+		body = ownNodeWarningText(lang) + "\n\n" + body
+	}
+	rt.presentHTML(chatID, body,
 		inlineKeyboard(
 			[]map[string]any{kbButton(sbTr(lang, "menu_support"), "menu:support")},
 			sbMainRow(lang),
@@ -2962,6 +2974,9 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 	if rt.isBlocked(userID) && !rt.isAdmin(userID) {
 		rt.answerCallback(cb.ID, sbTr(lang, "blocked"))
 		return
+	}
+	if section := reactionSectionForCallback(data); section != "" && cb.Message != nil {
+		rt.react(chatID, cb.Message.MessageID, userID, section)
 	}
 	if rt.sessionExpired(u) {
 		u.clearSession()
@@ -3350,6 +3365,11 @@ func (rt *salesBotRuntime) sessionPlan(u *salesBotUser) (service.SalesPlan, bool
 // since the summary re-asks confirmation at the live terms (the
 // receipt stays attached).
 func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUser) {
+	if rt.ws.ownNodeMissing() {
+		u.clearSession()
+		rt.presentHTML(chatID, ownNodeWarningText(lang), inlineKeyboard(sbMainRow(lang)))
+		return
+	}
 	if u.Session.Nonce != "" {
 		for _, o := range rt.state.Orders {
 			if o.DedupeKey == u.Session.Nonce {
@@ -3884,6 +3904,13 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Client, error) {
 	// A pending legacy social/combined order provisions as gaming.
 	order.Profile = sbGamingProfile(order.Profile)
+	if rt.ws.ownNodeMissing() {
+		// Defence in depth (round 18, Go4): a legacy pending
+		// order approved after the shop lost its node must not
+		// deliver a master-riding client. The order stays
+		// pending for rejection/refund.
+		return nil, fmt.Errorf("own-mode reseller has no serving node; add a node first (اول نود بزن)")
+	}
 	if rt.ws.clients == nil {
 		return nil, fmt.Errorf("client service unavailable")
 	}

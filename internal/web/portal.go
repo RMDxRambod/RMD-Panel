@@ -146,21 +146,11 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	// ViewClient folds the pending traffic ledger in, so the quota figures the
 	// page renders are the ones the resolver actually enforces.
 
-	serverDNS := ws.settings.GetPublicIP()
-	if serverDNS == "" || serverDNS == "127.0.0.1" || serverDNS == "0.0.0.0" {
-		// v2.1.0 B-16 remediation: a bare Host (no port — the default on port
-		// 80) is just as trustworthy as host:port here; both are display-only
-		// values the HTML handler already accepts. SplitHostPort failed on the
-		// bare form and left server_dns at 127.0.0.1 while the HTML page of the
-		// same portal showed the right address.
-		host := r.Host
-		if h, _, err := net.SplitHostPort(r.Host); err == nil {
-			host = h
-		}
-		if host != "" && host != "localhost" && host != "127.0.0.1" && host != "0.0.0.0" {
-			serverDNS = host
-		}
-	}
+	// Plain DNS is an IP or nothing (round 18): the request Host
+	// (a hostname) and 127.0.0.1 are never handed out as the DNS
+	// address. dnsPairForClient below resolves the serving
+	// node's address; this is only the master fallback.
+	serverDNS := usableNodeIP(ws.settings.GetPublicIP())
 
 	// The encrypted transports are addressed by name, not by address; see the
 	// ServerHost comment on portalData. A JSON consumer of this endpoint needs the
@@ -182,8 +172,13 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	// does the allowance come back — using the daemon's own rule rather than a second
 	// copy of it in JavaScript.
 	primary, dnsSecondary := ws.dnsPairForClient(client, serverDNS)
-	if primary != "" {
-		serverDNS = primary
+	serverDNS = primary
+	if serverHost == "" || usableNodeIP(serverHost) != "" {
+		// No configured domain: the host mirrors the plain-DNS
+		// address (possibly empty), never a stale fallback.
+		if ws.tlsSettings == nil || ws.tlsSettings.GetDomain() == "" {
+			serverHost = serverDNS
+		}
 	}
 	view := ws.clients.ViewClient(client)
 
@@ -308,21 +303,14 @@ func (ws *WebServer) handleSubscriptionPage(w http.ResponseWriter, r *http.Reque
 	ws.renderIPResultPage(w, r, portalStatusOverview, clientIP, client, serverDNS)
 }
 
-// serverDNSForDisplay resolves the address the portal advertises as the plain
-// DNS server. Host-derived values stay display-only: persisting one would let
-// any unauthenticated caller rewrite the server's advertised address.
+// serverDNSForDisplay resolves the master fallback address the
+// portal may advertise as plain DNS: the configured public IP
+// when it is a usable plain-DNS address, else "". The request
+// Host is never used (round 18): a hostname — or 127.0.0.1 when
+// the panel is reached locally — typed into a console's DNS box
+// resolves nowhere, and a Host header is caller-controlled.
 func (ws *WebServer) serverDNSForDisplay(r *http.Request) string {
-	serverDNS := ws.settings.GetPublicIP()
-	reqHost := r.Host
-	if h, _, err := net.SplitHostPort(r.Host); err == nil {
-		reqHost = h
-	}
-	if reqHost != "" && reqHost != "127.0.0.1" && reqHost != "localhost" && reqHost != "0.0.0.0" {
-		if serverDNS == "" || serverDNS == "127.0.0.1" || serverDNS == "0.0.0.0" || serverDNS == "example.com" {
-			serverDNS = reqHost
-		}
-	}
-	return serverDNS
+	return usableNodeIP(ws.settings.GetPublicIP())
 }
 
 // handleRegisterIPAPI is the subscriber's one write: POST /ip/<token> with the
@@ -622,7 +610,7 @@ type portalData struct {
 
 	ClientIP  string
 	ServerDNS string
-	// ServerDNSSecondary is the second node's IP, or a repeat of
+	// ServerDNSSecondary is the serving node's alternate IP, or a repeat of
 	// ServerDNS — never a public resolver (secondary_dns.go).
 	ServerDNSSecondary string
 	// Title is the customer's brand line from the subscription settings
@@ -940,17 +928,14 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 		// validated #rrggbb, so interpolating it is safe.
 		NeonCSS: portalNeonCSS(ws.panelBrandView().NeonColor),
 	}
-	if data.ServerDNS == "" {
-		data.ServerDNS = "127.0.0.1"
-	}
-	// Primary/Secondary pair: second node IP, else repeat the
-	// first — a stored public resolver is corrected here on read.
-	if primary, secondary := ws.dnsPairForClient(client, data.ServerDNS); primary != "" {
-		data.ServerDNS = safeHostDisplay(primary)
-		data.ServerDNSSecondary = safeHostDisplay(secondary)
-	} else {
-		data.ServerDNSSecondary = data.ServerDNS
-	}
+	// Primary/Secondary pair: the serving node's addresses, else
+	// a repeat of the primary — never a public resolver, another
+	// node, the master (for a reseller client), a hostname or
+	// 127.0.0.1 (round 18). Empty renders the honest not-ready
+	// state in the template.
+	primary, secondary := ws.dnsPairForClient(client, data.ServerDNS)
+	data.ServerDNS = safeHostDisplay(primary)
+	data.ServerDNSSecondary = safeHostDisplay(secondary)
 
 	// A reseller-owned client NEVER sees master branding — title,
 	// slogan, neon, theme CSS or logo — even when the reseller
@@ -1480,6 +1465,7 @@ const portalPageHTML = `<!DOCTYPE html>
            that is what makes it reachable by keyboard and announced as a control,
            and there is no role/tabindex pair to keep in sync. What gets copied is
            data-copy, read by the delegated listener in /js/portal.js. -->
+      {{- if .ServerDNS}}
       <div class="endpoints">
         <button type="button" class="copy-card" data-copy="{{.ServerDNS}}" data-copied="{{.T.CopiedPrimary}}">
           <span class="copy-card-top"><span>Primary DNS (IPv4):</span><span class="copy-card-tag"><i class="ico ico-clipboard" aria-hidden="true"></i>{{.T.BtnCopy}}</span></span>
@@ -1490,9 +1476,10 @@ const portalPageHTML = `<!DOCTYPE html>
           <span class="copy-card-top"><span>Secondary DNS (IPv4):</span><span class="copy-card-tag"><i class="ico ico-clipboard" aria-hidden="true"></i>{{.T.BtnCopy}}</span></span>
           <span class="copy-card-val">{{.ServerDNSSecondary}}</span>
         </button>
-
-
       </div>
+      {{- else}}
+      <p class="para">{{.T.EndpointsNotReady}}</p>
+      {{- end}}
     </div>
 
 
@@ -1529,7 +1516,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>{{.ServerDNSSecondary}}</b></div>
+            {{if .ServerDNS}}<div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>{{.ServerDNSSecondary}}</b></div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
           </div>
         </details>
 
@@ -1542,7 +1529,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>{{.ServerDNSSecondary}}</b></div>
+            {{if .ServerDNS}}<div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>{{.ServerDNSSecondary}}</b></div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
           </div>
         </details>
 
@@ -1555,7 +1542,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>{{.ServerDNSSecondary}}</b></div>
+            {{if .ServerDNS}}<div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>{{.ServerDNSSecondary}}</b></div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
           </div>
         </details>
 
@@ -1568,7 +1555,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            <div class="snippet">Preferred DNS: <b>{{.ServerDNS}}</b><br>Alternate DNS: <b>{{.ServerDNSSecondary}}</b></div>
+            {{if .ServerDNS}}<div class="snippet">Preferred DNS: <b>{{.ServerDNS}}</b><br>Alternate DNS: <b>{{.ServerDNSSecondary}}</b></div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
           </div>
         </details>
 
@@ -1578,7 +1565,7 @@ const portalPageHTML = `<!DOCTYPE html>
             <div class="panel-title">{{.T.AppleTitle}}</div>
             <p class="para">{{.T.ApplePhone}}</p>
             <p class="para">{{.T.AppleMac}}</p>
-            <div class="snippet">DNS: <b>{{.ServerDNS}}</b></div>
+            {{if .ServerDNS}}<div class="snippet">DNS: <b>{{.ServerDNS}}</b></div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
           </div>
         </details>
 
@@ -1593,7 +1580,7 @@ const portalPageHTML = `<!DOCTYPE html>
             <div class="snippet">{{.T.AndroidNoDomain}}</div>
             {{- end}}
             <p class="para">{{.T.AndroidStatic}}</p>
-            <div class="snippet">DNS 1: <b>{{.ServerDNS}}</b><br>DNS 2: <b>{{.ServerDNSSecondary}}</b></div>
+            {{if .ServerDNS}}<div class="snippet">DNS 1: <b>{{.ServerDNS}}</b><br>DNS 2: <b>{{.ServerDNSSecondary}}</b></div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
           </div>
         </details>
 
@@ -1606,7 +1593,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            <div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>{{.ServerDNSSecondary}}</b></div>
+            {{if .ServerDNS}}<div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>Secondary DNS: <b>{{.ServerDNSSecondary}}</b></div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
           </div>
         </details>
 

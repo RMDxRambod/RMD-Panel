@@ -45,7 +45,13 @@ func newFakeTelegram(t *testing.T, ws *WebServer) *fakeTelegram {
 		f.mu.Unlock()
 		if fail {
 			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "description": "Bad Request: simulated failure"})
+			desc := "Bad Request: simulated failure"
+			if _, has := payload["message_effect_id"]; has {
+				// Round 18: only an explicit effect refusal may
+				// trigger the no-effect resend.
+				desc = "Bad Request: message effect is not available"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "description": desc})
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

@@ -655,6 +655,7 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
             <InputNumber value={cfgForm.trial_days === null ? null : Number(cfgForm.trial_days ?? 1)} min={0} step={1} precision={0} addonAfter={L('days', 'روز')} onChange={(v) => cfgSet('trial_days', typeof v === 'number' ? v : null)} aria-label={L('Trial duration (days)', 'مدت تست (روز)')} />
             <InputNumber value={cfgForm.trial_quota_gb === null ? null : Number(cfgForm.trial_quota_gb ?? 0)} min={0} addonAfter="GB" onChange={(v) => cfgSet('trial_quota_gb', typeof v === 'number' ? v : null)} aria-label={L('Trial volume (GB, 0 = unlimited)', 'حجم تست (گیگ، ۰ = نامحدود)')} />
             <Select
+              aria-label={L('Trial profile', 'پروفایل تست')}
               value="gaming"
               style={{ width: 150, maxWidth: '100%' }}
               options={gamingOnlyPlans(allowed).map((x) => ({ value: x, label: profileLabel(x, fa) }))}

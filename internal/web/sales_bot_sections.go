@@ -258,17 +258,19 @@ func (rt *salesBotRuntime) showSectionEducation(chatID int64, lang, section stri
 		body := shopText(lang,
 			"📚 <b>آموزش استفاده از پنل نمایندگی</b>\n\n"+
 				"۱) بعد از خرید، آدرس ورود و نام کاربری و رمز پنل همین‌جا در ربات برایتان ارسال می‌شود؛ رمز را همان لحظه ذخیره کنید.\n"+
-				"۲) وارد پنل شوید و از بخش کاربران، برای مشتری‌هایتان کاربر بسازید؛ مدت، حجم و تعداد دستگاه هر کاربر را همان‌جا تعیین می‌کنید.\n"+
-				"۳) لینک اشتراک و رمز ثبت آی‌پی هر کاربر را از داخل پنل بگیرید و برای مشتری بفرستید؛ مشتری با همان لینک آی‌پی‌اش را ثبت و DNS را روی دستگاهش تنظیم می‌کند.\n"+
-				"۴) ربات فروش خودتان را از داخل پنل وصل کنید تا مشتری‌ها مستقیم از ربات شما بخرند و تحویل خودکار بگیرند.\n"+
-				"۵) در مدل Pay as you go موجودی پنل را از همین ربات شارژ کنید؛ در مدل دستی، قبل از تمام‌شدن مدت یا حجم تمدید کنید تا سرویس مشتری‌ها قطع نشود.\n\n"+
+				"۲) اول نود بزن: در حالت نود اختصاصی (own) تا وقتی سرور خودتان را از بخش نودهای پنل وصل نکنید، فروش اشتراک در ربات شما ممکن نیست و پولی از خریدار گرفته نمی‌شود.\n"+
+				"۳) وارد پنل شوید و از بخش کاربران، برای مشتری‌هایتان کاربر بسازید؛ مدت، حجم و تعداد دستگاه هر کاربر را همان‌جا تعیین می‌کنید.\n"+
+				"۴) لینک اشتراک و رمز ثبت آی‌پی هر کاربر را از داخل پنل بگیرید و برای مشتری بفرستید؛ مشتری با همان لینک آی‌پی‌اش را ثبت و DNS را روی دستگاهش تنظیم می‌کند.\n"+
+				"۵) ربات فروش خودتان را از داخل پنل وصل کنید تا مشتری‌ها مستقیم از ربات شما بخرند و تحویل خودکار بگیرند.\n"+
+				"۶) در مدل Pay as you go موجودی پنل را از همین ربات شارژ کنید؛ در مدل دستی، قبل از تمام‌شدن مدت یا حجم تمدید کنید تا سرویس مشتری‌ها قطع نشود.\n\n"+
 				"اگر جایی گیر کردید، از بخش پشتیبانی همین ربات پیام بدهید.",
 			"📚 <b>How to use your reseller panel</b>\n\n"+
 				"1) After purchase, your panel login address, username and password are sent right here in the bot; save the password immediately.\n"+
-				"2) Sign in to the panel and create users for your customers, setting each user's term, traffic and device count.\n"+
-				"3) Copy each user's subscription link and IP-registration secret from the panel and send them to your customer; they register their IP and set the DNS on their device from that link.\n"+
-				"4) Connect your own sales bot from inside the panel so customers buy from your bot and receive delivery automatically.\n"+
-				"5) On Pay as you go, charge your panel balance from this bot; on the manual model, renew before the term or traffic runs out so your customers are not cut off.\n\n"+
+				"2) Add a node first: in own-node mode, until you connect your own server from the panel Nodes section, your bot cannot sell subscriptions and no buyer money is taken.\n"+
+				"3) Sign in to the panel and create users for your customers, setting each user's term, traffic and device count.\n"+
+				"4) Copy each user's subscription link and IP-registration secret from the panel and send them to your customer; they register their IP and set the DNS on their device from that link.\n"+
+				"5) Connect your own sales bot from inside the panel so customers buy from your bot and receive delivery automatically.\n"+
+				"6) On Pay as you go, charge your panel balance from this bot; on the manual model, renew before the term or traffic runs out so your customers are not cut off.\n\n"+
 				"If you get stuck, message support in this bot.")
 		rt.presentHTML(chatID, body, inlineKeyboard(sbMainRow(lang)))
 		return
@@ -286,6 +288,9 @@ func (rt *salesBotRuntime) showSectionEducation(chatID int64, lang, section stri
 			"3) Set the DNS addresses shown in the link (Primary and Secondary) on your console, mobile or PC; per-device steps are inside the link.\n"+
 			"4) If your connection or IP changes, open the link again and register the new IP.\n\n"+
 			"If you get stuck, message support in this bot.")
+	if rt.ws.ownNodeMissing() {
+		body = ownNodeWarningText(lang) + "\n\n" + body
+	}
 	rows := [][]map[string]any{}
 	// Operator-written guides stay available under the DNS
 	// education screen, after the built-in steps.
@@ -308,6 +313,7 @@ func (rt *salesBotRuntime) showSectionFAQ(chatID int64, lang, section string) {
 				"<b>مدل دستی یعنی چه؟</b>\nمدت، سقف حجم و سقف کاربر مشخص را با یک پرداخت ثابت می‌خرید. با تمام‌شدن مدت یا حجم، پنل تا تمدید متوقف می‌شود.\n\n"+
 				"<b>قبل از خرید می‌توانم امتحان کنم؟</b>\nبله؛ از دکمهٔ «سرویس تست» در بخش خرید پنل، تست رایگان پنل را بگیرید.\n\n"+
 				"<b>بعد از پرداخت چه چیزی تحویل می‌گیرم؟</b>\nآدرس ورود، نام کاربری و رمز پنل همین‌جا در ربات ارسال می‌شود.\n\n"+
+				"<b>چرا رباتم اشتراک نمی‌فروشد؟</b>\nدر حالت نود اختصاصی (own) اول نود بزن: تا سرور خودتان از بخش نودهای پنل وصل نشود، فروش و تحویل پولی انجام نمی‌شود و پولی از خریدار گرفته نمی‌شود.\n\n"+
 				"<b>رمز پنل را گم کردم؛ چه کنم؟</b>\nاز پشتیبانی همین ربات درخواست ریست رمز بدهید.",
 			"❓ <b>Reseller panel FAQ</b>\n\n"+
 				"<b>What exactly is the reseller panel?</b>\nYour own panel for selling gaming DNS under your brand: create users, sell subscriptions and connect your own sales bot.\n\n"+
@@ -315,11 +321,16 @@ func (rt *salesBotRuntime) showSectionFAQ(chatID int64, lang, section string) {
 				"<b>What is the manual model?</b>\nA fixed term with traffic and user caps for one fixed payment. When the term or traffic runs out, the panel pauses until renewal.\n\n"+
 				"<b>Can I try before buying?</b>\nYes — take the free panel trial from the Trial service button in the panel section.\n\n"+
 				"<b>What do I receive after payment?</b>\nYour panel login address, username and password, sent right here in the bot.\n\n"+
+				"<b>Why won't my bot sell subscriptions?</b>\nIn own-node mode, add a node first: until your own server is connected from the panel Nodes section, paid sales and delivery stay off and no buyer money is taken.\n\n"+
 				"<b>I lost my panel password. Now what?</b>\nAsk this bot's support for a password reset.")
 		rt.presentHTML(chatID, body, inlineKeyboard(sbMainRow(lang)))
 		return
 	}
-	rt.presentHTML(chatID, sbTr(lang, "faq_title")+"\n\n"+sbTr(lang, "faq_body"),
+	body := sbTr(lang, "faq_title") + "\n\n" + sbTr(lang, "faq_body")
+	if rt.ws.ownNodeMissing() {
+		body = ownNodeWarningText(lang) + "\n\n" + body
+	}
+	rt.presentHTML(chatID, body,
 		inlineKeyboard(sbMainRow(lang)))
 }
 

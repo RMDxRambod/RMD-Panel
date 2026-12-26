@@ -4382,6 +4382,23 @@ def _read_limited(resp, limit):
     return data
 
 
+class TelegramApiError(RuntimeError):
+    """Bot API failure with the structured error kept.
+
+    ``error_code``/``description`` let callers tell an explicit
+    Telegram rejection (e.g. a message effect it refuses) from a
+    timeout, a 429 or a network failure, where retrying the same
+    message in another shape would duplicate it or hold locks.
+    """
+
+    def __init__(self, message, error_code=0, description="",
+                 retry_after=0):
+        super().__init__(message)
+        self.error_code = int(error_code or 0)
+        self.description = str(description or "")
+        self.retry_after = int(retry_after or 0)
+
+
 def telegram_api_call(token, method, payload=None, timeout=15,
                       transport=None):
     """Call the Bot API. Returns the `result`; raises RuntimeError with a
@@ -4391,6 +4408,30 @@ def telegram_api_call(token, method, payload=None, timeout=15,
     if not token:
         raise RuntimeError("bot token is not configured")
     url = "https://api.telegram.org/bot%s/%s" % (token, method)
+
+    def api_error(data):
+        description = ""
+        error_code = 0
+        retry_after = 0
+        if isinstance(data, dict):
+            description = str(data.get("description", "") or "")
+            try:
+                error_code = int(data.get("error_code") or 0)
+            except (TypeError, ValueError):
+                error_code = 0
+            params = data.get("parameters")
+            if isinstance(params, dict):
+                try:
+                    retry_after = int(
+                        params.get("retry_after") or 0)
+                except (TypeError, ValueError):
+                    retry_after = 0
+        clean = description.replace(token, "***")
+        return TelegramApiError(
+            "telegram %s failed: %s" % (method, clean),
+            error_code=error_code, description=clean,
+            retry_after=retry_after)
+
     try:
         if transport is not None:
             data = transport(url, payload or {}, timeout)
@@ -4404,15 +4445,26 @@ def telegram_api_call(token, method, payload=None, timeout=15,
                     resp, 1024 * 1024).decode("utf-8"))
     except RuntimeError:
         raise
+    except urllib.error.HTTPError as exc:
+        # Telegram answers 400/403/429 with a JSON error body;
+        # keep error_code/description instead of flattening it
+        # to "HTTP Error 400" (callers must not guess).
+        data = None
+        try:
+            data = json.loads(_read_limited(
+                exc, 1024 * 1024).decode("utf-8"))
+        except Exception:
+            data = None
+        if isinstance(data, dict) and data.get("description"):
+            raise api_error(data)
+        raise TelegramApiError(
+            "telegram %s failed: HTTP %s" % (method, exc.code),
+            error_code=int(exc.code or 0))
     except Exception as exc:
         message = str(exc).replace(token, "***")
         raise RuntimeError("telegram %s failed: %s" % (method, message))
     if not isinstance(data, dict) or not data.get("ok"):
-        description = ""
-        if isinstance(data, dict):
-            description = str(data.get("description", ""))
-        raise RuntimeError("telegram %s failed: %s"
-                           % (method, description.replace(token, "***")))
+        raise api_error(data)
     return data.get("result")
 
 
@@ -9186,8 +9238,38 @@ document.addEventListener('click',function(e){
   var closer=e.target.closest('[data-close]');
   if(closer){var mm=closer.closest('.modal');if(mm)closeModal(mm);}
   var copy=e.target.closest('[data-copy]');
-  if(copy&&copy.getAttribute('data-copy'))copyWithFeedback(copy);
+  if(copy)copyWithFeedback(copy);
 });
+/* Accessible names: many server-rendered fields pair a plain
+   <label> with the control without for/id. Give every select /
+   input / textarea without an accessible name the text of its
+   neighbouring label (and wire for/id when possible). */
+document.querySelectorAll('select,input,textarea').forEach(
+function(el){
+  if(el.type==='hidden'||el.getAttribute('aria-label')||
+     el.getAttribute('aria-labelledby'))return;
+  if(el.id&&document.querySelector(
+      'label[for="'+el.id+'"]'))return;
+  var wrap=el.closest('div,td,fieldset,form');
+  var lab=el.previousElementSibling;
+  if(!lab||lab.tagName!=='LABEL')
+    lab=wrap?wrap.querySelector(':scope > label, :scope label'):null;
+  var text=lab?lab.textContent.trim():'';
+  if(!text)return;
+  if(lab&&!lab.htmlFor){
+    if(!el.id)el.id='fld-'+Math.random().toString(36).slice(2,9);
+    lab.htmlFor=el.id;}
+  el.setAttribute('aria-label',text);});
+/* Enter inside an in-page search box filters; it must never
+   submit (save) the surrounding settings form. Real GET
+   search forms still submit. */
+document.addEventListener('keydown',function(e){
+  if(e.key!=='Enter')return;
+  var t=e.target;
+  if(!t||t.type!=='search')return;
+  var form=t.closest?t.closest('form'):null;
+  if(form&&(form.method||'get').toLowerCase()!=='get')
+    e.preventDefault();},true);
 /* Copy that also works where navigator.clipboard is missing or
    rejects (plain http on shared hosting, denied permission):
    fall back to a temporary textarea + execCommand, and always
@@ -9215,6 +9297,11 @@ function copyFallback(text){
 }
 function copyWithFeedback(btn){
   var text=btn.getAttribute('data-copy')||'';
+  if(!text||text==='—'){var en0=document.documentElement.lang==='en';
+    var old0=btn.textContent;
+    btn.textContent=en0?'✗ Nothing to copy':'✗ چیزی برای کپی نیست';
+    btn.setAttribute('aria-live','polite');
+    setTimeout(function(){btn.textContent=old0;},1800);return;}
   if(!btn.getAttribute('data-copy-label'))
     btn.setAttribute('data-copy-label',btn.textContent);
   var label=btn.getAttribute('data-copy-label');
@@ -14268,12 +14355,9 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         _gw_plain["guide_secondary"] = ""
         derived_secondary = gateway_dns_pair(
             _gw_plain, conn=conn)[1]
-        shown_secondary = "" if is_public_resolver(
-            gw["guide_secondary"]) else gw["guide_secondary"]
-        shown_primary = "" if is_public_resolver(
-            gw["guide_primary"]) else gw["guide_primary"]
-        shown_public_ip = "" if is_public_resolver(
-            gw["guide_public_ip"]) else gw["guide_public_ip"]
+        shown_secondary = _own_dns_value(gw["guide_secondary"])
+        shown_primary = _own_dns_value(gw["guide_primary"])
+        shown_public_ip = _own_dns_value(gw["guide_public_ip"])
         guide_forms += (
             '<form method="post" action="/admin/advanced/guide/%s">%s'
             '<h3>%s</h3><div class="grid2">'
@@ -14965,12 +15049,6 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
         values = {}
         for field in ("guide_primary", "guide_secondary"):
             value = (form.get(field) or "").strip()
-            if value and not valid_ip(value) \
-                    and not valid_domain(value.lower()):
-                return _advanced_error(req, (
-                    "DNS value is not a valid IP/domain: %s" % value
-                    if en else
-                    "مقدار DNS معتبر نیست: %s" % value))
             if is_public_resolver(value):
                 return _advanced_error(req, (
                     "A public resolver (%s) cannot be the buyer "
@@ -14979,25 +15057,56 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                     "ریزالور عمومی (%s) نمی‌تواند DNS خریدار "
                     "باشد؛ خالی بگذارید تا IP نود خودتان "
                     "نشان داده شود." % value))
-            values[field] = value
+            if value and is_private_ip(value):
+                return _advanced_error(req, (
+                    "A private/LAN IP (%s) cannot be the buyer "
+                    "DNS; leave it empty for the own-node "
+                    "default." % value if en else
+                    "IP خصوصی/داخلی (%s) نمی‌تواند DNS خریدار "
+                    "باشد؛ خالی بگذارید تا IP نود خودتان "
+                    "نشان داده شود." % value))
+            # URL-shaped and inet_aton-shaped values are not a
+            # DNS address; only a plain IP/domain is stored,
+            # canonicalised (expanded IPv6 compresses).
+            clean = _own_dns_value(value)
+            if value and (not clean or _is_url_form(value)
+                          or (not valid_ip(value)
+                              and not valid_domain(
+                                  value.lower()))):
+                return _advanced_error(req, (
+                    "DNS value is not a valid IP/domain: %s" % value
+                    if en else
+                    "مقدار DNS معتبر نیست: %s" % value))
+            values[field] = clean
         doh = (form.get("guide_doh_url") or "").strip()
         if doh:
             parsed = urllib.parse.urlparse(doh)
             if parsed.scheme != "https" or not parsed.hostname \
-                    or not valid_domain(parsed.hostname):
+                    or not (valid_domain(parsed.hostname)
+                            or valid_ip(parsed.hostname)):
                 return _advanced_error(req, (
                     "DoH URL must be https://host/…" if en else
                     "آدرس DoH باید https://host/… باشد."))
+            if is_public_resolver(doh) or is_private_ip(doh):
+                return _advanced_error(req, (
+                    "A public resolver cannot be the buyer DoH "
+                    "URL; leave it empty for the own-node "
+                    "default." if en else
+                    "ریزالور عمومی نمی‌تواند DoH خریدار باشد؛ "
+                    "خالی بگذارید تا آدرس نود خودتان نشان "
+                    "داده شود."))
         public_ip = (form.get("guide_public_ip") or "").strip()
         if public_ip and not valid_ip(public_ip):
             return _advanced_error(req, (
                 "Public IP is not valid." if en else
                 "IP عمومی معتبر نیست."))
-        if is_public_resolver(public_ip):
+        if is_public_resolver(public_ip) \
+                or is_private_ip(public_ip):
             return _advanced_error(req, (
-                "A public resolver cannot be the node public IP."
-                if en else
-                "ریزالور عمومی نمی‌تواند IP عمومی نود باشد."))
+                "A public resolver/private IP cannot be the "
+                "node public IP." if en else
+                "ریزالور عمومی یا IP خصوصی نمی‌تواند IP "
+                "عمومی نود باشد."))
         conn.execute(
             "UPDATE gateways SET guide_primary=?,guide_secondary=?,"
             "guide_doh_url=?,guide_public_ip=?,updated_at=? WHERE id=?",
@@ -17209,89 +17318,267 @@ dns.nextdns.io
 """.split())
 
 
-def _resolver_key(value):
-    """Normalised lookup key for a DNS address/hostname."""
+def _resolver_host(value):
+    """Host part of a DNS value in any shape a form/import can
+    carry: bare host/IP, [IPv6], host:port, [IPv6]:port, or a
+    full URL (https://dns.google/dns-query)."""
     text = str(value or "").strip().lower()
+    if "://" in text:
+        try:
+            host = urllib.parse.urlparse(text).hostname or ""
+        except ValueError:
+            host = ""
+        return host.rstrip(".")
+    # Path/query/fragment or userinfo glued to a bare host.
+    text = text.split("/")[0].split("?")[0].split("#")[0]
+    if "@" in text:
+        text = text.rsplit("@", 1)[1]
     if text.startswith("[") and "]" in text:
         text = text[1:text.index("]")]
-    elif text.count(":") == 1 and text.rsplit(":", 1)[1].isdigit():
+    elif text.count(":") == 1 and \
+            text.rsplit(":", 1)[1].isdigit():
         # host:port (a bare IPv6 address has more colons).
         text = text.rsplit(":", 1)[0]
     return text.rstrip(".")
 
 
+def _parse_ip_loose(value):
+    """ipaddress object for a DNS value, or None.
+
+    Accepts the forms resolvers accept but ipaddress does not:
+    expanded/upper-case IPv6 (canonicalised), IPv4-mapped IPv6
+    (::ffff:1.1.1.1), and inet_aton IPv4 shapes (16843009,
+    0x01010101, 1.1.1, 01.01.01.01) -- each used to slip a
+    public resolver past the exact-string check."""
+    host = _resolver_host(value)
+    if not host:
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        mapped = getattr(ip, "ipv4_mapped", None)
+        return mapped if mapped is not None else ip
+    if re.fullmatch(r"[0-9a-fx.]+", host) and \
+            any(ch.isdigit() for ch in host):
+        import socket
+        try:
+            return ipaddress.ip_address(
+                socket.inet_ntoa(socket.inet_aton(host)))
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def _resolver_key(value):
+    """Normalised lookup key for a DNS address/hostname."""
+    ip = _parse_ip_loose(value)
+    if ip is not None:
+        return ip.compressed
+    return _resolver_host(value)
+
+
 def is_public_resolver(value):
-    """True for a well-known public resolver IP/hostname."""
+    """True for a well-known public resolver IP/hostname, in
+    any written form (expanded IPv6, URL, host:port, ...)."""
     return _resolver_key(value) in PUBLIC_RESOLVERS
 
 
-def _clean_guide_value(value):
-    """Stored guide value with public resolvers removed."""
+# Non-routable / LAN ranges that must never be handed to a
+# buyer as DNS. Documentation ranges (192.0.2.0/24,
+# 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32) are not
+# LAN addresses and stay allowed (tests, examples).
+_PRIVATE_NETS = tuple(ipaddress.ip_network(net) for net in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+    "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+    "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4",
+    "240.0.0.0/4", "::/128", "::1/128", "100::/64",
+    "fc00::/7", "fe80::/10", "ff00::/8"))
+
+
+def is_private_ip(value):
+    """True for a private/loopback/link-local/CGNAT IP value."""
+    ip = _parse_ip_loose(value)
+    return ip is not None and any(
+        ip.version == net.version and ip in net
+        for net in _PRIVATE_NETS)
+
+
+def _is_url_form(value):
     text = str(value or "").strip()
-    return "" if is_public_resolver(text) else text
+    return "://" in text or "/" in text or "?" in text or \
+        "#" in text or "@" in text
+
+
+def _own_dns_value(value):
+    """Canonical buyer DNS value, or '' when it is not one of
+    our own addresses: a public resolver, a private IP, or a
+    URL-shaped value is never shown to a buyer."""
+    text = str(value or "").strip()
+    if not text or _is_url_form(text) or \
+            is_public_resolver(text) or is_private_ip(text):
+        return ""
+    ip = _parse_ip_loose(text)
+    if ip is not None:
+        host = _resolver_host(text)
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            # inet_aton shorthand (1.1.1, 16843009, 0x...):
+            # canonicalising it would silently change the
+            # address the seller typed; reject the form.
+            return ""
+        return ip.compressed
+    host = _resolver_host(text)
+    return host if valid_domain(host) else ""
+
+
+def _clean_guide_value(value):
+    """Stored guide value with public/private/URL forms removed."""
+    return _own_dns_value(value)
 
 
 def _is_ip(value):
-    try:
-        ipaddress.ip_address(str(value or "").strip("[] "))
-        return True
-    except ValueError:
-        return False
+    return _parse_ip_loose(value) is not None
 
 
 def _gateway_node_ip(gateway):
-    """This node's own IP, never a public resolver."""
+    """This node's own public IP, never a public resolver and
+    never a private/LAN address."""
     for key in ("server_ip", "last_reported_ip",
                 "guide_public_ip", "guide_primary"):
         value = _gateway_field(gateway, key)
-        if value and _is_ip(value) and \
-                not is_public_resolver(value):
-            return value.strip("[] ")
+        ip = _parse_ip_loose(value)
+        if ip is not None and not is_public_resolver(value) \
+                and not is_private_ip(value):
+            return ip.compressed
     return ""
 
 
-def _second_node_ip(conn, gateway, reseller_id, first_ip):
-    """IP of a second node in the same scope, or ''.
+def _gateway_onlineish(row, now):
+    """Heartbeat recency + healthy report (no logical-node
+    query; the caller ranks serving nodes first)."""
+    try:
+        last = int(row["last_heartbeat_at"] or 0)
+    except Exception:
+        last = 0
+    if not last or now - last > NODE_ONLINE_WINDOW_SECONDS:
+        return False
+    try:
+        health = (row["last_health_status"] or "").strip().lower()
+    except Exception:
+        health = ""
+    if health not in HEALTHY_STATES:
+        return False
+    try:
+        if row["last_error"]:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _second_node_ip(conn, gateway, reseller_id, first_ip,
+                    now=None):
+    """IP of a second ONLINE node in the same scope, or ''.
 
     Master buyers see master nodes; a reseller's buyers see
     that reseller's own nodes plus nodes assigned to them --
     never another reseller's or an unassigned master node.
-    """
+    A dead/private second node is never the Secondary: online
+    serving nodes rank first, then online healthy ones, and
+    with no online second node the caller repeats the primary
+    instead of handing out a dead address."""
     if conn is None:
         return ""
+    now = int(now if now is not None else time.time())
     owner = _gateway_field(gateway, "owner_reseller_id") or \
         str(reseller_id or "")
     current_id = _gateway_field(gateway, "id")
+    # Only the columns ranking needs (was SELECT * over the
+    # whole fleet on every delivery/subscription render).
+    cols = ("id,owner_reseller_id,server_ip,last_reported_ip,"
+            "guide_public_ip,guide_primary,last_heartbeat_at,"
+            "last_health_status,last_error,enabled,"
+            "approval_status,created_at")
     try:
         if owner:
             rows = conn.execute(
-                "SELECT * FROM gateways WHERE enabled=1 AND "
+                "SELECT %s FROM gateways WHERE enabled=1 AND "
                 "approval_status='approved' AND id<>? AND "
                 "(owner_reseller_id=? OR id IN (SELECT "
                 "n.gateway_id FROM nodes n JOIN reseller_nodes "
                 "rn ON rn.node_id=n.id WHERE "
-                "rn.reseller_id=?)) ORDER BY created_at,id",
+                "rn.reseller_id=?)) ORDER BY created_at,id"
+                % cols,
                 (current_id, owner, owner)).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM gateways WHERE enabled=1 AND "
+                "SELECT %s FROM gateways WHERE enabled=1 AND "
                 "approval_status='approved' AND id<>? AND "
-                "owner_reseller_id='' ORDER BY created_at,id",
+                "owner_reseller_id='' ORDER BY created_at,id"
+                % cols,
                 (current_id,)).fetchall()
     except Exception:
         return ""
-    fallback = ""
+    online = []
     for row in rows:
         ip = _gateway_node_ip(row)
-        if not ip:
+        if not ip or ip == first_ip:
             continue
-        if ip != first_ip:
+        if _gateway_onlineish(row, now):
+            online.append((row, ip))
+    if not online:
+        return ""
+    # Prefer a node that is actually serving (enabled logical
+    # node in scope) over one that merely heartbeats.
+    try:
+        ids = [row["id"] for row, _ip in online]
+        marks = ",".join("?" for _ in ids)
+        if owner:
+            serving = {r[0] for r in conn.execute(
+                "SELECT DISTINCT n.gateway_id FROM nodes n "
+                "JOIN gateways g ON g.id=n.gateway_id WHERE "
+                "n.gateway_id IN (%s) AND n.enabled=1 AND "
+                "(g.owner_reseller_id=? OR EXISTS (SELECT 1 "
+                "FROM reseller_nodes rn WHERE rn.node_id=n.id "
+                "AND rn.reseller_id=?))" % marks,
+                ids + [owner, owner]).fetchall()}
+        else:
+            serving = {r[0] for r in conn.execute(
+                "SELECT DISTINCT gateway_id FROM nodes WHERE "
+                "gateway_id IN (%s) AND enabled=1" % marks,
+                ids).fetchall()}
+    except Exception:
+        serving = set()
+    for row, ip in online:
+        if row["id"] in serving:
             return ip
-        fallback = fallback or ip
-    return fallback
+    return online[0][1]
 
 
-def gateway_dns_pair(gateway, conn=None, reseller_id=None):
+def _guide_secondary_dead(conn, value, now):
+    """True when a manual Secondary names one of our gateways
+    and every such gateway is offline/unhealthy."""
+    ip = _parse_ip_loose(value)
+    if conn is None or ip is None:
+        return False
+    try:
+        rows = conn.execute(
+            "SELECT last_heartbeat_at,last_health_status,"
+            "last_error FROM gateways WHERE enabled=1 AND "
+            "approval_status='approved' AND (server_ip=? OR "
+            "last_reported_ip=? OR guide_public_ip=?)",
+            (ip.compressed,) * 3).fetchall()
+    except Exception:
+        return False
+    return bool(rows) and not any(
+        _gateway_onlineish(row, now) for row in rows)
+
+
+def gateway_dns_pair(gateway, conn=None, reseller_id=None,
+                     now=None):
     """(primary, secondary) DNS shown to a user, everywhere.
 
     The admin's per-node connection guide (guide_primary /
@@ -17299,64 +17586,68 @@ def gateway_dns_pair(gateway, conn=None, reseller_id=None):
     of our own addresses; otherwise primary is the gateway
     domain, else its server IP, else the last IP the node
     reported. Secondary is NEVER a public resolver
-    (1.1.1.1 / 8.8.8.8 / ...): it is the second node's IP
-    when a second node exists in the same scope, else the
-    first node's IP repeated. A stored public-resolver
-    secondary (older installs) is corrected on read. The
-    rich subscription page, the delivery card, theme values,
-    the API, the bot and the Mini App all use this one
-    helper so the pair can never drift between surfaces.
-    """
-    guide_primary = _gateway_field(gateway, "guide_primary")
-    if is_public_resolver(guide_primary):
-        guide_primary = ""
-    primary = guide_primary
+    (1.1.1.1 / 8.8.8.8 / ...), a private IP, a URL form or a
+    dead node: it is the second ONLINE node's IP when one
+    exists in the same scope, else the first node's IP
+    repeated. A stored bad secondary (older installs) is
+    corrected on read. The rich subscription page, the
+    delivery card, theme values, the API, the bot and the
+    Mini App all use this one helper so the pair can never
+    drift between surfaces."""
+    now = int(now if now is not None else time.time())
+    primary = _own_dns_value(
+        _gateway_field(gateway, "guide_primary"))
     if not primary:
         for key in ("domain", "server_ip", "last_reported_ip"):
             # Strip each candidate on its own: a whitespace-only
             # domain must not shadow a real server IP.
-            primary = _gateway_field(gateway, key)
-            if primary and not is_public_resolver(primary):
+            primary = _own_dns_value(
+                _gateway_field(gateway, key))
+            if primary:
                 break
-            primary = ""
-    guide_secondary = _gateway_field(gateway, "guide_secondary")
-    if guide_secondary and not is_public_resolver(
-            guide_secondary):
+    guide_secondary = _own_dns_value(
+        _gateway_field(gateway, "guide_secondary"))
+    if guide_secondary and not _guide_secondary_dead(
+            conn, guide_secondary, now):
         return primary, guide_secondary
     first_ip = _gateway_node_ip(gateway)
-    secondary = _second_node_ip(conn, gateway, reseller_id,
-                                first_ip) or first_ip
-    if not secondary and primary and \
-            not is_public_resolver(primary):
+    secondary = _second_node_ip(
+        conn, gateway, reseller_id, first_ip, now=now) \
+        or first_ip
+    if not secondary and primary:
         secondary = primary
     return primary, secondary
 
 
-def gateway_guide(gateway, conn=None, reseller_id=None):
+def gateway_guide(gateway, conn=None, reseller_id=None,
+                  now=None):
     """The full connection guide shown to a buyer for one node.
 
     guide_doh_url / guide_public_ip override the derived DoH URL
     (https://<domain>/dns-query) and public IP when the admin set
     them in Advanced settings. The raw server IP is only the
     public IP when it is itself the primary DNS (no domain/guide
-    in front of it); behind a domain it stays undisclosed.
-    """
+    in front of it); behind a domain it stays undisclosed. A
+    public-resolver/private DoH host is dropped, never shown."""
     primary, secondary = gateway_dns_pair(
-        gateway, conn=conn, reseller_id=reseller_id)
-    domain = _gateway_field(gateway, "domain")
-    doh_url = _gateway_field(gateway, "guide_doh_url") or (
-        "https://%s/dns-query" % domain if domain else "")
-    public_ip = _gateway_field(gateway, "guide_public_ip")
-    if is_public_resolver(public_ip):
+        gateway, conn=conn, reseller_id=reseller_id, now=now)
+    domain = _own_dns_value(_gateway_field(gateway, "domain"))
+    doh_url = _gateway_field(gateway, "guide_doh_url")
+    if doh_url and (is_public_resolver(doh_url)
+                    or is_private_ip(doh_url)):
+        doh_url = ""
+    if not doh_url and domain:
+        doh_url = "https://%s/dns-query" % domain
+    public_ip = _own_dns_value(
+        _gateway_field(gateway, "guide_public_ip"))
+    if _parse_ip_loose(public_ip) is None:
         public_ip = ""
     if not public_ip and not domain and not _gateway_field(
             gateway, "guide_primary"):
-        public_ip = _gateway_field(gateway, "server_ip") or \
-            _gateway_field(gateway, "last_reported_ip")
-        if is_public_resolver(public_ip):
-            public_ip = ""
+        public_ip = _gateway_node_ip(gateway)
     return {"primary": primary, "secondary": secondary,
             "doh_url": doh_url, "public_ip": public_ip}
+
 
 def get_logical_node(conn, node_id):
     return conn.execute("SELECT * FROM nodes WHERE id=?",
@@ -20227,7 +20518,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.61"
+PANEL_VERSION = "1.0.62"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -27463,12 +27754,18 @@ def domain_status_label(reseller, lang):
 
 
 def _copy_row(label, value, lang):
+    if not value or value == "—":
+        return ('<div class="grid2" style="align-items:end">'
+                '<div><label>%s</label>'
+                '<input type="text" dir="ltr" readonly '
+                'value="—"></div></div>' % esc(label))
     return ('<div class="grid2" style="align-items:end">'
             '<div><label>%s</label>'
-            '<input type="text" dir="ltr" readonly value="%s"></div>'
+            '<input type="text" dir="ltr" readonly value="%s" '
+            'aria-label="%s"></div>'
             '<div><button class="btn ghost small" type="button" '
             'data-copy="%s">%s</button></div></div>'
-            % (esc(label), esc(value), esc(value),
+            % (esc(label), esc(value), esc(label), esc(value),
                "Copy" if lang == "en" else "کپی"))
 
 
@@ -29496,19 +29793,25 @@ def _reg_password_note(app, conn, user, lang, action_url="",
         _gw, conn=conn,
         reseller_id=_gateway_field(user, "reseller_id"))
     _primary, _secondary = _guide["primary"], _guide["secondary"]
-    _primary = _primary or "—"
-    _dns_html = (
-        '<label style="margin-top:10px">Primary DNS</label>'
-        '<div class="grid2" style="align-items:end">'
-        '<input type="text" readonly dir="ltr" value="%s">'
-        '<div><button class="btn ghost small" type="button" data-copy="%s">%s</button></div></div>'
-        '<label style="margin-top:10px">Secondary DNS</label>'
-        '<div class="grid2" style="align-items:end">'
-        '<input type="text" readonly dir="ltr" value="%s">'
-        '<div><button class="btn ghost small" type="button" data-copy="%s">%s</button></div></div>'
-        % (esc(_primary), esc(_primary), "Copy" if en else "کپی",
-           esc(_secondary), esc(_secondary),
-           "Copy" if en else "کپی"))
+    # Only a real value gets a copy button: copying "—"/"" and
+    # showing "copied" (or a dead button) misleads the admin.
+    def _dns_row(label, value):
+        if not value or value == "—":
+            return ('<label style="margin-top:10px">%s</label>'
+                    '<div class="grid2" style="align-items:end">'
+                    '<input type="text" readonly dir="ltr" '
+                    'value="—"></div>' % esc(label))
+        return ('<label style="margin-top:10px">%s</label>'
+                '<div class="grid2" style="align-items:end">'
+                '<input type="text" readonly dir="ltr" '
+                'value="%s" aria-label="%s">'
+                '<div><button class="btn ghost small" '
+                'type="button" data-copy="%s">%s</button>'
+                '</div></div>'
+                % (esc(label), esc(value), esc(label),
+                   esc(value), "Copy" if en else "کپی"))
+    _dns_html = _dns_row("Primary DNS", _primary) + \
+        _dns_row("Secondary DNS", _secondary)
     for _label, _value in (("DoH URL", _guide["doh_url"]),
                            ("Public IP" if en else "IP عمومی",
                             _guide["public_ip"])):

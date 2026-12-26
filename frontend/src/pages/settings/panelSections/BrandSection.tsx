@@ -78,6 +78,7 @@ export default function BrandSection() {
         <div>
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{L('Panel language', 'زبان پنل')}</Typography.Text>
           <Select
+            aria-label={L('Panel language', 'زبان پنل')}
             disabled={!brand.data || saveBrand.isPending}
             value={fa ? 'fa' : 'en'}
             style={{ width: '100%', marginTop: 6 }}

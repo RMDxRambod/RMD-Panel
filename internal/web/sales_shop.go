@@ -1298,6 +1298,8 @@ func checkoutErrText(lang, code string) string {
 				sbFormatPrice(shopTopupMin, lang), sbFormatPrice(shopTopupMax, lang)))
 	case code == "receipt_save_failed":
 		return shopText(lang, "⚠️ رسید شما ذخیره نشد و سفارشی ثبت نشده است؛ مبلغی از کیف پول کم نشده. چند لحظه صبر کنید و رسید را دوباره بفرستید. اگر پول را کارت‌به‌کارت کرده‌اید و باز هم خطا دیدید، به پشتیبانی همین ربات پیام بدهید.", "⚠️ Your receipt could not be saved and no order was registered; nothing was deducted from your wallet. Wait a moment and send the receipt again. If you already transferred the money and it still fails, message this bot's support.")
+	case code == "no_node":
+		return ownNodeWarningText(lang)
 	case code == "join_required":
 		return shopText(lang, "📣 برای ثبت سفارش، اول عضو کانال‌های اجباری شوید و بعد دوباره تلاش کنید؛ مبلغی از شما گرفته نشده است.", "📣 Join the required channels first, then try again; no money was taken.")
 	case code == "panel_cap_reached":
@@ -1572,6 +1574,11 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 	}
 	if err := rt.checkJoinGateOrder(u.ID); err != nil {
 		return nil, "", "", err
+	}
+	if rt.ws.ownNodeMissing() {
+		// Own-mode shop with no node: refuse before any money
+		// moves (round 18, Go4).
+		return nil, "", "", &checkoutError{"no_node"}
 	}
 	if !sbValidPlan(plan) {
 		return nil, "", "", &checkoutError{"plan_unavailable"}

@@ -438,7 +438,17 @@ type gatewayView struct {
 // an operator may watch node status, but the live query log, node
 // identity material and update directive details stay admin-only.
 func (ws *WebServer) viewGatewayForRole(g *database.Gateway, now int64, role string) gatewayView {
-	v := ws.viewGateway(g, now)
+	return ws.viewGatewayForRoleNodes(g, now, role, nil)
+}
+
+// viewGatewayForRoleNodes is viewGatewayForRole with the gateway's
+// logical nodes preloaded by a list handler (round 18, Go8): the
+// list used to rescan+decrypt every logical node (and, via guide
+// sanitising, every gateway) once per gateway — O(G x N). A nil
+// nodes slice means "load for this one gateway" (single-item
+// surfaces); list handlers pass the grouped slice, possibly empty.
+func (ws *WebServer) viewGatewayForRoleNodes(g *database.Gateway, now int64, role string, nodes []database.LogicalNode) gatewayView {
+	v := ws.viewGatewayNodes(g, now, nodes)
 	if role != roleAdmin {
 		v.RecentQueries = nil
 		v.RecentQueriesJSON = ""
@@ -454,6 +464,10 @@ func (ws *WebServer) viewGatewayForRole(g *database.Gateway, now int64, role str
 }
 
 func (ws *WebServer) viewGateway(g *database.Gateway, now int64) gatewayView {
+	return ws.viewGatewayNodes(g, now, nil)
+}
+
+func (ws *WebServer) viewGatewayNodes(g *database.Gateway, now int64, preloaded []database.LogicalNode) gatewayView {
 	if g == nil {
 		return gatewayView{Nodes: []database.LogicalNode{}}
 	}
@@ -499,7 +513,10 @@ func (ws *WebServer) viewGateway(g *database.Gateway, now int64) gatewayView {
 	default:
 		v.Status = "pending_join"
 	}
-	nodes, _ := ws.db.ListLogicalNodes(g.ID)
+	nodes := preloaded
+	if nodes == nil {
+		nodes, _ = ws.db.ListLogicalNodes(g.ID)
+	}
 	if nodes == nil {
 		nodes = []database.LogicalNode{}
 	}
@@ -525,16 +542,30 @@ func (ws *WebServer) viewGateway(g *database.Gateway, now int64) gatewayView {
 	return v
 }
 
+// logicalNodesByGateway loads every logical node once and groups
+// by gateway for list rendering (round 18, Go8).
+func (ws *WebServer) logicalNodesByGateway() map[string][]database.LogicalNode {
+	out := map[string][]database.LogicalNode{}
+	if ws.db == nil {
+		return out
+	}
+	nodes, _ := ws.db.ListLogicalNodes("")
+	for _, n := range nodes {
+		out[n.GatewayID] = append(out[n.GatewayID], n)
+	}
+	return out
+}
+
 // nodeViewsForReseller: allowed logical nodes with gateway name and
 // plain online/offline state (buyer-facing copy stays jargon-free).
 func (ws *WebServer) nodeViewsForReseller(reseller *database.Reseller) []map[string]any {
 	now := time.Now().Unix()
-	allowed := map[string]bool{}
-	for _, id := range ws.allowedNodeIDsFor(reseller) {
-		allowed[id] = true
-	}
 	nodes, _ := ws.db.ListLogicalNodes("")
 	gateways, _ := ws.db.ListGateways()
+	allowed := map[string]bool{}
+	for _, id := range allowedNodeIDsFrom(reseller, nodes, gateways) {
+		allowed[id] = true
+	}
 	byID := map[string]*database.Gateway{}
 	for i := range gateways {
 		byID[gateways[i].ID] = &gateways[i]
@@ -2196,10 +2227,21 @@ func (ws *WebServer) createGateway(in gatewayInput, owner string, now int64) (*d
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
+	// ServerIP is validated at creation exactly like at update
+	// (round 18): a private/LAN, CGNAT, link-local, hostname or
+	// public-resolver value must never be stored as the node's
+	// advertised DNS address.
+	serverIP := ""
+	if ip := strings.TrimSpace(in.ServerIP); ip != "" {
+		serverIP = usableNodeIP(ip)
+		if serverIP == "" {
+			return nil, "", fmt.Errorf("server_ip is not a valid public IP address")
+		}
+	}
 	g := &database.Gateway{
 		ID: sbRandomHex(16), Name: name, OwnerResellerID: owner, Enabled: enabled,
 		Domain:        strings.ToLower(strings.TrimSpace(in.Domain)),
-		ServerIP:      strings.TrimSpace(in.ServerIP),
+		ServerIP:      serverIP,
 		ConfigVersion: 1, ApprovalStatus: database.GatewayAwaitingJoin,
 		GuidePrimary: in.GuidePrimary, GuideSecondary: in.GuideSecondary,
 		GuideDoHURL: in.GuideDoHURL, GuidePublicIP: in.GuidePublicIP,
@@ -2704,9 +2746,14 @@ func (ws *WebServer) handleAdminNodes(w http.ResponseWriter, r *http.Request) {
 				ws.ensureDefaultNode(now)
 				gateways, _ := ws.db.ListGateways()
 				sortGatewaysInternalFirst(gateways)
+				byGateway := ws.logicalNodesByGateway()
 				views := make([]gatewayView, 0, len(gateways))
 				for i := range gateways {
-					views = append(views, ws.viewGatewayForRole(&gateways[i], now, role))
+					nodes := byGateway[gateways[i].ID]
+					if nodes == nil {
+						nodes = []database.LogicalNode{}
+					}
+					views = append(views, ws.viewGatewayForRoleNodes(&gateways[i], now, role, nodes))
 				}
 				writeJSON(w, http.StatusOK, map[string]any{"gateways": views})
 			case http.MethodPost:
@@ -2849,12 +2896,12 @@ func (ws *WebServer) handleGatewayItem(w http.ResponseWriter, r *http.Request, g
 		if in.Enabled != nil {
 			g.Enabled = *in.Enabled
 		}
-		if ip := strings.TrimSpace(in.ServerIP); ip != "" && (canonicalNodeIP(ip) == "" || isPublicResolver(ip)) {
-			httpx.WriteJSONError(w, http.StatusBadRequest, "server_ip is not a valid IP address")
+		if ip := strings.TrimSpace(in.ServerIP); ip != "" && usableNodeIP(ip) == "" {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "server_ip is not a valid public IP address")
 			return
 		}
 		g.Domain = strings.ToLower(strings.TrimSpace(in.Domain))
-		g.ServerIP = canonicalNodeIP(in.ServerIP)
+		g.ServerIP = usableNodeIP(in.ServerIP)
 		g.GuidePrimary, g.GuideSecondary = in.GuidePrimary, in.GuideSecondary
 		g.GuideDoHURL, g.GuidePublicIP = in.GuideDoHURL, in.GuidePublicIP
 		ws.sanitizeGuideDNS(g)
@@ -3208,10 +3255,15 @@ func (ws *WebServer) handleResellerNodes(w http.ResponseWriter, r *http.Request,
 		}
 		ws.ensureDefaultNode(now)
 		gateways, _ := ws.db.ListGateways()
+		byGateway := ws.logicalNodesByGateway()
 		own := []gatewayView{}
 		for i := range gateways {
 			if gateways[i].OwnerResellerID == reseller.ID {
-				own = append(own, ws.viewGateway(&gateways[i], now))
+				nodes := byGateway[gateways[i].ID]
+				if nodes == nil {
+					nodes = []database.LogicalNode{}
+				}
+				own = append(own, ws.viewGatewayNodes(&gateways[i], now, nodes))
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{

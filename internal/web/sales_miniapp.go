@@ -1034,19 +1034,19 @@ func (rt *salesBotRuntime) miniAppServers() map[string]any {
 	if rt.ws.db != nil {
 		allowed := map[string]bool{}
 		scoped := rt.ws.salesScope != ""
-		if scoped {
-			if reseller, err := rt.ws.db.GetReseller(rt.ws.salesScope); err == nil && reseller != nil {
-				for _, id := range rt.ws.allowedNodeIDsFor(reseller) {
-					allowed[id] = true
-				}
-			}
-		}
 		gateways, _ := rt.ws.db.ListGateways()
 		byID := map[string]int{}
 		for i := range gateways {
 			byID[gateways[i].ID] = i
 		}
 		nodes, _ := rt.ws.db.ListLogicalNodes("")
+		if scoped {
+			if reseller, err := rt.ws.db.GetReseller(rt.ws.salesScope); err == nil && reseller != nil {
+				for _, id := range allowedNodeIDsFrom(reseller, nodes, gateways) {
+					allowed[id] = true
+				}
+			}
+		}
 		now := time.Now().Unix()
 		for i := range nodes {
 			n := &nodes[i]
@@ -1106,6 +1106,10 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		})
 	}
 	subs := []map[string]any{}
+	// One gateway/node snapshot for every sub's DNS pair (round
+	// 18, Go8): the per-sub dnsPairForClient rescanned and
+	// re-decrypted both stores for each subscription.
+	dnsResolver := rt.ws.newDNSPairResolver(rt.ws.settings.GetPublicIP())
 	for _, sub := range rt.ownSubscriptions(u.ID) {
 		client := rt.clientFor(sub)
 		if client == nil {
@@ -1149,7 +1153,7 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		if secret := rt.deliveryRegisterSecret(client); secret != "" {
 			entry["register_secret"] = secret
 		}
-		if primary, secondary := rt.ws.dnsPairForClient(client, rt.ws.settings.GetPublicIP()); primary != "" {
+		if primary, secondary := dnsResolver.pair(client); primary != "" {
 			entry["dns_primary"] = primary
 			entry["dns_secondary"] = secondary
 		}
@@ -1278,7 +1282,10 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 	}
 	return map[string]any{
 		"dns_enabled": rt.ws.dnsSellEnabled(), "panel": panel, "servers": rt.miniAppServers(),
-		"lang": lang, "brand": brand,
+		// Own-mode shop with no serving node: paid sale is off
+		// and the page says why (round 18, Go4).
+		"no_node": rt.ws.ownNodeMissing(),
+		"lang":    lang, "brand": brand,
 		"accent": rt.shop().AccentColor, "logo": rt.shop().PanelLogoData,
 		"trust": map[string]any{"enabled": rt.shop().TrustEnabled && shopBool(rt.shop().TrustShowButton, true) &&
 			strings.HasPrefix(strings.TrimSpace(rt.shop().TrustLink), "https://"),

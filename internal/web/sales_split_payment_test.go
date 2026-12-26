@@ -522,6 +522,7 @@ func TestSplitResellerScope(t *testing.T) {
 	if err := h.ws.db.SaveReseller(*reseller); err != nil {
 		t.Fatal(err)
 	}
+	r18ServingNode(t, h.ws, reseller.ID) // round 18: own-mode sale needs a node
 	// Master buyer balance must not be touched by the scoped sale.
 	splitSeedBalance(h, 222, 999000)
 	// Scoped state: own balance, own gateway config.

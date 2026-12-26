@@ -28,7 +28,7 @@ import ReauthModal, { type Reauth } from '../components/ReauthModal'
 import { PageHeader } from '../components/ui'
 import { errText } from '../lib/panel'
 import { SALES_TREE, salesHref } from '../lib/salesTree'
-import { EFFECT_CATEGORIES, EFFECT_SECTIONS, TELEGRAM_EFFECTS, TELEGRAM_REACTIONS } from '../lib/telegramEffects'
+import { EFFECT_CATEGORIES, EFFECT_CATEGORIES_EN, EFFECT_SECTIONS, TELEGRAM_EFFECTS, TELEGRAM_REACTIONS } from '../lib/telegramEffects'
 import { fmtNum, fmtUnixDateTime, localeNumberProps, statusLabel } from '../lib/locale'
 import SalesBotSection from './settings/panelSections/SalesBotSection'
 import CapInput from '../components/CapInput'
@@ -680,8 +680,9 @@ function Users({ ctx }: { ctx: Ctx }) {
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
       <Card>
         <Space wrap>
-          <Input.Search value={q} onChange={(e) => setQ(e.target.value)} aria-label={L('Search users by Telegram ID / username', 'جست‌وجوی کاربر با آیدی عددی / نام کاربری')} placeholder={L('Telegram ID / username', 'آیدی عددی / نام کاربری')} style={{ width: '100%', maxWidth: 260 }} />
+          <Input.Search value={q} onChange={(e) => setQ(e.target.value)} onSearch={(v) => setQ(v)} onPressEnter={(e) => e.preventDefault()} aria-label={L('Search users by Telegram ID / username', 'جست‌وجوی کاربر با آیدی عددی / نام کاربری')} placeholder={L('Telegram ID / username', 'آیدی عددی / نام کاربری')} style={{ width: '100%', maxWidth: 260 }} />
           <Select
+            aria-label={L('User filter', 'فیلتر کاربر')}
             value={filter}
             onChange={setFilter}
             style={{ width: '100%', maxWidth: 200 }}
@@ -817,6 +818,7 @@ function Tickets({ ctx }: { ctx: Ctx }) {
       <Card title={L('Ticket departments', 'دپارتمان‌های تیکت')}>
         <Space orientation="vertical" size={10} style={{ width: '100%' }}>
           <Select
+            aria-label={L('Ticket departments', 'دپارتمان‌های تیکت')}
             mode="tags"
             value={depts}
             onChange={(v) => ctx.set({ ticket_departments: v })}
@@ -828,6 +830,7 @@ function Tickets({ ctx }: { ctx: Ctx }) {
       </Card>
       <Card>
         <Select
+          aria-label={L('Ticket status filter', 'فیلتر وضعیت تیکت')}
           value={status}
           onChange={setStatus}
           style={{ width: 200, marginBottom: 12 }}
@@ -2087,9 +2090,15 @@ function EffectPicker({ ctx }: { ctx: Ctx }) {
   const effects: Record<string, string> = ctx.shop.message_effects ?? {}
   const [q, setQ] = useState('')
   const [cat, setCat] = useState('')
+  const ql = q.trim().toLowerCase()
   const visible = TELEGRAM_EFFECTS.filter(
-    (e) => (!cat || e.cat === cat) && (!q || e.fa.includes(q) || e.emoji.includes(q) || e.id.includes(q)),
+    (e) =>
+      (!cat || e.cat === cat) &&
+      (!ql || e.fa.includes(q) || e.en.toLowerCase().includes(ql) || e.emoji.includes(q) || e.id.includes(q)),
   )
+  const catLabel = (c: string) => (fa ? EFFECT_CATEGORIES[c] : EFFECT_CATEGORIES_EN[c] ?? c)
+  const itemLabel = (e: (typeof TELEGRAM_EFFECTS)[number]) =>
+    `${e.emoji} ${fa ? e.fa : e.en} · ${catLabel(e.cat)}${e.free ? '' : ' · Premium'}`
   const setEffect = (section: string, v: string) => {
     const next = { ...effects }
     if (v === '__default') delete next[section]
@@ -2109,6 +2118,8 @@ function EffectPicker({ ctx }: { ctx: Ctx }) {
         <Input.Search
           value={q}
           onChange={(e) => setQ(e.target.value)}
+          onSearch={(v) => setQ(v)}
+          onPressEnter={(e) => e.preventDefault()}
           placeholder={L('Search effects…', 'جست‌وجوی افکت…')}
           aria-label={L('Search effects', 'جست‌وجوی افکت')}
           style={{ width: 220 }}
@@ -2120,7 +2131,7 @@ function EffectPicker({ ctx }: { ctx: Ctx }) {
           aria-label={L('Effect category', 'دسته‌بندی افکت')}
           options={[
             { value: '', label: L('All categories', 'همهٔ دسته‌ها') },
-            ...Object.entries(EFFECT_CATEGORIES).map(([k, v]) => ({ value: k, label: fa ? v : k })),
+            ...Object.keys(EFFECT_CATEGORIES).map((k) => ({ value: k, label: catLabel(k) })),
           ]}
         />
         <Typography.Text type="secondary">
@@ -2147,7 +2158,7 @@ function EffectPicker({ ctx }: { ctx: Ctx }) {
                     style={{ width: '100%' }}
                     showSearch
                     optionFilterProp="label"
-                    aria-label={fa ? faText : en}
+                    aria-label={`${L('Message effect', 'افکت پیام')}: ${fa ? faText : en}`}
                     options={[
                       {
                         value: '__default',
@@ -2157,15 +2168,19 @@ function EffectPicker({ ctx }: { ctx: Ctx }) {
                             : L('Default (off)', 'پیش‌فرض (خاموش)'),
                       },
                       { value: 'off', label: L('Off', 'خاموش') },
-                      ...visible.map((e) => ({
-                        value: e.id,
-                        label: `${e.emoji} ${fa ? e.fa : e.fa} · ${fa ? EFFECT_CATEGORIES[e.cat] : e.cat}${e.free ? '' : ' · Premium'}`,
-                      })),
+                      // The current selection stays visible even
+                      // when the search/category filter excludes
+                      // it — a filtered select must never look
+                      // empty or lose the chosen value.
+                      ...(current && stored && stored !== 'off' && !visible.some((e) => e.id === current.id)
+                        ? [{ value: current.id, label: itemLabel(current) }]
+                        : []),
+                      ...visible.map((e) => ({ value: e.id, label: itemLabel(e) })),
                     ]}
                   />
                   <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
                     {current
-                      ? `${L('Preview', 'پیش‌نمایش')}: ${current.emoji} ${current.fa}${current.free ? '' : ' · Premium'}`
+                      ? `${L('Preview', 'پیش‌نمایش')}: ${current.emoji} ${fa ? current.fa : current.en}${current.free ? '' : ' · Premium'}`
                       : `${L('Preview', 'پیش‌نمایش')}: ${L('no effect', 'بدون افکت')}`}
                   </Typography.Text>
                 </Space>
@@ -2185,9 +2200,15 @@ function ReactionPicker({ ctx }: { ctx: Ctx }) {
   const reactions: Record<string, string> = ctx.shop.reactions ?? {}
   const [q, setQ] = useState('')
   const [cat, setCat] = useState('')
+  const ql = q.trim().toLowerCase()
   const visible = TELEGRAM_REACTIONS.filter(
-    (r) => (!cat || r.cat === cat) && (!q || r.fa.includes(q) || r.emoji.includes(q)),
+    (r) =>
+      (!cat || r.cat === cat) &&
+      (!ql || r.fa.includes(q) || r.en.toLowerCase().includes(ql) || r.emoji.includes(q)),
   )
+  const catLabel = (c: string) => (fa ? EFFECT_CATEGORIES[c] : EFFECT_CATEGORIES_EN[c] ?? c)
+  const itemLabel = (r: (typeof TELEGRAM_REACTIONS)[number]) =>
+    `${r.emoji} ${fa ? r.fa : r.en} · ${catLabel(r.cat)}`
   return (
     <>
       <Typography.Text strong>{L('Reactions on user messages', 'ری‌اکشن ربات روی پیام کاربر')}</Typography.Text>
@@ -2195,6 +2216,8 @@ function ReactionPicker({ ctx }: { ctx: Ctx }) {
         <Input.Search
           value={q}
           onChange={(e) => setQ(e.target.value)}
+          onSearch={(v) => setQ(v)}
+          onPressEnter={(e) => e.preventDefault()}
           placeholder={L('Search reactions…', 'جست‌وجوی ری‌اکشن…')}
           aria-label={L('Search reactions', 'جست‌وجوی ری‌اکشن')}
           style={{ width: 220 }}
@@ -2206,7 +2229,7 @@ function ReactionPicker({ ctx }: { ctx: Ctx }) {
           aria-label={L('Reaction category', 'دسته‌بندی ری‌اکشن')}
           options={[
             { value: '', label: L('All categories', 'همهٔ دسته‌ها') },
-            ...Object.entries(EFFECT_CATEGORIES).map(([k, v]) => ({ value: k, label: fa ? v : k })),
+            ...Object.keys(EFFECT_CATEGORIES).map((k) => ({ value: k, label: catLabel(k) })),
           ]}
         />
         <Typography.Text type="secondary">
@@ -2226,18 +2249,18 @@ function ReactionPicker({ ctx }: { ctx: Ctx }) {
                     style={{ width: '100%' }}
                     showSearch
                     optionFilterProp="label"
-                    aria-label={fa ? faText : en}
+                    aria-label={`${L('Reaction', 'ری‌اکشن')}: ${fa ? faText : en}`}
                     options={[
                       { value: '', label: L('None', 'هیچ‌کدام') },
-                      ...visible.map((r) => ({
-                        value: r.emoji,
-                        label: `${r.emoji} ${r.fa} · ${fa ? EFFECT_CATEGORIES[r.cat] : r.cat}`,
-                      })),
+                      ...(current && !visible.some((r) => r.emoji === current.emoji)
+                        ? [{ value: current.emoji, label: itemLabel(current) }]
+                        : []),
+                      ...visible.map((r) => ({ value: r.emoji, label: itemLabel(r) })),
                     ]}
                   />
                   <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
                     {current
-                      ? `${L('Preview', 'پیش‌نمایش')}: ${current.emoji} ${current.fa}`
+                      ? `${L('Preview', 'پیش‌نمایش')}: ${current.emoji} ${fa ? current.fa : current.en}`
                       : `${L('Preview', 'پیش‌نمایش')}: ${L('no reaction', 'بدون ری‌اکشن')}`}
                   </Typography.Text>
                 </Space>

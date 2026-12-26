@@ -76,15 +76,21 @@ type BenchmarkResult struct {
 // superseded ids so an old directive replayed after a newer one
 // finished is still never executed twice.
 type benchmarkState struct {
-	ID          string                    `json:"id"`
-	State       string                    `json:"state"`
-	Message     string                    `json:"message"`
-	RequestedAt int64                     `json:"requested_at"`
-	ExpiresAt   int64                     `json:"expires_at"`
-	StartedAt   int64                     `json:"started_at"`
-	UpdatedAt   int64                     `json:"updated_at"`
-	Upstreams   []BenchmarkUpstreamResult `json:"upstreams,omitempty"`
-	RecentIDs   []string                  `json:"recent_ids,omitempty"`
+	ID          string `json:"id"`
+	State       string `json:"state"`
+	Message     string `json:"message"`
+	RequestedAt int64  `json:"requested_at"`
+	ExpiresAt   int64  `json:"expires_at"`
+	StartedAt   int64  `json:"started_at"`
+	UpdatedAt   int64  `json:"updated_at"`
+	// ClockOffsetSec is panel-clock minus node-clock at accept
+	// time (round 18): UpdatedAt stamps are panel-aligned so a
+	// skewed node clock cannot make every report look stale or
+	// future-dated to the panel, while StartedAt stays node-local
+	// for the running-expiry duration.
+	ClockOffsetSec int64                     `json:"clock_offset_sec,omitempty"`
+	Upstreams      []BenchmarkUpstreamResult `json:"upstreams,omitempty"`
+	RecentIDs      []string                  `json:"recent_ids,omitempty"`
 }
 
 const (
@@ -186,25 +192,40 @@ func (a *Agent) benchmarkResultFor(conn *panelConnection) *BenchmarkResult {
 	if transient != nil {
 		return transient
 	}
+	// Round 18: the expiry load-check-save runs under
+	// benchmarkMu, the same lock directive acceptance and the
+	// terminal persist hold. Unlocked, an expiry save could land
+	// on top of a just-accepted newer running record (or a
+	// terminal result) and resurrect the old id as current.
+	a.benchmarkMu.Lock()
 	st, err := loadBenchmarkState(conn.cfg.benchmarkStatePath())
 	if err != nil {
+		a.benchmarkMu.Unlock()
 		log.Printf("[Node] panel %s: %v", conn.label(), err)
 		return nil
 	}
 	if st == nil {
+		a.benchmarkMu.Unlock()
 		return nil
 	}
 	if st.State == "running" {
 		started := st.StartedAt
 		if started <= 0 {
-			started = st.UpdatedAt
+			started = st.UpdatedAt - st.ClockOffsetSec
 		}
-		if started > 0 && time.Now().Unix()-started >
-			int64(benchmarkRunningExpiry.Seconds()) {
+		now := time.Now().Unix()
+		// Orphaned running record: no live run holds the slot
+		// for this connection/id (process restarted mid-run, or
+		// the clock jumped backwards so StartedAt sits in the
+		// future and the age check below would never fire).
+		orphaned := a.benchmarkRunning[conn.name] != st.ID &&
+			(started <= 0 || started > now+60)
+		if orphaned || (started > 0 && now-started >
+			int64(benchmarkRunningExpiry.Seconds())) {
 			next := *st
 			next.State = "failed"
 			next.Message = "بنچمارک آپ‌استریم‌ها در مهلت مقرر تمام نشد و نتیجهٔ آن نامشخص است؛ وضعیت نود را بررسی کنید و در صورت نیاز دوباره از پنل درخواست بدهید."
-			next.UpdatedAt = time.Now().Unix()
+			next.UpdatedAt = now + st.ClockOffsetSec
 			if err := saveBenchmarkState(conn.cfg.benchmarkStatePath(), &next); err != nil {
 				log.Printf("[Node] panel %s: saving benchmark expiry failed: %v", conn.label(), err)
 			} else {
@@ -212,6 +233,7 @@ func (a *Agent) benchmarkResultFor(conn *panelConnection) *BenchmarkResult {
 			}
 		}
 	}
+	a.benchmarkMu.Unlock()
 	upstreams := st.Upstreams
 	if upstreams == nil {
 		upstreams = []BenchmarkUpstreamResult{}
@@ -225,6 +247,11 @@ func (a *Agent) benchmarkResultFor(conn *panelConnection) *BenchmarkResult {
 	}
 }
 
+// benchmarkBeforeTerminalPersist is a test seam fired under
+// benchmarkMu just before the terminal persist (round 18 slot
+// ordering regression).
+var benchmarkBeforeTerminalPersist func()
+
 func (a *Agent) setBenchmarkTransient(conn *panelConnection, result *BenchmarkResult) {
 	a.mu.Lock()
 	conn.benchmarkTransient = result
@@ -235,18 +262,19 @@ func (a *Agent) setBenchmarkTransient(conn *panelConnection, result *BenchmarkRe
 // directive that never started, so its id is deduped too. Caller
 // holds benchmarkMu. Returns false when the state could not be
 // saved (the caller then reports a one-shot transient instead).
-func (a *Agent) persistBenchmarkFailure(conn *panelConnection, prev *benchmarkState, d *BenchmarkDirective, now int64, message string) bool {
+func (a *Agent) persistBenchmarkFailure(conn *panelConnection, prev *benchmarkState, d *BenchmarkDirective, now int64, clockOffset int64, message string) bool {
 	st := &benchmarkState{
 		ID: d.ID, State: "failed", Message: message,
 		RequestedAt: d.RequestedAt, ExpiresAt: d.ExpiresAt,
-		StartedAt: now, UpdatedAt: now,
-		RecentIDs: recentBenchmarkIDs(prev),
+		StartedAt: now, UpdatedAt: now + clockOffset,
+		ClockOffsetSec: clockOffset,
+		RecentIDs:      recentBenchmarkIDs(prev),
 	}
 	if err := saveBenchmarkState(conn.cfg.benchmarkStatePath(), st); err != nil {
 		log.Printf("[Node] panel %s: saving benchmark failure failed: %v", conn.label(), err)
 		a.setBenchmarkTransient(conn, &BenchmarkResult{
 			ID: d.ID, State: "failed", Message: message,
-			UpdatedAt: now, Upstreams: []BenchmarkUpstreamResult{},
+			UpdatedAt: now + clockOffset, Upstreams: []BenchmarkUpstreamResult{},
 		})
 		return false
 	}
@@ -261,6 +289,19 @@ func (a *Agent) persistBenchmarkFailure(conn *panelConnection, prev *benchmarkSt
 // its first is running gets a one-shot transient failed so the
 // running request keeps its state and report.
 func (a *Agent) handleBenchmarkDirective(ctx context.Context, conn *panelConnection, cred *Credential, d *BenchmarkDirective) {
+	a.handleBenchmarkDirectiveAt(ctx, conn, cred, d, 0)
+}
+
+// handleBenchmarkDirectiveAt is handleBenchmarkDirective with the
+// panel's clock (heartbeat server_time, round 18). Directive
+// requested_at/expires_at are panel-clock stamps: judging expiry
+// against a skewed node clock made every benchmark on a node
+// whose clock ran ahead expire instantly (and a behind clock run
+// stale directives late). Expiry is therefore judged in panel
+// time when the panel sent it, and report stamps are aligned to
+// the panel clock by the same offset. serverTime 0 (old panel)
+// keeps the node-clock behaviour.
+func (a *Agent) handleBenchmarkDirectiveAt(ctx context.Context, conn *panelConnection, cred *Credential, d *BenchmarkDirective, serverTime int64) {
 	if d == nil || !benchmarkIDPattern.MatchString(d.ID) {
 		if d != nil {
 			log.Printf("[Node] panel %s: ignoring benchmark directive with invalid id", conn.label())
@@ -268,6 +309,17 @@ func (a *Agent) handleBenchmarkDirective(ctx context.Context, conn *panelConnect
 		return
 	}
 	now := time.Now().Unix()
+	var clockOffset int64
+	panelNow := now
+	if serverTime > 0 {
+		clockOffset = serverTime - now
+		if clockOffset > 7*24*3600 || clockOffset < -7*24*3600 {
+			clockOffset = 0
+		} else {
+			panelNow = serverTime
+		}
+	}
+	stamp := now + clockOffset
 
 	a.benchmarkMu.Lock()
 	st, err := loadBenchmarkState(conn.cfg.benchmarkStatePath())
@@ -276,7 +328,7 @@ func (a *Agent) handleBenchmarkDirective(ctx context.Context, conn *panelConnect
 		// refuse honestly instead of risking a second run.
 		log.Printf("[Node] panel %s: %v; refusing benchmark directive", conn.label(), err)
 		a.setBenchmarkTransient(conn, &BenchmarkResult{
-			ID: d.ID, State: "failed", UpdatedAt: now,
+			ID: d.ID, State: "failed", UpdatedAt: stamp,
 			Message:   "بنچمارک آپ‌استریم‌ها شروع نشد: وضعیت ذخیره‌شدهٔ بنچمارک روی نود خراب است؛ وضعیت نود را با پشتیبانی بررسی کنید.",
 			Upstreams: []BenchmarkUpstreamResult{},
 		})
@@ -294,7 +346,7 @@ func (a *Agent) handleBenchmarkDirective(ctx context.Context, conn *panelConnect
 		for _, id := range st.RecentIDs {
 			if id == d.ID {
 				a.setBenchmarkTransient(conn, &BenchmarkResult{
-					ID: d.ID, State: "failed", UpdatedAt: now,
+					ID: d.ID, State: "failed", UpdatedAt: stamp,
 					Message:   "این درخواست بنچمارک قبلاً روی نود انجام شده است و دوباره اجرا نشد؛ برای اندازه‌گیری تازه از پنل درخواست جدید بدهید.",
 					Upstreams: []BenchmarkUpstreamResult{},
 				})
@@ -308,7 +360,7 @@ func (a *Agent) handleBenchmarkDirective(ctx context.Context, conn *panelConnect
 		// This connection's benchmark is still running: refuse
 		// the new id without overwriting the running state.
 		a.setBenchmarkTransient(conn, &BenchmarkResult{
-			ID: d.ID, State: "failed", UpdatedAt: now,
+			ID: d.ID, State: "failed", UpdatedAt: stamp,
 			Message:   "بنچمارک دیگری روی این نود در حال انجام است؛ این درخواست شروع نشد. تا پایان آن صبر کنید و دوباره درخواست بدهید.",
 			Upstreams: []BenchmarkUpstreamResult{},
 		})
@@ -316,15 +368,15 @@ func (a *Agent) handleBenchmarkDirective(ctx context.Context, conn *panelConnect
 		a.reportBenchmarkNow(ctx, conn, cred)
 		return
 	}
-	if d.ExpiresAt > 0 && now > d.ExpiresAt {
-		a.persistBenchmarkFailure(conn, st, d, now,
+	if d.ExpiresAt > 0 && panelNow > d.ExpiresAt {
+		a.persistBenchmarkFailure(conn, st, d, now, clockOffset,
 			"مهلت این درخواست بنچمارک گذشته بود و شروع نشد؛ دوباره از پنل درخواست بدهید.")
 		a.benchmarkMu.Unlock()
 		a.reportBenchmarkNow(ctx, conn, cred)
 		return
 	}
 	if len(a.benchmarkRunning) > 0 {
-		a.persistBenchmarkFailure(conn, st, d, now,
+		a.persistBenchmarkFailure(conn, st, d, now, clockOffset,
 			"بنچمارک دیگری روی این سرور مشترک در حال انجام است؛ این درخواست شروع نشد. تا پایان آن صبر کنید و دوباره درخواست بدهید.")
 		a.benchmarkMu.Unlock()
 		a.reportBenchmarkNow(ctx, conn, cred)
@@ -334,7 +386,7 @@ func (a *Agent) handleBenchmarkDirective(ctx context.Context, conn *panelConnect
 	enabled := conn.enabled
 	a.mu.Unlock()
 	if !enabled {
-		a.persistBenchmarkFailure(conn, st, d, now,
+		a.persistBenchmarkFailure(conn, st, d, now, clockOffset,
 			"بنچمارک آپ‌استریم‌ها شروع نشد: این نود در پنل غیرفعال است؛ اول فعالش کنید، بعد دوباره درخواست بدهید.")
 		a.benchmarkMu.Unlock()
 		a.reportBenchmarkNow(ctx, conn, cred)
@@ -342,7 +394,7 @@ func (a *Agent) handleBenchmarkDirective(ctx context.Context, conn *panelConnect
 	}
 	upstreams := a.benchmarkUpstreamsFor(conn)
 	if len(upstreams) == 0 {
-		a.persistBenchmarkFailure(conn, st, d, now,
+		a.persistBenchmarkFailure(conn, st, d, now, clockOffset,
 			"بنچمارک آپ‌استریم‌ها شروع نشد: در کانفیگ فعلی نود آپ‌استریمی تنظیم نشده است.")
 		a.benchmarkMu.Unlock()
 		a.reportBenchmarkNow(ctx, conn, cred)
@@ -355,13 +407,14 @@ func (a *Agent) handleBenchmarkDirective(ctx context.Context, conn *panelConnect
 		ID: d.ID, State: "running",
 		Message:     "بنچمارک آپ‌استریم‌ها روی نود در حال انجام است.",
 		RequestedAt: d.RequestedAt, ExpiresAt: d.ExpiresAt,
-		StartedAt: now, UpdatedAt: now,
-		RecentIDs: recentBenchmarkIDs(st),
+		StartedAt: now, UpdatedAt: stamp,
+		ClockOffsetSec: clockOffset,
+		RecentIDs:      recentBenchmarkIDs(st),
 	}
 	if err := saveBenchmarkState(conn.cfg.benchmarkStatePath(), next); err != nil {
 		log.Printf("[Node] panel %s: saving benchmark state failed: %v", conn.label(), err)
 		a.setBenchmarkTransient(conn, &BenchmarkResult{
-			ID: d.ID, State: "failed", UpdatedAt: now,
+			ID: d.ID, State: "failed", UpdatedAt: stamp,
 			Message:   "بنچمارک آپ‌استریم‌ها شروع نشد: وضعیت آن روی نود ذخیره نشد؛ فضای دیسک و وضعیت نود را بررسی کنید.",
 			Upstreams: []BenchmarkUpstreamResult{},
 		})
@@ -414,36 +467,46 @@ func (a *Agent) runBenchmark(conn *panelConnection, id string, upstreams []strin
 		message = "بنچمارک آپ‌استریم‌ها ناموفق بود: هیچ آپ‌استریمی به کوئری DNS پاسخ نداد؛ اتصال خروجی نود و آپ‌استریم‌ها را بررسی کنید."
 	}
 
-	// Probing is done: free the instance-wide slot before
-	// persisting, so a fresh directive arriving in between is
-	// not refused busy by a run that already finished.
+	// Round 18: persist the terminal state FIRST, under
+	// benchmarkMu, and free the instance-wide slot only after
+	// the persist. The old order freed the slot first and then
+	// did an unlocked load-check-save: a fresh directive could
+	// be accepted in between and persist its running record,
+	// which the old run's save then overwrote with its terminal
+	// state -- the new request vanished from the dedupe record
+	// and its own finish found a foreign id and persisted
+	// nothing. Holding the slot across the (fast, local) persist
+	// only refuses a directive that arrives in that instant as
+	// busy, honestly and deduped.
+	// Persist only over our own running record: a stuck-running
+	// expiry must not be overwritten by a late finish.
 	a.benchmarkMu.Lock()
-	if a.benchmarkRunning[conn.name] == id {
-		delete(a.benchmarkRunning, conn.name)
+	if benchmarkBeforeTerminalPersist != nil {
+		benchmarkBeforeTerminalPersist()
 	}
-	a.benchmarkMu.Unlock()
-	// Persist the terminal state only over our own running
-	// record: a stuck-running expiry (or a newer request after
-	// it) must not be overwritten by a late finish.
 	now := time.Now().Unix()
 	if st, err := loadBenchmarkState(conn.cfg.benchmarkStatePath()); err == nil &&
 		st != nil && st.ID == id && st.State == "running" {
 		st.State = state
 		st.Message = message
-		st.UpdatedAt = now
+		st.UpdatedAt = now + st.ClockOffsetSec
 		st.Upstreams = results
 		if err := saveBenchmarkState(conn.cfg.benchmarkStatePath(), st); err != nil {
 			log.Printf("[Node] panel %s: saving benchmark result failed: %v", conn.label(), err)
 		}
 	}
+	if a.benchmarkRunning[conn.name] == id {
+		delete(a.benchmarkRunning, conn.name)
+	}
+	a.benchmarkMu.Unlock()
 	log.Printf("[Node] panel %s: benchmark %s %s", conn.label(), id, state)
 
 	// Report the terminal result immediately instead of waiting
 	// for the next cadence heartbeat. Serialise with this
 	// connection's regular heartbeat on opMu (the run that
 	// accepted the directive may still hold it): waiting here
-	// blocks nothing else — the slot is freed and the result is
-	// already persisted — and the panel reliably sees
+	// blocks nothing else — the result is already persisted and
+	// the slot freed — and the panel reliably sees
 	// running -> terminal instead of only the terminal state on
 	// the next cadence.
 	conn.opMu.Lock()

@@ -117,8 +117,10 @@ class CustomizationTest(unittest.TestCase):
         edu_rows = self.last_markup()
         edu_texts = [b["text"] for row in edu_rows for b in row]
         self.assertTrue(any("اعتماد ما" in t for t in edu_texts))
+        # Support row is single: DNS trial defaults off, so
+        # no dead test button beside it.
         self.assertEqual([len(row) for row in rows[:6]],
-                         [1, 2, 2, 1, 1, 1])
+                         [1, 2, 1, 1, 1, 1])
         self.assertTrue(any(b.get("style") == "success"
                             for row in rows for b in row))
         self.transport.calls.clear()

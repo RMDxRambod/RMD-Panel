@@ -13,13 +13,13 @@ interface Platform {
 
 // Step text lives in i18n as guide.<key>.s1…sN so FA and EN stay in lockstep.
 const PLATFORMS: Platform[] = [
-  { key: 'ps', steps: 5, values: ['ip'] },
-  { key: 'xbox', steps: 5, values: ['ip'] },
-  { key: 'switch', steps: 5, values: ['ip'] },
-  { key: 'android', steps: 4, values: ['dot'] },
-  { key: 'ios', steps: 5, values: ['ip', 'doh'] },
-  { key: 'win', steps: 6, values: ['ip', 'doh'] },
-  { key: 'router', steps: 4, values: ['ip'] },
+  { key: 'ps', steps: 5, values: ['ip', 'ip2'] },
+  { key: 'xbox', steps: 5, values: ['ip', 'ip2'] },
+  { key: 'switch', steps: 5, values: ['ip', 'ip2'] },
+  { key: 'android', steps: 4, values: ['dot', 'ip', 'ip2'] },
+  { key: 'ios', steps: 5, values: ['ip', 'ip2', 'doh'] },
+  { key: 'win', steps: 6, values: ['ip', 'ip2', 'doh'] },
+  { key: 'router', steps: 4, values: ['ip', 'ip2'] },
 ]
 
 function ValueRow({ label, value, missing }: { label: string; value: string; missing: string }) {
@@ -49,12 +49,16 @@ export default function Guide() {
   if (error && !cfg) return <Alert type="error" showIcon title={errText(error, t('shared.failed'))} action={<Button size="small" onClick={() => void refetch()}>{t('common.retry')}</Button>} />
   if (!cfg) return <Card loading />
 
-  const ip = cfg.server?.public_ip ?? ''
+  // Primary comes from dns_primary (the serving node's address
+  // the backend resolved), never the raw public_ip setting,
+  // which may be unset or a different address entirely.
+  const ip = cfg.dns_primary ?? ''
   // The DoT/DoH name is the only one the 853 certificate is guaranteed to cover.
   const dot = cfg.tls?.dot_domain || cfg.tls?.domain || ''
   const doh = cfg.doh_url ?? ''
-  // Secondary is the second node's IP from the backend, or a repeat
-  // of the primary — never a public resolver.
+  // Secondary is the serving node's alternate IP from the
+  // backend, or a repeat of the primary — never a public
+  // resolver and never another node's address.
   const ip2 = cfg.dns_secondary || ip
   const val: Record<Value, string> = { ip, ip2, dot, doh }
   const label: Record<Value, string> = { ip: t('guide.valIp'), ip2: t('guide.valIp2'), dot: t('guide.valDot'), doh: t('guide.valDoh') }

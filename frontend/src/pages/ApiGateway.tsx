@@ -379,6 +379,7 @@ function ScopedKeysCard() {
         <Space wrap align="start">
           <Input value={name} disabled={create.isPending} onChange={(e) => setName(e.target.value)} placeholder={L('Key name (e.g. my bot)', 'نام کلید (مثلاً ربات من)')} style={{ width: '100%', maxWidth: 200 }} />
           <Select
+            aria-label={L('Scopes', 'دسترسی‌ها (scope)')}
             mode="multiple"
             value={scopes}
             onChange={setScopes}
@@ -475,8 +476,9 @@ function ScopedKeysCard() {
           <div>
             <Typography.Text>{L('Scopes', 'دسترسی‌ها (scope)')}</Typography.Text>
             <Select
+              aria-label={L('Scopes', 'دسترسی‌ها (scope)')}
               mode="multiple"
-              value={editScopes}
+            value={editScopes}
               onChange={setEditScopes}
               style={{ width: '100%' }}
               options={API_SCOPES.map((s) => ({ value: s, label: s }))}
@@ -690,6 +692,7 @@ function WebhooksCard() {
           <Input value={name} onChange={(e) => setName(e.target.value)} placeholder={L('Name (optional)', 'نام (اختیاری)')} style={{ width: 170 }} />
           <Input value={url} onChange={(e) => setUrl(e.target.value)} dir="ltr" placeholder="https://example.com/hook" style={{ width: '100%', maxWidth: 280 }} />
           <Select
+            aria-label={L('Events', 'رویدادها')}
             mode="multiple"
             value={events}
             onChange={setEvents}
@@ -822,8 +825,9 @@ function WebhooksCard() {
           <div>
             <Typography.Text>{L('Events', 'رویدادها')}</Typography.Text>
             <Select
+              aria-label={L('Events', 'رویدادها')}
               mode="multiple"
-              value={editEvents}
+            value={editEvents}
               onChange={setEditEvents}
               style={{ width: '100%' }}
               options={WEBHOOK_EVENTS.map((e) => ({ value: e, label: e }))}

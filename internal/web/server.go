@@ -2177,23 +2177,18 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		pubIP := ws.settings.GetPublicIP()
-		if pubIP == "" || pubIP == "127.0.0.1" || pubIP == "0.0.0.0" {
-			reqHost := r.Host
-			if h, _, err := net.SplitHostPort(r.Host); err == nil {
-				reqHost = h
-			}
-			if reqHost != "" && reqHost != "127.0.0.1" && reqHost != "localhost" && reqHost != "0.0.0.0" {
-				pubIP = reqHost
-			}
-		}
+		// Plain DNS is an IP or nothing (round 18): never fall
+		// back to the request Host (a hostname) or 127.0.0.1 as
+		// the advertised DNS address.
+		pubIP := usableNodeIP(ws.settings.GetPublicIP())
 
-		_, dnsSecondary := ws.dnsPairForClient(nil, pubIP)
+		dnsPrimary, dnsSecondary := ws.dnsPairForClient(nil, pubIP)
 		allowedPlans, _ := ws.allowedPlans()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"clients":       ws.clientViewsFor(r, list),
 			"allow_all":     ws.clients.IsAllowAll(),
 			"public_ip":     pubIP,
+			"dns_primary":   dnsPrimary,
 			"dns_secondary": dnsSecondary,
 			"allowed_plans": allowedPlans,
 		})
