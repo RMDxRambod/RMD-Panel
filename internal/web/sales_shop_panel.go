@@ -512,42 +512,11 @@ func (ws *WebServer) sweepResellerBotClients(r *database.Reseller) {
 	}
 	changed := false
 	for clientID := range markers {
-		c, err := ws.db.GetClientRaw(clientID)
-		if err != nil {
-			continue
-		}
-		if c.OwnerResellerID == r.ID {
-			// Renewal of an already-owned client: the gateway
-			// config must still bump so nodes see the new expiry.
-			ws.trackResellerUserBilling(c.ID, r.ID, time.Now().Unix())
-			changed = true
-			continue
-		}
-		if c.OwnerResellerID != "" {
-			continue
-		}
-		if trialMarkers[clientID] {
-			scoped := false
-			for _, field := range strings.Fields(c.Note) {
-				if strings.HasPrefix(field, "tg-trial:"+r.ID+":") {
-					scoped = true
-				}
-			}
-			if !scoped {
-				continue // master/other-scope trial: not ours to take
-			}
-		}
-		c.OwnerResellerID = r.ID
-		if c.NodeID == "" {
-			if nodes := ws.allowedNodeIDsFor(r); len(nodes) > 0 {
-				c.NodeID = nodes[0]
-			}
-		}
-		if err := ws.db.SaveClient(*c); err == nil {
-			ws.trackResellerUserBilling(c.ID, r.ID, time.Now().Unix())
-			// Round 16: pre-assignment usage must not count
-			// against a manual panel's cap.
-			_ = ws.baselineManualClient(r.ID, c.ID, time.Now().Unix())
+		// Round 20: fresh mutation + baseline atomic against
+		// billing (adoptResellerBotClient under paygMu) — the
+		// old stale whole-record save plus post-save baseline
+		// both raced concurrent edits and the billing sweep.
+		if ws.adoptResellerBotClient(r, clientID, trialMarkers[clientID], time.Now().Unix()) {
 			changed = true
 		}
 	}
@@ -1992,9 +1961,7 @@ func (rt *salesBotRuntime) createPanelOrderProductCoupon(u *salesBotUser, kind, 
 		rt.saveState()
 		payURL, note, err := rt.startOnlinePayment(order, gatewayID)
 		if err != nil {
-			rt.releaseWalletShare(order)
-			rt.releaseCouponUse(order)
-			delete(rt.state.Orders, order.ID)
+			rt.discardOrderAfterFailedStart(order)
 			rt.saveState()
 			return nil, "", "", err
 		}
@@ -2012,9 +1979,7 @@ func (rt *salesBotRuntime) createPanelOrderProductCoupon(u *salesBotUser, kind, 
 			return nil, "", "", &checkoutError{"wallet_low"}
 		}
 		if err := rt.saveState(); err != nil {
-			rt.releaseWalletShare(order)
-			rt.releaseCouponUse(order)
-			delete(rt.state.Orders, order.ID)
+			rt.discardOrderAfterFailedStart(order)
 			rt.noteError("panel receipt save failed: %v", err)
 			return nil, "", "", &checkoutError{"receipt_save_failed"}
 		}

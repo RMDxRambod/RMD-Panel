@@ -26,7 +26,18 @@ var (
 	mu       sync.Mutex
 	lastStat []byte    // raw /proc/stat first line from the previous call
 	lastTime time.Time // when it was read
+	lastPct  float64   // last computed utilization
+	havePct  bool
 )
+
+// cpuMinSampleInterval is the shortest window a CPU delta is
+// computed over (round 20). /proc/stat counters tick at ~10ms;
+// callers polling microseconds apart (two panel heartbeats on a
+// multi-panel node, the stats sampler racing a heartbeat) used
+// to difference a 1-jiffy window and report a confident 100%
+// on an idle box. Inside the window the last computed value is
+// returned and the baseline is left untouched.
+const cpuMinSampleInterval = 500 * time.Millisecond
 
 // CPUPercent returns machine-wide CPU utilization (0-100) as the busy-time
 // delta between this call and the previous one. The first call establishes
@@ -66,6 +77,14 @@ func CPUPercent() float64 {
 	now := time.Now()
 	mu.Lock()
 	prevStat, prevTime := lastStat, lastTime
+	if prevStat != nil && now.Sub(prevTime) < cpuMinSampleInterval {
+		pct, have := lastPct, havePct
+		mu.Unlock()
+		if have {
+			return pct
+		}
+		return 0
+	}
 	lastStat = []byte(line)
 	lastTime = now
 	mu.Unlock()
@@ -110,6 +129,9 @@ func CPUPercent() float64 {
 	if pct > 100 {
 		pct = 100
 	}
+	mu.Lock()
+	lastPct, havePct = pct, true
+	mu.Unlock()
 	return pct
 }
 

@@ -41,6 +41,9 @@ def ready_gateway(**overrides):
         "doh_enabled": 1, "dot_enabled": 1,
         "doh_running": 1, "dot_running": 1,
         "transports_available": 1, "transports_error": "",
+        "enabled": 1, "approval_status": "approved",
+        "last_heartbeat_at": NOW,
+        "last_health_status": "serving", "last_error": "",
     }
     gw.update(overrides)
     return gw
@@ -460,6 +463,10 @@ class PrivateDnsPanelTest(unittest.TestCase):
         self.seed_reseller("res1", "ownres")
         self.seed_reseller("res2", "otherres")
         self.seed_gateway("gw-own", owner="res1")
+        self.execute(
+            "INSERT INTO nodes(id,gateway_id,tenant_id,name,"
+            "created_at,updated_at) VALUES('node-own','gw-own',"
+            "'tenant-own','Own',?,?)", (NOW, NOW))
         rc = self.reseller_client("ownres")
         body = rc.get("/reseller/nodes")["body"]
         self.assertIn("DoH / DoT", body)

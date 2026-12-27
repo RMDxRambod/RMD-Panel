@@ -2837,7 +2837,7 @@ def process_auto_receipts(app, conn, transport=None):
                 lang = buyer[0] if buyer and buyer[0] in ("fa", "en") \
                     else "fa"
                 try:
-                    _order, text = approve_order(
+                    _order, text, _already = approve_order_ex(
                         app, conn, order["id"], "auto-receipt",
                         lang=lang)
                     conn.execute(
@@ -2886,36 +2886,36 @@ def process_auto_receipts(app, conn, transport=None):
                         now=now)
                     conn.commit()
                     continue
-                approved += 1
-                done += 1
+                if not _already:
+                    approved += 1
+                    done += 1
                 post_trust_purchase(app, conn, _order)
                 # Record the delivery outcome on the order: an
                 # approved status alone must never read as
                 # "delivered in the bot" (the mini-app and the
                 # panel key their success copy off delivered_at).
                 if settings.get("token") and text:
-                    try:
-                        bot.send(
-                            settings["token"],
-                            order["telegram_user_id"], text,
-                            effect_id=effect_id_for(
-                                settings,
-                                order_effect_section(
-                                    order["kind"])))
-                    except Exception as exc:
-                        conn.execute(
-                            "UPDATE sales_orders SET "
-                            "delivery_error=? WHERE id=?",
-                            (master._sanitize_bot_error(
-                                exc, settings["token"]),
-                             order["id"]))
-                    else:
-                        conn.execute(
-                            "UPDATE sales_orders SET "
-                            "delivered_at=?,delivery_error='' "
-                            "WHERE id=?",
-                            (app.now(), order["id"]))
+                    # Claim before sending: a concurrent manual
+                    # approve may already be delivering this
+                    # order; only the claim winner sends.
+                    claim_at = claim_order_delivery(
+                        conn, order["id"], app.now())
                     conn.commit()
+                    if claim_at is not None:
+                        try:
+                            bot.send(
+                                settings["token"],
+                                order["telegram_user_id"], text,
+                                effect_id=effect_id_for(
+                                    settings,
+                                    order_effect_section(
+                                        order["kind"])))
+                        except Exception as exc:
+                            release_order_delivery(
+                                conn, order["id"], claim_at,
+                                master._sanitize_bot_error(
+                                    exc, settings["token"]))
+                            conn.commit()
                 else:
                     conn.execute(
                         "UPDATE sales_orders SET "
@@ -5373,20 +5373,91 @@ def _emit_order_paid(conn, order_id, now):
                 order, {"master": True})}, now=now)
 
 
+def claim_order_delivery(conn, order_id, now, redeliver=False):
+    """Atomically claim the buyer delivery of an approved order.
+
+    Returns the claim timestamp, or None when another path
+    already claimed/delivered it. The conditional UPDATE is
+    the claim: concurrent approves (panel + bot + callback +
+    auto-receipt) may all hold the delivery text, but only
+    the claim winner may send it. Caller commits the claim
+    BEFORE sending; on send failure release_order_delivery
+    frees exactly this claim. ``redeliver`` is the explicit
+    admin resend: it CAS-claims over the previous
+    delivered_at value, so two concurrent redeliveries still
+    send once."""
+    now = int(now)
+    if not redeliver:
+        cur = conn.execute(
+            "UPDATE sales_orders SET delivered_at=?,"
+            "delivery_error='' WHERE id=? "
+            "AND status='approved' AND delivered_at IS NULL",
+            (now, order_id))
+        return now if cur.rowcount else None
+    row = conn.execute(
+        "SELECT delivered_at FROM sales_orders WHERE id=? "
+        "AND status='approved'", (order_id,)).fetchone()
+    if row is None:
+        return None
+    previous = row[0]
+    if previous is not None and int(previous) > now:
+        # A claim stamped ahead of now is a redelivery still
+        # in flight (see below), not a completed delivery.
+        return None
+    # Stamp the claim strictly past the previous value so a
+    # concurrent redeliver reading after this claim commits
+    # sees an in-flight claim instead of CAS-claiming over it
+    # and sending a second copy in the same second.
+    claim_at = now + 1 if previous is None else max(
+        now + 1, int(previous) + 1)
+    if previous is None:
+        cur = conn.execute(
+            "UPDATE sales_orders SET delivered_at=?,"
+            "delivery_error='' WHERE id=? "
+            "AND status='approved' AND delivered_at IS NULL",
+            (claim_at, order_id))
+    else:
+        cur = conn.execute(
+            "UPDATE sales_orders SET delivered_at=?,"
+            "delivery_error='' WHERE id=? "
+            "AND status='approved' AND delivered_at=?",
+            (claim_at, order_id, previous))
+    return claim_at if cur.rowcount else None
+
+
+def release_order_delivery(conn, order_id, claim_at, error=""):
+    """Free a delivery claim after a failed send (only the
+    exact claim this path took; a newer claim is untouched)."""
+    conn.execute(
+        "UPDATE sales_orders SET delivered_at=NULL,"
+        "delivery_error=? WHERE id=? AND delivered_at=?",
+        (str(error or "")[:300], order_id, int(claim_at)))
+
+
 def approve_order(app, conn, order_id, decided_by, lang="fa",
                   now=None):
-    """Approve + provision atomically. Returns (order, delivery_text).
+    order, delivery, _already = approve_order_ex(
+        app, conn, order_id, decided_by, lang=lang, now=now)
+    return order, delivery
 
-    Idempotent: approving an already-approved order returns its
-    delivery text again without provisioning twice. Caller commits
-    and sends the delivery text to the buyer.
-    """
+
+def approve_order_ex(app, conn, order_id, decided_by, lang="fa",
+                     now=None):
+    """Approve + provision atomically.
+
+    Returns (order, delivery_text, already_approved).
+    Idempotent: approving an already-approved order returns
+    its delivery text again without provisioning twice, with
+    already_approved=True so the caller can say so honestly
+    instead of claiming a fresh approval/delivery -- the
+    delivery itself still needs claim_order_delivery before
+    sending. Caller commits."""
     now = int(now or app.now())
     order = get_order(conn, order_id)
     if order is None:
         raise ProvisionError("سفارش پیدا نشد.")
     if order["status"] == "approved":
-        return order, _redelivery_text(app, conn, order, lang)
+        return order, _redelivery_text(app, conn, order, lang), True
     if order["status"] != "pending":
         raise ProvisionError("این سفارش در انتظار تأیید نیست.")
     claim = conn.execute(
@@ -5394,6 +5465,14 @@ def approve_order(app, conn, order_id, decided_by, lang="fa",
         "status='pending' AND (decided_by='' OR decided_by IS NULL)",
         (decided_by, order_id))
     if claim.rowcount == 0:
+        # Lost the race: the winner's transaction has landed
+        # by the time this UPDATE unblocks. An approved order
+        # is "already approved", never a false in-progress
+        # error; only a still-pending claimed row is that.
+        fresh = get_order(conn, order_id)
+        if fresh is not None and fresh["status"] == "approved":
+            return fresh, _redelivery_text(
+                app, conn, fresh, lang), True
         raise ProvisionError("این سفارش در حال تأیید است.")
     offer = None
     snap = order["offer_snapshot"] if "offer_snapshot" in \
@@ -5413,8 +5492,9 @@ def approve_order(app, conn, order_id, decided_by, lang="fa",
         raise ProvisionError("این پلن دیگر وجود ندارد.")
     owner = order["owner"]
     try:
-        return _approve_claimed(app, conn, order, offer, owner,
-                                decided_by, lang, now)
+        approved, delivery = _approve_claimed(
+            app, conn, order, offer, owner, decided_by, lang, now)
+        return approved, delivery, False
     except Exception:
         conn.execute(
             "UPDATE sales_orders SET decided_by='' WHERE id=? AND "
@@ -11228,7 +11308,7 @@ class DnsSalesBot:
             return
         buyer_lang = self.lang_of(conn, order["telegram_user_id"])
         try:
-            order, delivery = approve_order(
+            order, delivery, already = approve_order_ex(
                 self.app, conn, order_id,
                 "telegram:%s" % user_id, lang=buyer_lang)
         except ProvisionError as exc:
@@ -11241,42 +11321,49 @@ class DnsSalesBot:
                 kb([btn(tr(lang, "back"), "ds:adm:pending")]),
                 message_id)
             return
-        self._log(conn, user_id, "order_approve", order_id)
+        if not already:
+            self._log(conn, user_id, "order_approve", order_id)
         conn.commit()
         post_trust_purchase(self.app, conn, order)
         if self.scope == MAIN:
             check_panel_cap_alert(self.app, conn,
                                   transport=self.transport)
             conn.commit()
+        # Atomic delivery claim: a concurrent approve (panel /
+        # another admin / auto-receipt) that claimed first is
+        # the one that sends; this tap sends nothing again.
+        claim_at = claim_order_delivery(
+            conn, order_id, self.app.now())
+        conn.commit()
         delivered = False
-        try:
-            self.send(
-                token, order["telegram_user_id"],
-                "🧾 <code>%s</code>\n\n%s" % (
-                    esc(order_code(order["id"])), delivery),
-                kb([btn(tr(buyer_lang, "menu"), "ds:menu")]),
-                effect_id=self._effect(
-                    settings,
-                    order_effect_section(order["kind"])))
-            delivered = True
-        except RuntimeError as exc:
-            conn.execute(
-                "UPDATE sales_orders SET delivery_error=? WHERE id=?",
-                (str(exc)[:300], order_id))
-            conn.commit()
-        if delivered:
-            conn.execute(
-                "UPDATE sales_orders SET delivered_at=?,"
-                "delivery_error='' WHERE id=?",
-                (self.app.now(), order_id))
-            conn.commit()
+        if claim_at is not None:
+            try:
+                self.send(
+                    token, order["telegram_user_id"],
+                    "🧾 <code>%s</code>\n\n%s" % (
+                        esc(order_code(order["id"])), delivery),
+                    kb([btn(tr(buyer_lang, "menu"), "ds:menu")]),
+                    effect_id=self._effect(
+                        settings,
+                        order_effect_section(order["kind"])))
+                delivered = True
+            except RuntimeError as exc:
+                release_order_delivery(
+                    conn, order_id, claim_at, str(exc)[:300])
+                conn.commit()
+        if already or claim_at is None:
+            note = ("✅ سفارش %s قبلاً تأیید و تحویل شده بود؛ "
+                    "چیزی دوباره ارسال نشد."
+                    % order_code(order_id))
+        elif delivered:
+            note = ("✅ سفارش %s تأیید و تحویل شد."
+                    % order_code(order_id))
+        else:
+            note = ("✅ سفارش %s تأیید شد، ولی ارسال به خریدار "
+                    "ناموفق بود؛ از پنل دوباره تحویل دهید."
+                    % order_code(order_id))
         self.present(
-            token, chat_id,
-            esc("✅ سفارش %s تأیید و تحویل شد.%s" % (
-                order_code(order_id),
-                "" if delivered else
-                " (ارسال به خریدار ناموفق بود؛ از پنل دوباره "
-                "تحویل دهید.)")),
+            token, chat_id, esc(note),
             kb([btn(tr(lang, "pending_orders"), "ds:adm:pending")],
                [btn(tr(lang, "menu"), "ds:menu")]),
             message_id)
@@ -12356,9 +12443,7 @@ class DnsSalesBot:
                 % buyer_error_text(exc, lang)),
                 kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
             return
-        conn.execute(
-            "UPDATE sales_orders SET delivered_at=? WHERE id=?",
-            (self.app.now(), order["id"]))
+        claim_order_delivery(conn, order["id"], self.app.now())
         conn.commit()
         post_trust_purchase(self.app, conn, order)
         self.present(
@@ -12410,6 +12495,42 @@ class DnsSalesBot:
                               user_id, message_id):
             return
         amount, offer = self._pay_amount(conn, data, settings, user_id)
+        if data.get("kind") not in ("panel_wallet", "wallet") \
+                and not offer_sellable(
+                    conn, self.scope, offer,
+                    telegram_user_id=user_id,
+                    renew_reseller_id=data.get(
+                        "renew_reseller_id", ""),
+                    now=self.app.now()):
+            self.present(token, chat_id, esc(
+                "این پلن دیگر فعال نیست." if lang == "fa"
+                else "This plan is no longer available."),
+                kb([btn(tr(lang, "menu"), "ds:menu")]),
+                message_id)
+            return
+        # Claim the checkout session atomically BEFORE creating
+        # the order: a double-tap on the gateway button used to
+        # create two orders (and deduct a split wallet share
+        # twice), because the session was only cleared after
+        # the payment link came back. The claim commits with
+        # the order; a creation failure rolls both back and
+        # restores the session for a retry.
+        claimed = self.claim_session(
+            conn, user_id, "choosing_payment")
+        if claimed is None or claimed.get("kind") != \
+                data.get("kind") or claimed.get("offer_id") != \
+                data.get("offer_id") or claimed.get("amount") != \
+                data.get("amount"):
+            conn.rollback()
+            self.present(token, chat_id, esc(
+                "این خرید قبلاً انجام شده است؛ سفارش‌ها را "
+                "ببینید." if lang == "fa" else
+                "This purchase was already processed."),
+                kb([btn(tr(lang, "orders"), "ds:orders")],
+                   [btn(tr(lang, "menu"), "ds:menu")]),
+                message_id)
+            return
+        data = claimed
         if data.get("kind") == "panel_wallet":
             try:
                 order = create_panel_wallet_order(
@@ -12442,18 +12563,6 @@ class DnsSalesBot:
                     message_id)
                 return
         else:
-            if not offer_sellable(
-                    conn, self.scope, offer,
-                    telegram_user_id=user_id,
-                    renew_reseller_id=data.get(
-                        "renew_reseller_id", ""),
-                    now=self.app.now()):
-                self.present(token, chat_id, esc(
-                    "این پلن دیگر فعال نیست." if lang == "fa"
-                    else "This plan is no longer available."),
-                    kb([btn(tr(lang, "menu"), "ds:menu")]),
-                    message_id)
-                return
             try:
                 order = create_order(
                     conn, self.scope, offer, user_id,
@@ -12497,6 +12606,11 @@ class DnsSalesBot:
             # not held by the dead checkout.
             reject_order(conn, order["id"], "gateway",
                          now=self.app.now())
+            # The dead checkout must not eat the purchase
+            # session: restore it so another method can be
+            # chosen without restarting the whole flow.
+            self.set_session(conn, user_id, "choosing_payment",
+                             data)
             conn.commit()
             self.present(token, chat_id, esc(
                 "ساخت لینک پرداخت ناموفق بود؛ روش دیگری را "
@@ -14600,6 +14714,7 @@ def process_auto_renew(app, conn, transport=None):
                 pending_exempt=True)
             approve_order(app, conn, order["id"], "auto_renew",
                           now=now)
+            claim_order_delivery(conn, order["id"], now)
         except ProvisionError:
             conn.rollback()
             continue
@@ -15210,7 +15325,12 @@ def _orders_html(app, conn, lang, owner, base, csrf, req):
            "رد گروهی انتخاب‌شده‌ها", table))
 
 
-def _deliver_from_panel(app, conn, owner, order, delivery):
+def _deliver_from_panel(app, conn, owner, order, delivery,
+                        redeliver=False):
+    """Send the delivery text once. Returns True when this
+    path sent it, "already" when a concurrent path claimed
+    the delivery first (nothing was sent here), False on a
+    real send failure (claim released for redelivery)."""
     settings = settings_for(app, conn, owner)
     if not settings or not settings["token"] or not delivery:
         conn.execute(
@@ -15219,6 +15339,14 @@ def _deliver_from_panel(app, conn, owner, order, delivery):
              settings.get("token") else "empty delivery text",
              order["id"]))
         return False
+    claim_at = claim_order_delivery(
+        conn, order["id"], app.now(), redeliver=redeliver)
+    if claim_at is None:
+        conn.rollback()
+        return "already"
+    # Commit the claim before the network send so a concurrent
+    # approve/redeliver sees it and does not send twice.
+    conn.commit()
     bot = DnsSalesBot(app, owner,
                       transport=app.telegram_transport())
     lang = bot.lang_of(conn, order["telegram_user_id"])
@@ -15231,16 +15359,11 @@ def _deliver_from_panel(app, conn, owner, order, delivery):
                      settings,
                      order_effect_section(order["kind"])))
     except RuntimeError as exc:
-        conn.execute(
-            "UPDATE sales_orders SET delivery_error=? WHERE id=?",
-            (master._sanitize_bot_error(exc, settings["token"]),
-             order["id"]))
+        release_order_delivery(
+            conn, order["id"], claim_at,
+            master._sanitize_bot_error(exc, settings["token"]))
         return False
-    conn.execute(
-        "UPDATE sales_orders SET delivered_at=?,delivery_error='' "
-        "WHERE id=?", (app.now(), order["id"]))
     return True
-
 
 def _offer_form_submitted(req, creating):
     """Submitted offer-form values for re-rendering the filled
@@ -15486,7 +15609,7 @@ def handle_order_action(app, req, conn, owner, base, order_id,
         bot = DnsSalesBot(app, owner)
         buyer_lang = bot.lang_of(conn, order["telegram_user_id"])
         try:
-            order, delivery = approve_order(
+            order, delivery, already = approve_order_ex(
                 app, conn, order_id, "panel", lang=buyer_lang)
         except ProvisionError as exc:
             conn.rollback()
@@ -15496,8 +15619,9 @@ def handle_order_action(app, req, conn, owner, base, order_id,
                  % exc) if en else
                 ("تأیید انجام نشد: %s. سفارش همچنان در انتظار "
                  "است." % exc))
-        log_admin(conn, owner, "panel", "order_approve", order_id,
-                  now=app.now())
+        if not already:
+            log_admin(conn, owner, "panel", "order_approve",
+                      order_id, now=app.now())
         conn.commit()
         post_trust_purchase(app, conn, order)
         delivered = _deliver_from_panel(
@@ -15508,9 +15632,13 @@ def handle_order_action(app, req, conn, owner, base, order_id,
                                   transport=app.telegram_transport())
             conn.commit()
         # Approved is not delivered: when the bot send failed
-        # (or no token), say so instead of the delivered flash.
+        # (or no token), say so instead of the delivered flash;
+        # a concurrent approve that already delivered is named
+        # as such, never as this click's fresh delivery.
         return master.redirect(
             req, base + "?tab=stats&msg=" + (
+                "sales_already_approved"
+                if already or delivered == "already" else
                 "sales_approved" if delivered else
                 "sales_approved_undelivered"))
     if action == "redeliver":
@@ -15523,8 +15651,18 @@ def handle_order_action(app, req, conn, owner, base, order_id,
         bot = DnsSalesBot(app, owner)
         buyer_lang = bot.lang_of(conn, order["telegram_user_id"])
         delivery = _redelivery_text(app, conn, order, buyer_lang)
-        if not delivery or not _deliver_from_panel(
-                app, conn, owner, order, delivery):
+        result = _deliver_from_panel(
+            app, conn, owner, order, delivery,
+            redeliver=True) if delivery else False
+        if result == "already":
+            conn.commit()
+            return _sales_error(
+                req, owner, base,
+                "This order is already being redelivered; "
+                "nothing was sent twice." if en else
+                "این سفارش همین حالا در حال ارسال دوباره است؛ "
+                "چیزی دوبار ارسال نشد.")
+        if not result:
             conn.commit()
             return _sales_error(
                 req, owner, base,
@@ -15701,6 +15839,11 @@ def _sales_flash(req, lang):
         "sales_saved": ("Saved." if en else "ذخیره شد."),
         "sales_approved": ("Order approved and delivered."
                            if en else "سفارش تأیید و تحویل شد."),
+        "sales_already_approved": (
+            "This order was already approved and delivered; "
+            "nothing was sent again." if en else
+            "این سفارش قبلاً تأیید و تحویل شده بود؛ چیزی "
+            "دوباره ارسال نشد."),
         "sales_rejected": ("Receipt rejected." if en
                            else "رسید رد شد."),
         "plans_over_20": (
@@ -16334,12 +16477,9 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
         # Claim the delivery atomically: a concurrent callback
         # that also verified (and got the redelivery text from
         # approve_order) must not send the same delivery twice.
-        claim = conn.execute(
-            "UPDATE sales_orders SET delivered_at=? WHERE id=? "
-            "AND delivered_at IS NULL",
-            (app.now(), order_id))
+        claim_at = claim_order_delivery(conn, order_id, app.now())
         conn.commit()
-        if claim.rowcount:
+        if claim_at is not None:
             try:
                 bot.send(token, order["telegram_user_id"],
                          "🧾 <code>%s</code>\n\n%s" % (
@@ -16355,18 +16495,12 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
                 # callback / admin redelivery can deliver, and
                 # record why -- the page below must not claim
                 # a delivery that never landed.
-                conn.execute(
-                    "UPDATE sales_orders SET delivered_at=NULL,"
-                    "delivery_error=? WHERE id=?",
-                    (master._sanitize_bot_error(exc, token),
-                     order_id))
+                release_order_delivery(
+                    conn, order_id, claim_at,
+                    master._sanitize_bot_error(exc, token))
                 conn.commit()
             else:
                 delivered = True
-                conn.execute(
-                    "UPDATE sales_orders SET delivery_error='' "
-                    "WHERE id=?", (order_id,))
-                conn.commit()
             bot.notify_admin_order(conn, settings, token, order)
         else:
             delivery_claimed_elsewhere = True
@@ -17989,7 +18123,7 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                         failed += 1
                     continue
                 try:
-                    order, delivery = approve_order(
+                    order, delivery, already = approve_order_ex(
                         app, conn, oid, "panel",
                         lang=buyer_lang(
                             conn, scope,
@@ -18000,9 +18134,14 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                     continue
                 conn.commit()
                 post_trust_purchase(app, conn, order)
-                if _deliver_from_panel(app, conn, scope, order,
-                                       delivery):
+                result = _deliver_from_panel(
+                    app, conn, scope, order, delivery)
+                if result is True:
                     done += 1
+                elif result == "already" or already:
+                    # Another path claimed/confirmed delivery;
+                    # not this bulk run's success to claim.
+                    failed += 1
                 else:
                     # Approved but not delivered is not "done".
                     undelivered += 1

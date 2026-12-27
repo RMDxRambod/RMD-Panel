@@ -10,11 +10,41 @@ import (
 	"sync"
 )
 
-// PeerIP is the address of the immediate TCP peer, without its port.
+// CanonicalIP returns the one canonical spelling of an IP
+// address (round 20): IPv4-mapped IPv6 becomes dotted IPv4,
+// IPv6 is compressed/lowercase, brackets and zone are stripped.
+// Rate-limit buckets, IP bindings and last-seen records key on
+// this form, so the same client cannot split its budget (or
+// dodge a binding) by presenting a different spelling of the
+// same address. "" when unparseable.
+func CanonicalIP(raw string) string {
+	v := strings.TrimSpace(raw)
+	if host, _, err := net.SplitHostPort(v); err == nil {
+		v = host
+	}
+	v = strings.Trim(v, "[]")
+	if i := strings.Index(v, "%"); i >= 0 {
+		v = v[:i]
+	}
+	ip := net.ParseIP(v)
+	if ip == nil {
+		return ""
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String()
+	}
+	return ip.String()
+}
+
+// PeerIP is the address of the immediate TCP peer, without its port,
+// in canonical form when it parses.
 func PeerIP(r *http.Request) string {
 	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil || peer == "" {
-		return strings.TrimSpace(r.RemoteAddr)
+		peer = strings.TrimSpace(r.RemoteAddr)
+	}
+	if canon := CanonicalIP(peer); canon != "" {
+		return canon
 	}
 	return peer
 }
@@ -84,6 +114,9 @@ func isDeclaredProxy(addr string) bool {
 	if ip == nil {
 		return false
 	}
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
 	for cidr := range trustedProxyAllowlist.ips {
 		if _, ipnet, err := net.ParseCIDR(cidr); err == nil && ipnet.Contains(ip) {
 			return true
@@ -126,11 +159,11 @@ func ClientIP(r *http.Request) string {
 			if isDeclaredProxy(cand) {
 				continue // our own proxy hop; keep walking left
 			}
-			return cand
+			return CanonicalIP(cand)
 		}
 	}
 	if rip := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(rip) != nil && !isDeclaredProxy(rip) {
-		return rip
+		return CanonicalIP(rip)
 	}
 	return peer
 }

@@ -1986,6 +1986,12 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 					return err
 				}
 				c.AllowedIPs = ips
+			} else if len(c.AllowedIPs) > c.MaxClients {
+				// Round 20: lowering the cap trims the excess
+				// (newest kept) instead of leaving the account
+				// over its own limit until the next registration.
+				c.AllowedIPs = append([]string(nil),
+					c.AllowedIPs[len(c.AllowedIPs)-c.MaxClients:]...)
 			}
 			if in.Days > 0 {
 				expiry := now + int64(in.Days)*86400

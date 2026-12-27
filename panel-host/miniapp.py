@@ -869,8 +869,11 @@ class MiniApp:
         cap = int(user["traffic_cap_bytes"] or 0)
         url = dns_sales.subscription_url(self.app, conn, user,
                                          self.scope)
+        no_password = master.ip_register_no_password(conn)
         password = ""
-        if not user["reg_password_hash"] and \
+        if no_password:
+            pass
+        elif not user["reg_password_hash"] and \
                 not user["reg_password_enc"]:
             # Authenticated owner of a legacy subscription: mint
             # the missing password here so they can see and use
@@ -919,6 +922,7 @@ class MiniApp:
             "dns_primary": dns_primary,
             "dns_secondary": dns_secondary,
             "reg_password": password,
+            "ip_register_no_password": no_password,
             "auto_renew": bool(user["auto_renew"])
             if "auto_renew" in user.keys() else False,
             "auto_renew_price": self._auto_renew_price(conn, user),
@@ -1090,6 +1094,8 @@ class MiniApp:
                 "texts": {}, "profile_layout": {},
                 "menu_layout": {}, "trust_channel": {},
                 "misc": {}, "panel": None,
+                "ip_register_no_password":
+                    master.ip_register_no_password(conn),
                 "is_main": self.scope == MAIN,
             }
         cfg = settings.get("config") or {}
@@ -1308,6 +1314,8 @@ class MiniApp:
                     "show_button") else {}),
             "misc": cfg.get("misc") or {},
             "panel": self._panel_json(conn, user["id"]),
+            "ip_register_no_password":
+                master.ip_register_no_password(conn),
             "is_main": self.scope == MAIN,
         }
         conn.commit()
@@ -1401,9 +1409,8 @@ class MiniApp:
                 conn.rollback()
                 raise MiniAppError(
                     "تحویل انجام نشد و مبلغ برگشت: %s" % exc)
-            conn.execute(
-                "UPDATE sales_orders SET delivered_at=? WHERE id=?",
-                (self.app.now(), order["id"]))
+            dns_sales.claim_order_delivery(
+                conn, order["id"], self.app.now())
             self._idem_checkpoint(conn, {
                 "status": "approved",
                 "order_code": dns_sales.order_code(order["id"]),
@@ -2155,24 +2162,33 @@ class MiniApp:
                 return result
             password = str(body.get("password") or "")
             expected = sub["reg_password_hash"] or ""
-            if not expected:
-                raise MiniAppError(
-                    "برای این اشتراک هنوز رمز ثبت IP ساخته نشده "
-                    "است؛ رمز را از فروشنده بگیرید. نیازی به ساخت "
-                    "دوبارهٔ اشتراک نیست.", 403)
-            if not password:
-                raise MiniAppError(
-                    "رمز ثبت IP را که از فروشنده گرفته‌اید وارد "
-                    "کنید.", 403)
-            if not hmac.compare_digest(
-                    master.node_secret_hash(password), expected):
-                raise MiniAppError("رمز ثبت IP اشتباه است.", 403)
+            no_password = master.ip_register_no_password(conn)
+            if not no_password:
+                if not expected:
+                    raise MiniAppError(
+                        "برای این اشتراک هنوز رمز ثبت IP ساخته نشده "
+                        "است؛ رمز را از فروشنده بگیرید. نیازی به ساخت "
+                        "دوبارهٔ اشتراک نیست.", 403)
+                if not password:
+                    raise MiniAppError(
+                        "رمز ثبت IP را که از فروشنده گرفته‌اید وارد "
+                        "کنید.", 403)
+                if not hmac.compare_digest(
+                        master.node_secret_hash(password), expected):
+                    raise MiniAppError("رمز ثبت IP اشتباه است.", 403)
             if master.user_status_key(sub, self.app.now()) != "active":
                 raise MiniAppError("این اشتراک فعال نیست.")
+            manual_ip = str(body.get("manual_ip") or "").strip()
             try:
-                current_ip = str(ipaddress.ip_address(req.ip))
+                addr = ipaddress.ip_address(manual_ip or req.ip)
+                if manual_ip and not addr.is_global:
+                    raise ValueError("not public")
+                current_ip = str(addr)
             except ValueError:
-                raise MiniAppError("IP شما خوانده نشد.")
+                raise MiniAppError(
+                    "این IP معتبر و عمومی نیست؛ IP ایران خودت را "
+                    "درست وارد کن." if manual_ip else
+                    "IP شما خوانده نشد.")
             action = str(body.get("ip_action") or "register")
             # Locked, fresh-row change (shared with the portal):
             # concurrent registrations no longer drop each
@@ -2645,7 +2661,7 @@ noSubs:"هنوز اشتراکی ندارید.<br>قدم بعدی: یک پلن گ
 buySub:"خرید اشتراک",activeShort:"فعال",inactiveShort:"غیرفعال/منقضی",
 daysLeft:" روز مانده",usage:"مصرف: ",of:" از ",registeredIps:"IP ثبت‌شده",
 delete:"حذف",deleteIpAria:"حذف IP {ip}",noRegisteredIp:"IP ثبت‌شده‌ای نیست.",subLink:"لینک اشتراک",copyLink:"📋 کپی لینک",open:"بازکردن",
-ipPassword:"رمز ثبت IP",registerIp:"ثبت IP من",replaceOldest:"جایگزینی قدیمی‌ترین",
+ipPassword:"رمز ثبت IP",registerIp:"ثبت IP من",replaceOldest:"جایگزینی قدیمی‌ترین",manualIp:"IP دستی (اختیاری — اگر لینک فیلتر است IP خودت را وارد کن)",
 renew:"🔁 تمدید",autoRenewOff:"🔕 خاموش‌کردن تمدید خودکار",
 autoRenewOn:"🔔 تمدید خودکار از کیف پول",resetIp:"🧹 بازنشانی IP",
 renewSubTitle:"تمدید اشتراک",noRenewPlan:"فعلاً پلنی برای تمدید فعال نیست.",
@@ -2781,7 +2797,7 @@ buySub:"Buy subscription",activeShort:"Active",
 inactiveShort:"Inactive/expired",daysLeft:" days left",usage:"Used: ",
 of:" of ",registeredIps:"Registered IPs",delete:"Delete",deleteIpAria:"Delete IP {ip}",noRegisteredIp:"No registered IP.",
 subLink:"Subscription link",copyLink:"📋 Copy link",open:"Open",
-ipPassword:"IP registration password",registerIp:"Register my IP",
+ipPassword:"IP registration password",registerIp:"Register my IP",manualIp:"Manual IP (optional — type your own IP if the link is filtered)",
 replaceOldest:"Replace oldest",renew:"🔁 Renew",
 autoRenewOff:"🔕 Turn off auto-renew",
 autoRenewOn:"🔔 Auto-renew from wallet",resetIp:"🧹 Reset IPs",
@@ -3251,10 +3267,16 @@ function vSubs(){
  '<span class="muted">'+t("subLink")+'</span><div class="mono">'+esc(s.subscription_url)+'</div>'+
  '<div class="row"><button class="ghost" onclick="copySub(\\''+s.id+'\\',\\'subscription_url\\')">'+t("copyLink")+'</button>'+
  '<a class="btn-link ghost" href="'+esc(s.subscription_url)+'" target="_blank" rel="noopener">'+t("open")+'</a></div>'+
+ '<label for="manual-ip-'+s.id+'">'+t("manualIp")+'</label>'+
+ '<div class="row"><input id="manual-ip-'+s.id+'" type="text" '+
+ 'dir="ltr" inputmode="decimal" autocomplete="off" '+
+ 'placeholder="203.0.113.10" style="flex:1;min-width:140px"></div>'+
+ ((data.ip_register_no_password||s.ip_register_no_password)?"":
  '<label for="pw-'+s.id+'">'+t("ipPassword")+'</label>'+
  '<div class="row"><input id="pw-'+s.id+'" type="password" '+
  'autocomplete="off" value="'+esc(s.reg_password||"")+'" '+
- 'placeholder="'+t("ipPassword")+'" style="flex:1;min-width:140px">'+
+ 'placeholder="'+t("ipPassword")+'" style="flex:1;min-width:140px"></div>')+
+ '<div class="row"> '+
  '<button onclick="registerIp(\\''+s.id+'\\')">'+t("registerIp")+'</button>'+
  (s.registered_ips.length>=s.max_clients?
   '<button class="ghost" onclick="confirmReplaceIp(\\''+s.id+'\\')">'+t("replaceOldest")+'</button>':"")+
@@ -3756,13 +3778,16 @@ window.transferWallet=()=>{
  'onclick="closeSheet()">'+t("cancel")+'</button>');};
 window.confirmTransfer=async(target,amount)=>{closeSheet();
  await simple("wallet/transfer",{target_id:target,amount:amount,confirm:true});};
+function ipNoPassword(id){const s=(data.subs||[]).find(x=>x.id===id);
+ return !!(data.ip_register_no_password||(s&&s.ip_register_no_password));}
+function manualIp(id){return (($("manual-ip-"+id)||{}).value||"").trim();}
 window.registerIp=id=>{
- if(!ipPassword(id))return invalidField("pw-"+id,t("enterIpPassword"));
+ if(!ipNoPassword(id)&&!ipPassword(id))return invalidField("pw-"+id,t("enterIpPassword"));
  return simple("sub/register-ip",
-  {sub_id:id,password:ipPassword(id)});};
+  {sub_id:id,password:ipPassword(id),manual_ip:manualIp(id)});};
 function ipPassword(id){return ($("pw-"+id)||{}).value||"";}
 window.confirmDeleteIp=(id,ip)=>{
- if(!ipPassword(id))return invalidField("pw-"+id,t("enterIpPassword"));
+ if(!ipNoPassword(id)&&!ipPassword(id))return invalidField("pw-"+id,t("enterIpPassword"));
  openSheet('<h2 style="margin:0 0 8px">'+t("deleteIpTitle")+'</h2>'+
  '<p class="muted">'+t("deleteIpText",{ip:esc(ip)})+'</p>'+
  '<button class="block" onclick="deleteIp(\\''+id+'\\',\\''+esc(ip)+'\\')">'+t("yesDelete")+'</button><br>'+
@@ -3770,9 +3795,9 @@ window.confirmDeleteIp=(id,ip)=>{
  'onclick="closeSheet()">'+t("cancel")+'</button>');};
 window.deleteIp=async(id,ip)=>{closeSheet();
  await simple("sub/register-ip",{sub_id:id,
-  password:ipPassword(id),ip_action:"delete:"+ip});};
+  password:ipPassword(id),manual_ip:manualIp(id),ip_action:"delete:"+ip});};
 window.confirmReplaceIp=id=>{
- if(!ipPassword(id))return invalidField("pw-"+id,t("enterIpPassword"));
+ if(!ipNoPassword(id)&&!ipPassword(id))return invalidField("pw-"+id,t("enterIpPassword"));
  const s=(data.subs||[]).find(x=>x.id===id);
  const oldest=s&&s.registered_ips[0];
  openSheet('<h2 style="margin:0 0 8px">'+t("replaceIpTitle")+'</h2>'+
@@ -3783,7 +3808,7 @@ window.confirmReplaceIp=id=>{
  'onclick="closeSheet()">'+t("cancel")+'</button>');};
 window.replaceIp=async id=>{closeSheet();
  await simple("sub/register-ip",{sub_id:id,
-  password:ipPassword(id),ip_action:"replace"});};
+  password:ipPassword(id),manual_ip:manualIp(id),ip_action:"replace"});};
 window.confirmResetIp=id=>{
  const s=(data.subs||[]).find(x=>x.id===id);
  if(!s||!s.registered_ips.length){toast(t("noRegisteredIp"),1);return;}

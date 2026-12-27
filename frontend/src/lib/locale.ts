@@ -126,3 +126,40 @@ export const statusLabel = (fa: boolean, value: unknown) => {
   const hit = LABELS[key.toLowerCase()]
   return hit ? (fa ? hit[1] : hit[0]) : key
 }
+
+// Private DNS certificate status (backend service.CertStatus*):
+// never render the raw machine value in either language.
+const CERT_STATUS: Record<string, [string, string]> = {
+  valid: ['Valid certificate', 'گواهی معتبر'],
+  missing: ['No certificate yet', 'هنوز گواهی ندارد'],
+  expired: ['Certificate expired', 'گواهی منقضی شده'],
+  listener_down: ['Certificate valid, DoT listener down', 'گواهی معتبر است ولی شنوندهٔ DoT خاموش است'],
+  unavailable: ['Certificate status unavailable', 'وضعیت گواهی در دسترس نیست'],
+}
+export const certStatusLabel = (fa: boolean, value: unknown): string => {
+  const key = String(value ?? '').trim().toLowerCase()
+  if (!key) return fa ? 'نامشخص' : 'Unknown'
+  const hit = CERT_STATUS[key]
+  return hit ? (fa ? hit[1] : hit[0]) : (fa ? `نامشخص (${key})` : `Unknown (${key})`)
+}
+
+// Node ACME status: "requested", "issuing:<domain>",
+// "issued:<domain>", "error:<detail>" (nodeagent transports.go).
+export const acmeStatusLabel = (fa: boolean, value: unknown): string => {
+  const raw = String(value ?? '').trim()
+  if (!raw) return fa ? 'درخواستی ثبت نشده' : 'No request yet'
+  const [head, ...rest] = raw.split(':')
+  const detail = rest.join(':').trim()
+  switch (head.toLowerCase()) {
+    case 'requested':
+      return fa ? 'درخواست ثبت شد؛ در heartbeat بعدی نود صادر می‌شود' : 'Requested; the node issues it at its next heartbeat'
+    case 'issuing':
+      return fa ? `در حال صدور گواهی برای ${detail}` : `Issuing certificate for ${detail}`
+    case 'issued':
+      return fa ? `گواهی صادر شد برای ${detail}` : `Certificate issued for ${detail}`
+    case 'error':
+      return fa ? `صدور گواهی ناموفق بود: ${detail}` : `Certificate issuance failed: ${detail}`
+    default:
+      return fa ? `وضعیت نامشخص (${raw})` : `Unknown status (${raw})`
+  }
+}

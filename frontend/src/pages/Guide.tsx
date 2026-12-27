@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { ADMIN_BASE } from '../api/client'
 import CopyButton from '../components/CopyButton'
 import { errText, useConfig } from '../lib/panel'
+import { certStatusLabel, fmtDateTime } from '../lib/locale'
 
 type Value = 'ip' | 'ip2' | 'dot' | 'doh'
 interface Platform {
@@ -80,7 +81,13 @@ export default function Guide() {
             <ValueRow key={v} label={label[v]} value={val[v]} missing={t(v === 'dot' ? 'guide.noDot' : 'guide.noValue')} />
           ))}
           {!dot && <Alert type="info" showIcon title={t('guide.dotHint')} />}
-          <Typography.Text type="secondary">{t('guide.certStatus')}: {cfg.private_dns_cert_status ?? '—'}{cfg.private_dns_cert_expires_at ? ` · ${cfg.private_dns_cert_expires_at}` : ''} · DoT: {cfg.dot_ready ? '✓' : '—'} · DoH: {cfg.doh_ready ? '✓' : '—'}</Typography.Text>
+          <Typography.Text type="secondary">
+            {t('guide.certStatus')}: {certStatusLabel(i18n.language === 'fa', cfg.private_dns_cert_status)}
+            {cfg.private_dns_cert_expires_at && !isNaN(Date.parse(cfg.private_dns_cert_expires_at))
+              ? ` · ${i18n.language === 'fa' ? 'انقضا' : 'expires'}: ${fmtDateTime(i18n.language === 'fa', new Date(cfg.private_dns_cert_expires_at))}`
+              : ''}
+            {' · DoT: '}{cfg.dot_ready ? '✓' : '—'}{' · DoH: '}{cfg.doh_ready ? '✓' : '—'}
+          </Typography.Text>
           <Typography.Text type="secondary">{t('guide.whitelist')}</Typography.Text>
         </Space>
       </Card>

@@ -797,7 +797,13 @@ class NodeModeTest(unittest.TestCase):
         bad = dict(form, username="ru4", traffic_cap_gb="10")
         self.assertEqual(
             rc.post_form("/reseller/users/new", bad)["status"], 400)
-        ok = dict(form, username="ru5", traffic_cap_gb="5")
+        # Round 20: same registered IP as ru1 on this node is a
+        # conflict now, even for the same reseller.
+        bad = dict(form, username="ru5", traffic_cap_gb="5")
+        self.assertEqual(
+            rc.post_form("/reseller/users/new", bad)["status"], 400)
+        ok = dict(form, username="ru5", traffic_cap_gb="5",
+                  registered_ip="203.0.113.2")
         self.assertEqual(
             rc.post_form("/reseller/users/new", ok)["status"], 302)
         bad = dict(form, username="ru6", traffic_cap_gb="1")

@@ -564,9 +564,34 @@ func (rt *salesBotRuntime) releaseWalletShare(order *salesBotOrder) int64 {
 	if order.WalletUsed <= 0 || order.WalletRefunded {
 		return 0
 	}
+	// Round 20: the refunded flag is set only after the money
+	// actually moves. A refused walletMove leaves the share
+	// un-refunded and MoneyPending set, so a retry/admin
+	// review can still return it — the old order marked it
+	// refunded first and silently kept the buyer's money.
+	if _, ok := rt.walletMove(order.TelegramUserID, order.WalletUsed, "refund", order.ID); !ok {
+		order.MoneyPending = true
+		return 0
+	}
 	order.WalletRefunded = true
-	rt.walletMove(order.TelegramUserID, order.WalletUsed, "refund", order.ID)
 	return order.WalletUsed
+}
+
+// discardOrderAfterFailedStart drops a just-created order whose
+// payment could not start, returning its wallet share first.
+// When that return itself fails the order is KEPT pending with
+// MoneyPending (round 20) instead of being deleted with the
+// buyer's share still debited. Caller saves state.
+func (rt *salesBotRuntime) discardOrderAfterFailedStart(order *salesBotOrder) {
+	rt.releaseWalletShare(order)
+	rt.releaseCouponUse(order)
+	if order.WalletUsed > 0 && !order.WalletRefunded {
+		order.Status = "pending"
+		order.MoneyPending = true
+		order.UpdatedAt = rt.now
+		return
+	}
+	delete(rt.state.Orders, order.ID)
 }
 
 // refundPaidOrder returns an order's money to the buyer's wallet:
@@ -583,15 +608,29 @@ func (rt *salesBotRuntime) refundPaidOrder(order *salesBotOrder) int64 {
 		return 0
 	}
 	var total int64
+	externalDone := true
 	if order.Paid && !order.ExternalRefunded {
-		order.ExternalRefunded = true
 		if external := orderExternalDue(order); external > 0 {
-			rt.walletMove(order.TelegramUserID, external, "refund", order.ID)
-			total += external
+			if _, ok := rt.walletMove(order.TelegramUserID, external, "refund", order.ID); ok {
+				order.ExternalRefunded = true
+				total += external
+			} else {
+				// Round 20: keep Paid + MoneyPending so the
+				// refund stays retryable/admin-visible.
+				externalDone = false
+				order.MoneyPending = true
+			}
+		} else {
+			order.ExternalRefunded = true
 		}
 	}
-	order.Paid = false
+	if externalDone {
+		order.Paid = false
+	}
 	total += rt.releaseWalletShare(order)
+	if externalDone && (order.WalletUsed <= 0 || order.WalletRefunded) {
+		order.MoneyPending = false
+	}
 	return total
 }
 
@@ -1248,11 +1287,20 @@ func (rt *salesBotRuntime) settleLateExpiredPayment(order *salesBotOrder, txID s
 	}
 	order.Paid, order.PaidAt = true, rt.now
 	order.GatewayTxID = txID
-	order.ExternalRefunded = true
 	external := orderExternalDue(order)
 	if external > 0 {
-		rt.walletMove(order.TelegramUserID, external, "refund", order.ID)
+		if _, ok := rt.walletMove(order.TelegramUserID, external, "refund", order.ID); !ok {
+			// Round 20: refund refused — stay refundable
+			// (ExternalRefunded false) and admin-visible
+			// instead of claiming the money returned.
+			order.MoneyPending = true
+			order.UpdatedAt = rt.now
+			_ = rt.saveState()
+			return fmt.Errorf("wallet refund could not be applied; order kept for admin review")
+		}
 	}
+	order.ExternalRefunded = true
+	order.MoneyPending = false
 	order.UpdatedAt = rt.now
 	if err := rt.saveState(); err != nil {
 		return err
@@ -1282,6 +1330,8 @@ func checkoutErrText(lang, code string) string {
 		return shopText(lang, "قیمت یا مبلغ از وقتی دیدید تغییر کرده؛ صفحه تازه شد، دوباره بررسی و پرداخت کنید.", "The price/amount changed since it was quoted; the page was refreshed, please review and pay again.")
 	case code == "balance_changed":
 		return shopText(lang, "موجودی کیف پول از وقتی سهم‌ها را دیدید تغییر کرده؛ صفحه را تازه کنید و دوباره انتخاب کنید.", "Your wallet balance changed since the shares were quoted; refresh and choose again.")
+	case code == "save_failed_retry":
+		return shopText(lang, "⚠️ ثبت پرداخت کامل نشد و لینک پرداختی صادر نشد؛ مبلغی از شما گرفته نشده است. چند لحظه صبر کنید و دوباره تلاش کنید.", "⚠️ The payment could not be registered and no pay link was issued; no money was taken. Wait a moment and try again.")
 	case code == "online_unavailable":
 		return shopText(lang, "پرداخت آنلاین در حال حاضر فعال نیست.", "Online payment is not available right now.")
 	case code == "https_required":
@@ -1383,13 +1433,24 @@ func (rt *salesBotRuntime) settlePaidOrder(order *salesBotOrder) error {
 		return nil
 	}
 	if order.Kind == "topup" {
-		order.Status = "approved"
-		order.UpdatedAt = rt.now
 		kind := "topup_online"
 		if order.PayMethod == "card" {
 			kind = "topup_card"
 		}
-		rt.walletMove(order.TelegramUserID, order.Price, kind, order.ID)
+		// Round 20: credit first; a refused walletMove keeps
+		// the paid order pending for admin review/retry
+		// instead of approving an uncredited charge.
+		if _, ok := rt.walletMove(order.TelegramUserID, order.Price, kind, order.ID); !ok {
+			order.Status = "pending"
+			order.MoneyPending = true
+			order.UpdatedAt = rt.now
+			_ = rt.saveState()
+			rt.notifyAdminOrder(order)
+			return fmt.Errorf("wallet top-up could not be applied; order kept for admin review")
+		}
+		order.Status = "approved"
+		order.MoneyPending = false
+		order.UpdatedAt = rt.now
 		rt.afterOrderApproved(order)
 		if err := rt.saveState(); err != nil {
 			return err
@@ -1555,7 +1616,17 @@ func (rt *salesBotRuntime) startOnlinePayment(order *salesBotOrder, gatewayID st
 	order.Status = "awaiting_payment"
 	order.PaymentExpiresAt = rt.now + awaitingPaymentTTLSeconds
 	order.UpdatedAt = rt.now
-	rt.saveState()
+	if err := rt.saveState(); err != nil {
+		// Round 20: the gateway invoice exists but its
+		// reference could not be persisted. Handing out the
+		// pay URL anyway would let the buyer pay an invoice
+		// the callback can never match to this order — money
+		// stranded at the gateway. Refuse with a retryable
+		// error instead; the unpaid invoice simply expires
+		// and a retry mints a fresh one.
+		rt.noteError("startOnlinePayment save failed for order %s: %v", order.ID, err)
+		return "", "", &checkoutError{"save_failed_retry"}
+	}
 	return payURL, note, nil
 }
 
@@ -1689,9 +1760,7 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 			// The gateway never took the external share: return the
 			// debited wallet share exactly once, drop the shell
 			// order and free the code.
-			rt.releaseWalletShare(order)
-			rt.releaseCouponUse(order)
-			delete(rt.state.Orders, order.ID)
+			rt.discardOrderAfterFailedStart(order)
 			rt.saveState()
 			return nil, "", "", err
 		}
@@ -1712,9 +1781,7 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 		order.Status = "pending"
 		order.ReceiptText = sbTruncateRunes(strings.TrimSpace(receiptText), 500)
 		if err := rt.saveState(); err != nil {
-			rt.releaseWalletShare(order)
-			rt.releaseCouponUse(order)
-			delete(rt.state.Orders, order.ID)
+			rt.discardOrderAfterFailedStart(order)
 			rt.noteError("plan receipt save failed: %v", err)
 			return nil, "", "", &checkoutError{"receipt_save_failed"}
 		}

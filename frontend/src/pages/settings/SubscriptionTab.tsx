@@ -11,7 +11,9 @@ export default function SubscriptionTab() {
   const { t, i18n } = useTranslation()
   const fa = i18n.language === 'fa'
   const [logoVer, setLogoVer] = useState(0)
-  const [logoErr, setLogoErr] = useState(false)
+  // unknown until /sub-logo answers: remove stays disabled
+  // until a logo is proven present.
+  const [logoErr, setLogoErr] = useState(true)
   const [logoBusy, setLogoBusy] = useState(false)
   const { message } = App.useApp()
   const qc = useQueryClient()
@@ -75,25 +77,39 @@ export default function SubscriptionTab() {
         <Form.Item label={t('settings.subscription.port')} help={t('settings.subscription.portHelp')}>
           <InputNumber min={0} max={65535} value={port} onChange={setPort} style={{ width: 140 }} />
         </Form.Item>
-        <Form.Item label={t('settings.subscription.portalTitle')}>
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} maxLength={80} />
+        <Form.Item label={t('settings.subscription.portalTitle')} help={fa ? 'حداکثر ۶۴ نویسه (سقف سرور)' : 'At most 64 characters (server limit)'}>
+          <Input value={title} onChange={(e) => setTitle(e.target.value)} maxLength={64} showCount />
         </Form.Item>
-        <Form.Item label={t('settings.subscription.origin')}>
+        <Form.Item label={fa ? 'آدرس فعلی مشترکین (ذخیره‌شده)' : 'Current subscriber address (saved)'}>
           <code dir="ltr" style={{ wordBreak: 'break-all' }}>{cfg?.subscription_origin || t('settings.subscription.noOrigin')}</code>
+          {(domain.trim() !== (sub?.domain ?? '') || (port ?? 0) !== (sub?.port ?? 0)) && (
+            <div>
+              <Typography.Text type="warning">
+                {fa
+                  ? 'پیش‌نمایش زنده (هنوز ذخیره نشده): '
+                  : 'Live preview (not saved yet): '}
+              </Typography.Text>
+              <code dir="ltr" style={{ wordBreak: 'break-all' }}>
+                {domain.trim()
+                  ? `${window.location.protocol}//${domain.trim()}${port && port !== 80 && port !== 443 ? `:${port}` : ''}/sub/…`
+                  : (fa ? 'بدون دامنه، آدرسی اعلام نمی‌شود' : 'No domain, nothing is advertised')}
+              </code>
+            </div>
+          )}
         </Form.Item>
 
         <Form.Item label={fa ? 'لوگوی پورتال اشتراک' : 'Subscription portal logo'} help={fa ? 'PNG/JPG/WebP تا ۵۱۲ کیلوبایت' : 'PNG/JPG/WebP, up to 512 KiB'}>
           <Space wrap>
-            {!logoErr && (
-              <img
-                src={`/sub-logo?v=${logoVer}`}
-                alt=""
-                width={48}
-                height={48}
-                style={{ objectFit: 'contain', borderRadius: 8 }}
-                onError={() => setLogoErr(true)}
-              />
-            )}
+            <img
+              src={`/sub-logo?v=${logoVer}`}
+              alt=""
+              width={48}
+              height={48}
+              style={{ objectFit: 'contain', borderRadius: 8, display: logoErr ? 'none' : undefined }}
+              onLoad={() => setLogoErr(false)}
+              onError={() => setLogoErr(true)}
+            />
+            {logoErr && <Typography.Text type="secondary">{fa ? 'لوگویی فعال نیست' : 'No logo is active'}</Typography.Text>}
             <Upload
               accept="image/png,image/jpeg,image/webp"
               showUploadList={false}
@@ -163,7 +179,7 @@ export default function SubscriptionTab() {
                 }
               }}
             >
-              <Button danger loading={logoBusy} disabled={logoBusy}>{fa ? 'حذف لوگو' : 'Remove logo'}</Button>
+              <Button danger loading={logoBusy} disabled={logoBusy || logoErr} title={logoErr ? (fa ? 'لوگویی فعال نیست' : 'No logo is active') : undefined}>{fa ? 'حذف لوگو' : 'Remove logo'}</Button>
             </Popconfirm>
           </Space>
         </Form.Item>

@@ -101,6 +101,17 @@ func (a *Agent) loadACMETransportCert() (*tls.Config, int64) {
 		genKey := filepath.Join(a.cfg.DataDir, "acme.current", "key.pem")
 		cert, err = tls.LoadX509KeyPair(genCrt, genKey)
 		if err != nil {
+			// Round 20: even when the pair cannot load (torn
+			// key, mismatch), report the certificate's own
+			// notAfter when the cert file parses — expiry 0
+			// hid an expired certificate behind "missing".
+			for _, path := range []string{crt, genCrt} {
+				if raw, rerr := readStateFileBounded(path, 1<<20); rerr == nil {
+					if leaf := parseCertPEMLeaf(raw); leaf != nil {
+						return nil, leaf.NotAfter.Unix()
+					}
+				}
+			}
 			return nil, 0
 		}
 	}
@@ -122,8 +133,11 @@ func (a *Agent) loadACMETransportCert() (*tls.Config, int64) {
 // domain change that arrived without a seq bump never issued at
 // all because the old cert was not yet near expiry.
 type acmeState struct {
-	Seq       int64  `json:"seq"`
-	Domain    string `json:"domain"`
+	Seq    int64  `json:"seq"`
+	Domain string `json:"domain"`
+	// Owner is the panel connection that claimed the shared
+	// hostname (round 20); only it may change the hostname.
+	Owner     string `json:"owner,omitempty"`
 	Failures  int    `json:"failures,omitempty"`
 	NextRetry int64  `json:"next_retry_unix,omitempty"`
 	UpdatedAt int64  `json:"updated_at"`
@@ -153,6 +167,7 @@ func (a *Agent) loadACMEStateLocked() {
 		a.acmeSeqApplied = st.Seq
 	}
 	a.acmeDomain = strings.ToLower(strings.TrimSpace(st.Domain))
+	a.transportDomainOwner = st.Owner
 	gate := acmeGateFor(a)
 	gate.mu.Lock()
 	if st.Failures > 0 && st.Failures <= 20 {
@@ -173,7 +188,7 @@ func (a *Agent) loadACMEStateLocked() {
 func (a *Agent) saveACMEState() {
 	a.mu.Lock()
 	st := acmeState{Seq: a.acmeSeqApplied, Domain: a.acmeDomain,
-		UpdatedAt: time.Now().Unix()}
+		Owner: a.transportDomainOwner, UpdatedAt: time.Now().Unix()}
 	a.mu.Unlock()
 	gate := acmeGateFor(a)
 	gate.mu.Lock()
@@ -210,31 +225,99 @@ func (a *Agent) acmeCertCovers(domain string) bool {
 	return transportCertStatus(certLeaf(&cert), domain) == "valid"
 }
 
-// applyTransportsLocked applies the panel's DoH/DoT desired state.
-// The TLS listeners are shared by every panel on this gateway, so a
-// multi-panel gateway refuses per-panel transport control instead
-// of letting one panel silently switch another panel's transports.
+// applyTransportsLocked is applyTransportsForLocked for the
+// primary connection (single-panel shape / tests).
 func (a *Agent) applyTransportsLocked(t *RemoteTransports) {
-	if t == nil {
+	if len(a.connections) == 0 {
 		return
 	}
-	if a.multiPanel() {
-		a.transportsErr = "این نود به چند پنل وصل است؛ DoH/DoT مشترک است و از یک پنل مدیریت نمی‌شود"
+	a.applyTransportsForLocked(a.primary(), t)
+}
+
+// applyTransportsForLocked applies one panel's DoH/DoT desired
+// state to the SHARED gateway listeners (round 20 multi-panel
+// ownership — this replaces the old dead-end refusal):
+//
+//   - Enable state is a union across panels: the listeners run
+//     while ANY connected panel wants them (nil = default on),
+//     so one panel switching DoT off never kills another
+//     panel's Private DNS. They stop only when every panel
+//     has switched them off.
+//   - There is ONE shared hostname + certificate for the
+//     gateway. The first panel to set a hostname claims it
+//     (persisted owner); the same hostname from another panel
+//     is accepted (renewal/reissue), a DIFFERENT hostname from
+//     a non-owner panel is refused with an actionable message
+//     naming the shared hostname and the real path (register
+//     the same hostname here, or change it from the owner
+//     panel) — nothing is overwritten and the working DoT
+//     keeps serving every panel's customers.
+//   - The owner panel may change the hostname; if the owner
+//     connection no longer exists, another panel may take over.
+func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTransports) {
+	if t == nil || conn == nil {
 		return
+	}
+	if t.DoHEnabled != nil {
+		v := *t.DoHEnabled
+		conn.dohWant = &v
+	}
+	if t.DoTEnabled != nil {
+		v := *t.DoTEnabled
+		conn.dotWant = &v
 	}
 	if a.dnsServer != nil {
+		dohOn, dotOn := false, false
+		for _, c := range a.connections {
+			if c.dohWant == nil || *c.dohWant {
+				dohOn = true
+			}
+			if c.dotWant == nil || *c.dotWant {
+				dotOn = true
+			}
+		}
 		var errs []string
-		if t.DoHEnabled != nil {
-			if err := a.dnsServer.SetDoHEnabled(*t.DoHEnabled); err != nil {
-				errs = append(errs, fmt.Sprintf("DoH: %v", err))
-			}
+		if err := a.dnsServer.SetDoHEnabled(dohOn); err != nil {
+			errs = append(errs, fmt.Sprintf("DoH: %v", err))
 		}
-		if t.DoTEnabled != nil {
-			if err := a.dnsServer.SetDoTEnabled(*t.DoTEnabled); err != nil {
-				errs = append(errs, fmt.Sprintf("DoT: %v", err))
-			}
+		if err := a.dnsServer.SetDoTEnabled(dotOn); err != nil {
+			errs = append(errs, fmt.Sprintf("DoT: %v", err))
 		}
-		a.transportsErr = strings.Join(errs, "; ")
+		conn.transportsErr = strings.Join(errs, "; ")
+		a.transportsErr = conn.transportsErr
+	}
+	domain := strings.ToLower(strings.TrimSpace(t.ACMEDomain))
+	if domain == "" {
+		return
+	}
+	a.loadACMEStateLocked()
+	if a.multiPanel() && a.acmeDomain != "" && domain != a.acmeDomain &&
+		a.transportDomainOwner != "" && a.transportDomainOwner != conn.name &&
+		a.connectionByName(a.transportDomainOwner) != nil {
+		conn.transportsErr = fmt.Sprintf("hostname مشترک این درگاه «%s» است و فقط از پنل مالک آن تغییر می‌کند؛ در این پنل همان hostname را ثبت کنید تا DoT با همان نام برای مشتری‌های این پنل هم فعال شود، یا تغییر hostname را از پنل مالک انجام دهید. چیزی تغییر نکرد و DoT فعلی همچنان فعال است.", a.acmeDomain)
+		return
+	}
+	// Accepted: a previous shared-hostname conflict note for
+	// this panel is resolved by registering the shared name.
+	if strings.Contains(conn.transportsErr, "hostname مشترک") {
+		conn.transportsErr = ""
+	}
+	// Claim (first setter, owner change, or takeover from a
+	// removed owner connection).
+	if a.transportDomainOwner == "" ||
+		a.connectionByName(a.transportDomainOwner) == nil ||
+		a.transportDomainOwner == conn.name || !a.multiPanel() {
+		if a.transportDomainOwner != conn.name {
+			a.transportDomainOwner = conn.name
+			go a.saveACMEState()
+		}
+	}
+	if a.acmeDomain == "" {
+		// First claim lands immediately, so a second panel
+		// asking for a different hostname during issuance
+		// already sees the conflict instead of racing it.
+		a.acmeDomain = domain
+		go a.saveACMEState()
 	}
 	// ACME: a new seq is an explicit issuance request; a known
 	// domain with a certificate expiring inside 30 days renews
@@ -243,13 +326,15 @@ func (a *Agent) applyTransportsLocked(t *RemoteTransports) {
 	// old code queued one issuance goroutine per heartbeat
 	// behind acmeMu — an unbounded queue hammering the CA (and
 	// burning its rate limit) whenever issuance kept failing.
-	domain := strings.ToLower(strings.TrimSpace(t.ACMEDomain))
-	if domain == "" {
-		return
-	}
-	a.loadACMEStateLocked()
 	renewDue := (a.certNotAfter > 0 && a.certNotAfter-time.Now().Unix() < 30*24*3600) || !a.acmeCertCovers(domain)
-	explicit := t.ACMESeq > a.acmeSeqApplied
+	if conn.acmeSeqApplied == 0 &&
+		(a.transportDomainOwner == conn.name || a.transportDomainOwner == "") {
+		// Restart: the persisted seq is this owner's
+		// high-water mark — seeding prevents re-issuing the
+		// same explicit request after every restart.
+		conn.acmeSeqApplied = a.acmeSeqApplied
+	}
+	explicit := t.ACMESeq > conn.acmeSeqApplied
 	// Domain change without a seq bump (round 16): the stored
 	// cert does not cover the new domain, so issuance is due
 	// even though nothing is near expiry. The persisted domain
@@ -258,6 +343,9 @@ func (a *Agent) applyTransportsLocked(t *RemoteTransports) {
 	domainMismatch := domain != a.acmeDomain
 	if domainMismatch && !explicit && a.acmeCertCovers(domain) && !renewDue {
 		a.acmeDomain = domain
+		if t.ACMESeq > conn.acmeSeqApplied {
+			conn.acmeSeqApplied = t.ACMESeq
+		}
 		if t.ACMESeq > a.acmeSeqApplied {
 			a.acmeSeqApplied = t.ACMESeq
 		}
@@ -266,6 +354,17 @@ func (a *Agent) applyTransportsLocked(t *RemoteTransports) {
 		go a.saveACMEState()
 	}
 	if !explicit && !renewDue && !domainMismatch {
+		return
+	}
+	if a.multiPanel() && !domainMismatch && !renewDue &&
+		a.transportDomainOwner != "" && a.transportDomainOwner != conn.name {
+		// A non-owner registering the shared hostname is an
+		// adoption, not a re-issuance request: the valid
+		// shared certificate already covers it. Burning a CA
+		// order per panel would rate-limit the gateway.
+		if t.ACMESeq > conn.acmeSeqApplied {
+			conn.acmeSeqApplied = t.ACMESeq
+		}
 		return
 	}
 	gate := acmeGateFor(a)
@@ -294,7 +393,10 @@ func (a *Agent) applyTransportsLocked(t *RemoteTransports) {
 	gate.runningSeq = t.ACMESeq
 	gate.mu.Unlock()
 	if explicit {
-		a.acmeSeqApplied = t.ACMESeq
+		conn.acmeSeqApplied = t.ACMESeq
+		if t.ACMESeq > a.acmeSeqApplied {
+			a.acmeSeqApplied = t.ACMESeq
+		}
 	}
 	go a.issueACME(domain, strings.TrimSpace(t.ACMEEmail), t.ACMESeq)
 }
@@ -642,9 +744,26 @@ func (a *Agent) issueACMEReal(domain, email string) ([]byte, []byte, error) {
 	return res.CertPEM, res.KeyPEM, nil
 }
 
-// transportReportLocked snapshots the real listener state.
+// transportReportLocked snapshots the real listener state for
+// the primary connection.
 func (a *Agent) transportReportLocked() TransportReport {
-	rep := TransportReport{Error: a.transportsErr, CertExpiry: a.certNotAfter, ACMEStatus: a.acmeStatus}
+	if len(a.connections) == 0 {
+		return a.transportReportForLocked(nil)
+	}
+	return a.transportReportForLocked(a.primary())
+}
+
+// transportReportForLocked snapshots the real shared listener
+// state for one panel: the shared hostname and certificate
+// status are the same truth in every panel; only the error
+// note is per panel (round 20).
+func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport {
+	errText := a.transportsErr
+	if conn != nil && conn.transportsErr != "" {
+		errText = conn.transportsErr
+	}
+	rep := TransportReport{Error: errText, CertExpiry: a.certNotAfter,
+		ACMEStatus: a.acmeStatus, Hostname: a.acmeDomain, Shared: a.multiPanel()}
 	if a.dnsServer != nil {
 		rep.DoHRunning, rep.DoTRunning, rep.Available = a.dnsServer.TransportsState()
 	}

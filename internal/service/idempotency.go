@@ -94,6 +94,13 @@ func RunPublicIdempotent(db *database.DB, w http.ResponseWriter, r *http.Request
 		if rec.Key != hash {
 			continue
 		}
+		// Round 20: a record past its retention window is dead
+		// — it must not replay (or conflict/pending-block) a
+		// fresh request reusing the key. It is purged in the
+		// reservation write below.
+		if rec.CreatedAt < now-database.IdempotencyRetentionSecs {
+			continue
+		}
 		if rec.BodyHash != "" && rec.BodyHash != bodyHash {
 			writeErr(w, http.StatusConflict, "idempotency_conflict",
 				"Idempotency-Key was already used with a different payload")
@@ -136,7 +143,17 @@ func RunPublicIdempotent(db *database.DB, w http.ResponseWriter, r *http.Request
 	// Reserve BEFORE executing: if storing the outcome later
 	// fails, the pending record blocks a double-executing retry.
 	if err := db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
-		st.Idempotency = append(st.Idempotency, database.PublicIdempotencyRecord{
+		// Purge expired records in the same write (round 20),
+		// so the fresh reservation is the ONLY record for this
+		// key — the outcome pin below updates by key and must
+		// never land on the expired corpse.
+		kept := st.Idempotency[:0]
+		for _, existing := range st.Idempotency {
+			if existing.CreatedAt >= now-database.IdempotencyRetentionSecs {
+				kept = append(kept, existing)
+			}
+		}
+		st.Idempotency = append(kept, database.PublicIdempotencyRecord{
 			Key: hash, BodyHash: bodyHash, Pending: true, CreatedAt: now,
 		})
 		return nil

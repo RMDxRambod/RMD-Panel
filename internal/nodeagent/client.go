@@ -164,6 +164,12 @@ type TransportReport struct {
 	Error      string `json:"error,omitempty"`
 	CertExpiry int64  `json:"cert_not_after,omitempty"`
 	ACMEStatus string `json:"acme_status,omitempty"`
+	// Hostname is the gateway's shared DoT/Private-DNS hostname
+	// (round 20): one name + certificate for the whole gateway,
+	// reported to every panel so each panel shows the real
+	// ready hostname. Shared marks a multi-panel gateway.
+	Hostname string `json:"hostname,omitempty"`
+	Shared   bool   `json:"shared,omitempty"`
 }
 
 type HealthReport struct {
@@ -465,6 +471,32 @@ type centralClient struct {
 	identity *nodeIdentity
 }
 
+// centralTransport builds the management-channel transport
+// (round 20 heartbeat timeout root cause): heartbeats are ~30s
+// apart, far past typical panel/NAT idle-keepalive lifetimes, so
+// a pooled connection was routinely dead by the next heartbeat
+// and the POST hung waiting for response headers on a socket
+// the peer had silently dropped — timeout, "unhealthy", then
+// the next heartbeat on a fresh connection succeeded. Keep-
+// alives are disabled (one TLS handshake per heartbeat is
+// negligible) and every phase has its own bound so a dead path
+// fails in seconds, not at the 20s client ceiling.
+func centralTransport(tlsCfg *tls.Config) *http.Transport {
+	return &http.Transport{
+		TLSClientConfig:       tlsCfg,
+		DisableKeepAlives:     true,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+}
+
+func centralHTTPClient(tlsCfg *tls.Config) *http.Client {
+	return &http.Client{Timeout: 20 * time.Second, Transport: centralTransport(tlsCfg)}
+}
+
 // setIdentity installs the node key: requests are signed and the node
 // certificate is presented as a TLS client certificate.
 func (c *centralClient) setIdentity(id *nodeIdentity) {
@@ -472,12 +504,10 @@ func (c *centralClient) setIdentity(id *nodeIdentity) {
 	if id == nil {
 		return
 	}
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			MinVersion:   tls.VersionTLS12,
-			Certificates: []tls.Certificate{id.certificate},
-		},
-	}
+	transport := centralTransport(&tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{id.certificate},
+	})
 	if c.http == nil {
 		c.http = &http.Client{Timeout: 20 * time.Second, Transport: transport}
 	} else if c.http.Transport == nil {
@@ -490,7 +520,7 @@ func (c *centralClient) setIdentity(id *nodeIdentity) {
 func newCentralClient(panelURL string) *centralClient {
 	return &centralClient{
 		baseURL: NormalizePanelOrigin(panelURL),
-		http:    &http.Client{Timeout: 20 * time.Second},
+		http:    centralHTTPClient(nil),
 	}
 }
 
@@ -562,7 +592,7 @@ func (c *centralClient) post(ctx context.Context, path, bearer string, payload, 
 	}
 	hc := c.http
 	if hc == nil {
-		hc = &http.Client{Timeout: 20 * time.Second}
+		hc = centralHTTPClient(nil)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {

@@ -86,6 +86,7 @@ type StatsService struct {
 	lastSeenMu        sync.RWMutex
 	lastSeenByIP      map[string]LastSeenQuery
 	lastSeenByAccount map[string]LastSeenQuery
+	lastSeenPrunedAt  time.Time
 
 	// Shared-scheduler state (round 8): touched only by the one
 	// telemetry goroutine after registration.

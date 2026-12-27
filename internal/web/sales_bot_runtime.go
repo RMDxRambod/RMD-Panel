@@ -538,9 +538,15 @@ type salesBotOrder struct {
 	// gateway/card must collect is Price-WalletUsed. The two
 	// refunded flags make each share return exactly once, however
 	// often rejection/refund runs.
-	WalletUsed         int64 `json:"wallet_used,omitempty"`
-	WalletRefunded     bool  `json:"wallet_refunded,omitempty"`
-	ExternalRefunded   bool  `json:"external_refunded,omitempty"`
+	WalletUsed       int64 `json:"wallet_used,omitempty"`
+	WalletRefunded   bool  `json:"wallet_refunded,omitempty"`
+	ExternalRefunded bool  `json:"external_refunded,omitempty"`
+	// MoneyPending (round 20): a wallet credit/refund for this
+	// order could not be applied (walletMove refused, e.g.
+	// balance overflow). The order stays in an admin-review /
+	// retryable state instead of reading approved/refunded
+	// while the money never moved.
+	MoneyPending       bool  `json:"money_pending,omitempty"`
 	CommissionAmount   int64 `json:"commission_amount,omitempty"`
 	CommissionCredited bool  `json:"commission_credited,omitempty"`
 	CallbackAttempts   int   `json:"callback_attempts,omitempty"`
@@ -3498,9 +3504,7 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 	}
 	u.clearSession()
 	if err := rt.saveState(); err != nil {
-		rt.releaseWalletShare(order)
-		rt.releaseCouponUse(order)
-		delete(rt.state.Orders, order.ID)
+		rt.discardOrderAfterFailedStart(order)
 		rt.noteError("subscription receipt save failed: %v", err)
 		rt.presentHTML(chatID, checkoutErrText(lang, "receipt_save_failed"),
 			inlineKeyboard(sbMainRow(lang)))
@@ -3835,13 +3839,24 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 	if order.Kind == "topup" {
 		// Wallet charge: approval credits the wallet, nothing is
 		// provisioned. The credit and the status flip save together.
+		// Round 20: credit FIRST — a refused walletMove keeps
+		// the order pending for admin review instead of
+		// approving a charge that never landed.
+		if _, ok := rt.walletMove(order.TelegramUserID, order.Price, "topup_card", order.ID); !ok {
+			order.Status = "pending"
+			order.MoneyPending = true
+			order.UpdatedAt = rt.now
+			rt.saveState()
+			notify("⚠️ شارژ کیف پول انجام نشد؛ سفارش همچنان در انتظار بررسی است و مبلغی به کیف پول خریدار اضافه نشده است.")
+			return
+		}
 		order.Status = "approved"
+		order.MoneyPending = false
 		order.Paid = true
 		order.PaidAt = rt.now
 		order.DecidedBy = rt.decidedBy(adminID)
 		order.DecidedAt = rt.now
 		order.UpdatedAt = rt.now
-		rt.walletMove(order.TelegramUserID, order.Price, "topup_card", order.ID)
 		rt.afterOrderApproved(order)
 		rt.saveState()
 		rt.notifyWalletCredited(order)

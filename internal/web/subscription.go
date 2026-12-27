@@ -211,6 +211,29 @@ func (ws *WebServer) masterDomains() map[string]bool {
 	return out
 }
 
+// isMasterDomainHost reports whether host belongs to the master
+// panel's domain family (round 20): the master domain itself, a
+// subdomain of it (dot-boundary suffix), or its parent domain.
+// Exact-match only used to let a reseller claim
+// sub.<master-domain> (leaking the master brand into buyer
+// links) or the parent domain above the panel. A merely similar
+// name stays allowed: notmaster.example.com is not a subdomain
+// of master.example.com, and example.com.evil.com is not under
+// example.com.
+func isMasterDomainHost(master map[string]bool, host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" || !strings.Contains(host, ".") {
+		return false
+	}
+	for m := range master {
+		if host == m || strings.HasSuffix(host, "."+m) ||
+			strings.HasSuffix(m, "."+host) {
+			return true
+		}
+	}
+	return false
+}
+
 // validateResellerSubDomain checks a proposed SubDomain for one
 // reseller (round 11): format, not a master domain, and not held
 // by another reseller. There is no DNS-ownership verification
@@ -222,7 +245,7 @@ func (ws *WebServer) validateResellerSubDomain(resellerID, raw string) (string, 
 	if err != nil || host == "" {
 		return host, err
 	}
-	if ws.masterDomains()[host] {
+	if isMasterDomainHost(ws.masterDomains(), host) {
 		return "", fmt.Errorf("این دامنه متعلق به پنل اصلی است و قابل استفاده نیست")
 	}
 	if ws.db != nil {
@@ -237,6 +260,23 @@ func (ws *WebServer) validateResellerSubDomain(resellerID, raw string) (string, 
 			other, _ := normalizeResellerSubDomain(resellers[i].SubDomain)
 			if other == host {
 				return "", fmt.Errorf("این دامنه قبلاً برای نمایندهٔ دیگری ثبت شده است")
+			}
+		}
+		// Round 20 reverse conflict: the subscription
+		// subdomain may not become the name already used as
+		// this reseller's node DoT hostname either — the two
+		// names stay separate in both directions.
+		if gateways, err := ws.db.ListGateways(); err == nil {
+			for i := range gateways {
+				g := &gateways[i]
+				if g.OwnerResellerID != resellerID {
+					continue
+				}
+				for _, raw := range []string{g.ACMEDomain, g.TransportHostname} {
+					if dot, _ := normalizeResellerSubDomain(raw); dot != "" && dot == host {
+						return "", fmt.Errorf("این نام hostname مخصوص Private DNS نود شماست و برای دامنهٔ اشتراک قابل استفاده نیست؛ برای اشتراک یک دامنهٔ جدا انتخاب کنید. چیزی تغییر نکرد")
+					}
+				}
 			}
 		}
 	}

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"whiteprivatedns/internal/netutil"
 )
 
 // rateLimitBuckets is the size of the token-bucket table, a power of two so the
@@ -90,6 +92,12 @@ func (l *rateLimiter) allow(ip string, peer ...string) bool {
 		return true
 	}
 
+	// Round 20: bucket on the canonical spelling — the same
+	// client presenting ::ffff:1.2.3.4 and 1.2.3.4 (or an
+	// expanded IPv6) must share one budget, not two.
+	if canon := netutil.CanonicalIP(ip); canon != "" {
+		ip = canon
+	}
 	b := &l.buckets[maphash.String(l.seed, ip)&(rateLimitBuckets-1)]
 	now := l.now()
 

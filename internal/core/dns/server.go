@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -90,12 +91,29 @@ type Server struct {
 	udpConn   net.PacketConn
 	tcpLn     net.Listener
 	dotServer *dns.Server
+	// dotLn is the raw DoT socket (round 20): ShutdownContext
+	// alone does not synchronously free the port, so a dead
+	// listener restart hit "address already in use" on our
+	// own socket. Closing dotLn frees it immediately.
+	dotLn     net.Listener
 	dohServer *http.Server
 	dohLn     net.Listener
-	bindHost  string
-	port      int
-	dotPort   int
-	dohPort   int
+	// dotServingGen/dohServingGen are the REAL serve-loop state
+	// (round 20): the generation of the listener currently
+	// inside its serve loop, cleared by that goroutine when it
+	// returns, for any reason. TransportsState used to read
+	// only dotServer/dohServer != nil, so a listener whose
+	// serve loop had died still reported ready forever. The
+	// generation stops a slow-exiting old goroutine from
+	// clearing the flag of its rebound replacement.
+	dotServeGen   atomic.Int64
+	dotServingGen atomic.Int64
+	dohServeGen   atomic.Int64
+	dohServingGen atomic.Int64
+	bindHost      string
+	port          int
+	dotPort       int
+	dohPort       int
 
 	// dotCertSource is the DoT/DoH listeners' dedicated certificate (the
 	// custom DoH/DoT domain). nil means both ride tlsConfig — the panel pair.
@@ -364,6 +382,22 @@ func (s *Server) certBindableLocked() bool {
 // when dot_domain is empty: the holder swap alone cannot bind a
 // listener that never started because no valid pair existed at
 // boot, and a full rebind would drop live handshakes for nothing.
+// closeDoTLocked closes the DoT listener synchronously.
+// Caller holds tlsMu.
+func (s *Server) closeDoTLocked() {
+	s.dotServingGen.Store(0)
+	if s.dotLn != nil {
+		_ = s.dotLn.Close()
+		s.dotLn = nil
+	}
+	if s.dotServer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+		_ = s.dotServer.ShutdownContext(ctx)
+		cancel()
+		s.dotServer = nil
+	}
+}
+
 func (s *Server) EnsureTLSListeners() error {
 	s.tlsMu.Lock()
 	defer s.tlsMu.Unlock()
@@ -371,12 +405,14 @@ func (s *Server) EnsureTLSListeners() error {
 		return nil
 	}
 	var errs []error
-	if s.dotWanted && s.dotServer == nil {
+	if s.dotWanted && (s.dotServer == nil || !s.dotIsServing()) {
+		s.closeDoTLocked() // dead serve loop: free our own socket first
 		if err := s.startDoT(); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if s.dohWanted && s.dohServer == nil {
+	if s.dohWanted && (s.dohServer == nil || !s.dohIsServing()) {
+		s.closeDoHLocked()
 		if err := s.startHTTPS(); err != nil {
 			errs = append(errs, err)
 		}
@@ -415,6 +451,7 @@ func (s *Server) startDoT() error {
 		log.Printf("[DNS] Warning: could not bind DoT on %s: %v", dotAddr, err)
 		return fmt.Errorf("bind DoT %s: %w", dotAddr, err)
 	}
+	s.dotLn = dotLn
 	s.dotServer = &dns.Server{
 		Listener:      netutil.LimitListener(dotLn, maxDoTConns),
 		Net:           "tcp-tls",
@@ -424,7 +461,10 @@ func (s *Server) startDoT() error {
 		MaxTCPQueries: -1,
 	}
 	dotSrv := s.dotServer
+	gen := s.dotServeGen.Add(1)
+	s.dotServingGen.Store(gen)
 	go func() {
+		defer s.dotServingGen.CompareAndSwap(gen, 0)
 		log.Printf("[DNS] Starting DoT (DNS-over-TLS) on %s (idle %s, max %d conns)", dotAddr, dotIdleTimeout, maxDoTConns)
 		if err := dotSrv.ActivateAndServe(); err != nil {
 			log.Printf("[DNS] DoT listener stopped: %v", err)
@@ -472,12 +512,7 @@ func (s *Server) RebindTLS() error {
 		// stored and applies when the engine starts again.
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
-	defer cancel()
-	if s.dotServer != nil {
-		_ = s.dotServer.ShutdownContext(ctx)
-		s.dotServer = nil
-	}
+	s.closeDoTLocked()
 	s.closeDoHLocked()
 	var errs []error
 	if err := s.startDoT(); err != nil {
@@ -525,7 +560,10 @@ func (s *Server) startHTTPS() error {
 	}
 	s.dohLn = dohLn
 	dohSrv := s.dohServer
+	gen := s.dohServeGen.Add(1)
+	s.dohServingGen.Store(gen)
 	go func() {
+		defer s.dohServingGen.CompareAndSwap(gen, 0)
 		log.Printf("[DNS] Starting DoH & public portal on https://%s/dns-query", dohAddr)
 		if err := dohSrv.ServeTLS(netutil.LimitListener(dohLn, maxHTTPSConns), "", ""); err != nil && err != http.ErrServerClosed {
 			log.Printf("[DNS] HTTPS/DoH TLS server stopped: %v", err)
@@ -539,6 +577,7 @@ func (s *Server) startHTTPS() error {
 // listener, which could leave the port bound after a disable.
 // Caller holds tlsMu.
 func (s *Server) closeDoHLocked() {
+	s.dohServingGen.Store(0)
 	if s.dohLn != nil {
 		_ = s.dohLn.Close()
 		s.dohLn = nil
@@ -556,6 +595,16 @@ func (s *Server) Running() bool {
 	return s.running
 }
 
+func (s *Server) dotIsServing() bool {
+	gen := s.dotServingGen.Load()
+	return gen != 0 && gen == s.dotServeGen.Load()
+}
+
+func (s *Server) dohIsServing() bool {
+	gen := s.dohServingGen.Load()
+	return gen != 0 && gen == s.dohServeGen.Load()
+}
+
 // TransportsState reports (dohRunning, dotRunning, available):
 // available means a valid (in-date, covering, CA-signed)
 // certificate is present; running means the listener is bound
@@ -566,7 +615,8 @@ func (s *Server) TransportsState() (bool, bool, bool) {
 	s.tlsMu.Lock()
 	defer s.tlsMu.Unlock()
 	valid := s.transportCertStatusLocked() == "valid"
-	return s.dohServer != nil && valid, s.dotServer != nil && valid, valid
+	return s.dohServer != nil && s.dohIsServing() && valid,
+		s.dotServer != nil && s.dotIsServing() && valid, valid
 }
 
 // SetTLSConfig installs (or replaces) the DoT/DoH certificate and
@@ -606,28 +656,25 @@ func (s *Server) setTransport(doh bool, want bool) error {
 	if !s.running {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
-	defer cancel()
 	if doh {
 		if !want {
 			s.closeDoHLocked()
 			return nil
 		}
-		if s.dohServer != nil {
+		if s.dohServer != nil && s.dohIsServing() {
 			return nil
 		}
+		s.closeDoHLocked()
 		return s.startHTTPS()
 	}
 	if !want {
-		if s.dotServer != nil {
-			_ = s.dotServer.ShutdownContext(ctx)
-			s.dotServer = nil
-		}
+		s.closeDoTLocked()
 		return nil
 	}
-	if s.dotServer != nil {
+	if s.dotServer != nil && s.dotIsServing() {
 		return nil
 	}
+	s.closeDoTLocked()
 	return s.startDoT()
 }
 
@@ -661,6 +708,12 @@ func (s *Server) Stop() {
 	s.tlsMu.Lock()
 	dotServer, dohServer := s.dotServer, s.dohServer
 	s.dotServer, s.dohServer = nil, nil
+	s.dotServingGen.Store(0)
+	s.dohServingGen.Store(0)
+	if s.dotLn != nil {
+		_ = s.dotLn.Close()
+		s.dotLn = nil
+	}
 	if s.dohLn != nil {
 		_ = s.dohLn.Close()
 		s.dohLn = nil

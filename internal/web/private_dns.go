@@ -135,18 +135,34 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 	// transport state. The node validates expiry/coverage before
 	// reporting available/running (nodeagent/transports.go).
 	if g := ws.clientGateway(client); g != nil {
-		host := realHost(strings.ToLower(strings.TrimSpace(g.ACMEDomain)))
+		// Round 20: the node-reported SHARED hostname wins
+		// over this panel's requested name (multi-panel
+		// gateway: one hostname + certificate everywhere).
+		host := ws.gatewayDotHostname(g)
 		if host == "" || isIPLiteral(host) {
 			out.CertStatus = service.CertStatusMissing
 			return out
 		}
-		if resellerOwned && master[host] {
+		if resellerOwned && isMasterDomainHost(master, host) {
 			return out // never leak a master domain to a reseller buyer
+		}
+		if resellerOwned && host == ws.rawResellerSubDomain(client) {
+			// Legacy mix: the subscription subdomain was
+			// registered as the DoT hostname. Never advertise
+			// it as Private DNS; the reseller must set a
+			// separate hostname (acme-set now refuses this).
+			out.CertStatus = service.CertStatusMissing
+			return out
 		}
 		if g.CertNotAfter > 0 {
 			out.CertExpiresAt = time.Unix(g.CertNotAfter, 0).UTC().Format(time.RFC3339)
 		}
-		certValid := g.TransportsAvail && g.CertNotAfter > time.Now().Unix()
+		// Round 20: a stale heartbeat report is not proof
+		// the listener still serves — ready requires the
+		// report to be fresh, or the page advertises a
+		// hostname whose port refuses connections.
+		certValid := g.TransportsAvail && g.CertNotAfter > time.Now().Unix() &&
+			gatewayHeartbeatFresh(g, time.Now().Unix())
 		switch {
 		case g.CertNotAfter > 0 && g.CertNotAfter <= time.Now().Unix():
 			out.CertStatus = service.CertStatusExpired
@@ -165,7 +181,8 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 			out.Ready = true
 		}
 		if override := validDoHOverride(g.GuideDoHURL); override != "" &&
-			!(resellerOwned && master[strings.ToLower(mustHostname(override))]) {
+			!(resellerOwned && isMasterDomainHost(master, mustHostname(override))) &&
+			!(resellerOwned && mustHostname(override) == ws.rawResellerSubDomain(client)) {
 			out.DoHURL = override
 		} else if out.DoHReady {
 			out.DoHURL = dohURLForHost(host, 8443)
@@ -208,7 +225,7 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 		// certificate exists (but never leaks a master name to a
 		// reseller buyer).
 		if override := ws.publicDoHOverride(); override != "" &&
-			!(resellerOwned && master[strings.ToLower(mustHostname(override))]) {
+			!(resellerOwned && isMasterDomainHost(master, mustHostname(override))) {
 			out.DoHURL = override
 		}
 		return out
@@ -222,7 +239,7 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 		own := ws.resellerSubDomain(client)
 		if own == "" {
 			if override := ws.publicDoHOverride(); override != "" &&
-				!master[strings.ToLower(mustHostname(override))] {
+				!isMasterDomainHost(master, mustHostname(override)) {
 				out.DoHURL = override
 			}
 			return out
@@ -249,7 +266,7 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 		out.Ready = true
 	}
 	if override := ws.publicDoHOverride(); override != "" &&
-		!(resellerOwned && master[strings.ToLower(mustHostname(override))]) {
+		!(resellerOwned && isMasterDomainHost(master, mustHostname(override))) {
 		out.DoHURL = override
 	} else if out.DoHReady {
 		out.DoHURL = dohURLForHost(host, ws.dohPort())

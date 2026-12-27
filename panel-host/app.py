@@ -2859,6 +2859,12 @@ def _migrate_db_inner(conn):
             ("dot_running", "INTEGER NOT NULL DEFAULT 0"),
             ("transports_available", "INTEGER NOT NULL DEFAULT 0"),
             ("transports_error", "TEXT NOT NULL DEFAULT ''"),
+            # Round 20: shared multi-panel gateway truth reported
+            # by the node -- one hostname/certificate for the
+            # whole gateway, same in every connected panel.
+            ("transports_hostname", "TEXT NOT NULL DEFAULT ''"),
+            ("transports_shared", "INTEGER NOT NULL DEFAULT 0"),
+            ("acme_requested_at", "INTEGER"),
             ("cert_not_after", "INTEGER"),
             ("acme_domain", "TEXT NOT NULL DEFAULT ''"),
             ("acme_email", "TEXT NOT NULL DEFAULT ''"),
@@ -5250,6 +5256,15 @@ class PanelApp:
 
     def clear_attempts(self, conn, subjects):
         for kind, ip, subject in subjects:
+            # Read first: a DELETE on every heartbeat took the
+            # SQLite write lock even when nothing was recorded.
+            probe = conn.execute(
+                "SELECT 1 FROM attempts WHERE kind=? AND "
+                + ("subject=?" if subject else "ip=?")
+                + " AND success=0 LIMIT 1",
+                (kind, subject or ip)).fetchone()
+            if probe is None:
+                continue
             if subject:
                 conn.execute(
                     "DELETE FROM attempts WHERE kind=? AND subject=? "
@@ -16571,6 +16586,16 @@ def handle_general_settings(app, req, conn):
                 req, "That domain is already a reseller "
                 "subscription domain." if lang == "en" else
                 "این دامنه قبلاً دامنه اشتراک یک نماینده است.")
+        if domain and conn.execute(
+                "SELECT 1 FROM gateways WHERE "
+                "lower(trim(acme_domain))=? LIMIT 1",
+                (domain,)).fetchone():
+            return _settings_error(
+                req, "That domain is the Private DNS (DoT) "
+                "hostname of a node; choose a separate "
+                "reseller domain." if lang == "en" else
+                "این دامنه نام میزبان Private DNS (DoT) یک "
+                "نود است؛ دامنهٔ نمایندهٔ جدا انتخاب کنید.")
         # A value equal to the derived default is stored as empty
         # so the domain keeps following the central domain.
         set_setting(conn, "reseller_domain",
@@ -17949,6 +17974,60 @@ def _acme_status_kind(status, acme_domain):
     return "unknown", ""
 
 
+def _is_heartbeat_transport_error(text):
+    """The node's own report that a PREVIOUS heartbeat POST
+    timed out. A fresh heartbeat carrying that note proves the
+    path works right now; storing it as last_error made an
+    online, serving node read "unhealthy" forever (round 20
+    live check: heartbeat timeout + last contact "just now")."""
+    low = str(text or "").lower()
+    return ("heartbeat" in low and (
+        "context deadline exceeded" in low
+        or "timeout" in low or "timed out" in low
+        or "/api/node/heartbeat" in low))
+
+
+def _gateway_serving_now(gateway, conn, now, reseller_id=None):
+    """Currently online AND serving, for DoH/DoT readiness.
+
+    A gateway dict/row without the serving fields (enabled,
+    approval, heartbeat) proves nothing and is not serving;
+    with conn, an enabled logical node must also exist (the
+    same rule buyers see as "online")."""
+    if gateway is None:
+        return False
+    for key in ("enabled", "approval_status",
+                "last_heartbeat_at"):
+        if not _gateway_has_field(gateway, key):
+            return False
+    if not _transport_flag(_gateway_raw_field(gateway, "enabled")):
+        return False
+    if (_gateway_field(gateway, "approval_status")
+            or "") != "approved":
+        return False
+    try:
+        last = int(_gateway_raw_field(
+            gateway, "last_heartbeat_at") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not last or now - last > NODE_ONLINE_WINDOW_SECONDS:
+        return False
+    health = _gateway_field(gateway, "last_health_status") \
+        .strip().lower()
+    if health not in HEALTHY_STATES:
+        return False
+    last_error = _gateway_field(gateway, "last_error")
+    if last_error and not _is_heartbeat_transport_error(last_error):
+        return False
+    if conn is not None and _gateway_field(gateway, "id"):
+        try:
+            return gateway_serving(
+                conn, gateway, now, reseller_id or "")
+        except Exception:
+            return False
+    return True
+
+
 def gateway_guide(gateway, conn=None, reseller_id=None,
                   now=None, lang="fa"):
     """The full connection guide shown to a buyer for one node.
@@ -17956,8 +18035,12 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
     Private DNS (DoT) hostname and the derived DoH URL are only
     shown when they are really usable: a valid ACME domain, a
     node status proving issuance for that same domain, an
-    unexpired certificate, and the transport both enabled and
-    reported running by the node. The derived DoH URL is
+    unexpired certificate, the transport both enabled and
+    reported running by the node, AND the node currently
+    online/serving (enabled, approved, fresh heartbeat,
+    healthy report, an enabled logical node when conn is
+    given) -- a disabled/offline node's stale "running" flags
+    never read as ready. The derived DoH URL is
     ``https://<acme-domain>:8443/dns-query`` (the node's DoH
     port). A manual guide_doh_url override is preserved as typed
     even while DoH is not ready, with doh_ready/doh_status saying
@@ -17979,13 +18062,44 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
     owner_id = _gateway_field(gateway, "owner_reseller_id")
     suppressed = bool(reseller_id) and owner_id != str(reseller_id)
 
-    acme_domain = normalize_domain(
+    panel_acme_domain = normalize_domain(
         _gateway_field(gateway, "acme_domain"))
+    # Round 20 multi-panel gateway: the node reports the ONE
+    # shared hostname/certificate of the gateway; that reported
+    # name is the truth in every connected panel, even when this
+    # panel never set it (or set a different name the node
+    # refused). Ready state and the buyer hostname follow the
+    # shared name; the panel's own differing value only earns an
+    # actionable note, never a dead end and never a second
+    # hostname. A reseller who does not own the gateway still
+    # sees nothing of it (suppressed below).
+    shared_gateway = bool(_transport_flag(
+        _gateway_raw_field(gateway, "transports_shared")))
+    shared_hostname = normalize_domain(
+        _gateway_field(gateway, "transports_hostname"))
+    if shared_hostname and (not valid_domain(shared_hostname)
+                            or is_public_resolver(shared_hostname)
+                            or _parse_ip_loose(shared_hostname)
+                            is not None):
+        shared_hostname = ""
+    if shared_hostname:
+        shared_gateway = True
+    acme_domain = shared_hostname or panel_acme_domain
+    panel_hostname_mismatch = bool(
+        shared_hostname and panel_acme_domain
+        and panel_acme_domain != shared_hostname)
     acme_valid = bool(acme_domain) and valid_domain(acme_domain) \
         and not is_public_resolver(acme_domain) \
         and _parse_ip_loose(acme_domain) is None
     if not acme_valid:
         acme_domain = acme_domain if acme_domain else ""
+    # A legacy row may carry the subscription domain itself as
+    # the ACME hostname (set before the conflict check): that
+    # name belongs to the subscription page, never to DoT, so
+    # it is never shown as a ready Private DNS hostname.
+    domain_conflict = bool(
+        conn is not None and acme_valid and _acme_domain_in_use(
+            conn, acme_domain))
     kind, detail = _acme_status_kind(
         _gateway_field(gateway, "acme_status"),
         acme_domain if acme_valid else "")
@@ -17996,10 +18110,20 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         cert_not_after = None
     if cert_not_after is not None and cert_not_after <= 0:
         cert_not_after = None
-    cert_valid = bool(acme_valid and kind == "issued_same"
+    cert_valid = bool(acme_valid and not domain_conflict
+                      and kind == "issued_same"
                       and cert_not_after
                       and cert_not_after > now)
-    if suppressed:
+    if domain_conflict and not suppressed:
+        cert_key = "domain_conflict"
+        cert_status = (
+            "This hostname is the subscription domain; set a "
+            "separate hostname for Private DNS (DoT) on the "
+            "node." if en else
+            "این نام میزبان همان دامنهٔ ساب اشتراک است؛ برای "
+            "Private DNS (DoT) یک نام میزبان جدا روی نود "
+            "تنظیم کنید.")
+    elif suppressed:
         cert_key = "suppressed"
         cert_status = ("Private DNS is not enabled for this "
                        "subscription." if en else
@@ -18052,11 +18176,42 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                        "نود گواهی را گزارش کرده ولی دامنهٔ آن "
                        "تأیید نشده است.")
     elif kind == "requested":
-        cert_key = "requested"
-        cert_status = ("Certificate issuance was requested; "
-                       "waiting for the node." if en else
-                       "صدور گواهی درخواست شده و در انتظار نود "
-                       "است.")
+        try:
+            requested_at = int(_gateway_raw_field(
+                gateway, "acme_requested_at") or 0)
+        except (TypeError, ValueError):
+            requested_at = 0
+        stale = bool(requested_at
+                     and now - requested_at > 600)
+        if stale:
+            cert_key = "requested_stale"
+            cert_status = (
+                "Certificate issuance was requested over 10 "
+                "minutes ago and the node has not confirmed it; "
+                "it is NOT issued yet. Check the A record points "
+                "to this node's IP and ports 80/853/8443 are "
+                "open on the node, then press issue/renew "
+                "again. On a shared multi-panel gateway use the "
+                "one shared hostname in every panel (or change "
+                "it from the owner panel); an old node build "
+                "that refuses shared transports must be updated "
+                "on the node first." if en else
+                "صدور گواهی بیش از ۱۰ دقیقه پیش درخواست شده و "
+                "نود هنوز تأییدش نکرده است؛ گواهی هنوز صادر "
+                "نشده است. رکورد A به IP همین نود و باز بودن "
+                "پورت‌های 80 و 853 و 8443 روی نود را بررسی "
+                "کنید و دوباره صدور/تمدید را بزنید. در درگاه "
+                "مشترک چندپنلی همان یک hostname مشترک را در "
+                "همهٔ پنل‌ها ثبت کنید (یا تغییرش را از پنل "
+                "مالک انجام دهید)؛ اگر نسخهٔ نود قدیمی است و "
+                "transports مشترک را رد می‌کند، اول نود باید "
+                "به‌روز شود.")
+        else:
+            cert_key = "requested"
+            cert_status = ("Certificate issuance was requested; "
+                           "waiting for the node." if en else
+                           "صدور گواهی درخواست شده و در انتظار نود "
+                           "است.")
     elif kind == "failed":
         cert_key = "failed"
         cert_status = ("Certificate issuance failed on the node"
@@ -18079,9 +18234,32 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         cert_status = ("The node reported an unrecognised "
                        "certificate status." if en else
                        "نود وضعیت گواهی نامشخصی گزارش کرده است.")
+    if shared_gateway and not suppressed and shared_hostname:
+        if panel_hostname_mismatch:
+            cert_status += (
+                " This gateway is shared between panels and its "
+                "one Private DNS hostname is %s; register that "
+                "same hostname in this panel so buyers here use "
+                "it too, or change it from the owner panel. "
+                "Nothing was overwritten and the current DoT "
+                "keeps working." % shared_hostname if en else
+                " این درگاه بین چند پنل مشترک است و تنها "
+                "hostname آن برای Private DNS «%s» است؛ همان "
+                "hostname را در این پنل هم ثبت کنید تا "
+                "مشتری‌های این پنل هم از آن استفاده کنند، یا "
+                "تغییرش را از پنل مالک انجام دهید. چیزی "
+                "بازنویسی نشد و DoT فعلی همچنان کار می‌کند."
+                % shared_hostname)
+        elif cert_key == "valid":
+            cert_status += (
+                " Shared gateway: this one hostname/certificate "
+                "serves every connected panel." if en else
+                " درگاه مشترک است: همین یک hostname و گواهی "
+                "به همهٔ پنل‌های وصل سرویس می‌دهد.")
     # Expiry is only meaningful for this domain's certificate.
     shown_cert_not_after = cert_not_after if (
-        not suppressed and acme_valid and kind == "issued_same"
+        not suppressed and not domain_conflict and acme_valid
+        and kind == "issued_same"
     ) else None
 
     dot_enabled = _transport_enabled(gateway, "dot_enabled")
@@ -18090,10 +18268,12 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         _gateway_raw_field(gateway, "dot_running"))
     doh_running = _transport_flag(
         _gateway_raw_field(gateway, "doh_running"))
+    serving = _gateway_serving_now(
+        gateway, conn, now, reseller_id)
     dot_ready = bool(cert_valid and dot_enabled and dot_running
-                     and not suppressed)
+                     and serving and not suppressed)
     doh_ready = bool(cert_valid and doh_enabled and doh_running
-                     and not suppressed)
+                     and serving and not suppressed)
     private_dns_hostname = acme_domain if dot_ready else ""
 
     def _transport_status(label, ready, enabled, running):
@@ -18112,6 +18292,12 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
             return ("%s is not running on the node yet." % label
                     if en else
                     "%s هنوز روی نود در حال اجرا نیست." % label)
+        if not serving:
+            return ("The node is offline or not serving right "
+                    "now, so %s is not usable yet." % label
+                    if en else
+                    "نود الان آفلاین است یا سرویس نمی‌دهد، پس "
+                    "%s هنوز قابل استفاده نیست." % label)
         return cert_status
 
     private_dns_status = _transport_status(
@@ -18159,6 +18345,7 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
             "private_dns_ready": dot_ready,
             "private_dns_status": private_dns_status,
             "dot_ready": dot_ready, "doh_ready": doh_ready,
+            "node_serving": serving,
             "dot_enabled": dot_enabled,
             "doh_enabled": doh_enabled,
             "dot_running": dot_running,
@@ -18169,6 +18356,11 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
             "cert_expires_at": shown_cert_not_after,
             "cert_status": cert_status,
             "cert_status_key": cert_key,
+            "shared_gateway": shared_gateway,
+            "shared_hostname": ("" if suppressed
+                                else shared_hostname),
+            "panel_hostname_mismatch": bool(
+                panel_hostname_mismatch and not suppressed),
             "acme_status_text": cert_status}
 
 
@@ -18209,7 +18401,8 @@ def gateway_healthy(gateway, now):
     if health not in HEALTHY_STATES:
         return False
     try:
-        if gateway["last_error"]:
+        if gateway["last_error"] and not \
+                _is_heartbeat_transport_error(gateway["last_error"]):
             return False
     except Exception:
         pass
@@ -18352,6 +18545,43 @@ def parse_registered_ips(raw):
         if len(out) >= 16:
             break
     return out
+
+
+def registered_ip_conflict(conn, node_id, ips, exclude_user_id=""):
+    """First of ``ips`` already registered to ANOTHER user on the
+    same logical node, else None.
+
+    One IP on two accounts of one node makes the node matcher
+    ambiguous (the second account silently shares/steals the
+    first one's access), so every write path -- admin/reseller
+    user form, REST create/update/ips-add, portal/mini-app
+    registration and the heartbeat IP sync -- rejects or drops
+    a conflicting IP. Callers run this under BEGIN IMMEDIATE
+    (or an already-held write transaction) so the check and
+    the INSERT/UPDATE it guards are one atomic step."""
+    wanted = [ip for ip in (ips or []) if ip]
+    if not wanted or not node_id:
+        return None
+    rows = conn.execute(
+        "SELECT registered_ip FROM node_users WHERE node_id=? "
+        "AND id<>? AND registered_ip<>''",
+        (node_id, exclude_user_id or "")).fetchall()
+    taken = set()
+    for row in rows:
+        taken.update(parse_registered_ips(row[0]))
+    for ip in wanted:
+        if ip in taken:
+            return ip
+    return None
+
+
+def _ip_conflict_message(lang, ip):
+    return ("IP %s is already registered to another subscription "
+            "on this node; remove it there first or use a "
+            "different IP." % ip if lang == "en" else
+            "IP %s قبلاً برای اشتراک دیگری روی همین نود ثبت شده "
+            "است؛ اول از آن اشتراک حذفش کنید یا IP دیگری "
+            "بگذارید." % ip)
 
 
 def assigned_users_of(conn, node_id):
@@ -19522,6 +19752,80 @@ def _benchmark_error_text(error, lang):
     return texts.get(error, texts["not_ready"])
 
 
+def _acme_domain_in_use(conn, domain):
+    """True when ``domain`` is a subscription domain: any
+    reseller's custom sub_domain or the stored shared
+    reseller/subscription domain setting."""
+    domain = normalize_domain(domain)
+    if not domain or conn is None:
+        return False
+    try:
+        if conn.execute(
+                "SELECT 1 FROM resellers WHERE "
+                "lower(trim(sub_domain))=? LIMIT 1",
+                (domain,)).fetchone():
+            return True
+        stored = normalize_host_domain(
+            get_setting(conn, "reseller_domain", ""))
+        return bool(stored) and stored == domain
+    except Exception:
+        return False
+
+
+def _acme_domain_conflict(app, conn, domain, owner_reseller_id,
+                          lang):
+    """Persian/English error when a DoT hostname collides with
+    a subscription/panel domain, else ''. Checked BEFORE any
+    change: the subscription domain points at the panel host,
+    so ACME HTTP-01 on the node could never answer for it and
+    buyers would be handed the subscription name as their
+    Private DNS hostname."""
+    en = lang == "en"
+    domain = normalize_domain(domain)
+    if not domain:
+        return ""
+    own = None
+    if owner_reseller_id:
+        row = conn.execute(
+            "SELECT sub_domain FROM resellers WHERE id=?",
+            (owner_reseller_id,)).fetchone()
+        own = normalize_domain(row[0]) if row else ""
+    if own and domain == own:
+        return (
+            "This is your subscription domain; it cannot be "
+            "the Private DNS (DoT) hostname. Choose a separate "
+            "hostname for DoT (e.g. dns.your-domain.com) and "
+            "point its A record at this node's IP. Nothing "
+            "was changed." if en else
+            "این دامنه، دامنهٔ ساب اشتراک شماست و نمی‌تواند "
+            "نام میزبان Private DNS (DoT) باشد. برای DoT یک "
+            "نام میزبان جدا انتخاب کنید (مثل "
+            "dns.your-domain.com) و رکورد A آن را به IP همین "
+            "نود بزنید. چیزی تغییر نکرد.")
+    if _acme_domain_in_use(conn, domain) or \
+            domain == reseller_domain(app, conn):
+        return (
+            "This domain is already used for subscription "
+            "links; choose a separate hostname for Private "
+            "DNS (DoT) and point its A record at this node's "
+            "IP. Nothing was changed." if en else
+            "این دامنه برای لینک‌های اشتراک استفاده می‌شود؛ "
+            "برای Private DNS (DoT) یک نام میزبان جدا انتخاب "
+            "کنید و رکورد A آن را به IP همین نود بزنید. "
+            "چیزی تغییر نکرد.")
+    if domain in admin_domains(app) or \
+            domain == connect_domain(app):
+        return (
+            "This is a panel domain; choose a separate "
+            "hostname for Private DNS (DoT) and point its A "
+            "record at this node's IP. Nothing was changed."
+            if en else
+            "این دامنهٔ پنل است؛ برای Private DNS (DoT) یک "
+            "نام میزبان جدا انتخاب کنید و رکورد A آن را به IP "
+            "همین نود بزنید. چیزی تغییر نکرد.")
+    return ""
+
+
 def _parse_acme_form(req, en):
     """(domain, email, error) for the node ACME form.
 
@@ -19561,7 +19865,7 @@ def _parse_acme_form(req, en):
 
 
 def _transports_panel_html(lang, gateway, now, csrf, action_base,
-                           reseller_id=None):
+                           reseller_id=None, conn=None):
     """DoH/DoT + ACME controls for one node, shared verbatim by
     the admin node page and the owning reseller's node page.
 
@@ -19570,12 +19874,19 @@ def _transports_panel_html(lang, gateway, now, csrf, action_base,
     copyable address, and the raw node ACME status never renders.
     """
     en = lang == "en"
-    guide = gateway_guide(gateway, reseller_id=reseller_id,
+    guide = gateway_guide(gateway, conn=conn,
+                          reseller_id=reseller_id,
                           now=now, lang=lang)
 
     def _row(label, desired, running, ready):
+        # "Running" alone read as success while the external
+        # port refused connections (no valid cert): only ready
+        # is success; a running listener without readiness says
+        # exactly that.
         state = (("Ready" if en else "آماده") if ready else
-                 ("Running" if en else "در حال اجرا") if running
+                 ("Node reports on, not ready yet" if en else
+                  "نود روشن گزارش می‌دهد، هنوز آماده نیست")
+                 if running
                  else ("Stopped" if en else "متوقف"))
         css = "b-active" if ready else "b-disabled"
         action = ("%s-disable" % label.lower()) if desired \
@@ -19625,6 +19936,43 @@ def _transports_panel_html(lang, gateway, now, csrf, action_base,
     node_ip = _gateway_node_ip(gateway) or (
         "the node IP" if en else "IP نود")
     acme_domain = _gateway_field(gateway, "acme_domain")
+    shared = bool(guide.get("shared_gateway"))
+    shared_host = guide.get("shared_hostname") or ""
+    transports_error = _gateway_field(gateway, "transports_error")
+    old_dead_end = "به چند پنل وصل است" in transports_error
+    if shared_host and acme_domain != shared_host:
+        # Real path in-panel: the form arrives prefilled with
+        # the one shared hostname; one press registers it here.
+        acme_domain = shared_host
+    shared_html = ""
+    if shared or old_dead_end:
+        shared_html = '<p class="muted small">%s</p>' % esc(
+            ("Shared multi-panel gateway: one hostname and "
+             "certificate serve every connected panel. Turning "
+             "DoH/DoT off here does not switch it off for the "
+             "other panels; it stops only when every panel "
+             "turns it off. Register the same shared hostname "
+             "in this panel (prefilled below) to show it to "
+             "buyers here, or change the hostname from the "
+             "owner panel. No panel's brand/domain is shown to "
+             "another panel's buyers." if en else
+             "درگاه مشترک چندپنلی است: یک hostname و یک گواهی "
+             "به همهٔ پنل‌های وصل سرویس می‌دهد. خاموش‌کردن "
+             "DoH/DoT در این پنل آن را برای پنل‌های دیگر "
+             "خاموش نمی‌کند؛ فقط وقتی همهٔ پنل‌ها خاموش کنند "
+             "متوقف می‌شود. همان hostname مشترک را در این "
+             "پنل هم ثبت کنید (در فرم زیر آماده است) تا به "
+             "مشتری‌های این پنل هم نشان داده شود، یا تغییر "
+             "hostname را از پنل مالک انجام دهید. برند یا "
+             "دامنهٔ هیچ پنلی به مشتری پنل دیگر نشان داده "
+             "نمی‌شود.")
+            + ((" This node still runs an old build that "
+                "refuses shared transports; update the node, "
+                "then press issue/renew here." if en else
+                " این نود هنوز نسخهٔ قدیمی دارد و transports "
+                "مشترک را رد می‌کند؛ نود را به‌روز کنید و بعد "
+                "همین‌جا صدور/تمدید را بزنید.")
+               if old_dead_end else ""))
     return (
         '<h3>%s</h3><div style="display:flex;gap:14px;'
         'flex-wrap:wrap;align-items:center">%s</div>'
@@ -19655,9 +20003,11 @@ def _transports_panel_html(lang, gateway, now, csrf, action_base,
                + guide["private_dns_status"]),
            esc("DoH: " + guide["doh_status"]),
            esc(guide["cert_status"]),
-           alert_html("err", _gateway_field(
-               gateway, "transports_error"))
-           if _gateway_field(gateway, "transports_error") else "",
+           shared_html + (
+               alert_html("info" if (shared or old_dead_end)
+                          else "err", transports_error)
+               if transports_error and not old_dead_end
+               else ""),
            copy_html,
            esc(action_base), csrf_field(csrf), esc(acme_domain),
            esc(_gateway_field(gateway, "acme_email")),
@@ -19666,20 +20016,28 @@ def _transports_panel_html(lang, gateway, now, csrf, action_base,
            "b-active" if guide["cert_status_key"] == "valid"
            else "b-pending",
            esc(guide["cert_status"]),
-           ("Setup: create an A record for the domain above "
+           ("Setup: use a hostname separate from your "
+            "subscription domain, create an A record for it "
             "pointing to %s (this node's IP), then open inbound "
             "ports 80 (ACME HTTP-01), 853 (DoT / Private DNS) "
-            "and 8443 (DoH) on the node. The hostname is only "
+            "and 8443 (DoH) on the node. Issuance/renewal and "
+            "DoT activation run on the node itself -- no direct "
+            "server access is needed. The hostname is only "
             "shown to buyers once the certificate for that exact "
-            "domain is valid and DoT is really running; the DoH "
+            "domain is valid, DoT is really running and the "
+            "node is online/serving; the DoH "
             "URL is https://<domain>:8443/dns-query."
             % node_ip if en else
-            "راه‌اندازی: برای دامنهٔ بالا رکورد A به %s (IP همین "
-            "نود) بسازید و پورت‌های ورودی 80 (چالش ACME)، 853 "
-            "(DoT / Private DNS) و 8443 (DoH) را روی نود باز "
-            "کنید. نام میزبان فقط وقتی به خریدار نشان داده "
-            "می‌شود که گواهی همان دامنه معتبر و DoT واقعاً در "
-            "حال اجرا باشد؛ آدرس DoH به‌صورت "
+            "راه‌اندازی: یک نام میزبان جدا از دامنهٔ ساب "
+            "اشتراک انتخاب کنید، برای آن رکورد A به %s (IP "
+            "همین نود) بسازید و پورت‌های ورودی 80 (چالش "
+            "ACME)، 853 (DoT / Private DNS) و 8443 (DoH) را "
+            "روی نود باز کنید. صدور/تمدید گواهی و فعال‌سازی "
+            "DoT روی خود نود انجام می‌شود و دسترسی مستقیم به "
+            "سرور لازم نیست. نام میزبان فقط وقتی به خریدار "
+            "نشان داده می‌شود که گواهی همان دامنه معتبر، DoT "
+            "واقعاً در حال اجرا و نود آنلاین و در حال سرویس "
+            "باشد؛ آدرس DoH به‌صورت "
             "https://<domain>:8443/dns-query است." % node_ip)))
 
 
@@ -20794,7 +21152,7 @@ def handle_nodes(app, req, conn):
         # never see query logs).
         transports_html = _transports_panel_html(
             lang, gw, now, csrf,
-            "/admin/nodes/gateways/%s" % gid)
+            "/admin/nodes/gateways/%s" % gid, conn=conn)
         recent_queries = []
         try:
             recent_queries = json.loads(
@@ -21140,7 +21498,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.69"
+PANEL_VERSION = "1.0.70"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23099,10 +23457,16 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
         domain, email, error = _parse_acme_form(req, en)
         if error:
             return _nodes_error(req, error)
+        conflict = _acme_domain_conflict(
+            app, conn, domain,
+            gateway["owner_reseller_id"] or "", lang)
+        if conflict:
+            return _nodes_error(req, conflict)
         conn.execute(
             "UPDATE gateways SET acme_domain=?,acme_email=?,"
-            "acme_seq=acme_seq+1,acme_status='requested' WHERE id=?",
-            (domain, email, gateway_id))
+            "acme_seq=acme_seq+1,acme_status='requested',"
+            "acme_requested_at=? WHERE id=?",
+            (domain, email, now, gateway_id))
         bump_gateway_config(conn, gateway_id, now)
         log_node_event(conn, gateway_id, "acme_requested", domain,
                        req.ip, now)
@@ -23742,6 +24106,15 @@ def handle_node_user_create(app, req, conn):
     if error:
         return fail(error)
     now = app.now()
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    conflict = registered_ip_conflict(
+        conn, node["id"],
+        parse_registered_ips(values["registered_ip"]))
+    if conflict:
+        conn.rollback()
+        return fail(_ip_conflict_message(lang, conflict),
+                    status=409)
     new_user_id = str(uuid.uuid4())
     try:
         conn.execute(
@@ -23808,6 +24181,17 @@ def handle_node_user_action(app, req, conn, user_id, action):
                 if "custom_policies" in user.keys() else ""))
         if error:
             return _nodes_error(req, error)
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        conflict = registered_ip_conflict(
+            conn, user["node_id"],
+            parse_registered_ips(values["registered_ip"]),
+            user_id)
+        if conflict:
+            conn.rollback()
+            return _nodes_error(
+                req, _ip_conflict_message(lang, conflict),
+                status=409)
         settle_reseller_billing(conn, user["reseller_id"], now)
         try:
             conn.execute(
@@ -27291,7 +27675,7 @@ def handle_reseller_nodes(app, req, conn, reseller):
                _transports_panel_html(
                    lang, gateway, now, csrf,
                    "/reseller/nodes/gateways/%s" % gid,
-                   reseller_id=reseller["id"])
+                   reseller_id=reseller["id"], conn=conn)
                + _node_reinstall_panel_html(
                    lang, gateway, now, csrf,
                    "/reseller/nodes/gateways/%s/reinstall" % gid)
@@ -27469,11 +27853,16 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
         domain, email, error = _parse_acme_form(req, en)
         if error:
             return _reseller_nodes_error(req, reseller, error)
+        conflict = _acme_domain_conflict(
+            app, conn, domain, reseller["id"], lang)
+        if conflict:
+            return _reseller_nodes_error(req, reseller, conflict)
         cur = conn.execute(
             "UPDATE gateways SET acme_domain=?,acme_email=?,"
             "acme_seq=acme_seq+1,acme_status='requested',"
+            "acme_requested_at=?,"
             "updated_at=? WHERE id=? AND owner_reseller_id=?",
-            (domain, email, now, gateway_id, reseller["id"]))
+            (domain, email, now, now, gateway_id, reseller["id"]))
         if cur.rowcount == 0:
             return _lost()
         bump_gateway_config(conn, gateway_id, now)
@@ -27856,7 +28245,7 @@ def _reseller_user_error(req, reseller, message, status=400):
 
 
 def _reseller_check_user_values(app, conn, reseller, node_id, values,
-                                existing_user_id=None):
+                                existing_user_id=None, lang="fa"):
     """Caps/isolation for a reseller-created/edited user.
 
     Takes the write lock (BEGIN IMMEDIATE) before reading the
@@ -27955,6 +28344,15 @@ def _reseller_check_user_values(app, conn, reseller, node_id, values,
         cap_expiry = min(ends)
         if not values["expires_at"] or values["expires_at"] > cap_expiry:
             values["expires_at"] = cap_expiry
+    # Registered-IP conflict, under the same write lock: a
+    # reseller must not take over / duplicate another user's
+    # IP on the same node (whoever that user belongs to).
+    conflict = registered_ip_conflict(
+        conn, node_id,
+        parse_registered_ips(values.get("registered_ip") or ""),
+        existing_user_id or "")
+    if conflict:
+        return _ip_conflict_message(lang, conflict)
     return None
 
 
@@ -28146,8 +28544,9 @@ def handle_reseller_user_create(app, req, conn, reseller):
     values, error = parse_node_user_form(req)
     if error:
         return _reseller_user_error(req, reseller, error)
-    error = _reseller_check_user_values(app, conn, reseller, node_id,
-                                        values)
+    error = _reseller_check_user_values(
+        app, conn, reseller, node_id, values,
+        lang=getattr(req, "lang", "fa"))
     if error:
         return _reseller_user_error(req, reseller, error)
     now = app.now()
@@ -28219,7 +28618,8 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
             return _reseller_user_error(req, reseller, error)
         error = _reseller_check_user_values(
             app, conn, reseller, user["node_id"], values,
-            existing_user_id=user_id)
+            existing_user_id=user_id,
+            lang=getattr(req, "lang", "fa"))
         if error:
             return _reseller_user_error(req, reseller, error)
         settle_reseller_billing(conn, reseller["id"], now)
@@ -28388,6 +28788,16 @@ def _apply_sub_domain(app, req, conn, reseller, domain_raw):
             domain.endswith("." + "example.com"):
         return ("This domain cannot be used as a subscription domain."
                 if en else "این دامنه برای اشتراک قابل استفاده نیست.")
+    if conn.execute(
+            "SELECT 1 FROM gateways WHERE "
+            "lower(trim(acme_domain))=? LIMIT 1",
+            (domain,)).fetchone():
+        return ("This domain is the Private DNS (DoT) hostname "
+                "of a node; choose a separate subscription "
+                "domain." if en else
+                "این دامنه نام میزبان Private DNS (DoT) یک "
+                "نود است؛ برای ساب اشتراک یک دامنهٔ جدا "
+                "انتخاب کنید.")
     _release_expired_sub_domain_claim(conn, domain, app.now())
     other = conn.execute(
         "SELECT id FROM resellers "
@@ -30819,11 +31229,10 @@ def register_ip_form_html(req, token, current_ip, message="",
     # button and removed an IP instead of registering.
     rows = ""
     for ip in ips:
-        rows += (
-            '<form method="post" action="/sub/%s/register-ip" '
-            'style="display:flex;justify-content:space-between;'
-            'align-items:center;gap:8px;margin:6px 0;flex-wrap:wrap">'
-            '<b class="mono" dir="ltr">%s</b>'
+        # In no-password mode the delete form carries no
+        # password field at all (the server does not ask for
+        # one); otherwise it is required, as before.
+        password_field = "" if no_password else (
             '<label for="del-pw-%s" class="sr-only">%s</label>'
             '<input type="password" id="del-pw-%s" '
             'name="reg_password" dir="ltr" '
@@ -30833,6 +31242,15 @@ def register_ip_form_html(req, token, current_ip, message="",
             'font-size:16px;border-radius:10px;'
             'border:1px solid currentColor;'
             'background:transparent;color:inherit">'
+            % (esc(ip.replace(".", "-").replace(":", "-")),
+               "Registration password" if en else "رمز ثبت IP",
+               esc(ip.replace(".", "-").replace(":", "-")),
+               "Registration password" if en else "رمز ثبت IP"))
+        rows += (
+            '<form method="post" action="/sub/%s/register-ip" '
+            'style="display:flex;justify-content:space-between;'
+            'align-items:center;gap:8px;margin:6px 0;flex-wrap:wrap">'
+            '<b class="mono" dir="ltr">%s</b>%s'
             '<label style="display:flex;gap:5px;align-items:center">'
             '<input type="checkbox" name="confirm_delete" value="1" '
             'required>%s</label>'
@@ -30840,11 +31258,7 @@ def register_ip_form_html(req, token, current_ip, message="",
             'style="padding:7px 12px;border:1px solid currentColor;'
             'border-radius:10px;background:transparent;color:inherit;'
             'font:inherit;cursor:pointer">%s</button></form>'
-            % (esc(token), esc(ip),
-               esc(ip.replace(".", "-").replace(":", "-")),
-               "Registration password" if en else "رمز ثبت IP",
-               esc(ip.replace(".", "-").replace(":", "-")),
-               "Registration password" if en else "رمز ثبت IP",
+            % (esc(token), esc(ip), password_field,
                "Confirm" if en else "تأیید حذف",
                esc(ip), "Delete" if en else "حذف"))
     # Show every slot the cap allows, not only the filled ones: a
@@ -30891,14 +31305,26 @@ def register_ip_form_html(req, token, current_ip, message="",
         full_note = '<p style="margin:8px 0">%s</p>' % (
             "Registering again replaces your previous IP." if en else
             "با ثبت دوباره، IP قبلی با IP فعلی جایگزین می‌شود.")
+    password_block = "" if no_password else (
+        '<p style="margin:6px 0"><label for="reg-password">'
+        '%s</label></p>'
+        '<input type="password" id="reg-password" '
+        'name="reg_password" dir="ltr" required '
+        'autocomplete="current-password" placeholder="%s" '
+        'style="width:100%%;padding:12px;border-radius:12px;'
+        'font-size:16px;border:1px solid currentColor;'
+        'background:transparent;color:inherit;'
+        'box-sizing:border-box">'
+        % ("Enter the IP registration password you received "
+           "from the seller." if en else
+           "رمز ثبت IP را که از فروشنده گرفته‌ای وارد کن.",
+           "Registration password" if en else "رمز ثبت IP"))
     return (
         '<form method="post" action="/sub/%s/register-ip" '
         'style="margin-top:16px;text-align:start">%s'
         '<p style="margin:8px 0"><b>%s</b></p>%s%s'
         '<label style="display:block;margin:12px 0 6px">%s: '
         '<b class="mono" dir="ltr">%s</b></label>'
-        '<p style="margin:6px 0"><label for="reg-password">'
-        '%s</label></p>'
         '<p style="margin:6px 0"><label for="manual-ip">'
         '%s</label></p>'
         '<input type="text" id="manual-ip" name="manual_ip" '
@@ -30906,14 +31332,7 @@ def register_ip_form_html(req, token, current_ip, message="",
         'style="width:100%%;padding:12px;border-radius:12px;'
         'font-size:16px;border:1px solid currentColor;'
         'background:transparent;color:inherit;'
-        'box-sizing:border-box">'
-        '<input type="password" id="reg-password" '
-        'name="reg_password" dir="ltr" '
-        'autocomplete="current-password" placeholder="%s" '
-        'style="width:100%%;padding:12px;border-radius:12px;'
-        'font-size:16px;border:1px solid currentColor;'
-        'background:transparent;color:inherit;'
-        'box-sizing:border-box">'
+        'box-sizing:border-box">%s'
         '<button type="submit" name="ip_action" value="register" '
         'style="width:100%%;margin-top:10px;'
         'padding:13px;border:0;border-radius:12px;font:inherit;'
@@ -30925,10 +31344,7 @@ def register_ip_form_html(req, token, current_ip, message="",
            "Manual IP (optional — type your own IP if the link "
            "is filtered)" if en else
            "IP دستی (اختیاری — اگر لینک فیلتر است IP خودت را وارد کن)",
-           "Enter the IP registration password you received from "
-           "the seller." if en else
-           "رمز ثبت IP را که از فروشنده گرفته‌ای وارد کن.",
-           "Registration password" if en else "رمز ثبت IP",
+           password_block,
            accent, on_accent_color(accent),
            "Register my IP" if en else "ثبت IP من",
            replace_button))
@@ -32624,11 +33040,16 @@ def parse_node_fields(req):
     # 1.0.38: recent query batch for the admin live log. Strictly
     # shaped and capped; a malformed batch rejects the heartbeat
     # like every other malformed field.
-    recent = []
+    # None = field absent (older node: keep the last batch);
+    # [] = the node explicitly reports no recent queries and
+    # the previous batch must be cleared, or the DNS test
+    # keeps succeeding on a stale query.
+    recent = None
     raw_recent = data.get("recent_queries")
     if raw_recent is not None:
         if not isinstance(raw_recent, list) or len(raw_recent) > 50:
             return None
+        recent = []
         for item in raw_recent:
             if not isinstance(item, dict):
                 return None
@@ -32667,6 +33088,16 @@ def parse_node_fields(req):
         cert_expiry = _node_int_field(transports, "cert_not_after")
         if cert_expiry == "invalid":
             return None
+        shared_host = transports.get("hostname", "")
+        if not isinstance(shared_host, str) or \
+                len(shared_host) > 253:
+            return None
+        shared_host = normalize_domain(shared_host)
+        if shared_host and (not valid_domain(shared_host)
+                            or is_public_resolver(shared_host)
+                            or _parse_ip_loose(shared_host)
+                            is not None):
+            shared_host = ""
         fields["transports"] = {
             "doh_running": bool(transports.get("doh_running")),
             "dot_running": bool(transports.get("dot_running")),
@@ -32674,6 +33105,8 @@ def parse_node_fields(req):
             "error": terr.strip()[:512],
             "cert_not_after": cert_expiry,
             "acme_status": acme_status.strip()[:512],
+            "hostname": shared_host,
+            "shared": bool(transports.get("shared")),
         }
     del fields["_agent_usage"]
     users_usage = []
@@ -32772,7 +33205,16 @@ def _record_gateway_report(conn, gateway, fields, now):
          if fields.get("stats") else "",
          now, gateway["id"]))
     if fields["error"] is not None:
-        if fields["error"]:
+        if fields["error"] and _is_heartbeat_transport_error(
+                fields["error"]):
+            # This heartbeat itself arrived: the reported timeout
+            # is history, not current ill health.
+            conn.execute(
+                "UPDATE gateways SET last_error='',"
+                "last_error_at=NULL WHERE id=? AND "
+                "(last_error='' OR last_error LIKE '%heartbeat%')",
+                (gateway["id"],))
+        elif fields["error"]:
             if fields["error"] != (gateway["last_error"] or ""):
                 log_node_event(conn, gateway["id"], "heartbeat_error",
                                fields["error"], req_ip_of(fields), now)
@@ -32783,7 +33225,7 @@ def _record_gateway_report(conn, gateway, fields, now):
             conn.execute(
                 "UPDATE gateways SET last_error='',last_error_at=NULL "
                 "WHERE id=?", (gateway["id"],))
-    if fields.get("recent_queries"):
+    if fields.get("recent_queries") is not None:
         conn.execute(
             "UPDATE gateways SET recent_queries_json=?,"
             "recent_queries_at=? WHERE id=?",
@@ -32793,12 +33235,15 @@ def _record_gateway_report(conn, gateway, fields, now):
         conn.execute(
             "UPDATE gateways SET doh_running=?,dot_running=?,"
             "transports_available=?,transports_error=?,"
+            "transports_hostname=?,transports_shared=?,"
             "cert_not_after=COALESCE(?,cert_not_after),"
             "acme_status=CASE WHEN ?<>'' THEN ? ELSE acme_status END "
             "WHERE id=?",
             (1 if t["doh_running"] else 0,
              1 if t["dot_running"] else 0,
              1 if t["available"] else 0, t["error"],
+             t.get("hostname", ""),
+             1 if t.get("shared") else 0,
              t["cert_not_after"], t["acme_status"], t["acme_status"],
              gateway["id"]))
     if fields["health_status"] and \
@@ -33404,12 +33849,24 @@ def handle_api_node_heartbeat(app, req, conn):
               entry["traffic_bytes"], entry["traffic_bytes"])
              for entry in fields["nodes_usage"]])
     if fields["users_usage"]:
+        # The heartbeat transaction already holds the write
+        # lock (_record_gateway_report wrote first), so this
+        # snapshot + the IP updates below are atomic against
+        # form/REST/portal writers.
         gateway_users = conn.execute(
             "SELECT u.id,u.username,u.max_clients,"
-            "u.registered_ip,u.last_client_count,u.usage_bytes "
+            "u.registered_ip,u.last_client_count,u.usage_bytes,"
+            "u.node_id "
             "FROM node_users u JOIN nodes n "
             "ON n.id=u.node_id WHERE n.gateway_id=?",
             (gateway["id"],)).fetchall()
+        # (node_id, ip) -> owning user, for the conflict rule:
+        # a heartbeat must never move another account's IP on
+        # the same node onto this account.
+        ip_owners = {}
+        for _row in gateway_users:
+            for _ip in parse_registered_ips(_row[3]):
+                ip_owners.setdefault((_row[6], _ip), _row[0])
         by_id = {row[0]: row for row in gateway_users}
         by_username = {}
         for row in gateway_users:
@@ -33447,7 +33904,14 @@ def handle_api_node_heartbeat(app, req, conn):
                 cap = int(row[2] or 0)
                 ips = reported_ips[:cap] if cap > 1 \
                     else reported_ips[:1]
-                joined = ",".join(ips)
+                kept = []
+                for _ip in ips:
+                    _owner = ip_owners.get((row[6], _ip))
+                    if _owner is not None and _owner != user_id:
+                        continue
+                    ip_owners[(row[6], _ip)] = user_id
+                    kept.append(_ip)
+                joined = ",".join(kept)
                 if joined != (row[3] or ""):
                     ip_updates.append((joined, now, user_id))
         if usage_updates:
@@ -34071,6 +34535,11 @@ __LOGO__
 
 DNS_TEST_WINDOW = 10 * 60
 DNS_TEST_MAX = 10
+# A reported query only proves the connection works NOW when
+# its own timestamp is valid and a few minutes fresh; an old
+# batch left on the gateway must not keep the test green.
+DNS_TEST_FRESH_SECONDS = 10 * 60
+DNS_TEST_CLOCK_SKEW_SECONDS = 120
 
 
 def _dns_test_subject(token):
@@ -34179,9 +34648,14 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
                  or entry_tenant == tenant_id))
         if not (match_ip or match_account):
             continue
+        at = _query_timestamp(entry.get("timestamp"))
+        if at is None or at < now - DNS_TEST_FRESH_SECONDS \
+                or at > now + DNS_TEST_CLOCK_SKEW_SECONDS:
+            # No valid/fresh timestamp: not proof of a current
+            # connection, however well the IP/account matches.
+            continue
         seen_ip = seen_ip or match_ip
         seen_account = seen_account or match_account
-        at = _query_timestamp(entry.get("timestamp"))
         candidate = {
             "at": at,
             "protocol": re.sub(
@@ -36106,16 +36580,29 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
         if ip_error or not ips:
             return _rest_fail(req, 400, "bad_request",
                               ip_error or "ip is required")
-        current = parse_registered_ips(user["registered_ip"])
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        fresh_user = get_node_user(conn, user["id"]) or user
+        current = parse_registered_ips(
+            fresh_user["registered_ip"])
         if sub == "add":
             merged = current + [ip for ip in ips
                                 if ip not in current]
             max_clients = int(user["max_clients"] or 0)
             if len(merged) > 16 or (max_clients
                                     and len(merged) > max_clients):
+                conn.rollback()
                 return _rest_fail(
                     req, 400, "bad_request",
                     "registered_ips exceed max_clients")
+            conflict = registered_ip_conflict(
+                conn, fresh_user["node_id"], merged,
+                fresh_user["id"])
+            if conflict:
+                conn.rollback()
+                return _rest_fail(
+                    req, 409, "conflict",
+                    _ip_conflict_message("en", conflict))
             new_ips = merged
         else:
             new_ips = [ip for ip in current if ip not in ips]
@@ -36472,9 +36959,10 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             import dns_sales
             if match.group(2) == "approve":
                 try:
-                    approved, delivery = dns_sales.approve_order(
-                        app, conn, order["id"],
-                        "api:%s" % identity["id"], now=now)
+                    approved, delivery, already = \
+                        dns_sales.approve_order_ex(
+                            app, conn, order["id"],
+                            "api:%s" % identity["id"], now=now)
                 except Exception as exc:
                     conn.rollback()
                     return _rest_fail(req, 400, "bad_request",
@@ -36483,6 +36971,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 kick_webhook_delivery(app)
                 return _rest_ok(req, 200, {
                     "order": _rest_order_json(approved, identity),
+                    "already_approved": already,
                     "delivery_text": delivery})
             reason = str(data.get("reason") or "other")
             rejected = dns_sales.reject_order(
@@ -37276,12 +37765,22 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
             check_values = {
                 "plan": "gaming", "max_clients": max_clients,
                 "traffic_cap_bytes": cap_bytes,
+                "registered_ip": ",".join(ips),
                 "expires_at": expires_at}
             error = _reseller_check_user_values(
-                app, conn, reseller, node["id"], check_values)
+                app, conn, reseller, node["id"], check_values,
+                lang="en")
             if error:
                 return _rest_error(req, 400, "bad_request", error)
             expires_at = check_values["expires_at"]
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        conflict = registered_ip_conflict(conn, node["id"], ips)
+        if conflict:
+            conn.rollback()
+            return json_respond(req, 409, {
+                "status": "conflict",
+                "error": _ip_conflict_message("en", conflict)})
         new_id = str(uuid.uuid4())
         try:
             conn.execute(
@@ -37565,17 +38064,31 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
                     "traffic_cap_bytes": updates.get(
                         "traffic_cap_bytes",
                         user["traffic_cap_bytes"]),
+                    "registered_ip": updates.get(
+                        "registered_ip", user["registered_ip"]),
                     "expires_at": updates.get(
                         "expires_at", user["expires_at"])}
                 _error = _reseller_check_user_values(
                     app, conn, _reseller, user["node_id"], _check,
-                    existing_user_id=user["id"])
+                    existing_user_id=user["id"], lang="en")
                 if _error:
                     conn.rollback()
                     return _rest_error(req, 400, "bad_request",
                                        _error)
                 if "expires_at" in updates:
                     updates["expires_at"] = _check["expires_at"]
+        if "registered_ip" in updates:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            conflict = registered_ip_conflict(
+                conn, user["node_id"],
+                parse_registered_ips(updates["registered_ip"]),
+                user["id"])
+            if conflict:
+                conn.rollback()
+                return _rest_error(
+                    req, 409, "conflict",
+                    _ip_conflict_message("en", conflict))
         settle_reseller_billing(conn, user["reseller_id"], now)
         assignments = ",".join("%s=?" % key for key in updates)
         try:
@@ -37782,12 +38295,23 @@ def _handle_rest_api_inner(app, req, conn, version, rest):
 def _dispatch_inner(app, req):
     conn = app.db()
     try:
+        if req.path in CUSTOMER_API_PATHS:
+            # Node client timeout is 20s: queueing 10s per
+            # attempt for the write lock (x retries) made the
+            # panel itself cause the heartbeat timeouts nodes
+            # then reported. Fail fast with honest 503 JSON;
+            # the node retries on its next cycle.
+            conn.execute("PRAGMA busy_timeout=2500")
         # One batched settings read for the whole request shell
         # (was four separate SELECTs before routing even
         # started, on every request incl. login/status/heartbeat).
         _shell = get_settings(conn, [
+            "neon_color", "master_lang", "reseller_domain"]
+            if req.path in CUSTOMER_API_PATHS else [
             "neon_color", "master_logo_data", "master_slogan",
             "master_lang", "reseller_domain"])
+        _shell.setdefault("master_logo_data", "")
+        _shell.setdefault("master_slogan", "")
         req.neon = normalize_neon_color(_shell["neon_color"]) \
             or DEFAULT_NEON
         req.master_logo = _shell["master_logo_data"]
@@ -38628,8 +39152,9 @@ def dispatch(app, req):
     # charges and payments are not idempotent at this layer);
     # they keep the honest 503 + Retry-After below, after the
     # full busy_timeout queueing already happened inside SQLite.
-    attempts = 3 if req.method in ("GET", "HEAD") or \
-        req.path in ("/api/node/heartbeat", "/api/node/join") else 1
+    attempts = 3 if req.method in ("GET", "HEAD") else \
+        2 if req.path in ("/api/node/heartbeat",
+                          "/api/node/join") else 1
     for attempt in range(attempts):
         try:
             response = _dispatch_inner(app, req)

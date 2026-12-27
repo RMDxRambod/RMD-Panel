@@ -976,13 +976,17 @@ func atlaspayCreate(ctx context.Context, cfg *salesGatewayConfig,
 	if payURL == "" || gatewayOrder == "" {
 		return "", "", "", fmt.Errorf("atlaspay order failed")
 	}
-	total, _ := gwInt(data["totalAmountToman"])
-	// Keep the expected total for strict verification.
-	expected := total
-	if expected == 0 {
-		expected = amount
+	total, totalOK := gwInt(data["totalAmountToman"])
+	// Round 20: the payable total must cover the order amount.
+	// A negative, missing or below-amount total used to be
+	// accepted (0 silently became the amount), so the buyer
+	// could be charged less than the order price — or the
+	// strict verify later compared against a nonsense total.
+	if !totalOK || total < amount {
+		return "", "", "", fmt.Errorf("atlaspay total below amount")
 	}
-	ref := fmt.Sprintf("%s:%d", gatewayOrder, expected)
+	// Keep the expected total for strict verification.
+	ref := fmt.Sprintf("%s:%d", gatewayOrder, total)
 	return payURL, ref, gwPayableNote(total, amount), nil
 }
 

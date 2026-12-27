@@ -148,7 +148,15 @@ func (h *DoHHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// peerIP is the immediate TCP peer: the rate limiter's loopback exemption
 	// keys on it, so a forwarded header can never claim the exemption.
 	peerIP := netutil.PeerIP(r)
-	resp := h.dnsHandler.ProcessQuery(reqMsg, clientIP, "DoH", peerIP)
+	// Round 20: a personal-link request already spent its one
+	// rate-limit token at the link check above; processing it
+	// must not spend a second one.
+	var resp *dns.Msg
+	if deviceLink {
+		resp = h.dnsHandler.ProcessQueryPreRateLimited(reqMsg, clientIP, "DoH", peerIP)
+	} else {
+		resp = h.dnsHandler.ProcessQuery(reqMsg, clientIP, "DoH", peerIP)
+	}
 	if resp == nil {
 		http.Error(w, "DNS processing failure", http.StatusInternalServerError)
 		return

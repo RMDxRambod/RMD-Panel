@@ -432,6 +432,18 @@ type gatewayView struct {
 	// the node-reported upstream rows, null before the first one.
 	CanBenchmark bool           `json:"can_benchmark"`
 	Benchmark    *benchmarkView `json:"benchmark"`
+	// DoT / Private-DNS contract (round 20): the shared
+	// hostname, honest ready verdict (fresh heartbeat + valid
+	// cert + serving listener), certificate status, the exact
+	// A record to create and the Persian guide. Computed, never
+	// stored, so it cannot drift from the reported state.
+	DotHostname      string        `json:"dot_hostname,omitempty"`
+	DotReady         bool          `json:"dot_ready"`
+	DotShared        bool          `json:"dot_shared,omitempty"`
+	DotCertStatus    string        `json:"dot_cert_status,omitempty"`
+	DotCertExpiresAt int64         `json:"dot_cert_expires_at,omitempty"`
+	DotDNSRecord     *dotDNSRecord `json:"dot_dns_record,omitempty"`
+	DotGuide         string        `json:"dot_guide,omitempty"`
 }
 
 // viewGatewayForRole is viewGateway with the operator redaction:
@@ -489,10 +501,20 @@ func (ws *WebServer) viewGatewayNodes(g *database.Gateway, now int64, preloaded 
 		// heartbeat, and the node itself reporting serving (a
 		// pending/rejected/degraded node heartbeating is not
 		// online for buyers).
+		// Round 20: the report's state is the state BEFORE
+		// that heartbeat was sent, so a node recovering from
+		// one heartbeat timeout reports state=offline with
+		// health=serving on the very heartbeat that proves it
+		// is back. Health serving wins: online + healthy, not
+		// "unhealthy but online" for a whole cycle.
+		servingReport := g.LastReportedStatus == "serving" ||
+			g.LastHealthStatus == "serving"
 		v.Online = g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
-			g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds &&
-			(g.LastReportedStatus == "serving" || g.LastReportedStatus == "")
-		if g.LastReportedStatus == "degraded" || g.LastReportedStatus == "error" {
+			gatewayHeartbeatFresh(g, now) &&
+			(servingReport || g.LastReportedStatus == "")
+		if !servingReport && (g.LastReportedStatus == "degraded" ||
+			g.LastReportedStatus == "error" ||
+			g.LastHealthStatus == "degraded" || g.LastHealthStatus == "error") {
 			v.Status = "degraded"
 		}
 		if g.RecentQueriesJSON != "" {
@@ -529,6 +551,25 @@ func (ws *WebServer) viewGatewayNodes(g *database.Gateway, now int64, preloaded 
 		// pending/running past its deadline.
 		v.ReinstallState = v.Reinstall.State
 		v.ReinstallMessage = v.Reinstall.Message
+	}
+	// DoT contract fields (round 20). The raw reported
+	// dot_running stays in the embedded gateway for diagnosis,
+	// but dot_ready is the only verdict a UI may render as
+	// "running": it requires a fresh heartbeat.
+	v.DotHostname = ws.gatewayDotHostname(g)
+	v.DotReady = ws.gatewayDotReady(g, now)
+	v.DotShared = g.TransportShared
+	v.DotCertStatus = ws.gatewayDotCertStatus(g, now)
+	if g.CertNotAfter > 0 {
+		v.DotCertExpiresAt = g.CertNotAfter
+	}
+	if v.DotHostname != "" {
+		if ip := gatewayNodeIP(g); ip != "" {
+			v.DotDNSRecord = &dotDNSRecord{Type: "A", Name: v.DotHostname, Value: ip}
+		}
+	}
+	if !isInternalGateway(g) {
+		v.DotGuide = ws.dotGuideText(g, now)
 	}
 	v.CanBenchmark = canBenchmarkGateway(g)
 	v.Benchmark = benchmarkViewFor(g, now)
@@ -581,8 +622,8 @@ func (ws *WebServer) nodeViewsForReseller(reseller *database.Reseller) []map[str
 			online = g.Enabled && (ws.defaultEngine == nil || ws.defaultNodeRunning())
 		} else if g != nil {
 			online = n.Enabled && g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
-				g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds &&
-				g.LastReportedStatus == "serving"
+				gatewayHeartbeatFresh(g, now) &&
+				(g.LastReportedStatus == "serving" || g.LastHealthStatus == "serving")
 		}
 		entry := map[string]any{
 			"id": n.ID, "tenant_id": n.TenantID, "name": n.Name,
@@ -592,6 +633,16 @@ func (ws *WebServer) nodeViewsForReseller(reseller *database.Reseller) []map[str
 		if g != nil {
 			entry["gateway_name"] = g.Name
 			entry["domain"] = g.Domain
+			entry["dot_hostname"] = ws.gatewayDotHostname(g)
+			entry["dot_ready"] = ws.gatewayDotReady(g, now)
+			entry["dot_shared"] = g.TransportShared
+			entry["dot_cert_status"] = ws.gatewayDotCertStatus(g, now)
+			entry["dot_guide"] = ws.dotGuideText(g, now)
+			if host := ws.gatewayDotHostname(g); host != "" {
+				if ip := gatewayNodeIP(g); ip != "" {
+					entry["dot_dns_record"] = dotDNSRecord{Type: "A", Name: host, Value: ip}
+				}
+			}
 			entry["server_ip"] = g.ServerIP
 			if entry["server_ip"] == "" {
 				entry["server_ip"] = g.LastReportedIP
@@ -949,7 +1000,135 @@ type nodeReport struct {
 		Error      string `json:"error"`
 		CertExpiry int64  `json:"cert_not_after"`
 		ACMEStatus string `json:"acme_status"`
+		// Hostname/Shared: the gateway's shared DoT hostname
+		// reported by the node (round 20 multi-panel).
+		Hostname string `json:"hostname"`
+		Shared   bool   `json:"shared"`
 	} `json:"transports"`
+}
+
+// Heartbeat string caps (round 20): a heartbeat body may be
+// 16MiB of per-client usage, but every free-text field stored
+// on the gateway (version, errors, status, recent queries…)
+// is capped individually, and the RecentQueries batch is
+// capped in total bytes — one hostile/buggy node must not
+// persist megabytes of strings into the gateway record that
+// every panel list then loads.
+const (
+	nodeReportStringCap       = 256
+	nodeReportErrorCap        = 1024
+	nodeReportRecentQueryCap  = 50
+	nodeReportRecentBytesCap  = 32 << 10
+	nodeReportRecentValueCap  = 256
+	nodeReportRecentFieldsCap = 16
+)
+
+func capNodeString(v string, max int) string {
+	if len(v) <= max {
+		return v
+	}
+	return v[:max]
+}
+
+// sanitizeNodeReport caps every string in a heartbeat/join
+// report in place. Identity fields (instance/gateway ids,
+// public key) are capped well above their real sizes so a
+// legitimate report is never altered.
+func sanitizeNodeReport(rep *nodeReport) {
+	if rep == nil {
+		return
+	}
+	cap256 := func(v *string) { *v = capNodeString(*v, nodeReportStringCap) }
+	for _, v := range []*string{
+		&rep.JoinCode, &rep.InstanceID, &rep.NodeID, &rep.GatewayID,
+		&rep.Mode, &rep.Name, &rep.Version, &rep.Arch, &rep.BindIP,
+		&rep.PublicIP, &rep.Domain, &rep.Hostname, &rep.KeyFingerprint,
+		&rep.State, &rep.ConfigHash, &rep.Health.State, &rep.UpdateStatus,
+		&rep.Transports.ACMEStatus, &rep.Transports.Hostname,
+	} {
+		cap256(v)
+	}
+	rep.PublicKey = capNodeString(rep.PublicKey, 512)
+	rep.Health.LastError = capNodeString(rep.Health.LastError, nodeReportErrorCap)
+	rep.Transports.Error = capNodeString(rep.Transports.Error, nodeReportErrorCap)
+	if len(rep.Ports) > 16 {
+		ports := make(map[string]int, 16)
+		for k, v := range rep.Ports {
+			if len(ports) >= 16 {
+				break
+			}
+			ports[capNodeString(k, 64)] = v
+		}
+		rep.Ports = ports
+	}
+	for i := range rep.Tenants {
+		rep.Tenants[i].TenantID = capNodeString(rep.Tenants[i].TenantID, nodeReportStringCap)
+		for j := range rep.Tenants[i].ClientUsage {
+			cu := &rep.Tenants[i].ClientUsage[j]
+			cu.ID = capNodeString(cu.ID, nodeReportStringCap)
+			if len(cu.AllowedIPs) > 128 {
+				cu.AllowedIPs = cu.AllowedIPs[:128]
+			}
+			for k := range cu.AllowedIPs {
+				cu.AllowedIPs[k] = capNodeString(cu.AllowedIPs[k], 64)
+			}
+		}
+	}
+	if rep.ReinstallStatus != nil {
+		rep.ReinstallStatus.ID = capNodeString(rep.ReinstallStatus.ID, nodeReportStringCap)
+		rep.ReinstallStatus.State = capNodeString(rep.ReinstallStatus.State, 64)
+		rep.ReinstallStatus.Message = capNodeString(rep.ReinstallStatus.Message, nodeReportErrorCap)
+	}
+	if rep.BenchmarkResult != nil {
+		rep.BenchmarkResult.ID = capNodeString(rep.BenchmarkResult.ID, nodeReportStringCap)
+		rep.BenchmarkResult.State = capNodeString(rep.BenchmarkResult.State, 64)
+		rep.BenchmarkResult.Message = capNodeString(rep.BenchmarkResult.Message, nodeReportErrorCap)
+		if len(rep.BenchmarkResult.Upstreams) > 64 {
+			rep.BenchmarkResult.Upstreams = rep.BenchmarkResult.Upstreams[:64]
+		}
+		for i := range rep.BenchmarkResult.Upstreams {
+			rep.BenchmarkResult.Upstreams[i].Address = capNodeString(rep.BenchmarkResult.Upstreams[i].Address, nodeReportStringCap)
+		}
+	}
+	rep.RecentQueries = sanitizeRecentQueries(rep.RecentQueries)
+}
+
+// sanitizeRecentQueries caps the query-log batch: at most 50
+// rows, at most 16 scalar fields per row with string values
+// capped, and a total marshaled byte budget (oldest rows drop
+// first). Non-scalar values are dropped, never stored nested.
+func sanitizeRecentQueries(rows []map[string]any) []map[string]any {
+	if len(rows) > nodeReportRecentQueryCap {
+		rows = rows[len(rows)-nodeReportRecentQueryCap:]
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		clean := make(map[string]any, len(row))
+		for k, v := range row {
+			if len(clean) >= nodeReportRecentFieldsCap {
+				break
+			}
+			key := capNodeString(k, 64)
+			switch val := v.(type) {
+			case string:
+				clean[key] = capNodeString(val, nodeReportRecentValueCap)
+			case float64, bool, nil:
+				clean[key] = val
+			}
+		}
+		out = append(out, clean)
+	}
+	for len(out) > 0 {
+		raw, err := json.Marshal(out)
+		if err != nil {
+			return nil
+		}
+		if len(raw) <= nodeReportRecentBytesCap {
+			return out
+		}
+		out = out[1:]
+	}
+	return out
 }
 
 // recordGatewayReport applies a heartbeat report to the FRESHEST
@@ -1022,6 +1201,7 @@ func (ws *WebServer) recordGatewayReportChecked(g *database.Gateway, rep *nodeRe
 }
 
 func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeReport, now int64) error {
+	sanitizeNodeReport(rep)
 	if fresh, err := ws.db.GetGateway(g.ID); err == nil && fresh != nil {
 		*g = *fresh
 	} else {
@@ -1115,6 +1295,12 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	}
 	if rep.Transports.ACMEStatus != "" {
 		g.ACMEStatus = rep.Transports.ACMEStatus
+	}
+	if host, err := normalizeResellerSubDomain(rep.Transports.Hostname); err == nil && host != "" {
+		// The node's shared DoT hostname (round 20): every
+		// panel of this gateway shows/advertises this name.
+		g.TransportHostname = host
+		g.TransportShared = rep.Transports.Shared
 	}
 	if len(rep.RecentQueries) > 0 {
 		batch := rep.RecentQueries
@@ -1283,10 +1469,17 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 			strings.EqualFold(signedKey, strings.TrimSpace(gateway.PublicKey)) {
 			approval := gateway.ApprovalStatus
 			credential, status := "", ""
-			if approval == database.GatewayPendingApproval && gateway.ProvisionalCredential != "" {
+			// Round 20: an expired provisional is dead even on
+			// the idempotent join retry — it must not be
+			// re-delivered (the heartbeat path already refuses
+			// it). The admin issues a fresh join code.
+			provisionalExpired := gateway.ProvisionalExpiresAt > 0 &&
+				now > gateway.ProvisionalExpiresAt
+			if approval == database.GatewayPendingApproval && gateway.ProvisionalCredential != "" &&
+				!provisionalExpired {
 				credential, status = gateway.ProvisionalCredential, "pending_approval"
 			} else if approval == database.GatewayApproved && gateway.PendingCredential != "" &&
-				gateway.ProvisionalCredential != "" {
+				gateway.ProvisionalCredential != "" && !provisionalExpired {
 				// Final undelivered AND provisional never used: if
 				// the node already heartbeated with the provisional,
 				// the final credential is delivered by heartbeat,
@@ -2448,12 +2641,35 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 			return nil, err
 		}
 	case "acme-set":
+		// Round 20: validate hostname + email BEFORE any
+		// mutation. The subscription subdomain, a master
+		// domain, another reseller's name, another node's
+		// hostname, or a different name than the shared
+		// multi-panel hostname are all refused in Persian
+		// with nothing changed.
 		domain, _ := in["acme_domain"].(string)
 		email, _ := in["acme_email"].(string)
-		g.ACMEDomain = strings.ToLower(strings.TrimSpace(domain))
-		g.ACMEEmail = strings.TrimSpace(email)
+		host, err := ws.validateDoTHostname(g, domain)
+		if err != nil {
+			return nil, err
+		}
+		cleanEmail, err := validateACMEEmail(email)
+		if err != nil {
+			return nil, err
+		}
+		g.ACMEDomain = host
+		g.ACMEEmail = cleanEmail
 		g.ACMESeq++
-		g.ACMEStatus = "requested"
+		if host == "" {
+			g.ACMEStatus = ""
+		} else {
+			g.ACMEStatus = "requested"
+			// Registering the hostname is the activation
+			// gesture: DoT turns on with it, issuance and
+			// renewal run on the node itself.
+			enabled := true
+			g.DoTEnabled = &enabled
+		}
 		if err := saveBump(); err != nil {
 			return nil, err
 		}

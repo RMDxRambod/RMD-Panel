@@ -1,3 +1,18 @@
+# RMD PANEL v1.0.70
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.70
+
+- **مشکل زندهٔ نود چندپنلی بسته شد**: پیام بن‌بست DoH/DoT مشترک حذف شد؛ یک hostname و گواهی مشترک درگاه وجود دارد، پنل دیگر با همان hostname آن را می‌پذیرد، hostname متفاوت بدون خراب‌کردن DoT فعلی با مسیر واقعی رد می‌شود و یک پنل نمی‌تواند DoT پنل دیگر را خاموش کند.
+- **CPU و heartbeat نود**: اندازه‌گیری CPU اشتباه و prune کامل last-seen از مسیر هر کوئری حذف شد؛ keep-alive کهنهٔ heartbeat و قفل‌های هاست که خودشان timeout می‌ساختند اصلاح شدند و نود آنلاین و serving بی‌جهت ناسالم نمی‌ماند.
+- **hostname جدا برای DoT نماینده**: ساب‌دامین اشتراک با hostname مخصوص Private DNS قاطی نمی‌شود؛ انتخاب همان دامنه قبل از هر تغییری با خطای فارسی روشن رد می‌شود و راهنمای رکورد A به IP همان نود و صدور گواهی روی نود در پنل هست.
+- **وضعیت صادقانه**: DoH/DoT فقط با گواهی معتبر، listener واقعی و heartbeat تازه آماده گزارش می‌شود؛ تست اتصال DNS کوئری قدیمی را موفقیت تازه نشان نمی‌دهد و ثبت IP دستی موفقیت دروغین نمی‌سازد.
+- **دور بیستم ممیزی**: تعارض IP نماینده، دوبار زدن پرداخت درگاه، تأیید هم‌زمان سفارش، reauth کلید API، Secondary DNS، نشت دامنهٔ مستر، سقف دستگاه، heartbeat و idempotency و چند مسیر پول و تحویل اصلاح و تست رگرسیون گرفتند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل و نود از داخل پنل آپدیت شوند، نصب دوبارهٔ نود لازم نیست.
+
+v1.0.70: multi-panel gateway DoH/DoT is no longer a dead end — one shared hostname/certificate, adoption by other panels, safe rejection of a different hostname, and union on/off so one panel cannot kill another panel's DoT. Node CPU mismeasurement, last-seen pruning on every query, stale heartbeat keep-alive and host lock timeouts are fixed. Reseller subscription subdomains are separated from the Private DNS hostname with clear validation and an A-record guide. DoH/DoT readiness, DNS connection test and manual IP registration no longer report false success. Round 20 audit fixes cover reseller IP conflicts, double gateway checkout, concurrent order approval, API-key reauth, Secondary DNS, master-domain leakage, device caps, heartbeat bounds and idempotency. The node install command is unchanged; update panel and node from inside the panel, no node reinstall.
+
 # RMD PANEL v1.0.69
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

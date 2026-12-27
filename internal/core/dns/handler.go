@@ -537,6 +537,19 @@ func normalizeProto(p string) string {
 }
 
 func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) *dns.Msg {
+	return h.processQuery(r, clientIP, false, protocol...)
+}
+
+// ProcessQueryPreRateLimited is ProcessQuery for a caller that
+// already spent exactly one rate-limit token for this request
+// (round 20: the personal DoH link check). The query must not
+// spend a second token inside ProcessQuery — a personal-link
+// subscriber was limited at half the configured rate.
+func (h *Handler) ProcessQueryPreRateLimited(r *dns.Msg, clientIP string, protocol ...string) *dns.Msg {
+	return h.processQuery(r, clientIP, true, protocol...)
+}
+
+func (h *Handler) processQuery(r *dns.Msg, clientIP string, preRateLimited bool, protocol ...string) *dns.Msg {
 	cap := h.inFlightCap.Load()
 	if cap <= 0 {
 		cap = maxInFlightQueries
@@ -590,7 +603,7 @@ func (h *Handler) ProcessQuery(r *dns.Msg, clientIP string, protocol ...string) 
 	// answer is still a packet aimed at whoever the flood names. Connection-
 	// oriented transports have a peer that completed a handshake, and the DoH
 	// bridge turns a nil response into HTTP 500, so those are refused explicitly.
-	if !h.limiter.allow(clientIP, peerIP) {
+	if !preRateLimited && !h.limiter.allow(clientIP, peerIP) {
 		n := h.limited.Add(1)
 		// One log line per drop would give a flood a query-log write and a
 		// fan-out to every SSE dashboard subscriber for each packet it sends —

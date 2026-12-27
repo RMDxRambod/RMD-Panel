@@ -324,6 +324,11 @@ type Gateway struct {
 	ACMEEmail       string `json:"acme_email,omitempty"`
 	ACMESeq         int64  `json:"acme_seq,omitempty"`
 	ACMEStatus      string `json:"acme_status,omitempty"`
+	// TransportHostname is the shared DoT hostname the node
+	// reports (round 20 multi-panel): one hostname/certificate
+	// for the whole gateway, identical in every panel.
+	TransportHostname string `json:"transport_hostname,omitempty"`
+	TransportShared   bool   `json:"transport_shared,omitempty"`
 	// RecentQueriesJSON is the node's last heartbeat query-log batch
 	// (admin-only display; never sent to resellers or buyers).
 	RecentQueriesJSON string `json:"recent_queries_json,omitempty"`

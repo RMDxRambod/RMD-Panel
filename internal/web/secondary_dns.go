@@ -158,7 +158,13 @@ func gatewayDNSPair(g *database.Gateway) (string, string) {
 	}
 	var ips []string
 	seen := map[string]bool{}
-	for _, v := range []string{g.ServerIP, g.LastReportedIP, g.GuidePrimary} {
+	// Round 20: only PROVEN addresses of this gateway (the
+	// configured ServerIP and the heartbeat-reported IP) may be
+	// advertised. GuidePrimary is operator-typed text: an
+	// arbitrary IP typed there used to become the Secondary
+	// handed to subscribers, pointing their DNS at a machine
+	// that does not serve them.
+	for _, v := range []string{g.ServerIP, g.LastReportedIP} {
 		if ip := usableNodeIP(v); ip != "" && !seen[ip] {
 			seen[ip] = true
 			ips = append(ips, ip)
@@ -322,18 +328,22 @@ func (ws *WebServer) sanitizeGuideDNS(g *database.Gateway) {
 			}
 		}
 	}
-	if usableNodeIP(g.GuidePrimary) == "" {
-		g.GuidePrimary = ownPrimary
-	} else {
-		g.GuidePrimary = usableNodeIP(g.GuidePrimary)
+	// Round 20: a guide primary/public IP is kept only when it
+	// IS one of this gateway's proven addresses; an arbitrary
+	// typed IP falls back to the node's own address instead of
+	// being advertised (as primary, or as the secondary via
+	// the alternate slot).
+	proven := func(v string) string {
+		if ip := usableNodeIP(v); ip != "" && (ip == ownPrimary || ip == ownSecondary) {
+			return ip
+		}
+		return ownPrimary
 	}
-	// Alternate = the gateway's other address when the guide
-	// primary is one of its own; a guide primary the operator
-	// set to a different usable address repeats itself.
+	g.GuidePrimary = proven(g.GuidePrimary)
 	alternate := ""
 	if g.GuidePrimary == ownPrimary {
 		alternate = ownSecondary
-	} else if g.GuidePrimary != "" && ownPrimary != "" && g.GuidePrimary != ownPrimary {
+	} else if g.GuidePrimary != "" {
 		alternate = ownPrimary
 	}
 	if g.GuideSecondary != "" || g.GuidePrimary != "" {
@@ -342,9 +352,5 @@ func (ws *WebServer) sanitizeGuideDNS(g *database.Gateway) {
 	if isPublicResolver(g.GuideDoHURL) {
 		g.GuideDoHURL = ""
 	}
-	if usableNodeIP(g.GuidePublicIP) == "" {
-		g.GuidePublicIP = ownPrimary
-	} else {
-		g.GuidePublicIP = usableNodeIP(g.GuidePublicIP)
-	}
+	g.GuidePublicIP = proven(g.GuidePublicIP)
 }

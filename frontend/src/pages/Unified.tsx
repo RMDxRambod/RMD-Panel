@@ -20,7 +20,7 @@ import {
   isBenchmarkActive, nodeBenchmarkRequest, nodeBenchmarkView,
   type NodeBenchmarkFields, type NodeBenchmarkState, type NodeBenchmarkUpstream,
 } from '../lib/nodeBenchmark'
-import { fmtDate, fmtNum, fmtUnixDateTime, localeNumberProps } from '../lib/locale'
+import { acmeStatusLabel, fmtDate, fmtNum, fmtUnixDateTime, localeNumberProps } from '../lib/locale'
 
 // Master pages: resellers (multi-tenant panels + PAYG wallet) and
 // nodes (gateways joined outbound-only + logical nodes), mirroring
@@ -58,6 +58,7 @@ interface ResellerRow {
   username: string
   name?: string
   brand_name?: string
+  sub_domain?: string
   enabled: boolean
   max_users?: number
   node_mode: string
@@ -193,7 +194,7 @@ const graceRemainingText = (f: boolean, deadline: number): string => {
 
 // Controlled ACME inputs, seeded once when the row is opened (mount);
 // heartbeat refetches never wipe what is being typed.
-function NodeAcmeForm({ g, f, busy, readOnly, onSubmit }: { g: GatewayRow; f: boolean; busy: boolean; readOnly: boolean; onSubmit: (domain: string, email: string) => void }) {
+function NodeAcmeForm({ g, f, busy, readOnly, subDomain, onSubmit }: { g: GatewayRow; f: boolean; busy: boolean; readOnly: boolean; subDomain?: string; onSubmit: (domain: string, email: string) => void }) {
   const [domain, setDomain] = useState(g.acme_domain ?? '')
   const [email, setEmail] = useState(g.acme_email ?? '')
   useEffect(() => {
@@ -202,16 +203,54 @@ function NodeAcmeForm({ g, f, busy, readOnly, onSubmit }: { g: GatewayRow; f: bo
     // Seed on open (per gateway) only, not on every heartbeat refetch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [g.id])
+  const nodeIP = g.server_ip || ''
+  const wanted = domain.trim().toLowerCase()
+  // The subscription subdomain serves the portal over HTTPS; the
+  // DoT hostname needs its own name with an A record to THIS node.
+  // Reusing one for the other breaks one of the two services.
+  const conflict = !!wanted && !!subDomain && wanted === subDomain.trim().toLowerCase()
   return (
-    <Space wrap>
-      <Input dir="ltr" placeholder="dns.example.com" value={domain} disabled={readOnly}
-        onChange={(e) => setDomain(e.target.value)} style={{ width: '100%', maxWidth: 220 }} />
-      <Input dir="ltr" placeholder="email (optional)" value={email} disabled={readOnly}
-        onChange={(e) => setEmail(e.target.value)} style={{ width: '100%', maxWidth: 200 }} />
-      <Button size="small" loading={busy} disabled={readOnly || busy} onClick={() => onSubmit(domain.trim(), email.trim())}>
-        {L(f, 'صدور/تمدید گواهی روی نود', 'Issue/renew cert on node')}
-      </Button>
-      {g.acme_status && <Tag>{g.acme_status}</Tag>}
+    <Space orientation="vertical" size={8} style={{ width: '100%', minWidth: 0 }}>
+      <Space wrap align="end">
+        <span>
+          <label htmlFor={`acme-domain-${g.id}`} style={{ display: 'block', fontSize: 12 }}>
+            {L(f, 'نام میزبان DoT این نود', 'This node’s DoT hostname')}
+          </label>
+          <Input id={`acme-domain-${g.id}`} dir="ltr" placeholder="dns.example.com" value={domain} disabled={readOnly}
+            status={conflict ? 'error' : undefined}
+            onChange={(e) => setDomain(e.target.value)} style={{ width: '100%', maxWidth: 240 }} />
+        </span>
+        <span>
+          <label htmlFor={`acme-email-${g.id}`} style={{ display: 'block', fontSize: 12 }}>
+            {L(f, 'ایمیل گواهی (اختیاری)', 'Certificate email (optional)')}
+          </label>
+          <Input id={`acme-email-${g.id}`} dir="ltr" placeholder="you@example.com" value={email} disabled={readOnly}
+            onChange={(e) => setEmail(e.target.value)} style={{ width: '100%', maxWidth: 220 }} />
+        </span>
+        <Button size="small" loading={busy} disabled={readOnly || busy || conflict} onClick={() => onSubmit(domain.trim(), email.trim())}>
+          {L(f, 'صدور/تمدید گواهی روی نود', 'Issue/renew cert on node')}
+        </Button>
+        <Tag color={g.acme_status?.startsWith('issued') ? 'green' : g.acme_status?.startsWith('error') ? 'red' : 'default'}>
+          {acmeStatusLabel(f, g.acme_status)}
+        </Tag>
+        {g.acme_domain && (
+          <Space size={4}>
+            <code dir="ltr" style={{ overflowWrap: 'anywhere' }}>{g.acme_domain}</code>
+            <CopyButton text={g.acme_domain} name={L(f, 'نام میزبان DoT', 'DoT hostname')} />
+          </Space>
+        )}
+      </Space>
+      {conflict && (
+        <Alert type="error" showIcon title={L(f,
+          `این نام همان ساب‌دامین اشتراک نماینده (${subDomain}) است و نمی‌تواند نام میزبان DoT باشد؛ یک نام جدا انتخاب کنید، مثلاً dns.${subDomain?.split('.').slice(1).join('.') || 'example.com'}`,
+          `This is the reseller’s subscription subdomain (${subDomain}) and cannot be the DoT hostname; pick a separate name, e.g. dns.${subDomain?.split('.').slice(1).join('.') || 'example.com'}`)} />
+      )}
+      <Typography.Text type="secondary">
+        {L(f,
+          `راهنمای رکورد A: برای نام میزبان DoT یک رکورد A بسازید که به IP همین نود${nodeIP ? ` (${nodeIP})` : ''} اشاره کند؛ بعد صدور/تمدید گواهی را بزنید تا گواهی روی خود نود صادر شود و در پایان DoT را فعال کنید. ساب‌دامین اشتراک برای صفحهٔ اشتراک است و با این نام قاطی نشود.`,
+          `A-record guide: create an A record for the DoT hostname pointing at this node’s IP${nodeIP ? ` (${nodeIP})` : ''}; then issue/renew so the certificate is issued on the node itself, and finally enable DoT. The subscription subdomain serves the subscription page — do not mix the two names.`)}
+        {nodeIP && <> <CopyButton text={nodeIP} name={L(f, 'IP نود برای رکورد A', 'Node IP for the A record')} /></>}
+      </Typography.Text>
     </Space>
   )
 }
@@ -241,6 +280,17 @@ export function Servers() {
         ? 3000
         : 15000,
   })
+  // Reseller subscription subdomains, only to keep them distinct
+  // from each reseller node's DoT hostname (round 20).
+  const resellersForNodes = useQuery({
+    queryKey: ['resellers'],
+    queryFn: () => request<{ resellers: ResellerRow[]; payg: PaygSettings }>('/api/resellers'),
+    enabled: isAdmin,
+  })
+  const subDomainOf = (g: GatewayRow) =>
+    g.owner_reseller_id
+      ? (resellersForNodes.data?.resellers ?? []).find((r) => r.id === g.owner_reseller_id)?.sub_domain
+      : undefined
   const invalidate = () => qc.invalidateQueries({ queryKey: ['gateways'] })
   const act = useMutation({
     mutationFn: ({ id, action, extra }: { id: string; action: string; extra?: Record<string, unknown> }) =>
@@ -895,15 +945,17 @@ export function Servers() {
                       <Switch size="small" checked={g.doh_enabled === true} disabled={readOnly || rowBusy(g.id) || g.doh_enabled === undefined}
                         aria-label={L(f, `فعال بودن DoH نود ${g.name}`, `DoH enabled on node ${g.name}`)}
                         onChange={(v) => void gatewayAction(g, v ? 'doh-enable' : 'doh-disable')} />
-                      <Tag color={g.doh_running === true ? 'green' : 'default'}>{g.doh_running === undefined ? '—' : g.doh_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
+                      {g.doh_enabled === undefined && <Tag color="orange">{L(f, 'وضعیت DoH نامشخص است', 'DoH state unknown')}</Tag>}
+                      <Tag color={g.doh_running === true ? 'green' : 'default'}>{g.doh_running === undefined ? L(f, 'اجرا نامشخص', 'Running unknown') : g.doh_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
                       <span>{L(f, 'نام میزبان Private DNS (DoT):', 'Private DNS hostname (DoT):')}</span>
                       <Switch size="small" checked={g.dot_enabled === true} disabled={readOnly || rowBusy(g.id) || g.dot_enabled === undefined}
                         aria-label={L(f, `فعال بودن DoT نود ${g.name}`, `DoT enabled on node ${g.name}`)}
                         onChange={(v) => void gatewayAction(g, v ? 'dot-enable' : 'dot-disable')} />
-                      <Tag color={g.dot_running === true ? 'green' : 'default'}>{g.dot_running === undefined ? '—' : g.dot_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
+                      {g.dot_enabled === undefined && <Tag color="orange">{L(f, 'وضعیت DoT نامشخص است', 'DoT state unknown')}</Tag>}
+                      <Tag color={g.dot_running === true ? 'green' : 'default'}>{g.dot_running === undefined ? L(f, 'اجرا نامشخص', 'Running unknown') : g.dot_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
                       {g.acme_domain && g.dot_running === true && g.transports_available === true && <Tag color="green">{g.acme_domain}</Tag>}
                       {g.transports_available === false && <Tag color="orange">{L(f, 'گواهی معتبر DoH/DoT ندارد — نام میزبان Private DNS تبلیغ نمی‌شود', 'No valid DoH/DoT certificate — Private DNS hostname is not advertised')}</Tag>}
-                      {g.transports_available === undefined && <Tag>—</Tag>}
+                      {g.transports_available === undefined && <Tag color="orange">{L(f, 'آمادگی DoH/DoT نامشخص است', 'DoH/DoT readiness unknown')}</Tag>}
                       {g.cert_not_after ? <Typography.Text type="secondary">{L(f, 'انقضای گواهی', 'Cert expiry')}: {fmtDate(f, new Date(g.cert_not_after * 1000))}</Typography.Text> : null}
                     </Space>
                     {g.transports_error && <Alert type="error" showIcon message={g.transports_error} />}
@@ -911,7 +963,12 @@ export function Servers() {
                       {L(f, 'تغییر DoH/DoT در heartbeat بعدی نود اعمال می‌شود (حداکثر حدود ۳۰ ثانیه وقتی نود آنلاین است). گواهی با ACME روی خود نود صادر می‌شود؛ دامنه باید به IP همان نود اشاره کند. نام میزبان Private DNS فقط با گواهی معتبر و listener فعال تبلیغ می‌شود و مشترک با «تست اتصال DNS» صفحهٔ اشتراک بررسی می‌کند.',
                         'DoH/DoT changes apply on the node\'s next heartbeat (~30s when online). The certificate is issued by ACME on the node itself; the domain must point at that node. The Private DNS hostname is advertised only with a valid certificate and a running listener; subscribers verify with the DNS connection test on their subscription page.')}
                     </Typography.Text>
-                    <NodeAcmeForm key={g.id} g={g} f={f} busy={rowBusy(g.id)} readOnly={readOnly}
+                    {g.owner_reseller_id && (
+                      <Alert type="info" showIcon title={L(f,
+                        `نود نماینده: نام میزبان DoT این نود جدا از ساب‌دامین اشتراک نماینده${subDomainOf(g) ? ` (${subDomainOf(g)})` : ''} تنظیم می‌شود. ساب‌دامین اشتراک صفحهٔ اشتراک را می‌دهد؛ نام DoT باید رکورد A به IP همین نود داشته باشد و گواهی‌اش روی خود نود صادر شود.`,
+                        `Reseller node: this node’s DoT hostname is set separately from the reseller’s subscription subdomain${subDomainOf(g) ? ` (${subDomainOf(g)})` : ''}. The subscription subdomain serves the subscription page; the DoT name needs an A record to this node’s IP and its certificate is issued on the node itself.`)} />
+                    )}
+                    <NodeAcmeForm key={g.id} g={g} f={f} busy={rowBusy(g.id)} readOnly={readOnly} subDomain={subDomainOf(g)}
                       onSubmit={(acme_domain, acme_email) => void gatewayAction(g, 'acme-set', { acme_domain, acme_email })} />
                     {(g.recent_queries?.length ?? 0) > 0 && (
                       <>

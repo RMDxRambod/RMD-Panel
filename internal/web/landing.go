@@ -240,7 +240,7 @@ func (ws *WebServer) landingResellerBrands() map[string]string {
 					continue
 				}
 				host, err := normalizeResellerSubDomain(r.SubDomain)
-				if err != nil || host == "" || master[host] || claims[host] != 1 {
+				if err != nil || host == "" || isMasterDomainHost(master, host) || claims[host] != 1 {
 					continue
 				}
 				brands[host] = strings.TrimSpace(r.BrandName)

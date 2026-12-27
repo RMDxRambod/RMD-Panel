@@ -1,12 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { App, Button, Card, Col, Empty, Input, Popconfirm, Row, Select, Space, Tag, Typography, Upload } from 'antd'
+import { Alert, App, Button, Card, Col, Empty, Input, Popconfirm, Row, Segmented, Select, Space, Tag, Typography, Upload } from 'antd'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useSearchParams } from 'react-router'
 import { downloadBlob, post, request } from '../api/client'
 import { LoadError, PageHeader } from '../components/ui'
 import { copyText, errText } from '../lib/panel'
-import { onAccentText } from '../theme'
+import { contrastRatio, onAccentText } from '../theme'
 import type { CSSProperties } from 'react'
 
 // Subscription themes: the host panel's 12 built-in templates with a
@@ -81,6 +81,87 @@ function Preview({ style, fa }: { style: ThemeStyle; fa: boolean }) {
   )
 }
 
+
+// Imported-theme preview (round 20): activation used to be blind.
+// Parse the CSS variables the portal will actually consume and
+// render a sample portal at phone and desktop widths, with
+// contrast and overflow warnings computed from those variables.
+function cssVar(css: string, names: string[]): string {
+  for (const n of names) {
+    const m = css.match(new RegExp(`${n}\\s*:\\s*([^;}\\n]+)`))
+    if (m) return m[1].trim()
+  }
+  return ''
+}
+function styleFromImportedCSS(css: string): ThemeStyle {
+  return {
+    bg: cssVar(css, ['--bg']) || '#02040a',
+    fg: cssVar(css, ['--ink']) || '#f8fafc',
+    card: cssVar(css, ['--panel', '--card']) || 'rgba(13,20,38,0.85)',
+    muted: cssVar(css, ['--ink-dim', '--muted']) || '#94a3b8',
+    accent: cssVar(css, ['--cyan', '--accent']) || '#38bdf8',
+    radius: cssVar(css, ['--radius']) || '18px',
+    family: 'imported',
+  }
+}
+const isHex = (c: string) => /^#[0-9a-fA-F]{6}$/.test(c.trim())
+
+function ImportedPreview({ css, name, fa }: { css: string; name: string; fa: boolean }) {
+  const [width, setWidth] = useState<'mobile' | 'desktop'>('mobile')
+  const style = styleFromImportedCSS(css)
+  const warnings: string[] = []
+  if (isHex(style.fg) && isHex(style.bg) && contrastRatio(style.fg, style.bg) < 4.5)
+    warnings.push(fa ? `کنتراست متن اصلی روی پس‌زمینه کم است (${contrastRatio(style.fg, style.bg).toFixed(2)}:۱، حداقل ۴٫۵:۱)` : `Main text contrast on the background is low (${contrastRatio(style.fg, style.bg).toFixed(2)}:1, minimum 4.5:1)`)
+  if (isHex(style.muted) && isHex(style.bg) && contrastRatio(style.muted, style.bg) < 3)
+    warnings.push(fa ? 'کنتراست متن کم‌رنگ روی پس‌زمینه خیلی کم است' : 'Muted text contrast on the background is very low')
+  if (isHex(style.accent) && contrastRatio(onAccentText(style.accent), style.accent) < 4.5)
+    warnings.push(fa ? 'متن روی دکمهٔ اصلی خوانایی کافی ندارد' : 'Text on the primary button is not readable enough')
+  if (!cssVar(css, ['--bg']) || !cssVar(css, ['--ink']))
+    warnings.push(fa ? 'این CSS متغیر --bg یا --ink ندارد؛ بخشی از پورتال با رنگ پیش‌فرض می‌ماند' : 'This CSS has no --bg or --ink; part of the portal keeps default colours')
+  if (name.split(/\s+/).some((w) => w.length > 24))
+    warnings.push(fa ? 'نام تم واژهٔ خیلی بلند بدون فاصله دارد و در موبایل ممکن است سرریز شود' : 'The theme name has a very long unbroken word and may overflow on mobile')
+  const px = width === 'mobile' ? 320 : 720
+  return (
+    <Space orientation="vertical" size={8} style={{ width: '100%', minWidth: 0 }}>
+      <Segmented
+        aria-label={fa ? 'عرض پیش‌نمایش' : 'Preview width'}
+        value={width}
+        onChange={(v) => setWidth(v as 'mobile' | 'desktop')}
+        options={[
+          { value: 'mobile', label: fa ? 'موبایل ۳۲۰' : 'Mobile 320' },
+          { value: 'desktop', label: fa ? 'دسکتاپ' : 'Desktop' },
+        ]}
+      />
+      {warnings.map((w) => <Alert key={w} type="warning" showIcon title={w} />)}
+      <div style={{ overflowX: 'auto', maxWidth: '100%' }}>
+        <div aria-hidden="true" style={{ ...previewVars(style), width: px, maxWidth: '100%', background: 'var(--bg)', color: 'var(--ink)', borderRadius: 14, padding: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+            <b style={{ overflowWrap: 'anywhere', minWidth: 0 }}>{name || (fa ? 'برند نمونه' : 'Sample brand')}</b>
+            <span style={{ color: 'var(--cyan)', border: '1px solid var(--line)', borderRadius: 999, padding: '0 8px', fontSize: 12 }}>{fa ? 'فعال' : 'Active'}</span>
+          </div>
+          <div style={{ background: 'var(--panel)', border: '1px solid var(--line)', borderRadius: 'var(--radius)', padding: 12, marginBottom: 10 }}>
+            <div style={{ color: 'var(--ink-dim)', fontSize: 12 }}>{fa ? 'IP شناسایی‌شده' : 'Detected IP'}</div>
+            <div dir="ltr" style={{ fontWeight: 800, overflowWrap: 'anywhere' }}>203.0.113.9</div>
+            <div style={{ color: 'var(--ink-dim)', fontSize: 12, marginTop: 8 }}>{fa ? 'حجم مصرفی' : 'Traffic'}: 12.50 GB / 50.0 GB</div>
+            <div style={{ height: 10, borderRadius: 999, background: 'var(--sunken)', marginTop: 4 }}>
+              <div style={{ width: '25%', height: '100%', borderRadius: 999, background: 'var(--cyan)' }} />
+            </div>
+            <div style={{ marginTop: 10, background: 'linear-gradient(135deg, var(--cyan), var(--cyan-deep))', color: 'var(--on-accent)', borderRadius: 999, textAlign: 'center', padding: '6px 0', fontWeight: 700 }}>
+              {fa ? 'ثبت آی‌پی من' : 'Register my IP'}
+            </div>
+          </div>
+          <div style={{ background: 'var(--panel)', border: '1px solid var(--line)', borderRadius: 'var(--radius)', padding: 12 }}>
+            <div style={{ color: 'var(--ink-dim)', fontSize: 12 }}>Primary DNS</div>
+            <div dir="ltr" style={{ fontWeight: 700, overflowWrap: 'anywhere' }}>198.51.100.53</div>
+            <div style={{ color: 'var(--ink-dim)', fontSize: 12, marginTop: 6 }}>{fa ? 'نام میزبان Private DNS' : 'Private DNS hostname'}</div>
+            <div dir="ltr" style={{ fontWeight: 700, overflowWrap: 'anywhere' }}>dns.example.com</div>
+          </div>
+        </div>
+      </div>
+    </Space>
+  )
+}
+
 export default function Themes() {
   const { i18n } = useTranslation()
   const fa = i18n.language === 'fa'
@@ -90,6 +171,7 @@ export default function Themes() {
   const [params] = useSearchParams()
   const tab = params.get('tab') ?? 'builtin'
   const [exporting, setExporting] = useState<string | null>(null)
+  const [previewFor, setPreviewFor] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [content, setContent] = useState('')
   const themes = useQuery({
@@ -182,6 +264,12 @@ export default function Themes() {
                 {L('Import', 'وارد کردن')}
               </Button>
             </Space>
+            {content.trim() && (
+              <>
+                <Typography.Text strong>{L('Portal preview before importing', 'پیش‌نمایش پورتال پیش از وارد کردن')}</Typography.Text>
+                <ImportedPreview css={content} name={name} fa={fa} />
+              </>
+            )}
           </Space>
         </Card>
         <Card title={L('Imported themes', 'تم‌های واردشده')} loading={themes.isLoading}>
@@ -192,8 +280,11 @@ export default function Themes() {
           ) : (
             <Space orientation="vertical" size={10} style={{ width: '100%' }}>
               {(themes.data?.imported ?? []).map((t) => (
-                <div key={t.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                  <b style={{ flex: 1 }}>{t.name}</b>
+                <div key={t.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', minWidth: 0 }}>
+                  <b style={{ flex: '1 1 160px', minWidth: 0, overflowWrap: 'anywhere' }}>{t.name}</b>
+                  <Button size="small" aria-expanded={previewFor === t.id} onClick={() => setPreviewFor(previewFor === t.id ? null : t.id)}>
+                    {L('Preview', 'پیش‌نمایش')}
+                  </Button>
                   {themes.data?.active_id === t.id && <Tag color="green">{L('Active', 'فعال')}</Tag>}
                   <Popconfirm title={L(`Activate theme “${t.name}”? The subscription portal restyles immediately.`, `تم «${t.name}» فعال شود؟ ظاهر پورتال اشتراک همان لحظه عوض می‌شود.`)} okText={L('Activate', 'فعال‌سازی')} cancelText={L('Cancel', 'انصراف')} disabled={themes.data?.active_id === t.id} onConfirm={() => { if (!act.isPending) act.mutate({ action: 'activate', id: t.id }) }}>
                     <Button size="small" type="primary" loading={act.isPending} disabled={act.isPending || themes.data?.active_id === t.id} aria-label={`${L('Activate', 'فعال‌سازی')}: ${t.name}`}>
@@ -223,6 +314,11 @@ export default function Themes() {
                       {L('Delete', 'حذف')}
                     </Button>
                   </Popconfirm>
+                  {previewFor === t.id && (
+                    <div style={{ flexBasis: '100%', minWidth: 0 }}>
+                      <ImportedPreview css={t.css} name={t.name} fa={fa} />
+                    </div>
+                  )}
                 </div>
               ))}
             </Space>

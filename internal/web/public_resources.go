@@ -1139,14 +1139,41 @@ func (ws *WebServer) pubAPIKeys(w http.ResponseWriter, r *http.Request, ident *p
 				action = "upgrade an API key"
 			}
 		}
-		if in.RatePerMin != nil && ident != nil && ident.Session {
+		if ident != nil && ident.Session &&
+			(in.RatePerMin != nil || in.ExpiresAt != nil || in.Enabled != nil) {
 			st := ws.db.LoadPublicAPIState()
 			for _, k := range st.Keys {
-				if k.ID == id && (*in.RatePerMin == 0 && !k.RateUnlimited ||
-					(*in.RatePerMin != 0 && effectiveKeyRate(*in.RatePerMin) > effectiveKeyRateFor(k))) {
+				if k.ID != id {
+					continue
+				}
+				if in.RatePerMin != nil &&
+					(*in.RatePerMin == 0 && !k.RateUnlimited ||
+						(*in.RatePerMin != 0 && effectiveKeyRate(*in.RatePerMin) > effectiveKeyRateFor(k))) {
 					needsReauth = true
 					if action == "create or rotate an API key" {
 						action = "raise an API key rate limit"
+					}
+				}
+				// Round 20: extending a key's life is a widening
+				// exactly like a scope/rate upgrade — pushing the
+				// expiry forward, or clearing it to unlimited,
+				// takes the same session reauth. Shortening the
+				// expiry stays reauth-free. An already-unlimited
+				// key (ExpiresAt 0) cannot be extended further.
+				if in.ExpiresAt != nil && k.ExpiresAt != 0 &&
+					(*in.ExpiresAt == 0 || *in.ExpiresAt > k.ExpiresAt) {
+					needsReauth = true
+					if action == "create or rotate an API key" {
+						action = "extend an API key expiry"
+					}
+				}
+				// Round 20: re-enabling a disabled key resurrects
+				// a durable credential an operator deliberately
+				// switched off — reauth. Disabling stays free.
+				if in.Enabled != nil && *in.Enabled && k.Disabled {
+					needsReauth = true
+					if action == "create or rotate an API key" {
+						action = "re-enable an API key"
 					}
 				}
 			}

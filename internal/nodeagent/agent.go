@@ -147,10 +147,14 @@ type Agent struct {
 	acmeStatus     string
 	acmeSeqApplied int64
 	acmeDomain     string
-	acmeStateReady bool
-	certNotAfter   int64
-	acmeMu         sync.Mutex
-	acmeIssue      func(domain, email string) (certPEM, keyPEM []byte, err error)
+	// transportDomainOwner is the connection name that claimed
+	// the shared DoT hostname (round 20). Only that panel may
+	// change it; other panels see/use the same hostname.
+	transportDomainOwner string
+	acmeStateReady       bool
+	certNotAfter         int64
+	acmeMu               sync.Mutex
+	acmeIssue            func(domain, email string) (certPEM, keyPEM []byte, err error)
 }
 
 // Global resource budgets (round 6). Per-tenant caps (1024
@@ -309,11 +313,18 @@ func (a *Agent) prepare() error {
 	doh := http.Handler(&dohHandler{gateway: a.gateway})
 	dotPort, dohPort := StandardDoTPort, StandardDoHPort
 	a.loadACMEStateLocked()
-	if acmeCfg, notAfter := a.loadACMETransportCert(); acmeCfg != nil {
+	acmeCfg, acmeNotAfter := a.loadACMETransportCert()
+	if acmeNotAfter > 0 {
+		// Round 20: preserve the stored pair's expiry even
+		// when the pair is expired/non-covering (acmeCfg nil):
+		// dropping it reported cert_not_after=0, so the panel
+		// showed "missing" instead of the honest expired date.
+		a.certNotAfter = acmeNotAfter
+	}
+	if acmeCfg != nil {
 		// A panel-requested ACME pair from a previous run wins over
 		// the file pair in config.
 		tlsCfg = acmeCfg
-		a.certNotAfter = notAfter
 		if a.cfg.TLS != nil {
 			dotPort, dohPort = a.cfg.TLS.DoTPort, a.cfg.TLS.DoHPort
 		}
@@ -808,7 +819,7 @@ func (a *Agent) applyRemoteConfigStagedFor(conn *panelConnection, rc *RemoteConf
 			a.persistDesiredEnabledLockedFor(conn)
 		}
 		a.flushCachesLockedFor(conn, norm.cacheFlushSeq)
-		a.applyTransportsLocked(norm.transports)
+		a.applyTransportsForLocked(conn, norm.transports)
 		a.mu.Unlock()
 		// A previous cache write may still be pending: this
 		// re-send is a retry point (round 12).
@@ -1007,7 +1018,7 @@ func (a *Agent) applyRemoteConfigStagedFor(conn *panelConnection, rc *RemoteConf
 	// post-publish rebalance ran.
 	a.rebalanceBudgetsLocked()
 	a.rebuildRoutingTableLocked()
-	a.applyTransportsLocked(norm.transports)
+	a.applyTransportsForLocked(conn, norm.transports)
 	a.reconcileLocked()
 	a.mu.Unlock()
 	for _, tenant := range removed {
@@ -1705,7 +1716,12 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 			log.Printf("[Node] panel %s: config apply failed: %v", conn.label(), err)
 			applyErr = err
 		}
-		if resp.ConfigHash != "" {
+		// Round 20: the server hash is recorded ONLY after a
+		// successful apply. Recording it after a failed apply
+		// made the next heartbeat claim the snapshot was
+		// current, so the panel answered ConfigUnchanged and
+		// the snapshot was never re-sent.
+		if applyErr == nil && resp.ConfigHash != "" {
 			a.mu.Lock()
 			conn.serverConfigHash = resp.ConfigHash
 			a.mu.Unlock()
@@ -1818,7 +1834,7 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 		}
 	}
 	recentQueries := a.recentQueriesLocked(conn)
-	transports := a.transportReportLocked()
+	transports := a.transportReportForLocked(conn)
 	a.mu.Unlock()
 
 	// Page client-usage reports BEFORE building them (round 6):

@@ -84,6 +84,18 @@ type panelConnection struct {
 	// updateStatus is this connection's update note (multi-panel:
 	// panel-pushed updates are ignored, see heartbeat).
 	updateStatus string
+	// Per-panel DoH/DoT desired state on the shared gateway
+	// listeners (round 20): dohWant/dotWant nil = default on.
+	// The listeners run while ANY panel wants them; one panel
+	// switching off never kills another panel's transports.
+	dohWant, dotWant *bool
+	// transportsErr is this panel's transport note (e.g. the
+	// shared-hostname conflict), reported only to this panel.
+	transportsErr string
+	// acmeSeqApplied is this panel's last explicit ACME seq
+	// (seq spaces are per panel; the global mirror is only a
+	// persisted high-water mark).
+	acmeSeqApplied int64
 	// reinstallTransient is a one-shot reinstall_status report for
 	// a directive that was refused without replacing the stored
 	// state of the request still in flight (see reinstall.go).

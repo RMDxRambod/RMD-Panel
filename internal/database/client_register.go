@@ -180,8 +180,12 @@ func (db *DB) registerIPTx(id string, secret string, checkSecret bool, newIP str
 		alreadyPresent = slices.Contains(client.AllowedIPs, newIP)
 		// A repeat visit from the same address changes nothing
 		// observable except LastSeen; do not earn a write (fsync)
-		// until that value is actually stale.
-		if alreadyPresent && now.Sub(client.LastSeen) < lastSeenWriteInterval {
+		// until that value is actually stale. Round 20: an
+		// over-cap list (the cap was lowered after the addresses
+		// registered) still earns the write — registration is
+		// where the excess gets trimmed.
+		if alreadyPresent && len(client.AllowedIPs) <= effectiveMaxClients(client.MaxClients) &&
+			now.Sub(client.LastSeen) < lastSeenWriteInterval {
 			finish()
 			return nil
 		}
@@ -227,16 +231,22 @@ func (db *DB) registerIPTx(id string, secret string, checkSecret bool, newIP str
 		// legacy single-IP behaviour (a new registration replaces
 		// the old one); above 1, registrations accumulate up to the
 		// cap and a further new IP replaces the oldest entry.
+		// Round 20: after registration the list NEVER exceeds the
+		// cap — when the cap was lowered below the registered
+		// count, the old code kept the whole excess (already-
+		// present kept everything; a new IP replaced just one).
+		capIPs := effectiveMaxClients(client.MaxClients)
 		switch {
 		case alreadyPresent:
-			// Keep the existing set; only LastSeen moves.
-		case client.MaxClients > 1 && len(client.AllowedIPs) < client.MaxClients:
+			client.AllowedIPs = trimAllowedIPs(client.AllowedIPs, capIPs, newIP)
+		case len(client.AllowedIPs) < capIPs:
 			client.AllowedIPs = append(client.AllowedIPs, newIP)
-		case client.MaxClients > 1 && len(client.AllowedIPs) > 0:
-			client.AllowedIPs = append(
-				append([]string(nil), client.AllowedIPs[1:]...), newIP)
 		default:
-			client.AllowedIPs = []string{newIP}
+			keep := client.AllowedIPs
+			if len(keep) > capIPs-1 {
+				keep = keep[len(keep)-(capIPs-1):]
+			}
+			client.AllowedIPs = append(append([]string(nil), keep...), newIP)
 		}
 		client.LastSeen = now
 		if err := write(); err != nil {
@@ -249,6 +259,39 @@ func (db *DB) registerIPTx(id string, secret string, checkSecret bool, newIP str
 		return nil, false, err
 	}
 	return result, alreadyPresent, resultErr
+}
+
+// effectiveMaxClients resolves a stored MaxClients to the cap
+// registration enforces: 0/1 (legacy) means a single address.
+func effectiveMaxClients(maxClients int) int {
+	if maxClients < 1 {
+		return 1
+	}
+	return maxClients
+}
+
+// trimAllowedIPs cuts ips to at most cap entries, always keeping
+// keep (the address that just registered) plus the newest other
+// entries, in original order.
+func trimAllowedIPs(ips []string, cap int, keep string) []string {
+	if cap < 1 {
+		cap = 1
+	}
+	if len(ips) <= cap {
+		return ips
+	}
+	kept := map[string]bool{keep: true}
+	for i := len(ips) - 1; i >= 0 && len(kept) < cap; i-- {
+		kept[ips[i]] = true
+	}
+	out := make([]string, 0, cap)
+	for _, ip := range ips {
+		if kept[ip] {
+			out = append(out, ip)
+			delete(kept, ip) // duplicates collapse to one slot
+		}
+	}
+	return out
 }
 
 // MutateClient loads the freshest record, applies fn and writes it

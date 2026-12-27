@@ -559,6 +559,14 @@
 /* Worn by the quota pill once the allowance is spent. The bar being full is not
    loud enough on its own: it is full at 99.9% too, and the difference between
    those two states is whether the subscriber's games still resolve. */
+.pill-warn {
+  color: var(--amber);
+  border-color: rgba(251, 191, 36, 0.4);
+  background: rgba(251, 191, 36, 0.14);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .pill-bad {
   color: var(--red);
   border-color: rgba(251, 113, 133, 0.35);
@@ -616,6 +624,14 @@
  * slow link taps sync four times and gets four IP registrations. */
 .btn[aria-busy='true'] {
   opacity: 0.6;
+  pointer-events: none;
+}
+
+/* Theme-locked light/dark toggle (portal.js): visibly off, with
+   the reason in title/aria-label, never a dead-looking button. */
+.btn.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
   pointer-events: none;
 }
 
@@ -1123,6 +1139,20 @@
 @media (max-width: 379px) {
   .count3 {
     grid-template-columns: 1fr;
+  }
+}
+
+/* 320px phones: secret + manual IP + button in one row crushes
+   every field. Stack them; each input gets the full width and
+   the button its own line. */
+@media (max-width: 480px) {
+  .reg-row {
+    flex-direction: column;
+  }
+  .reg-row .reg-input,
+  .reg-row .btn {
+    width: 100%;
+    min-width: 0;
   }
 }
 

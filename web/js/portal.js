@@ -44,6 +44,68 @@
     return (el && el.getAttribute('data-msg-' + name)) || '';
   }
 
+  // Round 20: strings the server bundle does not carry yet (invalid
+  // manual IP, rate limit, stale DNS-test evidence, theme-locked
+  // toggle). The page language is on <html lang>, so the script can
+  // pick its own line instead of showing the generic failure for a
+  // cause the subscriber can fix. When the Go bundle grows these
+  // fields, data-msg-* should take over and this table shrink.
+  var FA = (document.documentElement.getAttribute('lang') || '').indexOf('fa') === 0;
+  var STR = FA
+    ? {
+        invalidIp: 'آدرس IP دستی معتبر نیست؛ یک IPv4 یا IPv6 درست وارد کنید یا فیلد را خالی بگذارید تا IP همین دستگاه ثبت شود.',
+        rateLimited: 'تلاش‌های ناموفق زیاد شده است؛ چند دقیقه صبر کنید و بعد دوباره تلاش کنید. IP هنوز ثبت نشده است.',
+        secretWrong: 'رمز ثبت اشتباه است؛ رمز روی کارت تحویل اشتراک است.',
+        boundOther: 'IP دستی ثبت شد، اما IP فعلی این دستگاه ثبت نیست؛ این دستگاه هنوز با DNS کار نمی‌کند.',
+        boundOtherPill: 'IP این دستگاه ثبت نیست',
+        manualLabel: 'IP دستی (اختیاری) — فقط وقتی دستگاه بازی IP دیگری دارد',
+        manualPlaceholder: 'IP دستی (اختیاری)',
+        themeLocked: 'تم فعال فروشنده ظاهر صفحه را تعیین می‌کند؛ روشن/تیره در این تم اثری ندارد.',
+        dnsTestFail: 'تست اتصال DNS انجام نشد؛ نتیجهٔ زیر قدیمی است و تازه نیست. اتصال اینترنت را بررسی و دوباره تست کنید.',
+        dnsStale: 'قدیمی',
+        dnsAgeMin: 'دقیقه پیش',
+        dnsAgeHour: 'ساعت پیش',
+        dnsAgeDay: 'روز پیش',
+        dnsJustNow: 'همین حالا',
+        dnsSeenStale: 'آخرین کوئری دیده‌شده قدیمی است؛ برای اطمینان دوباره تست کنید.',
+      }
+    : {
+        invalidIp: 'That manual IP is not valid; enter a correct IPv4 or IPv6 address, or leave it empty to register this device’s IP.',
+        rateLimited: 'Too many failed attempts; wait a few minutes and try again. Your IP is not registered yet.',
+        secretWrong: 'The registration secret is wrong; it is on your subscription delivery card.',
+        boundOther: 'The manual IP was registered, but this device’s current IP is not; this device will not work with the DNS yet.',
+        boundOtherPill: 'This device’s IP is not registered',
+        manualLabel: 'Manual IP (optional) — only when the gaming device has a different IP',
+        manualPlaceholder: 'Manual IP (optional)',
+        themeLocked: 'The seller’s active theme sets this page’s look; light/dark has no effect under it.',
+        dnsTestFail: 'The DNS connection test failed; the result below is old, not fresh. Check your connection and test again.',
+        dnsStale: 'stale',
+        dnsAgeMin: 'min ago',
+        dnsAgeHour: 'h ago',
+        dnsAgeDay: 'd ago',
+        dnsJustNow: 'just now',
+        dnsSeenStale: 'The last seen query is old; test again to be sure.',
+      };
+
+  function isValidIP(v) {
+    if (/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(v)) {
+      return v.split('.').every(function (p) {
+        return String(Number(p)) === p && Number(p) <= 255;
+      });
+    }
+    // IPv6: hex groups with at most one :: compression.
+    if (v.indexOf(':') === -1) return false;
+    if ((v.match(/::/g) || []).length > 1) return false;
+    return v.split(':').every(function (p) {
+      return p === '' || /^[0-9a-fA-F]{1,4}$/.test(p);
+    });
+  }
+
+  function sameIP(a, b) {
+    if (!a || !b) return false;
+    return String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+  }
+
   function showToast(text, tone) {
     var el = toastEl();
     if (!el || !text) return;
@@ -175,6 +237,7 @@
     var pill = document.getElementById('active-pill');
     var btn = document.getElementById('register-btn');
     var secret = document.getElementById('register-secret');
+    var manual = document.getElementById('manual-ip');
     if (expired) {
       if (pill) {
         pill.className = 'pill pill-bad';
@@ -183,6 +246,7 @@
       }
       if (btn) btn.disabled = true;
       if (secret) secret.disabled = true;
+      if (manual) manual.disabled = true;
       registerError(msg('reason-expired'));
     } else if (pill && pill.getAttribute('data-expired-applied') === '1') {
       pill.className = 'pill pill-ok';
@@ -190,6 +254,7 @@
       pill.removeAttribute('data-expired-applied');
       if (btn) btn.disabled = false;
       if (secret) secret.disabled = false;
+      if (manual) manual.disabled = false;
       registerError('');
     }
   }
@@ -309,9 +374,20 @@
       if (secretEl) secretEl.focus();
       return;
     }
+    var manualEl = document.getElementById('manual-ip');
+    var manualIP = manualEl ? manualEl.value.trim() : '';
+    if (manualIP && !isValidIP(manualIP)) {
+      // Client-side first: a typo'd manual IP must not spend a
+      // registration attempt or read as a wrong secret.
+      registerError(STR.invalidIp);
+      showToast(STR.invalidIp, 'is-bad');
+      if (manualEl) manualEl.focus();
+      return;
+    }
     btn.setAttribute('aria-busy', 'true');
     btn.disabled = true;
     if (secretEl) secretEl.disabled = true;
+    if (manualEl) manualEl.disabled = true;
 
     // The one write the portal offers: the out-of-band secret is what stands
     // between a leaked link and the subscription's binding (Mantis C-03).
@@ -328,7 +404,7 @@
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
       credentials: 'same-origin',
       signal: ctrl ? ctrl.signal : undefined,
-      body: JSON.stringify({ secret: secret, ip: (document.getElementById('manual-ip')||{}).value ? document.getElementById('manual-ip').value.trim() : '' })
+      body: JSON.stringify({ secret: secret, ip: manualIP })
     })
       .then(function (res) {
         return res.json().catch(function () { return {}; }).then(function (data) {
@@ -362,7 +438,16 @@
           } else if (reason === 'secret_not_issued') {
             registerError(msg('reason-secret-not-issued')); showToast(msg('reason-secret-not-issued'), 'is-bad');
           } else if (reason === 'invalid') {
-            registerError(msg('reason-invalid')); showToast(msg('reason-invalid'), 'is-bad');
+            // data-msg-reason-invalid currently aliases the generic
+            // failure line; the manual-IP cause needs its own words.
+            registerError(STR.invalidIp); showToast(STR.invalidIp, 'is-bad');
+            var badManual = document.getElementById('manual-ip');
+            if (badManual) badManual.focus();
+          } else if (reason === 'rate_limited') {
+            registerError(STR.rateLimited); showToast(STR.rateLimited, 'is-bad');
+          } else if (reason === 'secret') {
+            registerError(msg('reason-secret') || STR.secretWrong);
+            showToast(msg('reason-secret') || STR.secretWrong, 'is-bad');
           } else {
             registerError(msg('register-denied')); showToast(msg('register-denied'), 'is-bad');
           }
@@ -389,13 +474,29 @@
           r.data.quota_exceeded === true
         );
         registerError('');
+        // The green pill means THIS device's detected IP is bound.
+        // A manual IP for another device binds that address only;
+        // painting this device green was the false success.
+        var boundHere = sameIP(r.data.bound_ip, r.data.detected_ip);
         var pill = document.getElementById('bound-pill');
         if (pill) {
-          pill.className = 'pill pill-ok';
-          pill.textContent = pill.getAttribute('data-bound') || pill.textContent;
+          if (boundHere) {
+            pill.className = 'pill pill-ok';
+            pill.textContent = pill.getAttribute('data-bound') || pill.textContent;
+          } else {
+            pill.className = 'pill pill-warn';
+            pill.textContent = STR.boundOtherPill;
+          }
         }
-        showToast(msg('register-ok'), 'is-ok');
+        if (boundHere) showToast(msg('register-ok'), 'is-ok');
+        else {
+          registerError(STR.boundOther);
+          showToast(STR.boundOther, 'is-warn');
+        }
         if (secretEl) secretEl.value = '';
+        // Fresh evidence, not the pre-registration snapshot.
+        var testBtn = document.getElementById('dns-test-btn');
+        if (testBtn) runDNSTest(testBtn);
       })
       .catch(function () {
         registerError(msg('register-fail'));
@@ -406,15 +507,17 @@
         btn.removeAttribute('aria-busy');
         btn.disabled = false;
         if (secretEl) secretEl.disabled = false;
+        var manualDone = document.getElementById('manual-ip');
+        if (manualDone) manualDone.disabled = false;
         // Expired while the request was in flight: stay disabled.
         tickCountdown();
       });
   }
 
-  // Enter in the secret field registers, like pressing the button.
+  // Enter in the secret or manual-IP field registers, like the button.
   document.addEventListener('keydown', function (e) {
     if (e.key !== 'Enter') return;
-    if (!e.target || e.target.id !== 'register-secret') return;
+    if (!e.target || (e.target.id !== 'register-secret' && e.target.id !== 'manual-ip')) return;
     e.preventDefault();
     var btn = document.getElementById('register-btn');
     if (btn) runRegister(btn);
@@ -425,29 +528,90 @@
   // Refreshes the honest last-query evidence from /api/sub/<token>
   // (dns_test). It never claims all traffic passes here; the scope
   // note is server-rendered next to the button.
+  var DNS_STALE_MS = 10 * 60 * 1000;
+
+  function dnsAgeText(atMs) {
+    var age = Date.now() - atMs;
+    if (age < 60 * 1000) return STR.dnsJustNow;
+    var mins = Math.floor(age / 60000);
+    if (mins < 60) return mins + ' ' + STR.dnsAgeMin;
+    var hours = Math.floor(mins / 60);
+    if (hours < 48) return hours + ' ' + STR.dnsAgeHour;
+    return Math.floor(hours / 24) + ' ' + STR.dnsAgeDay;
+  }
+
+  // Persistent failure line inside the test card: a failed fetch
+  // must not leave the old evidence looking fresh.
+  function dnsTestError(text) {
+    var card = document.getElementById('dns-test-card');
+    if (!card) return;
+    var el = document.getElementById('dns-test-error');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'dns-test-error';
+      el.className = 'form-error';
+      el.setAttribute('role', 'alert');
+      card.appendChild(el);
+    }
+    el.textContent = text || '';
+    el.classList.toggle('is-gone', !text);
+  }
+
   function runDNSTest(btn) {
     var url = btn.getAttribute('data-test');
-    if (!url || btn.disabled) return;
+    if (!url || btn.disabled || btn.getAttribute('aria-busy') === 'true') return;
+    var card = document.getElementById('dns-test-card');
     btn.disabled = true;
-    fetch(url, { headers: { Accept: 'application/json' } })
-      .then(function (res) { return res.json(); })
+    btn.setAttribute('aria-busy', 'true');
+    if (card) card.setAttribute('aria-busy', 'true');
+    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var abortTimer = ctrl ? setTimeout(function () { ctrl.abort(); }, 15000) : null;
+    fetch(url, { headers: { Accept: 'application/json' }, credentials: 'same-origin', signal: ctrl ? ctrl.signal : undefined })
+      .then(function (res) {
+        if (!res.ok) throw new Error('dns test ' + res.status);
+        return res.json();
+      })
       .then(function (data) {
         var t = (data && data.dns_test) || {};
+        var atMs = t.last_seen_at ? Date.parse(t.last_seen_at) : NaN;
+        var stale = t.seen && (!isFinite(atMs) || Date.now() - atMs > DNS_STALE_MS);
         var seen = document.getElementById('dns-test-seen');
-        if (seen) seen.textContent = t.seen ? seen.getAttribute('data-seen') : seen.getAttribute('data-notseen');
+        if (seen) {
+          seen.setAttribute('aria-live', 'polite');
+          seen.textContent = t.seen
+            ? seen.getAttribute('data-seen') + (stale ? ' (' + STR.dnsStale + ' — ' + STR.dnsSeenStale + ')' : '')
+            : seen.getAttribute('data-notseen');
+        }
         var last = document.getElementById('dns-test-last');
-        if (last) last.textContent = t.last_seen_at ? new Date(t.last_seen_at).toLocaleString() : '';
+        if (last) {
+          last.textContent = isFinite(atMs)
+            ? new Date(atMs).toLocaleString(FA ? 'fa-IR' : undefined) + ' (' + dnsAgeText(atMs) + (stale ? ' · ' + STR.dnsStale : '') + ')'
+            : '';
+        }
         var proto = document.getElementById('dns-test-protocol');
         if (proto) proto.textContent = t.protocol || '';
         var ip = document.getElementById('dns-test-ip');
         if (ip) ip.textContent = t.current_ip || '';
         var reg = document.getElementById('dns-test-registered');
-        if (reg) reg.textContent = t.ip_registered ? reg.getAttribute('data-registered') : reg.getAttribute('data-unregistered');
+        if (reg) {
+          reg.setAttribute('aria-live', 'polite');
+          reg.textContent = t.ip_registered ? reg.getAttribute('data-registered') : reg.getAttribute('data-unregistered');
+        }
         var tr = document.getElementById('dns-test-transports');
         if (tr) tr.textContent = 'DoT: ' + (t.dot_ready ? '✓' : '—') + ' · DoH: ' + (t.doh_ready ? '✓' : '—');
+        dnsTestError('');
       })
-      .catch(function () { /* keep the server-rendered values */ })
-      .then(function () { btn.disabled = false; });
+      .catch(function () {
+        // Keep the old values, but say plainly they are old.
+        dnsTestError(STR.dnsTestFail);
+        showToast(STR.dnsTestFail, 'is-bad');
+      })
+      .then(function () {
+        if (abortTimer) clearTimeout(abortTimer);
+        btn.disabled = false;
+        btn.removeAttribute('aria-busy');
+        if (card) card.removeAttribute('aria-busy');
+      });
   }
 
   /* --- Boot ------------------------------------------------------------------ */
@@ -457,6 +621,43 @@
   // 30-second interval rather than a 1-second one: the smallest unit shown is a
   // minute, so a second-by-second timer would wake the phone sixty times to write
   // the same three numbers.
+  // Round 20 boot wiring the markup does not carry yet: a real
+  // translated label for the manual-IP field, and an honest
+  // light/dark toggle. An active seller theme injects unscoped
+  // :root variables after portal.css, so ?theme= changes nothing;
+  // disable the toggle with the reason instead of a dead button.
+  (function bootRound20() {
+    var manual = document.getElementById('manual-ip');
+    if (manual) {
+      manual.setAttribute('aria-label', STR.manualLabel);
+      manual.setAttribute('placeholder', STR.manualPlaceholder);
+      var row = manual.closest ? manual.closest('.reg-row') : null;
+      if (row && row.parentNode && !document.getElementById('manual-ip-label')) {
+        var lab = document.createElement('label');
+        lab.id = 'manual-ip-label';
+        lab.className = 'label';
+        lab.setAttribute('for', 'manual-ip');
+        lab.textContent = STR.manualLabel;
+        row.parentNode.insertBefore(lab, row);
+      }
+    }
+    var themeActive = false;
+    var styles = document.head ? document.head.querySelectorAll('style') : [];
+    for (var i = 0; i < styles.length; i++) {
+      if ((styles[i].textContent || '').indexOf('--bg') !== -1) themeActive = true;
+    }
+    if (themeActive) {
+      var links = document.querySelectorAll('a[href*="theme="]');
+      for (var j = 0; j < links.length; j++) {
+        links[j].classList.add('is-disabled');
+        links[j].setAttribute('aria-disabled', 'true');
+        links[j].setAttribute('title', STR.themeLocked);
+        links[j].setAttribute('aria-label', STR.themeLocked);
+        links[j].removeAttribute('href');
+      }
+    }
+  })();
+
   tickCountdown();
   // Tick on the minute boundary (the smallest unit shown), then
   // every 30s, so the minute flips when it should instead of up to

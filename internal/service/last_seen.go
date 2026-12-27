@@ -2,6 +2,7 @@ package service
 
 import (
 	"net"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,6 +23,13 @@ import (
 const (
 	lastSeenMaxEntries = 4096
 	lastSeenTTL        = 7 * 24 * time.Hour
+	// lastSeenPruneInterval bounds the full-map TTL sweep
+	// (round 20): recordLastSeen runs per query, so pruning both
+	// maps on every query made the hot path O(entries) — up to
+	// 8192 iterations per DNS query. The sweep now runs at most
+	// once per interval, plus immediately whenever a map grows
+	// past its cap (the bound itself never slips).
+	lastSeenPruneInterval = time.Minute
 )
 
 // LastSeenQuery is the newest query observed for an IP or account.
@@ -77,7 +85,21 @@ func (s *StatsService) recordLastSeen(item database.QueryLogItem) {
 			s.lastSeenByAccount[account] = entry
 		}
 	}
-	s.pruneLastSeenLocked(at)
+	s.maybePruneLastSeenLocked(at)
+}
+
+// maybePruneLastSeenLocked is the lazy/periodic prune gate
+// (round 20): a full sweep only when the interval elapsed or a
+// map is over its cap.
+func (s *StatsService) maybePruneLastSeenLocked(now time.Time) {
+	if len(s.lastSeenByIP) <= lastSeenMaxEntries &&
+		len(s.lastSeenByAccount) <= lastSeenMaxEntries &&
+		!s.lastSeenPrunedAt.IsZero() &&
+		now.Sub(s.lastSeenPrunedAt) < lastSeenPruneInterval {
+		return
+	}
+	s.lastSeenPrunedAt = now
+	s.pruneLastSeenLocked(now)
 }
 
 func (s *StatsService) pruneLastSeenLocked(now time.Time) {
@@ -88,15 +110,20 @@ func (s *StatsService) pruneLastSeenLocked(now time.Time) {
 				delete(m, k)
 			}
 		}
-		for len(m) > lastSeenMaxEntries {
-			oldestKey := ""
-			var oldest time.Time
-			for k, v := range m {
-				if oldestKey == "" || v.At.Before(oldest) {
-					oldestKey, oldest = k, v.At
-				}
+		if len(m) > lastSeenMaxEntries {
+			// Evict the oldest excess in one sorted pass
+			// (the old loop rescanned the whole map per
+			// evicted entry: O(n^2) under a source flood).
+			keys := make([]string, 0, len(m))
+			for k := range m {
+				keys = append(keys, k)
 			}
-			delete(m, oldestKey)
+			sort.Slice(keys, func(i, j int) bool {
+				return m[keys[i]].At.Before(m[keys[j]].At)
+			})
+			for _, k := range keys[:len(m)-lastSeenMaxEntries] {
+				delete(m, k)
+			}
 		}
 	}
 }

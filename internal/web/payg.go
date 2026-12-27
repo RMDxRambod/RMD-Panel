@@ -899,8 +899,21 @@ func applyManualTermWallet(wallet *database.ResellerWallet, totals map[string]in
 // before the assignment is not counted against the manual cap
 // at the next sync (a first-seen user otherwise counts their
 // whole history). No-op for non-manual panels and for a user
-// already baselined.
+// already baselined. Round 20: the total is read and the seen
+// entry written under paygMu — the old flow captured the total
+// outside the billing lock and only then queued for it, so a
+// billing fold could land in between (counting the whole
+// history) or the captured total could already be stale.
 func (ws *WebServer) baselineManualClient(resellerID, clientID string, now int64) error {
+	paygMu.Lock()
+	defer paygMu.Unlock()
+	return ws.baselineManualClientLocked(resellerID, clientID, now)
+}
+
+// baselineManualClientLocked is baselineManualClient for a caller
+// already holding paygMu (the adoption path, where ownership and
+// baseline must land atomically against billing).
+func (ws *WebServer) baselineManualClientLocked(resellerID, clientID string, now int64) error {
 	wallet, err := ws.db.GetResellerWallet(resellerID)
 	if err != nil || wallet == nil || wallet.BillingMode != database.BillingManual {
 		return nil
@@ -908,26 +921,103 @@ func (ws *WebServer) baselineManualClient(resellerID, clientID string, now int64
 	if _, known := wallet.ManualTrafficSeen[clientID]; known {
 		return nil
 	}
-	totals, err := ws.manualTrafficTotals(resellerID)
-	if err != nil {
-		return err
-	}
-	total, present := totals[clientID]
-	if !present {
+	client, err := ws.db.GetClientRaw(clientID)
+	if err != nil || client == nil || client.OwnerResellerID != resellerID {
 		return nil
 	}
-	return ws.setWalletBillingModeErr(resellerID, "", now, 0, func(w *database.ResellerWallet) error {
-		if w.BillingMode != database.BillingManual {
-			return nil
+	if wallet.ManualTrafficSeen == nil {
+		wallet.ManualTrafficSeen = map[string]int64{}
+	}
+	wallet.ManualTrafficSeen[clientID] = ws.clientTrafficTotal(client)
+	wallet.UpdatedAt = now
+	return ws.db.SaveResellerWalletIfResellerExists(*wallet)
+}
+
+var errAdoptSkip = errors.New("adoption skipped")
+
+// adoptResellerBotClient assigns one scoped-bot client to its
+// reseller (round 20). The whole sequence — fresh ownership
+// check, the ownership mutation itself, the manual baseline and
+// the billing segment — runs under paygMu, the same lock every
+// billing fold takes:
+//
+//   - the mutation is MutateClient on the freshest record, not
+//     the old GetClientRaw + whole-record SaveClient, whose
+//     stale write undid any concurrent edit/registration/flush
+//     that landed between the read and the save;
+//   - the baseline lands before paygMu is released, so no
+//     billing sweep can fold the client as first-seen (whole
+//     pre-assignment history against the manual cap) in the
+//     window between ownership becoming visible and the old
+//     post-save baseline call.
+//
+// trial=true additionally requires THIS scope's trial marker on
+// the fresh record. Returns true when the client is owned by
+// the reseller afterwards (including the already-owned renewal
+// case, where tracking/baseline are retried idempotently).
+func (ws *WebServer) adoptResellerBotClient(r *database.Reseller, clientID string, trial bool, now int64) bool {
+	paygMu.Lock()
+	defer paygMu.Unlock()
+	c, err := ws.db.GetClientRaw(clientID)
+	if err != nil || c == nil {
+		return false
+	}
+	if c.OwnerResellerID == r.ID {
+		// Renewal of an already-owned client: retry the
+		// tracking/baseline idempotently (a previous pass may
+		// have failed either), still under the billing lock.
+		_ = ws.trackResellerUserBillingErr(c.ID, r.ID, now)
+		if err := ws.baselineManualClientLocked(r.ID, c.ID, now); err != nil {
+			log.Printf("[PAYG] adoption baseline retry for client %s failed: %v", c.ID, err)
 		}
-		if w.ManualTrafficSeen == nil {
-			w.ManualTrafficSeen = map[string]int64{}
+		return true
+	}
+	if c.OwnerResellerID != "" {
+		return false
+	}
+	scopedTrial := func(note string) bool {
+		for _, field := range strings.Fields(note) {
+			if strings.HasPrefix(field, "tg-trial:"+r.ID+":") {
+				return true
+			}
 		}
-		if _, known := w.ManualTrafficSeen[clientID]; !known {
-			w.ManualTrafficSeen[clientID] = total
+		return false
+	}
+	if trial && !scopedTrial(c.Note) {
+		return false // master/other-scope trial: not ours to take
+	}
+	nodeID := ""
+	if c.NodeID == "" {
+		if nodes := ws.allowedNodeIDsFor(r); len(nodes) > 0 {
+			nodeID = nodes[0]
+		}
+	}
+	mutated, err := ws.db.MutateClient(clientID, func(fresh *database.Client) error {
+		// Re-decide on the freshest record inside the write
+		// transaction: ownership or the trial marker may have
+		// changed since the read above.
+		if fresh.OwnerResellerID != "" {
+			return errAdoptSkip
+		}
+		if trial && !scopedTrial(fresh.Note) {
+			return errAdoptSkip
+		}
+		fresh.OwnerResellerID = r.ID
+		if fresh.NodeID == "" {
+			fresh.NodeID = nodeID
 		}
 		return nil
 	})
+	if err != nil || mutated == nil {
+		return false
+	}
+	// Baseline + billing segment before releasing paygMu: no
+	// fold can see the newly-owned client un-baselined.
+	if err := ws.baselineManualClientLocked(r.ID, clientID, now); err != nil {
+		log.Printf("[PAYG] adoption baseline for client %s failed: %v", clientID, err)
+	}
+	_ = ws.trackResellerUserBillingErr(clientID, r.ID, now)
+	return true
 }
 
 // billResellerWallet accrues fixed + per-user fees up to now.
@@ -1421,15 +1511,25 @@ func (ws *WebServer) activeUserSegmentsPre(resellerID string, from, to int64, pr
 }
 
 func (ws *WebServer) billAllResellerWallets(now int64) int {
-	n, _ := ws.billAllResellerWalletsErr(now)
+	// Periodic sweep (round 20): one broken wallet must not
+	// stop every healthy wallet from committing. Failures are
+	// logged per wallet and their pending writes dropped; the
+	// healthy batch still flushes.
+	n, _ := ws.billAllResellerWalletsMode(now, false)
 	return n
 }
 
-// billAllResellerWalletsErr is the sweep with its failure
-// surfaced: the price-change path (round 13) must know the
-// settle did not land before it saves a new price over the
-// unbilled period. The scheduler keeps the count-only wrapper.
+// billAllResellerWalletsErr is the price-change settle with its
+// failure surfaced: the price-change path (round 13) must know
+// the settle did not land before it saves a new price over the
+// unbilled period, so this path stays all-or-nothing — a single
+// failed wallet drops the whole deferred batch and the new
+// price is not saved.
 func (ws *WebServer) billAllResellerWalletsErr(now int64) (int, error) {
+	return ws.billAllResellerWalletsMode(now, true)
+}
+
+func (ws *WebServer) billAllResellerWalletsMode(now int64, allOrNothing bool) (int, error) {
 	// Round 14: the wallet list is taken INSIDE paygMu (the delete
 	// cascade holds paygMu too). Listing before the lock let a
 	// delete land between list and lock, after which the sweep
@@ -1486,11 +1586,30 @@ func (ws *WebServer) billAllResellerWalletsErr(now int64) (int, error) {
 		}
 		if _, err := ws.billResellerWalletPre(w.ResellerID, now, pre); err == nil {
 			n++
-		} else if firstErr == nil {
-			firstErr = err
+		} else {
+			if firstErr == nil {
+				firstErr = err
+			}
+			if !allOrNothing {
+				// Round 20: report the broken wallet and drop
+				// only ITS queued writes (a partial flip/clock
+				// queued before the failure must not commit
+				// without its charge); healthy wallets in the
+				// same sweep still flush below.
+				log.Printf("[PAYG] billing wallet %s failed (sweep continues): %v", w.ResellerID, err)
+				if pre != nil {
+					kept := pre.pending[:0]
+					for _, pair := range pre.pending {
+						if pair.Wallet.ResellerID != w.ResellerID {
+							kept = append(kept, pair)
+						}
+					}
+					pre.pending = kept
+				}
+			}
 		}
 	}
-	if firstErr != nil {
+	if firstErr != nil && allOrNothing {
 		// A wallet that could not settle keeps its old
 		// LastBilledAt; saving a new price now would reprice its
 		// unbilled period. The deferred batch is dropped whole
@@ -1514,7 +1633,9 @@ func (ws *WebServer) billAllResellerWalletsErr(now int64) (int, error) {
 		}
 	}
 	ws.prunePaygLedgerLocked(now)
-	return n, nil
+	// Partial mode: healthy wallets committed above; the first
+	// failure is still reported to the caller.
+	return n, firstErr
 }
 
 var paygLastPrune int64
