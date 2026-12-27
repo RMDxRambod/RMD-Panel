@@ -484,7 +484,8 @@
             pill.className = 'pill pill-ok';
             pill.textContent = pill.getAttribute('data-bound') || pill.textContent;
           } else {
-            pill.className = 'pill pill-warn';
+            pill.className = 'pill';
+            pill.classList.add('pill-warn');
             pill.textContent = STR.boundOtherPill;
           }
         }
