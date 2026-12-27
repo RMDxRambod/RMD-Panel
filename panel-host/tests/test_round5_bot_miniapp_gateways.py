@@ -287,7 +287,12 @@ class Round5Test(unittest.TestCase):
             "VALUES(?,'main',11,?,0,'old')",
             (order["id"], self.clock[0]))
         conn.commit()
-        original = dns_sales.approve_order
+        # Round 20: auto-receipt calls approve_order_ex (it needs
+        # the already-approved flag for the atomic delivery
+        # claim); patch that entry point, not the approve_order
+        # wrapper, or the real approval runs and this cap /
+        # sanitizing scenario never happens.
+        original = dns_sales.approve_order_ex
         calls = []
 
         def boom(*args, **kwargs):
@@ -296,7 +301,7 @@ class Round5Test(unittest.TestCase):
                 "failed https://api.telegram.org/bot123:SECRET/"
                 "sendMessage?token=SECRET Bearer abcdefghijklmnop")
 
-        dns_sales.approve_order = boom
+        dns_sales.approve_order_ex = boom
         try:
             dns_sales.process_auto_receipts(
                 self.panel_app, conn, transport=self.transport)
@@ -304,7 +309,7 @@ class Round5Test(unittest.TestCase):
             dns_sales.process_auto_receipts(
                 self.panel_app, conn, transport=self.transport)
         finally:
-            dns_sales.approve_order = original
+            dns_sales.approve_order_ex = original
         self.assertEqual(len(calls), 1)
         row = conn.execute(
             "SELECT * FROM sales_auto_receipt_attempts "

@@ -38300,8 +38300,14 @@ def _dispatch_inner(app, req):
             # attempt for the write lock (x retries) made the
             # panel itself cause the heartbeat timeouts nodes
             # then reported. Fail fast with honest 503 JSON;
-            # the node retries on its next cycle.
-            conn.execute("PRAGMA busy_timeout=2500")
+            # the node retries on its next cycle. The node cap
+            # only ever lowers the global queueing budget, never
+            # raises it: a smaller DB_BUSY_TIMEOUT_MS must still
+            # bound this path, or a stuck writer outlasts the
+            # budget and the honest 503 never surfaces.
+            conn.execute(
+                "PRAGMA busy_timeout=%d"
+                % min(2500, DB_BUSY_TIMEOUT_MS))
         # One batched settings read for the whole request shell
         # (was four separate SELECTs before routing even
         # started, on every request incl. login/status/heartbeat).
