@@ -102,6 +102,19 @@ type InstanceConfig struct {
 	// PublicIP is the address proxied DNS answers point at. Defaults to
 	// BindIP; set it when BindIP is a private NAT address.
 	PublicIP string `json:"public_ip,omitempty"`
+	// SecondaryBindIP is an optional SECOND IPv4 address assigned
+	// to this same host (round 22): plain DNS (UDP+TCP 53) also
+	// binds there so panels can deliver a real Primary/Secondary
+	// pair on every network instead of a duplicate or an empty
+	// secondary. It must be a different specific address than
+	// BindIP. Binding is best-effort: if the address is not
+	// assigned to this host yet the primary keeps serving and
+	// the secondary is simply not reported/advertised.
+	SecondaryBindIP string `json:"secondary_bind_ip,omitempty"`
+	// SecondaryPublicIP is the public form of SecondaryBindIP
+	// (NAT). Defaults to SecondaryBindIP; setting only this
+	// implies SecondaryBindIP = SecondaryPublicIP.
+	SecondaryPublicIP string `json:"secondary_public_ip,omitempty"`
 	// Domain is this node's/gateway's own hostname. Empty (normal) means
 	// detect the machine FQDN, and the panel may assign/confirm
 	// the domain at approval. Tenant domains arrive in the central
@@ -448,6 +461,27 @@ func (c *InstanceConfig) applyDefaultsAndValidate() error {
 		return fmt.Errorf("node config: public_ip %q must be a specific IPv4 address", c.PublicIP)
 	}
 	c.PublicIP = pub.String()
+	if strings.TrimSpace(c.SecondaryBindIP) == "" {
+		c.SecondaryBindIP = strings.TrimSpace(c.SecondaryPublicIP)
+	}
+	if strings.TrimSpace(c.SecondaryPublicIP) == "" {
+		c.SecondaryPublicIP = strings.TrimSpace(c.SecondaryBindIP)
+	}
+	if c.SecondaryBindIP != "" {
+		secBind := net.ParseIP(c.SecondaryBindIP)
+		if secBind == nil || secBind.To4() == nil || secBind.IsUnspecified() {
+			return fmt.Errorf("node config: secondary_bind_ip %q must be a specific IPv4 address assigned to this same host", c.SecondaryBindIP)
+		}
+		c.SecondaryBindIP = secBind.String()
+		secPub := net.ParseIP(c.SecondaryPublicIP)
+		if secPub == nil || secPub.To4() == nil || secPub.IsUnspecified() {
+			return fmt.Errorf("node config: secondary_public_ip %q must be a specific IPv4 address", c.SecondaryPublicIP)
+		}
+		c.SecondaryPublicIP = secPub.String()
+		if c.SecondaryBindIP == c.BindIP || c.SecondaryPublicIP == c.PublicIP {
+			return fmt.Errorf("node config: secondary address must differ from bind_ip/public_ip — a duplicate secondary is rejected by devices and networks")
+		}
+	}
 	c.Domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.Domain), "."))
 	if c.Domain == "" {
 		c.Domain = detectHostname()
@@ -887,7 +921,11 @@ type BindSpec struct {
 	What    string // human label for errors
 }
 
-// BindSpecs lists every inbound socket, all on BindIP and nothing else.
+// BindSpecs lists every mandatory inbound socket, all on BindIP.
+// The optional secondary plain-DNS bind (SecondaryBindIP) is
+// deliberately not here: it is best-effort (see dns.Server
+// extra bind hosts) so a not-yet-assigned second address never
+// blocks the primary node from starting.
 // Management has no entry here by design: it is outbound only.
 func (c *InstanceConfig) BindSpecs() []BindSpec {
 	specs := []BindSpec{

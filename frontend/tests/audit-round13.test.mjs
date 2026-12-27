@@ -86,7 +86,7 @@ test('bot panel: gift max-uses label matches server behaviour', () => {
   assert.ok(!panel.includes("Max uses (0=∞)"))
   assert.ok(panel.includes("label={L('Max uses (minimum 1)', 'سقف استفاده (حداقل ۱)')}"))
   assert.ok(panel.includes('صفر نامحدود نیست؛ سرور آن را ۱ ذخیره می‌کند.'))
-  assert.ok(panel.includes('<InputNumber value={coupon.max_uses ?? 1} min={1}'))
+  assert.ok(panel.includes('value={coupon.max_uses ?? 1} min={1}'))
   assert.ok(panel.includes('تعهد کد هدیه:'))
   assert.ok(panel.includes('نامحدود (قدیمی)'))
   assert.ok(panel.includes('ذخیرهٔ الان سقف را ۱ می‌کند و دیگر نامحدود نخواهد بود.'))

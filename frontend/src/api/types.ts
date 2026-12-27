@@ -96,6 +96,9 @@ export interface SubscriptionConfig {
 
 export interface ServerConfig {
   public_ip?: string
+  secondary_public_ip?: string
+  secondary_serving?: boolean
+  dns_pair_status?: 'pair' | 'single' | 'none' 
   web_port?: number
   admin_username?: string
   admin_path?: string
@@ -114,6 +117,7 @@ export interface PanelConfig {
   subscription_origin?: string
   dns_primary?: string
   dns_secondary?: string
+  dns_pair_status?: 'pair' | 'single' | 'none'
   doh_url?: string
   public_doh_url?: string
   private_dns_hostname?: string

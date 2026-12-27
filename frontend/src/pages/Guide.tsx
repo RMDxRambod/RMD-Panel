@@ -59,10 +59,11 @@ export default function Guide() {
   // certificate + running DoT listener (backend private_dns.go).
   const dot = cfg.private_dns_ready ? (cfg.private_dns_hostname ?? '') : ''
   const doh = cfg.doh_url ?? ''
-  // Secondary is the serving node's alternate IP from the
-  // backend, or a repeat of the primary — never a public
-  // resolver and never another node's address.
-  const ip2 = cfg.dns_secondary || ip
+  // Secondary is the serving node's distinct second IP from
+  // the backend, or empty for honest single-address delivery
+  // (round 22) — never a repeat of the primary, a public
+  // resolver, or another node's address.
+  const ip2 = cfg.dns_secondary && cfg.dns_secondary !== ip ? cfg.dns_secondary : '' 
   const val: Record<Value, string> = { ip, ip2, dot, doh }
   const label: Record<Value, string> = { ip: t('guide.valIp'), ip2: t('guide.valIp2'), dot: t('guide.valDot'), doh: t('guide.valDoh') }
 
@@ -78,8 +79,9 @@ export default function Guide() {
       <Card title={t('guide.yourValues')} size="small">
         <Space orientation="vertical" style={{ width: '100%' }}>
           {(['ip', 'ip2', 'dot', 'doh'] as const).map((v) => (
-            <ValueRow key={v} label={label[v]} value={val[v]} missing={t(v === 'dot' ? 'guide.noDot' : 'guide.noValue')} />
+            <ValueRow key={v} label={label[v]} value={val[v]} missing={t(v === 'dot' ? 'guide.noDot' : v === 'ip2' ? 'guide.singleNote' : 'guide.noValue')} />
           ))}
+          {ip && !ip2 && <Alert type="warning" showIcon title={t('guide.singleNote')} />}
           {!dot && <Alert type="info" showIcon title={t('guide.dotHint')} />}
           <Typography.Text type="secondary">
             {t('guide.certStatus')}: {certStatusLabel(i18n.language === 'fa', cfg.private_dns_cert_status)}
@@ -105,7 +107,7 @@ export default function Guide() {
                 ))}
               </ol>
               {p.values.map((v) => (
-                <ValueRow key={v} label={label[v]} value={val[v]} missing={t(v === 'dot' ? 'guide.noDot' : 'guide.noValue')} />
+                <ValueRow key={v} label={label[v]} value={val[v]} missing={t(v === 'dot' ? 'guide.noDot' : v === 'ip2' ? 'guide.singleNote' : 'guide.noValue')} />
               ))}
               {t(`guide.${p.key}.note`, { defaultValue: '' }) && <Alert type="info" showIcon title={t(`guide.${p.key}.note`)} />}
             </Space>

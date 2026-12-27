@@ -296,17 +296,19 @@ class ConnectionGuideTest(Round13Base):
               "guide_secondary": "203.0.113.6",
               "guide_doh_url": "https://dns.example.org/dns-query",
               "guide_public_ip": "203.0.113.99"}
+        # Round 22: typed guide primary/secondary are not
+        # proof; only this node's proven addresses deliver.
         self.assertEqual(master.gateway_dns_pair(gw),
-                         ("dns1.example.org", "203.0.113.6"))
+                         ("203.0.113.5", "198.51.100.7"))
         guide = master.gateway_guide(gw)
         self.assertEqual(guide["doh_url"],
                          "https://dns.example.org/dns-query")
-        self.assertEqual(guide["public_ip"], "203.0.113.99")
+        self.assertEqual(guide["public_ip"], "")
         # Empty guide keeps the derived defaults.
         bare = {"domain": "gw.example.com",
                 "server_ip": "203.0.113.5"}
         self.assertEqual(master.gateway_dns_pair(bare),
-                         ("gw.example.com", "203.0.113.5"))
+                         ("203.0.113.5", ""))
         guide = master.gateway_guide(bare)
         # No ACME cert / running DoH reported: no derived DoH
         # URL or Private DNS hostname is promised to buyers.
@@ -323,6 +325,8 @@ class ConnectionGuideTest(Round13Base):
 
     def test_saved_guide_reaches_subscription_outputs(self):
         self.seed_node_user()
+        # Round 22: pair = proven addresses of this same node;
+        # typed unproven guide values are rejected on save.
         resp = self.client.post_form(
             "/admin/advanced/guide/gw1", {
                 "guide_primary": "dns1.example.org",
@@ -330,6 +334,17 @@ class ConnectionGuideTest(Round13Base):
                 "guide_doh_url":
                     "https://dns.example.org/dns-query",
                 "guide_public_ip": "203.0.113.99"})
+        self.assertEqual(resp["status"], 400, resp["body"][:300])
+        self.execute(
+            "UPDATE gateways SET last_reported_secondary_ip="
+            "'203.0.113.6' WHERE id='gw1'")
+        resp = self.client.post_form(
+            "/admin/advanced/guide/gw1", {
+                "guide_primary": "203.0.113.5",
+                "guide_secondary": "203.0.113.6",
+                "guide_doh_url":
+                    "https://dns.example.org/dns-query",
+                "guide_public_ip": "203.0.113.5"})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         conn = self.panel.db()
         try:
@@ -340,45 +355,44 @@ class ConnectionGuideTest(Round13Base):
             values = master.subscription_values(
                 conn, user, None, req)
             self.assertEqual(values["dns_servers"],
-                             "dns1.example.org\n203.0.113.6")
+                             "203.0.113.5\n203.0.113.6")
+            self.assertEqual(values["dns_pair_status"], "pair")
             self.assertEqual(values["doh_url"],
                              "https://dns.example.org/dns-query")
-            self.assertEqual(values["public_ip"], "203.0.113.99")
+            self.assertEqual(values["public_ip"], "203.0.113.5")
             delivery = master._reg_password_note(
                 self.panel, conn, user, "en")
-            for expected in ("dns1.example.org", "203.0.113.6",
-                             "https://dns.example.org/dns-query",
-                             "203.0.113.99"):
+            for expected in ("203.0.113.5", "203.0.113.6",
+                             "https://dns.example.org/dns-query"):
                 self.assertIn(expected, delivery)
             fields = master._rest_delivery_fields(
                 self.panel, conn, user)
             self.assertEqual(fields["dns_primary"],
-                             "dns1.example.org")
+                             "203.0.113.5")
             self.assertEqual(fields["dns_secondary"],
-                         "203.0.113.6")
+                             "203.0.113.6")
+            self.assertEqual(fields["dns_pair_status"], "pair")
             self.assertEqual(fields["doh_url"],
                              "https://dns.example.org/dns-query")
-            self.assertEqual(fields["public_ip"], "203.0.113.99")
+            self.assertEqual(fields["public_ip"], "203.0.113.5")
         finally:
             conn.close()
-        # /api/sub carries the guide too.
         self.execute(
             "UPDATE node_users SET sub_token_hash=? WHERE id='u1'",
             (master.node_secret_hash("sub-token-1"),))
         resp = self.client.get("/api/sub/sub-token-1")
         self.assertEqual(resp["status"], 200, resp["body"][:200])
         dns = json.loads(resp["body"])["dns"]
-        self.assertEqual(dns["primary"], "dns1.example.org")
+        self.assertEqual(dns["primary"], "203.0.113.5")
         self.assertEqual(dns["secondary"], "203.0.113.6")
+        self.assertEqual(dns["dns_pair_status"], "pair")
         self.assertEqual(dns["doh_url"],
                          "https://dns.example.org/dns-query")
-        self.assertEqual(dns["public_ip"], "203.0.113.99")
-        # Clearing the guide restores the derived defaults (the
-        # form shows them as placeholders, not frozen values).
-        body = self.client.get(
-            "/admin/settings?tab=advanced")["body"]
-        self.assertIn('name="guide_primary"', body)
-        self.assertIn('placeholder="gw.example.com"', body)
+        self.assertEqual(dns["public_ip"], "203.0.113.5")
+        # Clearing the guide + secondary report: honest single.
+        self.execute(
+            "UPDATE gateways SET last_reported_secondary_ip=''"
+            " WHERE id='gw1'")
         resp = self.client.post_form(
             "/admin/advanced/guide/gw1", {
                 "guide_primary": "", "guide_secondary": "",
@@ -386,15 +400,12 @@ class ConnectionGuideTest(Round13Base):
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         resp = self.client.get("/api/sub/sub-token-1")
         dns = json.loads(resp["body"])["dns"]
-        self.assertEqual(dns["primary"], "gw.example.com")
-        # Cleared guide: secondary is the node IP repeated.
-        self.assertEqual(dns["secondary"], "203.0.113.5")
-        # Cleared override + no ready DoH on the node: no DoH
-        # URL is derived from the bare gateway domain.
+        self.assertEqual(dns["primary"], "203.0.113.5")
+        self.assertEqual(dns["secondary"], "")
+        self.assertEqual(dns["dns_pair_status"], "single")
         self.assertEqual(dns["doh_url"], "")
         self.assertEqual(dns["private_dns_hostname"], "")
         self.assertFalse(dns["doh_ready"])
-        self.assertEqual(dns["public_ip"], "")
 
 
 class PrimaryRenameSessionTest(Round13Base):

@@ -362,42 +362,50 @@ class SecondaryDnsTest(TwoSectionBase):
         return gw
 
     def test_single_node_repeats_and_public_corrected(self):
+        # Round 22 (all networks/devices): no distinct second
+        # address of the SAME node means honest single-address
+        # delivery; typed/public/foreign values never leak.
         conn = self.conn()
         gw = master.get_gateway(conn, "gw1")
         self.assertEqual(
             master.gateway_dns_pair(gw, conn=conn),
-            ("gw.example.com", "203.0.113.5"))
-        for public in ("1.1.1.1", "8.8.8.8", "9.9.9.9",
-                       "dns.google", "one.one.one.one"):
+            ("203.0.113.5", ""))
+        self.assertEqual(
+            master.dns_pair_status("203.0.113.5", ""), "single")
+        for bad in ("1.1.1.1", "8.8.8.8", "9.9.9.9",
+                    "dns.google", "one.one.one.one",
+                    "203.0.113.5", "203.0.113.8"):
             row = dict(gw)
-            row["guide_secondary"] = public
+            row["guide_secondary"] = bad
             self.assertEqual(
                 master.gateway_dns_pair(row, conn=conn)[1],
-                "203.0.113.5", public)
+                "", bad)
+        # A distinct second address reported by the same node
+        # (plain DNS really serving there) completes the pair.
         row = dict(gw)
-        row["guide_secondary"] = "203.0.113.8"
+        row["last_reported_secondary_ip"] = "203.0.113.7"
         self.assertEqual(
-            master.gateway_dns_pair(row, conn=conn)[1],
-            "203.0.113.8")
+            master.gateway_dns_pair(row, conn=conn),
+            ("203.0.113.5", "203.0.113.7"))
         conn.close()
 
     def test_second_node_master_and_reseller_scope(self):
+        # Round 22: another node is NEVER the Secondary, even
+        # when assigned to the reseller.
         self.add_gateway("gw2", "203.0.113.6",
                          created=self.clock[0] + 10)
         conn = self.conn()
         gw = master.get_gateway(conn, "gw1")
         self.assertEqual(
-            master.gateway_dns_pair(gw, conn=conn)[1],
-            "203.0.113.6")
+            master.gateway_dns_pair(gw, conn=conn),
+            ("203.0.113.5", ""))
         conn.close()
-        # Reseller buyer: unassigned master second node must
-        # not leak; assigned node is used.
         rid = self.make_reseller()
         conn = self.conn()
         self.assertEqual(
             master.gateway_dns_pair(
-                gw, conn=conn, reseller_id=rid)[1],
-            "203.0.113.5")
+                gw, conn=conn, reseller_id=rid),
+            ("203.0.113.5", ""))
         conn.execute(
             "INSERT INTO nodes(id,gateway_id,tenant_id,name,"
             "created_at,updated_at) VALUES('node2','gw2',"
@@ -409,8 +417,8 @@ class SecondaryDnsTest(TwoSectionBase):
         conn.commit()
         self.assertEqual(
             master.gateway_dns_pair(
-                gw, conn=conn, reseller_id=rid)[1],
-            "203.0.113.6")
+                gw, conn=conn, reseller_id=rid),
+            ("203.0.113.5", ""))
         conn.close()
 
     def test_migration_export_import_and_save_reject(self):
@@ -451,6 +459,9 @@ class SecondaryDnsTest(TwoSectionBase):
         self.assertNotIn('placeholder="1.1.1.1"', body)
 
     def test_delivery_miniapp_api_surfaces(self):
+        # Another online node must not become Secondary; the
+        # same node's reported second address must, on every
+        # surface, with dns_pair_status.
         self.add_gateway("gw2", "203.0.113.6",
                          created=self.clock[0] + 10)
         conn = self.conn()
@@ -465,27 +476,49 @@ class SecondaryDnsTest(TwoSectionBase):
         text = dns_sales.dns_delivery_text(
             self.panel_app, conn, user, "main")
         self.assertIn(
-            "Primary DNS: <code>gw.example.com</code>", text)
+            "Primary DNS: <code>203.0.113.5</code>", text)
+        self.assertNotIn("Secondary DNS:", text)
+        self.assertNotIn("203.0.113.6", text)
+        self.assertIn("تک‌آدرس", text)
+        values = master.subscription_values(
+            conn, user, None,
+            types.SimpleNamespace(lang="fa", ip="198.51.100.1"))
+        self.assertEqual(values["dns_servers"], "203.0.113.5")
+        self.assertEqual(values["dns_pair_status"], "single")
+        fields = master._rest_delivery_fields(
+            self.panel_app, conn, user)
+        self.assertEqual(fields["dns_secondary"], "")
+        self.assertEqual(fields["dns_pair_status"], "single")
+        # Same node reports its real second address: pair.
+        conn.execute(
+            "UPDATE gateways SET last_reported_secondary_ip="
+            "'203.0.113.7' WHERE id='gw1'")
+        conn.commit()
+        text = dns_sales.dns_delivery_text(
+            self.panel_app, conn, user, "main")
         self.assertIn(
-            "Secondary DNS: <code>203.0.113.6</code>", text)
-        self.assertNotIn("1.1.1.1", text)
+            "Secondary DNS: <code>203.0.113.7</code>", text)
         values = master.subscription_values(
             conn, user, None,
             types.SimpleNamespace(lang="fa", ip="198.51.100.1"))
         self.assertEqual(values["dns_servers"],
-                         "gw.example.com\n203.0.113.6")
+                         "203.0.113.5\n203.0.113.7")
+        self.assertEqual(values["dns_pair_status"], "pair")
         fields = master._rest_delivery_fields(
             self.panel_app, conn, user)
-        self.assertEqual(fields["dns_secondary"], "203.0.113.6")
+        self.assertEqual(fields["dns_secondary"], "203.0.113.7")
+        self.assertEqual(fields["dns_pair_status"], "pair")
         gw = master.get_gateway(conn, "gw1")
         gw_json = master._rest_gateway_json(conn, gw, now)
         self.assertEqual(
-            gw_json["dns_secondary"], "203.0.113.6")
+            gw_json["dns_secondary"], "203.0.113.7")
+        self.assertEqual(gw_json["dns_pair_status"], "pair")
         app_mini = miniapp.MiniApp(
             self.panel_app, "main", transport=self.transport)
         sub = app_mini._sub_json(conn, user)
-        self.assertEqual(sub["dns_primary"], "gw.example.com")
-        self.assertEqual(sub["dns_secondary"], "203.0.113.6")
+        self.assertEqual(sub["dns_primary"], "203.0.113.5")
+        self.assertEqual(sub["dns_secondary"], "203.0.113.7")
+        self.assertEqual(sub["dns_pair_status"], "pair")
         conn.close()
 
 

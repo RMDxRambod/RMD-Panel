@@ -52,6 +52,8 @@ var ErrSettingsNil = errors.New("server settings are not initialised")
 // serialised into a response again.
 type ServerSettingsSnapshot struct {
 	PublicIP          string
+	SecondaryPublicIP string
+	SecondaryServing  bool
 	BindHost          string
 	WebPort           int
 	AdminUsername     string
@@ -73,6 +75,7 @@ type ServerSettingsSnapshot struct {
 // methods to call.
 type MutableSettings struct {
 	PublicIP          string
+	SecondaryPublicIP string
 	APIBind           string
 	APIKey            string
 	AdminUsername     string
@@ -148,6 +151,42 @@ func (s *ServerSettings) GetPublicIP() string {
 	return s.PublicIP
 }
 
+// GetSecondaryPublicIP returns the configured second address
+// of this same server ("" = none configured).
+func (s *ServerSettings) GetSecondaryPublicIP() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.SecondaryPublicIP
+}
+
+// AdvertisedSecondaryIP is the second address delivery may use:
+// only while it really serves in this process (round 22).
+func (s *ServerSettings) AdvertisedSecondaryIP() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.SecondaryServing {
+		return ""
+	}
+	return s.SecondaryPublicIP
+}
+
+// SetSecondaryServing records the live listener verdict from
+// main after the DNS server starts.
+func (s *ServerSettings) SetSecondaryServing(serving bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.SecondaryServing = serving
+	s.mu.Unlock()
+}
+
 // Endpoint returns PublicIP and APIBind together, for callers that report both
 // and would otherwise take two locks and risk describing two different moments.
 func (s *ServerSettings) Endpoint() (publicIP, apiBind string) {
@@ -182,6 +221,8 @@ func (s *ServerSettings) Snapshot() ServerSettingsSnapshot {
 	defer s.mu.RUnlock()
 	return ServerSettingsSnapshot{
 		PublicIP:           s.PublicIP,
+		SecondaryPublicIP:  s.SecondaryPublicIP,
+		SecondaryServing:   s.SecondaryServing,
 		BindHost:           s.BindHost,
 		WebPort:            s.WebPort,
 		AdminUsername:      s.AdminUsername,
@@ -216,6 +257,7 @@ func (s *ServerSettings) UpdateAndPersist(mutate func(*MutableSettings), persist
 
 	before := MutableSettings{
 		PublicIP:           s.PublicIP,
+		SecondaryPublicIP:  s.SecondaryPublicIP,
 		APIBind:            s.APIBind,
 		APIKey:             s.APIKey,
 		AdminUsername:      s.AdminUsername,
@@ -243,7 +285,14 @@ func (s *ServerSettings) UpdateAndPersist(mutate func(*MutableSettings), persist
 
 // applyLocked writes a MutableSettings back into the struct. Caller holds mu.
 func (s *ServerSettings) applyLocked(m MutableSettings) {
+	if m.SecondaryPublicIP != s.SecondaryPublicIP {
+		// The listener binds at startup: a changed second
+		// address is not serving until restart, so stop
+		// advertising the old verdict immediately.
+		s.SecondaryServing = false
+	}
 	s.PublicIP = m.PublicIP
+	s.SecondaryPublicIP = m.SecondaryPublicIP
 	s.APIBind = m.APIBind
 	s.APIKey = m.APIKey
 	s.AdminUsername = m.AdminUsername
@@ -291,6 +340,8 @@ func (s *ServerSettings) PersistWebPort(port int, persist func(*ServerSettings) 
 
 	return persist(&ServerSettings{
 		PublicIP:           s.PublicIP,
+		SecondaryPublicIP:  s.SecondaryPublicIP,
+		SecondaryServing:   s.SecondaryServing,
 		BindHost:           s.BindHost,
 		WebPort:            port,
 		AdminUsername:      s.AdminUsername,

@@ -2618,6 +2618,8 @@ preserved_config_values() { # preserved_config_values <path>
                 || key == "riot_rtm_port" || key == "riot_patcher_port" \
                 || key == "allow_nonstandard_ports" \
                 || key == "heartbeat_interval_sec" || key == "cache_size" \
+                || key == "secondary_bind_ip" \
+                || key == "secondary_public_ip" \
                 || key == "rate_limit_qps") {
                 print key "=" value
             }
@@ -2642,9 +2644,11 @@ except Exception:
 if not isinstance(cfg, dict):
     raise SystemExit(1)
 top = {"instance_id","mode","name","panel_url","panels","bind_ip",
- "public_ip","domain","data_dir","log_file","credential_file","dns_port",
+ "public_ip","secondary_bind_ip","secondary_public_ip",
+ "domain","data_dir","log_file","credential_file","dns_port",
  "http_port","https_port","game_chat_tls_port","game_chat_xmpp_port",
- "riot_rtm_port","riot_patcher_port","allow_nonstandard_ports","upstreams",
+ "riot_rtm_port","riot_patcher_port","allow_nonstandard_ports",
+ "transports_disabled","upstreams",
  "heartbeat_interval_sec","cache_size","rate_limit_qps","tls"}
 if set(cfg) - top:
     raise SystemExit(1)
@@ -2672,7 +2676,7 @@ PYEOF
             if (depth != 1) next
             if (!match(line, /^"[^"]+"[ \t]*:/)) next
             key = substr(line, 2, RLENGTH - 3); gsub(/[ \t]/, "", key)
-            if (key !~ /^(instance_id|mode|name|panel_url|panels|bind_ip|public_ip|domain|data_dir|log_file|credential_file|dns_port|http_port|https_port|game_chat_tls_port|game_chat_xmpp_port|riot_rtm_port|riot_patcher_port|allow_nonstandard_ports|upstreams|heartbeat_interval_sec|cache_size|rate_limit_qps|tls)$/)
+            if (key !~ /^(instance_id|mode|name|panel_url|panels|bind_ip|public_ip|secondary_bind_ip|secondary_public_ip|domain|data_dir|log_file|credential_file|dns_port|http_port|https_port|game_chat_tls_port|game_chat_xmpp_port|riot_rtm_port|riot_patcher_port|allow_nonstandard_ports|transports_disabled|upstreams|heartbeat_interval_sec|cache_size|rate_limit_qps|tls)$/)
                 print key
         }')"
     [ -z "${unknown}" ] \
@@ -2699,6 +2703,7 @@ write_node_config() { # write_node_config <path>
     local dns_port=53 http_port=80 https_port=443 heartbeat=30
     local game_tls=5223 game_xmpp=5222 riot_rtm=2099 riot_patch=8393
     local allow_nonstandard="" cache_size="" rate_limit=""
+    local secondary_bind_ip="" secondary_public_ip=""
     local tls_cert="" tls_key="" tls_dot=853 tls_doh=8443
     local -a upstreams=()
     local kv k v
@@ -2744,6 +2749,8 @@ write_node_config() { # write_node_config <path>
                 case "${v}" in ''|*[!0-9-]*|-|*--*) : ;; *) rate_limit="${v}" ;; esac ;;
             allow_nonstandard_ports)
                 case "${v}" in true|false) allow_nonstandard="${v}" ;; esac ;;
+            secondary_bind_ip) secondary_bind_ip="${v}" ;;
+            secondary_public_ip) secondary_public_ip="${v}" ;;
             upstream)
                 case "${v}" in
                     *[!A-Za-z0-9._:\[\]-]*) : ;;
@@ -2810,6 +2817,26 @@ EOF_PRESERVED
   \"cache_size\": ${cache_size}"
     [ -n "${rate_limit}" ] && extra_block="${extra_block},
   \"rate_limit_qps\": ${rate_limit}"
+    # Round 22 secondary DNS address of this same host: preserved
+    # across reinstall/update so the delivered pair does not
+    # silently collapse back to a single address. Only a valid
+    # IPv4 different from the primary bind/public survives.
+    if valid_ipv4 "${secondary_bind_ip}" \
+        && [ "${secondary_bind_ip}" != "${BIND_IP}" ]; then
+        valid_ipv4 "${secondary_public_ip}" \
+            || secondary_public_ip="${secondary_bind_ip}"
+        if [ "${secondary_public_ip}" != "${PUBLIC_IP:-${BIND_IP}}" ]; then
+            extra_block="${extra_block},
+  \"secondary_bind_ip\": \"$(json_escape "${secondary_bind_ip}")\",
+  \"secondary_public_ip\": \"$(json_escape "${secondary_public_ip}")\""
+        fi
+    elif valid_ipv4 "${secondary_public_ip}" \
+        && [ "${secondary_public_ip}" != "${PUBLIC_IP:-${BIND_IP}}" ] \
+        && [ "${secondary_public_ip}" != "${BIND_IP}" ]; then
+        extra_block="${extra_block},
+  \"secondary_bind_ip\": \"$(json_escape "${secondary_public_ip}")\",
+  \"secondary_public_ip\": \"$(json_escape "${secondary_public_ip}")\""
+    fi
     local tls_block=""
     if [ "${DISABLE_EXTRA}" != "1" ] && [ -n "${tls_cert}" ] && [ -n "${tls_key}" ] \
         && [ -f "$(config_fs_path "${tls_cert}")" ] \

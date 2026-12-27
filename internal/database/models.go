@@ -139,10 +139,20 @@ type ServerSettings struct {
 	// encoding/json skips it and it never reaches the database record.
 	mu sync.RWMutex
 
-	PublicIP      string `json:"public_ip"`
-	BindHost      string `json:"bind_host"`
-	WebPort       int    `json:"web_port"`
-	AdminUsername string `json:"admin_username"`
+	PublicIP string `json:"public_ip"`
+	// SecondaryPublicIP is an optional SECOND IPv4 address of
+	// this same server (round 22): plain DNS also serves there
+	// so the built-in node can deliver a real pair on every
+	// network. Empty = single-address delivery, honestly.
+	SecondaryPublicIP string `json:"secondary_public_ip,omitempty"`
+	// SecondaryServing is runtime-only: true only while the
+	// secondary listener (or the wildcard primary listener)
+	// really serves that address in this process. A configured
+	// but not-yet-serving address is never advertised.
+	SecondaryServing bool   `json:"-"`
+	BindHost         string `json:"bind_host"`
+	WebPort          int    `json:"web_port"`
+	AdminUsername    string `json:"admin_username"`
 
 	// AdminPassword holds a PBKDF2-HMAC-SHA256 verifier in the encoded form
 	// produced by crypto.HashPassword, never the plaintext. Records written by

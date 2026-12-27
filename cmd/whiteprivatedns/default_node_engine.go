@@ -1,10 +1,12 @@
 package main
 
 import (
+	"strings"
 	"sync"
 
 	"whiteprivatedns/internal/core/dns"
 	"whiteprivatedns/internal/core/proxy"
+	"whiteprivatedns/internal/database"
 )
 
 // defaultNodeEngine drives the panel's built-in node: the SNI relay
@@ -15,15 +17,38 @@ import (
 // Stop closes every listener, freeing the ports for a separate node
 // while the web panel keeps serving.
 type defaultNodeEngine struct {
-	mu  sync.Mutex
-	sni *proxy.Server
-	dns *dns.Server
+	mu       sync.Mutex
+	sni      *proxy.Server
+	dns      *dns.Server
+	settings *database.ServerSettings
+}
+
+// syncSecondary publishes the honest secondary verdict (round
+// 22): the configured second address is advertised only while
+// plain DNS really serves there — via its own listener, or via
+// the wildcard primary listener when bind_host is wildcard.
+func (e *defaultNodeEngine) syncSecondary() {
+	if e.settings == nil {
+		return
+	}
+	sec := e.settings.GetSecondaryPublicIP()
+	serving := false
+	if sec != "" && e.dns != nil && e.dns.Running() {
+		bind := strings.TrimSpace(e.settings.Snapshot().BindHost)
+		if bind == "" || bind == "0.0.0.0" || bind == "::" {
+			serving = true
+		} else {
+			serving = e.dns.ExtraBindServing(sec)
+		}
+	}
+	e.settings.SetSecondaryServing(serving)
 }
 
 func (e *defaultNodeEngine) Start() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.RunningLocked() {
+		e.syncSecondary()
 		return nil
 	}
 	e.sni.SetEnabled(true)
@@ -36,9 +61,11 @@ func (e *defaultNodeEngine) Start() error {
 		if err := e.dns.Start(); err != nil {
 			e.sni.Stop()
 			e.sni.SetEnabled(false)
+			e.syncSecondary()
 			return err
 		}
 	}
+	e.syncSecondary()
 	return nil
 }
 
@@ -48,6 +75,7 @@ func (e *defaultNodeEngine) Stop() {
 	e.dns.Stop()
 	e.sni.Stop()
 	e.sni.SetEnabled(false)
+	e.syncSecondary()
 }
 
 func (e *defaultNodeEngine) Running() bool {

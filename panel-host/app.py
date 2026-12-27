@@ -1478,6 +1478,9 @@ CREATE TABLE IF NOT EXISTS gateways (
     version TEXT NOT NULL DEFAULT '',
     last_reported_domain TEXT NOT NULL DEFAULT '',
     last_reported_ip TEXT NOT NULL DEFAULT '',
+    -- Second address of this same gateway, reported only
+    -- while plain DNS really serves there (round 22).
+    last_reported_secondary_ip TEXT NOT NULL DEFAULT '',
     last_client_count INTEGER,
     usage_bytes INTEGER,
     last_reported_status TEXT NOT NULL DEFAULT '',
@@ -2857,6 +2860,8 @@ def _migrate_db_inner(conn):
              "TEXT NOT NULL DEFAULT ''"),
             ("arch", "TEXT NOT NULL DEFAULT ''"),
             ("stats_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("last_reported_secondary_ip",
+             "TEXT NOT NULL DEFAULT ''"),
             ("guide_primary", "TEXT NOT NULL DEFAULT ''"),
             ("guide_secondary", "TEXT NOT NULL DEFAULT ''"),
             ("guide_doh_url", "TEXT NOT NULL DEFAULT ''"),
@@ -2894,21 +2899,44 @@ def _migrate_db_inner(conn):
             "UPDATE gateways SET approval_status='approved' "
             "WHERE credential_hash<>'' "
             "AND approval_status='awaiting_join'")
-        # Older installs could store a public resolver as the
-        # buyer Secondary DNS; clear it so the derived own-node
-        # secondary takes over (read paths correct it too).
+        # Older installs could store a public resolver, a
+        # duplicate of the primary, or another node's address
+        # as the buyer Secondary DNS (round 22): correct the
+        # stored guide pair to proven addresses of THIS
+        # gateway only (read paths correct it too).
+        _cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(gateways)").fetchall()}
+        _sel = ",".join(
+            c if c in _cols else "'' AS " + c
+            for c in ("id", "server_ip", "last_reported_ip",
+                      "last_reported_secondary_ip",
+                      "guide_primary", "guide_secondary",
+                      "guide_public_ip"))
         for _gw in conn.execute(
-                "SELECT id,guide_primary,guide_secondary,"
-                "guide_public_ip FROM gateways").fetchall():
-            _clean = [_clean_guide_value(_gw[1]),
-                      _clean_guide_value(_gw[2]),
-                      _clean_guide_value(_gw[3])]
-            if _clean != [_gw[1] or "", _gw[2] or "",
-                          _gw[3] or ""]:
-                conn.execute(
-                    "UPDATE gateways SET guide_primary=?,"
-                    "guide_secondary=?,guide_public_ip=? "
-                    "WHERE id=?", (*_clean, _gw[0]))
+                "SELECT " + _sel + " FROM gateways").fetchall():
+            _row = dict(_gw)
+            _gp, _gs = _sanitized_guide_pair(_row)
+            _proven = _gateway_proven_ips(_row)
+            _pub = _clean_guide_value(_row.get("guide_public_ip"))
+            if _pub not in _proven:
+                _pub = ""
+            _clean = [_gp, _gs, _pub]
+            if _clean != [_row.get("guide_primary") or "",
+                          _row.get("guide_secondary") or "",
+                          _row.get("guide_public_ip") or ""]:
+                _sets = [c for c in ("guide_primary",
+                                     "guide_secondary",
+                                     "guide_public_ip")
+                         if c in _cols]
+                if _sets:
+                    conn.execute(
+                        "UPDATE gateways SET "
+                        + ",".join(c + "=?" for c in _sets)
+                        + " WHERE id=?",
+                        (*[_clean[("guide_primary",
+                                    "guide_secondary",
+                                    "guide_public_ip").index(c)]
+                           for c in _sets], _row["id"]))
     user_cols = {row[1] for row in
                  conn.execute("PRAGMA table_info(node_users)").fetchall()}
     download_column_missing = bool(user_cols) and \
@@ -5173,6 +5201,9 @@ class PanelApp:
         # writer; temp b-trees (sorts/aggregates) stay in RAM
         # instead of competing for the same slow disk.
         conn.execute("PRAGMA journal_size_limit=16777216")
+        # Smaller autocheckpoint: folding 1000 pages at once on a
+        # slow shared disk held the writer past heartbeat's budget.
+        conn.execute("PRAGMA wal_autocheckpoint=256")
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA cache_size=-4000")
         return conn
@@ -7289,6 +7320,8 @@ def build_portable_payload(app, conn):
             "last_reported_domain":
                 g.get("last_reported_domain") or "",
             "last_reported_ip": g.get("last_reported_ip") or "",
+            "last_reported_secondary_ip":
+                g.get("last_reported_secondary_ip") or "",
             "last_client_count":
                 int(g.get("last_client_count") or 0),
             "usage_bytes": int(g.get("usage_bytes") or 0),
@@ -7338,13 +7371,13 @@ def build_portable_payload(app, conn):
             "reinstall_message": g.get("reinstall_message") or "",
             "reinstall_updated_at":
                 int(g.get("reinstall_status_updated_at") or 0),
-            "guide_primary": _clean_guide_value(
-                g.get("guide_primary")),
-            "guide_secondary": _clean_guide_value(
-                g.get("guide_secondary")),
+            "guide_primary": _sanitized_guide_pair(g)[0],
+            "guide_secondary": _sanitized_guide_pair(g)[1],
             "guide_doh_url": g.get("guide_doh_url") or "",
-            "guide_public_ip": _clean_guide_value(
-                g.get("guide_public_ip")),
+            "guide_public_ip": (
+                _clean_guide_value(g.get("guide_public_ip"))
+                if _clean_guide_value(g.get("guide_public_ip"))
+                in _gateway_proven_ips(g) else ""),
             "created_at": int(g.get("created_at") or 0),
             "updated_at": int(g.get("updated_at") or 0),
         })
@@ -7873,6 +7906,9 @@ def restore_portable_payload(app, conn, payload):
                 "last_reported_domain"),
             "last_reported_ip": _portable_str(
                 g.get("last_reported_ip"), "last_reported_ip"),
+            "last_reported_secondary_ip": _portable_str(
+                g.get("last_reported_secondary_ip"),
+                "last_reported_secondary_ip"),
             "last_client_count": _portable_int(
                 g.get("last_client_count"), "last_client_count"),
             "usage_bytes": _portable_int(g.get("usage_bytes"),
@@ -7964,14 +8000,14 @@ def restore_portable_payload(app, conn, payload):
                 1 if g.get("default_node_done") else 0,
             "stats_json": _portable_str(g.get("stats_json"),
                                         "stats_json") or "{}",
-            "guide_primary": _clean_guide_value(_portable_str(
-                g.get("guide_primary"), "guide_primary")),
-            "guide_secondary": _clean_guide_value(_portable_str(
-                g.get("guide_secondary"), "guide_secondary")),
+            "guide_primary": _sanitized_guide_pair(g)[0],
+            "guide_secondary": _sanitized_guide_pair(g)[1],
             "guide_doh_url": _portable_str(
                 g.get("guide_doh_url"), "guide_doh_url"),
-            "guide_public_ip": _clean_guide_value(_portable_str(
-                g.get("guide_public_ip"), "guide_public_ip")),
+            "guide_public_ip": (
+                _clean_guide_value(g.get("guide_public_ip"))
+                if _clean_guide_value(g.get("guide_public_ip"))
+                in _gateway_proven_ips(g) else ""),
             "created_at": _portable_int(g.get("created_at"),
                                         "created_at") or now,
             "updated_at": _portable_int(g.get("updated_at"),
@@ -8382,10 +8418,10 @@ def prune_retention(conn, now, batch=5000):
             continue
         if cursor.rowcount:
             deleted[table] = deleted.get(table, 0) + cursor.rowcount
-            # Commit per table: a long multi-table delete
-            # transaction is exactly what made concurrent user
-            # creation fail with "database is locked".
-            conn.commit()
+        # Commit per table even when nothing matched: a DELETE
+        # takes the write lock whether or not rows matched, and
+        # empty tables used to keep it across the whole sweep.
+        conn.commit()
     return deleted
 
 
@@ -11052,7 +11088,7 @@ def normalize_webhook_events(value):
 
 
 def _webhook_is_loopback_host(host):
-    host = (host or "").strip().lower()
+    host = (host or "").strip().lower().rstrip(".")
     if host == "localhost":
         return True
     try:
@@ -14588,16 +14624,16 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         derived_ip = ("" if gw["domain"] else
                       gw["server_ip"] or gw["last_reported_ip"]
                       or "")
-        # Secondary default: second node's IP, else this
-        # node's IP repeated -- never a public resolver. A
-        # stored public-resolver value reads back as empty.
-        _gw_plain = dict(gw)
-        _gw_plain["guide_secondary"] = ""
-        derived_secondary = gateway_dns_pair(
-            _gw_plain, conn=conn)[1]
-        shown_secondary = _own_dns_value(gw["guide_secondary"])
-        shown_primary = _own_dns_value(gw["guide_primary"])
+        # Round 22: the derived pair is this node's proven
+        # primary + its distinct reported second address, or
+        # honest single-address. Stored guide values read back
+        # only when they are proven addresses of this gateway.
+        derived_primary, derived_secondary = gateway_dns_pair(
+            gw, conn=conn)
+        shown_primary, shown_secondary = _sanitized_guide_pair(gw)
         shown_public_ip = _own_dns_value(gw["guide_public_ip"])
+        if shown_public_ip not in _gateway_proven_ips(gw):
+            shown_public_ip = ""
         guide_forms += (
             '<form method="post" action="/admin/advanced/guide/%s">%s'
             '<h3>%s</h3><div class="grid2">'
@@ -14618,25 +14654,39 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
             'type="submit">%s</button></div></form>'
             % (esc(gw["id"]), csrf_field(csrf), esc(gw["name"]),
                esc(shown_primary), esc(derived_primary),
-               esc(shown_secondary), esc(derived_secondary),
+               esc(shown_secondary),
+               esc(derived_secondary or (
+                   "single-address: leave blank" if en else
+                   "تک‌آدرس: خالی بگذارید")),
                esc(gw["guide_doh_url"]), esc(derived_doh),
                "Public IP" if en else "IP عمومی",
                esc(shown_public_ip), esc(derived_ip),
-               "Empty = the placeholder default is shown to "
-               "buyers; a filled value overrides it everywhere "
-               "(subscription page, delivery card, bot). "
-               "Secondary defaults to the second node's IP, "
-               "or this node's IP repeated when there is no "
-               "second node; a public resolver (1.1.1.1 / "
-               "8.8.8.8 / ...) is never accepted."
+               "Secondary is only the distinct second address "
+               "of THIS node, reported while plain DNS really "
+               "serves there; otherwise delivery is honestly "
+               "single-address on every device/network (second "
+               "field blank, primary never repeated, no public "
+               "resolver, no other node). To enable a real "
+               "pair: add a second public IPv4 to this same "
+               "node server, set secondary_bind_ip in its "
+               "node.json (plus secondary_public_ip behind "
+               "NAT), open UDP+TCP 53, restart the node; the "
+               "next heartbeat then delivers it. Typed values "
+               "that are not proven addresses of this node are "
+               "rejected."
                if en else
-               "خالی یعنی همان مقدار پیش‌فرض (placeholder) به "
-               "خریدار نشان داده می‌شود؛ مقدار پرشده همه‌جا "
-               "(صفحه اشتراک، کارت تحویل، ربات) جایگزین آن "
-               "می‌شود. Secondary پیش‌فرض IP نود دوم است و "
-               "اگر نود دوم نباشد IP همین نود تکرار می‌شود؛ "
-               "ریزالور عمومی (1.1.1.1 / 8.8.8.8 و مانند آن) "
-               "هرگز پذیرفته نمی‌شود.",
+               "Secondary فقط آدرس دوم متفاوت همین نود است که "
+               "وقتی DNS ساده واقعاً روی آن سرویس می‌دهد گزارش "
+               "می‌شود؛ وگرنه تحویل در همهٔ دستگاه‌ها و شبکه‌ها "
+               "صادقانه تک‌آدرس است (خانهٔ دوم خالی، Primary "
+               "هرگز تکرار نمی‌شود، ریزالور عمومی و نود دیگر "
+               "داده نمی‌شود). برای جفت واقعی: یک IPv4 عمومی "
+               "دوم به همین سرور نود اضافه کنید، در node.json "
+               "نود secondary_bind_ip (و پشت NAT، "
+               "secondary_public_ip) را تنظیم کنید، UDP+TCP "
+               "پورت ۵۳ را باز کنید و نود را ری‌استارت کنید؛ "
+               "heartbeat بعدی آن را تحویل می‌دهد. مقدار تایپ‌شده‌ای "
+               "که آدرس اثبات‌شدهٔ همین نود نباشد رد می‌شود.",
                "Save guide" if en else "ذخیرهٔ راهنما"))
     steps = (
         "<ol><li>Android mobile data: Settings → Network &amp; "
@@ -14644,23 +14694,29 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         "= the ready Private DNS hostname only (never an IP or "
         "the DoH URL); Wi-Fi DNS = Primary/Secondary numeric, "
         "for that Wi-Fi network only.</li>"
-        "<li>iOS: Wi-Fi → Configure DNS → Manual → Primary/"
-        "Secondary (DoH via a profile/app).</li>"
+        "<li>iOS: Wi-Fi → Configure DNS → Manual → Primary "
+        "(Secondary only if shown) (DoH via a profile/app).</li>"
         "<li>Windows: Settings → Network → DNS server assignment "
-        "→ Manual → Primary/Secondary, DoH template if offered.</li>"
-        "<li>Router/console: DNS 1 = Primary, DNS 2 = Secondary.</li>"
+        "→ Manual → Primary (Alternate only if Secondary is "
+        "shown), DoH template if offered.</li>"
+        "<li>Router/console: DNS 1 = Primary, DNS 2 = Secondary "
+        "only if shown; otherwise leave DNS 2 blank on every "
+        "network and never repeat the Primary.</li>"
         "<li>Register the device IP from the subscription link "
         "first, then test a game.</li></ol>" if en else
         "<ol><li>اندروید روی دیتای سیم‌کارت: تنظیمات ← شبکه و "
         "اینترنت ← DNS خصوصی (Private DNS) ← نام میزبان ارائه‌دهنده "
         "= فقط نام میزبان Private DNS آماده (هرگز IP یا آدرس "
-        "DoH)؛ DNS وای‌فای = Primary/Secondary عددی و فقط برای "
+        "DoH)؛ DNS وای‌فای = Primary عددی (Secondary فقط اگر "
+        "نمایش داده شده؛ در حالت تک‌آدرس خانهٔ دوم خالی) و فقط برای "
         "همان شبکهٔ Wi-Fi.</li>"
         "<li>iOS: وای‌فای ← Configure DNS ← Manual ← "
-        "Primary/Secondary (DoH با پروفایل/اپ).</li>"
+        "Primary (Secondary فقط اگر نمایش داده شده) (DoH با پروفایل/اپ).</li>"
         "<li>ویندوز: تنظیمات ← شبکه ← DNS ← دستی ← "
-        "Primary/Secondary و قالب DoH اگر بود.</li>"
-        "<li>مودم/کنسول: DNS 1 = Primary و DNS 2 = Secondary.</li>"
+        "Primary (Alternate فقط اگر Secondary نمایش داده شده) و قالب DoH اگر بود.</li>"
+        "<li>مودم/کنسول: DNS 1 = Primary و DNS 2 = Secondary "
+        "فقط اگر نمایش داده شده؛ وگرنه در همهٔ شبکه‌ها DNS 2 "
+        "خالی بماند و Primary تکرار نشود.</li>"
         "<li>اول IP دستگاه را از لینک اشتراک ثبت کنید، بعد بازی "
         "را تست کنید.</li></ol>")
     guide_card = (
@@ -15353,6 +15409,47 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                 "node public IP." if en else
                 "ریزالور عمومی یا IP خصوصی نمی‌تواند IP "
                 "عمومی نود باشد."))
+        # Round 22: typed guide IPs must be proven addresses
+        # of THIS gateway. A duplicate, another node's IP or
+        # an unproven address is rejected, never stored and
+        # later delivered as a fake pair.
+        _proven = _gateway_proven_ips(gateway)
+        _derived = gateway_dns_pair(gateway, conn=conn)
+        if values["guide_primary"] and \
+                _is_ip(values["guide_primary"]) and \
+                values["guide_primary"] not in _proven:
+            return _advanced_error(req, (
+                "Primary DNS must be a proven address of this "
+                "node (its server/reported IP); leave it empty "
+                "for the derived value." if en else
+                "Primary DNS باید آدرس اثبات‌شدهٔ همین نود "
+                "(IP سرور/گزارش‌شدهٔ خودش) باشد؛ برای مقدار "
+                "مشتق‌شده خالی بگذارید."))
+        if values["guide_secondary"] and \
+                values["guide_secondary"] != _derived[1]:
+            return _advanced_error(req, (
+                "Secondary DNS must be the distinct second "
+                "address of this same node while it really "
+                "serves there; a duplicate, another node or an "
+                "unproven address is never delivered. Leave "
+                "it empty for honest single-address delivery, "
+                "or enable the second address on the node "
+                "(secondary_bind_ip in node.json + restart)."
+                if en else
+                "Secondary DNS باید آدرس دوم متفاوت همین نود "
+                "باشد وقتی واقعاً روی آن سرویس می‌دهد؛ تکرار "
+                "Primary، نود دیگر یا آدرس اثبات‌نشده هرگز "
+                "تحویل داده نمی‌شود. برای تحویل صادقانهٔ "
+                "تک‌آدرس خالی بگذارید، یا آدرس دوم را روی نود "
+                "فعال کنید (secondary_bind_ip در node.json و "
+                "ری‌استارت)."))
+        if public_ip and normalize_ip(public_ip) not in _proven:
+            return _advanced_error(req, (
+                "Public IP must be a proven address of this "
+                "node; leave it empty for the derived value."
+                if en else
+                "IP عمومی باید آدرس اثبات‌شدهٔ همین نود باشد؛ "
+                "برای مقدار مشتق‌شده خالی بگذارید."))
         conn.execute(
             "UPDATE gateways SET guide_primary=?,guide_secondary=?,"
             "guide_doh_url=?,guide_public_ip=?,updated_at=? WHERE id=?",
@@ -17530,8 +17627,26 @@ def _gateway_field(gateway, key):
 
 
 # Public resolvers must never be shown to a buyer as the
-# Secondary DNS: the secondary is always one of our own nodes
-# (the second node's IP, or the first node's IP repeated).
+# Secondary DNS: round 22, the secondary is only a different
+# proven address of the SAME serving node, else empty and
+# honestly labelled single-address on every device/network --
+# never a repeat of the primary, never another node's
+# address, never a public resolver.
+SINGLE_DNS_NOTE_FA = "این اشتراک فعلاً فقط یک آدرس DNS دارد (تک‌آدرس، نه جفت کامل). در همهٔ دستگاه‌ها و شبکه‌ها فقط Primary را وارد کنید و خانهٔ دوم را خالی بگذارید؛ Primary را تکرار نکنید و DNS عمومی یا آدرس دیگری نگذارید. اگر دستگاه یا شبکه‌ای خانهٔ دوم خالی را قبول نمی‌کند، فروشنده/مدیر باید آدرس دوم همان سرور را فعال کند."
+SINGLE_DNS_NOTE_EN = "This subscription currently has only one DNS address (single-address, not a full pair). On every device and network enter only the Primary and leave the second field blank; do not repeat the Primary and do not enter a public DNS or any other address. If a device or network will not accept a blank second field, the seller/admin must enable a second address on the same server."
+
+
+def single_dns_note(en=False):
+    return SINGLE_DNS_NOTE_EN if en else SINGLE_DNS_NOTE_FA
+
+
+def dns_pair_status(primary, secondary):
+    """pair | single | none -- the honest delivery state."""
+    if not primary:
+        return "none"
+    if not secondary or secondary == primary:
+        return "single"
+    return "pair"
 PUBLIC_RESOLVERS = frozenset("""
 1.1.1.1 1.0.0.1 1.1.1.2 1.0.0.2 1.1.1.3 1.0.0.3
 8.8.8.8 8.8.4.4
@@ -17749,144 +17864,95 @@ def _gateway_onlineish(row, now):
     return True
 
 
-def _second_node_ip(conn, gateway, reseller_id, first_ip,
-                    now=None):
-    """IP of a second ONLINE node in the same scope, or ''.
+def _gateway_proven_ips(gateway):
+    """Proven plain-DNS addresses of THIS gateway, in order.
 
-    Master buyers see master nodes; a reseller's buyers see
-    that reseller's own nodes plus nodes assigned to them --
-    never another reseller's or an unassigned master node.
-    A dead/private second node is never the Secondary: online
-    serving nodes rank first, then online healthy ones, and
-    with no online second node the caller repeats the primary
-    instead of handing out a dead address."""
-    if conn is None:
-        return ""
-    now = int(now if now is not None else time.time())
-    owner = _gateway_field(gateway, "owner_reseller_id") or \
-        str(reseller_id or "")
-    current_id = _gateway_field(gateway, "id")
-    # Only the columns ranking needs (was SELECT * over the
-    # whole fleet on every delivery/subscription render).
-    cols = ("id,owner_reseller_id,server_ip,last_reported_ip,"
-            "guide_public_ip,guide_primary,last_heartbeat_at,"
-            "last_health_status,last_error,enabled,"
-            "approval_status,created_at")
-    try:
-        if owner:
-            rows = conn.execute(
-                "SELECT %s FROM gateways WHERE enabled=1 AND "
-                "approval_status='approved' AND id<>? AND "
-                "(owner_reseller_id=? OR id IN (SELECT "
-                "n.gateway_id FROM nodes n JOIN reseller_nodes "
-                "rn ON rn.node_id=n.id WHERE "
-                "rn.reseller_id=?)) ORDER BY created_at,id"
-                % cols,
-                (current_id, owner, owner)).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT %s FROM gateways WHERE enabled=1 AND "
-                "approval_status='approved' AND id<>? AND "
-                "owner_reseller_id='' ORDER BY created_at,id"
-                % cols,
-                (current_id,)).fetchall()
-    except Exception:
-        return ""
-    online = []
-    for row in rows:
-        ip = _gateway_node_ip(row)
-        if not ip or ip == first_ip:
-            continue
-        if _gateway_onlineish(row, now):
-            online.append((row, ip))
-    if not online:
-        return ""
-    # Prefer a node that is actually serving (enabled logical
-    # node in scope) over one that merely heartbeats.
-    try:
-        ids = [row["id"] for row, _ip in online]
-        marks = ",".join("?" for _ in ids)
-        if owner:
-            serving = {r[0] for r in conn.execute(
-                "SELECT DISTINCT n.gateway_id FROM nodes n "
-                "JOIN gateways g ON g.id=n.gateway_id WHERE "
-                "n.gateway_id IN (%s) AND n.enabled=1 AND "
-                "(g.owner_reseller_id=? OR EXISTS (SELECT 1 "
-                "FROM reseller_nodes rn WHERE rn.node_id=n.id "
-                "AND rn.reseller_id=?))" % marks,
-                ids + [owner, owner]).fetchall()}
-        else:
-            serving = {r[0] for r in conn.execute(
-                "SELECT DISTINCT gateway_id FROM nodes WHERE "
-                "gateway_id IN (%s) AND enabled=1" % marks,
-                ids).fetchall()}
-    except Exception:
-        serving = set()
-    for row, ip in online:
-        if row["id"] in serving:
-            return ip
-    return online[0][1]
+    Only the configured server IP, the heartbeat-reported IP
+    and the heartbeat-reported SECONDARY IP (reported only
+    while plain DNS really serves on that second address of
+    this same host) count. Operator-typed guide values
+    (guide_primary / guide_secondary / guide_public_ip) are
+    not proof: a typed address could name another node or a
+    public resolver, and handing it out as Secondary sent
+    buyers to a machine that does not serve them (round 22).
+    """
+    ips = []
+    for key in ("server_ip", "last_reported_ip",
+                "last_reported_secondary_ip"):
+        value = _own_dns_value(_gateway_field(gateway, key))
+        if value and _is_ip(value) and value not in ips:
+            ips.append(value)
+    return ips
 
 
-def _guide_secondary_dead(conn, value, now):
-    """True when a manual Secondary names one of our gateways
-    and every such gateway is offline/unhealthy."""
-    ip = _parse_ip_loose(value)
-    if conn is None or ip is None:
-        return False
-    try:
-        rows = conn.execute(
-            "SELECT last_heartbeat_at,last_health_status,"
-            "last_error FROM gateways WHERE enabled=1 AND "
-            "approval_status='approved' AND (server_ip=? OR "
-            "last_reported_ip=? OR guide_public_ip=?)",
-            (ip.compressed,) * 3).fetchall()
-    except Exception:
-        return False
-    return bool(rows) and not any(
-        _gateway_onlineish(row, now) for row in rows)
+def _sanitized_guide_pair(gateway):
+    """Stored (guide_primary, guide_secondary) corrected to the
+    round-22 rule, for migration / export / import / save.
+
+    A stored primary survives only as a proven address of this
+    gateway; a stored secondary survives only as the different
+    proven alternate address. A duplicate of the primary, a
+    public resolver, another node's address or a hostname is
+    cleared to "" -- the read path then derives the honest
+    pair (secondary empty when no alternate exists)."""
+    ips = _gateway_proven_ips(gateway)
+    primary = _own_dns_value(
+        _gateway_field(gateway, "guide_primary"))
+    if primary not in ips:
+        primary = ""
+    effective = primary or (ips[0] if ips else "")
+    secondary = _own_dns_value(
+        _gateway_field(gateway, "guide_secondary"))
+    if secondary not in ips or secondary == effective:
+        secondary = ""
+    return primary, secondary
 
 
 def gateway_dns_pair(gateway, conn=None, reseller_id=None,
                      now=None):
-    """(primary, secondary) DNS shown to a user, everywhere.
+    """(primary, secondary) plain DNS shown to a user.
 
-    The admin's per-node connection guide (guide_primary /
-    guide_secondary, Advanced settings) wins when set to one
-    of our own addresses; otherwise primary is the gateway
-    domain, else its server IP, else the last IP the node
-    reported. Secondary is NEVER a public resolver
-    (1.1.1.1 / 8.8.8.8 / ...), a private IP, a URL form or a
-    dead node: it is the second ONLINE node's IP when one
-    exists in the same scope, else the first node's IP
-    repeated. A stored bad secondary (older installs) is
-    corrected on read. The rich subscription page, the
-    delivery card, theme values, the API, the bot and the
-    Mini App all use this one helper so the pair can never
-    drift between surfaces."""
-    now = int(now if now is not None else time.time())
-    primary = _own_dns_value(
-        _gateway_field(gateway, "guide_primary"))
-    if not primary:
-        for key in ("domain", "server_ip", "last_reported_ip"):
-            # Strip each candidate on its own: a whitespace-only
-            # domain must not shadow a real server IP.
-            primary = _own_dns_value(
-                _gateway_field(gateway, key))
-            if primary:
-                break
-    guide_secondary = _own_dns_value(
-        _gateway_field(gateway, "guide_secondary"))
-    if guide_secondary and not _guide_secondary_dead(
-            conn, guide_secondary, now):
-        return primary, guide_secondary
-    first_ip = _gateway_node_ip(gateway)
-    secondary = _second_node_ip(
-        conn, gateway, reseller_id, first_ip, now=now) \
-        or first_ip
-    if not secondary and primary:
-        secondary = primary
-    return primary, secondary
+    Round 22 (all networks/devices, not only routers): a
+    duplicate Secondary is rejected and a second node's IP
+    does not serve this client. The honest pair is primary =
+    this serving node's proven IP, secondary = the DIFFERENT
+    second address of the SAME gateway reported while plain
+    DNS really serves there (else the other proven address of
+    this same gateway, else "") -- single-address delivery is
+    then labelled as such everywhere. Never a public
+    resolver, never another node, never a duplicate. With no
+    proven IP at all, a guide/domain hostname may still be
+    the primary (legacy installs), with an empty secondary.
+    """
+    server_ip = _own_dns_value(_gateway_field(gateway, "server_ip"))
+    if not _is_ip(server_ip):
+        server_ip = ""
+    reported_ip = _own_dns_value(
+        _gateway_field(gateway, "last_reported_ip"))
+    if not _is_ip(reported_ip):
+        reported_ip = ""
+    reported_secondary = _own_dns_value(_gateway_field(
+        gateway, "last_reported_secondary_ip"))
+    if not _is_ip(reported_secondary):
+        reported_secondary = ""
+    if reported_secondary:
+        primary = reported_ip
+        if not primary or primary == reported_secondary:
+            primary = server_ip
+        if primary and primary != reported_secondary:
+            return primary, reported_secondary
+        return primary, ""
+    primary = server_ip or reported_ip
+    if primary:
+        for cand in (reported_ip, server_ip):
+            if cand and cand != primary:
+                return primary, cand
+        return primary, ""
+    for key in ("guide_primary", "domain"):
+        value = _own_dns_value(_gateway_field(gateway, key))
+        if value and not _is_ip(value):
+            return value, ""
+    return "", ""
 
 
 def _gateway_has_field(gateway, key):
@@ -17997,7 +18063,11 @@ def _is_heartbeat_transport_error(text):
     return ("heartbeat" in low and (
         "context deadline exceeded" in low
         or "timeout" in low or "timed out" in low
-        or "/api/node/heartbeat" in low))
+        or "/api/node/heartbeat" in low
+        or "database_busy" in low
+        or "http 503" in low
+        or "refused by central service" in low
+        or "rate_limited" in low))
 
 
 def _gateway_serving_now(gateway, conn, now, reseller_id=None):
@@ -18349,12 +18419,20 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                       "نیست. ") + doh_status
     public_ip = _own_dns_value(
         _gateway_field(gateway, "guide_public_ip"))
-    if _parse_ip_loose(public_ip) is None:
+    if _parse_ip_loose(public_ip) is None or \
+            public_ip not in _gateway_proven_ips(gateway):
+        # A typed public IP is not proof of ownership: only a
+        # proven address of this same gateway may be shown.
         public_ip = ""
     if not public_ip and not domain and not _gateway_field(
             gateway, "guide_primary"):
         public_ip = _gateway_node_ip(gateway)
     return {"primary": primary, "secondary": secondary,
+            "dns_pair_status": dns_pair_status(primary, secondary),
+            "single_dns_note": (
+                single_dns_note(en)
+                if dns_pair_status(primary, secondary) == "single"
+                else ""),
             "doh_url": doh_url, "public_ip": public_ip,
             "private_dns_hostname": private_dns_hostname,
             "private_dns_ready": dot_ready,
@@ -20887,7 +20965,10 @@ def handle_nodes(app, req, conn):
                 '<button class="btn" type="submit">%s</button>'
                 '</div></form>'
                 % (csrf_field(csrf), nid,
-                   _user_form_fields(lang, {"plan": node["plan"]}),
+                   _user_form_fields(
+                       lang, {"plan": node["plan"],
+                              "registered_ip": ""},
+                       no_password=ip_register_no_password(conn)),
                    "Cancel" if en else "لغو",
                    "Add user" if en else "افزودن کاربر"),
                 lang=lang))
@@ -21534,7 +21615,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.71"
+PANEL_VERSION = "1.0.72"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -24048,20 +24129,42 @@ def parse_node_user_form(req, existing_registered_ip="",
     if plan is None:
         return None, "Invalid plan." if en else "پلن معتبر نیست."
     billing_mode = (form.get("billing_mode") or "").strip().lower()
-    # Create starts empty (no IP field on the create form). Edit
-    # may set/delete/reset the list directly (round 19); an edit
-    # that does not submit the field keeps the registered IPs.
+    # Round 22: the create form carries the field too (manual IP
+    # at creation, host/server parity). Edit may set/delete/reset
+    # the list directly (round 19); a form that does not submit
+    # the field keeps the registered IPs.
     if "registered_ip" in form:
         raw_ips = [x for x in re.split(
             r"[,;\s]+", str(form.get("registered_ip") or "").strip())
             if x]
         ips = []
         for raw_ip in raw_ips:
+            # Persian/Arabic digits typed on a fa keyboard.
+            raw_ip = normalize_digits(raw_ip)
             try:
                 addr = ipaddress.ip_address(raw_ip)
             except Exception:
                 return None, (("Invalid IP: %s" % raw_ip) if en else
                               ("IP معتبر نیست: %s" % raw_ip))
+            _doc_nets = ("192.0.2.0/24", "198.51.100.0/24",
+                         "203.0.113.0/24", "2001:db8::/32")
+            _is_doc = any(
+                addr in ipaddress.ip_network(net)
+                for net in _doc_nets
+                if ipaddress.ip_network(net).version == addr.version)
+            if not _is_doc and (
+                    addr.is_private or addr.is_loopback
+                    or addr.is_link_local or addr.is_multicast
+                    or addr.is_unspecified or addr.is_reserved
+                    or (addr.version == 4 and addr in
+                        ipaddress.ip_network("100.64.0.0/10"))):
+                return None, (
+                    "IP must be the public internet IP (not a "
+                    "router/LAN address like 192.168.x.x); the "
+                    "node only sees the public IP." if en else
+                    "IP باید IP عمومی اینترنت باشد، نه آدرس "
+                    "داخلی روتر مثل 192.168؛ نود فقط IP عمومی "
+                    "را می‌بیند.")
             if addr.compressed not in ips:
                 ips.append(addr.compressed)
         registered_ip = ",".join(ips)
@@ -25118,7 +25221,20 @@ def bill_reseller_wallet(conn, reseller_id, now=None,
 
 
 def bill_all_reseller_wallets(conn, now=None):
+    """Bill every non-legacy wallet. Returns the wallet count.
+
+    Anti-lock per-reseller commits happen ONLY when this call
+    owns the transaction (periodic billing): one long billing
+    transaction for every panel starved heartbeat/admin
+    writers. When the caller already holds a transaction --
+    bot-settings backup restore saves settings, then bills at
+    the old prices before applying the restored ones -- the
+    caller's pending writes must stay atomic with the rest of
+    the restore, so nothing is committed here and the caller
+    commits/rolls back the whole unit.
+    """
     now = int(now if now is not None else time.time())
+    own_txn = not conn.in_transaction
     try:
         ids = [r[0] for r in conn.execute(
             "SELECT reseller_id FROM reseller_wallets "
@@ -25128,6 +25244,8 @@ def bill_all_reseller_wallets(conn, now=None):
     prices = payg_prices(conn) if ids else None
     for reseller_id in ids:
         bill_reseller_wallet(conn, reseller_id, now, prices=prices)
+        if own_txn:
+            conn.commit()
     # Safe retention: only aggregated daily usage rows older
     # than two years are pruned; charge/order rows (the money
     # audit trail) are never deleted here.
@@ -25138,6 +25256,8 @@ def bill_all_reseller_wallets(conn, now=None):
             (now - 730 * 86400,))
     except sqlite3.Error:
         pass
+    if own_txn:
+        conn.commit()
     return len(ids)
 
 
@@ -27175,7 +27295,9 @@ def handle_admin_users(app, req, conn):
         '<button class="btn ghost" type="button" data-close>%s</button>'
         '<button class="btn" type="submit"%s>%s</button></div></form>'
         % (csrf_field(csrf), node_select,
-           _user_form_fields(lang, {"plan": "gaming"}),
+           _user_form_fields(
+               lang, {"plan": "gaming", "registered_ip": ""},
+               no_password=ip_register_no_password(conn)),
            "Cancel" if en else "لغو",
            "" if has_usable else " disabled",
            "Add user" if en else "افزودن کاربر"),
@@ -28601,9 +28723,11 @@ def handle_reseller_users(app, req, conn, reseller):
         % (csrf_field(csrf), node_select,
            _user_form_fields(
                lang,
-               {"plan": (reseller_allowed_plans(reseller) or [""])[0]},
+               {"plan": (reseller_allowed_plans(reseller) or [""])[0],
+                "registered_ip": ""},
                allowed_plans=reseller_allowed_plans(reseller),
-               max_clients_cap=5),
+               max_clients_cap=5,
+               no_password=ip_register_no_password(conn)),
            "Cancel" if en else "لغو",
            "" if has_usable and reseller_allowed_plans(reseller)
            else " disabled",
@@ -29688,7 +29812,8 @@ def handle_reseller_settings(app, req, conn, reseller):
 SUB_THEME_TOKENS = (
     "brand_name", "slogan", "username", "customer", "plan", "status",
     "usage", "traffic_cap", "expires_at", "subscription_url",
-    "configs", "dns_servers", "registered_ip",
+    "configs", "dns_servers", "dns_primary", "dns_secondary",
+    "dns_pair_status", "single_dns_note", "registered_ip",
     "registration_password", "tenant_id", "node_name",
     "private_dns_hostname", "private_dns_status",
     "doh_url", "doh_status", "cert_status")
@@ -29707,7 +29832,11 @@ _IMPORTED_THEME_VAR_MAP = {
     "user.customer": "customer", "customer": "customer",
     "plan": "plan", "user.plan": "plan",
     "brand_name": "brand_name", "slogan": "slogan",
-    "dns_servers": "dns_servers", "registered_ip": "registered_ip",
+    "dns_servers": "dns_servers", "dns_primary": "dns_primary",
+    "dns_secondary": "dns_secondary",
+    "dns_pair_status": "dns_pair_status",
+    "single_dns_note": "single_dns_note",
+    "registered_ip": "registered_ip",
     "registration_password": "registration_password",
     "private_dns_hostname": "private_dns_hostname",
     "user.private_dns_hostname": "private_dns_hostname",
@@ -29974,13 +30103,16 @@ def _sub_device_guide_html(en, primary="", secondary="",
     hostname = str(guide.get("private_dns_hostname") or "").strip()
     dns_line = ""
     if primary:
+        _sec_html = (
+            ' · <span>%s</span> <code dir="ltr">%s</code>'
+            % ("Secondary DNS" if en else "DNS فرعی",
+               esc(secondary))) if secondary else (
+            ' · <span>%s</span>' % esc(single_dns_note(en)))
         dns_line = (
             '<p class="device-dns"><span>%s</span> '
             '<code dir="ltr">%s</code>%s</p>'
-            % ("Primary DNS" if en else "DNS اصلی", esc(primary),
-               (' · <span>%s</span> <code dir="ltr">%s</code>'
-                % ("Secondary DNS" if en else "DNS فرعی",
-                   esc(secondary))) if secondary else ""))
+            % ("Primary DNS" if en else "DNS اصلی",
+               esc(primary), _sec_html))
     if hostname:
         dns_line += (
             '<p class="device-dns"><span>%s</span> '
@@ -29995,8 +30127,9 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "تنظیم اتصال اینترنت (Set Up Internet Connection).",
           "شبکهٔ Wi-Fi یا کابل خودت را انتخاب کن و وارد تنظیمات "
           "پیشرفته (Advanced Settings) شو.",
-          "DNS را روی دستی (Manual) بگذار؛ DNS اصلی و فرعی بالای "
-          "همین آموزش را وارد کن و تأیید/ذخیره کن.",
+          "DNS را روی دستی (Manual) بگذار؛ DNS اصلی بالای همین "
+          "آموزش را وارد کن و DNS فرعی را فقط اگر نمایش داده شده؛ "
+          "اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و تأیید/ذخیره کن.",
           "یک بار کنسول را ری‌استارت کن و بازی را تست کن."],
          ["First register your IP on this page while connected to "
           "the same internet the console uses.",
@@ -30004,8 +30137,9 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "Connection.",
           "Pick your Wi-Fi network or LAN cable and open Advanced "
           "Settings.",
-          "Set DNS to Manual, enter the primary and secondary DNS "
-          "shown above, and confirm/save.",
+          "Set DNS to Manual, enter the primary DNS shown above "
+          "and the secondary only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, and "
+          "confirm/save.",
           "Restart the console once and test your game."],
          "", ""),
         ("ps4", "پلی‌استیشن ۴", "PlayStation 4",
@@ -30015,8 +30149,9 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "(Set Up Internet Connection) ← Wi-Fi یا کابل شبکه.",
           "حالت سفارشی (Custom) را انتخاب کن؛ IP را خودکار "
           "(Automatic) و DHCP را «مشخص نکن» (Do Not Specify) بگذار.",
-          "DNS را دستی (Manual) کن و DNS اصلی و فرعی بالای همین "
-          "آموزش را وارد کن.",
+          "DNS را دستی (Manual) کن، DNS اصلی بالای همین آموزش را "
+          "وارد کن و DNS فرعی را فقط اگر نمایش داده شده؛ "
+          "اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار.",
           "MTU را خودکار و پروکسی را «استفاده نکن» (Do Not Use) "
           "بگذار، ذخیره کن و کنسول را ری‌استارت کن."],
          ["First register your IP on this page while connected to "
@@ -30025,8 +30160,8 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "Wi-Fi or LAN cable.",
           "Choose Custom; keep IP Automatic and DHCP Host Name on "
           "Do Not Specify.",
-          "Set DNS to Manual and enter the primary and secondary "
-          "DNS shown above.",
+          "Set DNS to Manual, enter the primary DNS shown above "
+          "and the secondary only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address.",
           "Keep MTU Automatic and Proxy Server on Do Not Use, "
           "save, and restart the console."],
          "", ""),
@@ -30037,15 +30172,16 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "(Network settings) ← تنظیمات پیشرفته "
           "(Advanced settings).",
           "تنظیمات DNS (DNS settings) ← دستی (Manual).",
-          "DNS اصلی و فرعی بالای همین آموزش را وارد کن و ذخیره کن.",
+          "DNS اصلی بالای همین آموزش را وارد کن و DNS فرعی را فقط "
+          "اگر نمایش داده شده؛ اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره کن.",
           "کنسول را یک بار ری‌استارت کن و بازی را تست کن."],
          ["First register your IP on this page while connected to "
           "the same internet the console uses.",
           "Settings → General → Network settings → Advanced "
           "settings.",
           "DNS settings → Manual.",
-          "Enter the primary and secondary DNS shown above and "
-          "save.",
+          "Enter the primary DNS shown above and the secondary "
+          "only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, and save.",
           "Restart the console once and test your game."],
          "", ""),
         ("switch", "نینتندو سوییچ", "Nintendo Switch",
@@ -30055,15 +30191,16 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "(Internet) ← تنظیمات اینترنت (Internet Settings).",
           "شبکهٔ خودت را انتخاب کن ← تغییر تنظیمات "
           "(Change Settings).",
-          "DNS را دستی (Manual) کن و DNS اصلی و فرعی بالای همین "
-          "آموزش را وارد کن و ذخیره کن.",
+          "DNS را دستی (Manual) کن، DNS اصلی بالای همین آموزش را "
+          "وارد کن و DNS فرعی را فقط اگر نمایش داده شده؛ "
+          "اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره کن.",
           "دستگاه را یک بار ری‌استارت کن و بازی را تست کن."],
          ["First register your IP on this page while connected to "
           "the same internet the device uses.",
           "System Settings → Internet → Internet Settings.",
           "Select your network → Change Settings.",
-          "Set DNS to Manual, enter the primary and secondary DNS "
-          "shown above, and save.",
+          "Set DNS to Manual, enter the primary DNS shown above "
+          "and the secondary only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, and save.",
           "Restart the device once and test your game."],
          "", ""),
         ("android-data",
@@ -30153,8 +30290,8 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "تنظیمات IP را روی ثابت (Static) بگذار تا خانه‌های DNS "
           "باز شوند؛ IP و آدرس روتر را همان مقداری که خودش نشان "
           "می‌دهد نگه دار و عوض نکن.",
-          "DNS 1 را DNS اصلی و DNS 2 را DNS فرعی بالای همین "
-          "آموزش بگذار و ذخیره کن.",
+          "DNS 1 را DNS اصلی بالای همین آموزش بگذار و DNS 2 را "
+          "فقط اگر DNS فرعی نمایش داده شده؛ اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره کن.",
           "Wi-Fi را یک بار خاموش و روشن کن و بازی را تست کن."],
          ["Register your IP on this page over the same Wi-Fi you "
           "play on.",
@@ -30163,7 +30300,7 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "Set IP settings to Static so the DNS fields appear; "
           "keep the IP address and router address exactly as shown.",
           "Put the primary DNS above in DNS 1 and the secondary "
-          "in DNS 2, then save.",
+          "in DNS 2 only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, then save.",
           "Toggle Wi-Fi off and on once and test your game."],
          "این تنظیم DNS عددی فقط برای همان یک شبکهٔ Wi-Fi است و "
          "روی دیتای سیم‌کارت اعمال نمی‌شود؛ برای دیتا آموزش "
@@ -30182,15 +30319,17 @@ def _sub_device_guide_html(en, primary="", secondary="",
          ["با همان Wi-Fi که بازی می‌کنی، در همین صفحه IP را ثبت کن.",
           "تنظیمات ← Wi-Fi ← روی علامت (i) کنار شبکهٔ خودت بزن.",
           "پیکربندی DNS (Configure DNS) ← دستی (Manual).",
-          "سرورهای قبلی را حذف کن، با + DNS اصلی و فرعی بالای "
-          "همین آموزش را اضافه کن و ذخیره (Save) کن.",
+          "سرورهای قبلی را حذف کن، با + DNS اصلی بالای همین آموزش "
+          "را اضافه کن و DNS فرعی را فقط اگر نمایش داده شده؛ "
+          "اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره (Save) کن.",
           "Wi-Fi را یک بار خاموش و روشن کن و بازی را تست کن."],
          ["Register your IP on this page over the same Wi-Fi you "
           "play on.",
           "Settings → Wi-Fi → tap the (i) next to your network.",
           "Configure DNS → Manual.",
-          "Remove the old servers, add the primary and secondary "
-          "DNS shown above with +, and Save.",
+          "Remove the old servers, add the primary DNS shown "
+          "above with + and the secondary only if shown; "
+          "if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, and Save.",
           "Toggle Wi-Fi off and on once and test your game."],
          "این تنظیم فقط برای همان شبکهٔ Wi-Fi ذخیره می‌شود؛ روی "
          "اینترنت موبایل (دیتا) اعمال نمی‌شود.",
@@ -30204,8 +30343,8 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "کنار «تخصیص سرور DNS» (DNS server assignment) ویرایش "
           "(Edit) را بزن و حالت دستی (Manual) را انتخاب کن.",
           "IPv4 را روشن کن؛ DNS ترجیحی (Preferred) را DNS اصلی "
-          "و جایگزین (Alternate) را DNS فرعی بالای همین آموزش "
-          "بگذار و ذخیره کن.",
+          "بالای همین آموزش بگذار و جایگزین (Alternate) را فقط "
+          "اگر DNS فرعی نمایش داده شده؛ اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره کن.",
           "بازی یا مرورگر را ببند و دوباره باز کن و تست کن."],
          ["Register your IP on this page over the same internet "
           "the PC uses.",
@@ -30213,7 +30352,8 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "your current connection.",
           "Next to DNS server assignment choose Edit, then Manual.",
           "Turn IPv4 on; put the primary DNS above as Preferred "
-          "and the secondary as Alternate, then save.",
+          "and the secondary as Alternate only if shown; "
+          "if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, then save.",
           "Reopen your game or browser and test."],
          "", ""),
         ("macos", "مک (macOS)", "Mac (macOS)",
@@ -30221,16 +30361,17 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "IP را ثبت کن.",
           "تنظیمات سیستم ← شبکه (Network) ← سرویس فعال خودت "
           "(Wi-Fi یا اترنت) ← جزئیات (Details).",
-          "بخش DNS را باز کن و با + DNS اصلی و فرعی بالای همین "
-          "آموزش را اضافه کن.",
+          "بخش DNS را باز کن و با + DNS اصلی بالای همین آموزش را "
+          "اضافه کن و DNS فرعی را فقط اگر نمایش داده شده؛ "
+          "اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار.",
           "تأیید (OK) و اعمال (Apply) کن.",
           "بازی یا مرورگر را ببند و دوباره باز کن و تست کن."],
          ["Register your IP on this page over the same internet "
           "the Mac uses.",
           "System Settings → Network → your active service "
           "(Wi-Fi or Ethernet) → Details.",
-          "Open DNS and add the primary and secondary DNS shown "
-          "above with +.",
+          "Open DNS and add the primary DNS shown above with + "
+          "and the secondary only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address.",
           "Confirm with OK and Apply.",
           "Reopen your game or browser and test."],
          "", ""),
@@ -30240,8 +30381,11 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "دستگاه‌های پشت روتر با همان IP دیده می‌شوند.",
           "صفحهٔ تنظیمات روتر را باز کن؛ آدرس و رمز ورود معمولاً "
           "روی برچسب خود روتر نوشته شده.",
-          "در بخش اینترنت (Internet/WAN) یا DHCP، DNS اصلی و "
-          "فرعی بالای همین آموزش را وارد کن.",
+          "در بخش اینترنت (Internet/WAN) یا DHCP، DNS اصلی "
+          "بالای همین آموزش را وارد کن؛ اگر DNS فرعی خالی است "
+          "خانهٔ دوم را خالی بگذار، همان DNS اصلی را تکرار نکن "
+          "و DNS عمومی یا آدرس دیگری نگذار؛ این اشتراک در آن "
+          "حالت تک‌آدرس است، نه جفت کامل.",
           "ذخیره کن و روتر را یک بار ری‌استارت کن.",
           "روی یکی از دستگاه‌ها بازی را تست کن؛ اگر نشد، DNS را "
           "روی خود همان دستگاه طبق آموزش خودش بگذار."],
@@ -30249,8 +30393,11 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "every device behind the router shares that IP.",
           "Open the router settings page; its address and login "
           "are usually printed on the router label.",
-          "In Internet/WAN or DHCP, enter the primary and "
-          "secondary DNS shown above.",
+          "In Internet/WAN or DHCP, enter the primary DNS "
+          "shown above; if no secondary is shown, leave the "
+          "second field empty instead of repeating the primary "
+          "or entering a public DNS/other address; the "
+          "subscription is then single-address, not a full pair.",
           "Save and restart the router once.",
           "Test a game on one device; if it does not work, set "
           "the DNS on that device itself using its own steps."],
@@ -30265,15 +30412,15 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "تنظیمات ← شبکه ← وضعیت/تنظیمات اتصال ← تنظیمات IP "
           "یا DNS (اسم دقیقش در هر برند فرق می‌کند).",
           "DNS را دستی کن و DNS اصلی بالای همین آموزش را وارد کن؛ "
-          "اگر خانهٔ DNS دوم هم بود، DNS فرعی را بگذار.",
+          "DNS دوم را فقط اگر DNS فرعی نمایش داده شده بگذار؛ "
+          "اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار.",
           "ذخیره کن و تلویزیون را یک بار خاموش و روشن کن."],
          ["Register your IP on this page over the same internet "
           "the TV uses.",
           "Settings → Network → connection settings → IP/DNS "
           "settings (the exact name differs by brand).",
           "Set DNS to manual and enter the primary DNS shown "
-          "above; if there is a second DNS field, add the "
-          "secondary too.",
+          "above; add the secondary only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address.",
           "Save and restart the TV once."],
          "", ""),
     ]
@@ -30411,10 +30558,14 @@ def _sub_guide_html(en, primary="", secondary="", guide=None,
     steps = "".join([
         ip_step,
         step("copy", "۲. DNS را کپی کن", "2. Copy the DNS",
-             "DNS اصلی و فرعی بالای همین صفحه را با دکمهٔ کپی "
-             "بردار؛ در آموزش هر دستگاه هم نوشته شده‌اند.",
-             "Copy the primary and secondary DNS shown above; "
-             "they are also written in each device guide below."),
+             "DNS اصلی بالای همین صفحه را با دکمهٔ کپی بردار و "
+             "DNS فرعی را فقط اگر نمایش داده شده؛ اگر نمایش داده "
+             "نشده اشتراک تک‌آدرس است و خانهٔ دوم در همهٔ "
+             "دستگاه‌ها و شبکه‌ها خالی می‌ماند.",
+             "Copy the primary DNS shown above and the secondary "
+             "only if shown; if none is shown the subscription "
+             "is single-address and the second field stays blank "
+             "on every device and network."),
         step("gear", "۳. در دستگاهت واردش کن",
              "3. Enter it on your device",
              "در تنظیمات اینترنت دستگاه، DNS را روی حالت دستی بگذار و "
@@ -30549,6 +30700,9 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
     dns_rows += ('<p class="device-dns">%s</p>'
                  % esc(("DoH: " if en else "DoH: ")
                        + guide_data["doh_status"]))
+    if primary and not secondary:
+        dns_rows += ('<p class="device-dns">%s</p>'
+                     % esc(single_dns_note(en)))
     if not primary and not guide_data["private_dns_hostname"]:
         dns_rows += ('<p class="muted">%s</p>' % (
             "DNS is not set for this subscription yet; "
@@ -30943,6 +31097,124 @@ def _relocate_theme_styles(html_text):
     return cleaned[:idx] + "".join(styles) + cleaned[idx:]
 
 
+def _theme_url_kind(value):
+    """'dangerous' / 'external' / '' for a theme URL value.
+
+    Browsers entity-decode attribute values, strip leading
+    C0/space and remove tab/LF/CR anywhere in a URL, so
+    ``&#106;avascript:``, ``" java\\tscript:"`` and a leading
+    control character before ``javascript:`` all execute.
+    Detection therefore runs on the decoded value with every
+    space/control removed (a space inside the scheme is
+    treated as hostile too); healthy values are never
+    rewritten, so relative/fragment/mailto links and ``&amp;``
+    in a query string survive verbatim.
+    """
+    decoded = html.unescape(value or "")
+    compact = re.sub(r"[\x00-\x20\x7f]+", "", decoded)
+    low = compact.lower()
+    if low.startswith(("javascript:", "vbscript:",
+                       "data:text/html")):
+        return "dangerous"
+    if re.match(r"https?:", low) or \
+            compact.replace("\\", "/").startswith("//"):
+        return "external"
+    return ""
+
+
+def _css_ident_pattern(word):
+    """Regex for a CSS identifier, escape-aware.
+
+    ``@\\69mport``, ``u\\72l(...)`` and ``\\75rl(...)`` are the
+    same tokens as ``@import`` / ``url(...)`` to a browser, so
+    every letter may also arrive as a hex escape (with the
+    optional whitespace terminator) or a simple ``\\x`` escape.
+    """
+    parts = []
+    for ch in word:
+        parts.append(
+            r"(?:%s|\\(?:0*%x(?:\s|(?![0-9a-fA-F]))|%s))"
+            % (re.escape(ch), ord(ch), re.escape(ch)))
+    return "".join(parts)
+
+
+def _css_unescape(text):
+    def repl(match):
+        if match.group(1):
+            code = int(match.group(1), 16)
+            return chr(code) if 0 < code < 0x110000 else "\ufffd"
+        return match.group(2) or ""
+    return re.sub(r"\\(?:([0-9a-fA-F]{1,6})\s?|([^\n])|\n)",
+                  repl, text or "")
+
+
+def _clean_theme_css(css, inline=False):
+    """Remove @import and external/dangerous url() from CSS.
+
+    Identifiers match escape-aware and url arguments are
+    CSS-unescaped (plus entity-decoded for inline ``style=``,
+    where the browser decodes entities before CSS parsing)
+    before the external check, so ``url(\\68ttps://…)`` and
+    ``@\\69mport "…"`` cannot smuggle a third-party request.
+    Relative, data: and fragment URLs and every other
+    declaration are kept verbatim.
+    """
+    def url_kind(raw):
+        value = _css_unescape(raw or "")
+        if inline:
+            value = html.unescape(value)
+        value = re.sub(r"/\*.*?\*/", "", value, flags=re.DOTALL)
+        return _theme_url_kind(value.strip(" \t\r\n\f\"'"))
+
+    # @import, with or without the trailing semicolon, and
+    # with a string or url() target plus media queries.
+    css = re.sub(
+        r"@(?:\s|/\*.*?\*/)*" + _css_ident_pattern("import") +
+        r"(?![-\w\\])(?:\s|/\*.*?\*/)*(?:"
+        + _css_ident_pattern("url") + r"\s*\([^)]*\)"
+        r"|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')?"
+        r"[^;{}]*(?:;|(?=\})|\Z)",
+        "", css, flags=re.IGNORECASE | re.DOTALL)
+
+    def clean_image_set(match):
+        inner = match.group(1)
+        candidates = [dq or sq for dq, sq in re.findall(
+            r"\"((?:\\.|[^\"\\])*)\"|'((?:\\.|[^'\\])*)'", inner)]
+        candidates += re.findall(
+            _css_ident_pattern("url") + r"\s*\(\s*([^)]*?)\s*\)",
+            inner, flags=re.IGNORECASE)
+        if any(url_kind(c) for c in candidates):
+            return "none"
+        return match.group(0)
+
+    css = re.sub(
+        r"(?<![-\w\\])(?:-webkit-)?"
+        + _css_ident_pattern("image-set")
+        + r"\s*\(((?:[^()]|\([^()]*\))*)\)",
+        clean_image_set, css, flags=re.IGNORECASE)
+
+    def clean_url(match):
+        raw = match.group(1) or match.group(2) or \
+            match.group(3) or ""
+        return "none" if url_kind(raw) else match.group(0)
+
+    css = re.sub(
+        r"(?<![-\w\\])" + _css_ident_pattern("url")
+        + r"\s*\(\s*(?:\"((?:\\.|[^\"\\])*)\""
+        r"|'((?:\\.|[^'\\])*)'|((?:\\.|[^()\\])*?))\s*\)",
+        clean_url, css, flags=re.IGNORECASE)
+    css = re.sub(
+        r"(?<![-\w\\])" + _css_ident_pattern("expression")
+        + r"\s*\([^)]*\)", "", css, flags=re.IGNORECASE)
+    css = re.sub(
+        r"(?<![-\w\\])(?:"
+        + _css_ident_pattern("behavior") + "|"
+        + _css_ident_pattern("-moz-binding")
+        + r")\s*:[^;}]*(?:;|(?=\}))",
+        "", css, flags=re.IGNORECASE)
+    return css
+
+
 def sanitize_theme_html(raw):
     """Strip scripts/embeds/forms/handlers/external resources.
 
@@ -30972,44 +31244,121 @@ def sanitize_theme_html(raw):
         removed.append("jinja-tags")
 
     def clean_style(match):
-        css = match.group(1)
-        css = re.sub(r"@import[^;]+;", "", css, flags=re.IGNORECASE)
-        css = re.sub(r"url\(\s*['\"]?(?:https?:)?//[^)]*\)", "none",
-                     css, flags=re.IGNORECASE)
-        css = re.sub(r"expression\s*\([^)]*\)", "", css,
-                     flags=re.IGNORECASE)
-        css = re.sub(r"(behavior|-moz-binding)\s*:[^;]+;", "", css,
-                     flags=re.IGNORECASE)
+        css = _clean_theme_css(match.group(1))
+        if css != match.group(1):
+            removed.append("external-resource")
         return "<style>%s</style>" % css
 
     html_text = re.sub(r"<style\b[^>]*>(.*?)</style\s*>", clean_style,
                        html_text, flags=re.IGNORECASE | re.DOTALL)
-    # Event handlers and dangerous URLs.
+    # Event handlers (quoted or unquoted, space or slash
+    # separated: <a/onclick=…> still parses as a handler).
     html_text, count = re.subn(
-        r"\son\w+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", "",
+        r"[\s/]on\w+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", "",
         html_text, flags=re.IGNORECASE)
     if count:
         removed.append("event-handlers")
-    html_text, count = re.subn(
-        r"\s(?:href|src|action|formaction|xlink:href)\s*=\s*"
-        r"(?:\"(?:javascript:|data:text/html|vbscript:)[^\"]*\"|"
-        r"'(?:javascript:|data:text/html|vbscript:)[^']*')",
-        "", html_text, flags=re.IGNORECASE)
-    if count:
-        removed.append("dangerous-urls")
-    # External resources: no third-party requests from a theme.
-    def drop_external(match):
-        removed.append("external-resource")
-        return ' %s="#"' % match.group(1)
+
+    def attr_value(match):
+        for group in ("dq", "sq", "uq"):
+            if match.group(group) is not None:
+                return match.group(group)
+        return ""
+
+    # Dangerous/external URL attributes, quoted or unquoted.
+    # The value is entity-decoded and scheme-normalised for
+    # the check only (see _theme_url_kind); a healthy value
+    # keeps its exact original spelling.
+    def clean_url_attr(match):
+        value = attr_value(match)
+        if match.group("name").lower() == "ping":
+            kinds = [_theme_url_kind(part) for part in
+                     html.unescape(value).split()]
+            kind = "dangerous" if "dangerous" in kinds else \
+                "external" if "external" in kinds else ""
+        else:
+            kind = _theme_url_kind(value)
+        if kind == "dangerous":
+            removed.append("dangerous-urls")
+            return ""
+        if kind == "external":
+            removed.append("external-resource")
+            return '%s%s="#"' % (match.group("sep"),
+                                 match.group("name"))
+        return match.group(0)
 
     html_text = re.sub(
-        r"\s(src|href)\s*=\s*(?:\"(?:https?:)?//[^\"]*\"|"
-        r"'(?:https?:)?//[^']*')",
-        drop_external, html_text, flags=re.IGNORECASE)
+        r"(?P<sep>[\s/])(?P<name>href|src|action|formaction|"
+        r"xlink:href|poster|background|cite|longdesc|ping)"
+        r"\s*=\s*(?:\"(?P<dq>[^\"]*)\"|'(?P<sq>[^']*)'|"
+        r"(?P<uq>[^\s\"'<>]+))",
+        clean_url_attr, html_text, flags=re.IGNORECASE)
+
+    # srcset: one external/dangerous candidate drops the whole
+    # attribute (the plain src fallback stays). Candidates are
+    # parsed per the srcset grammar so a data: URI's comma is
+    # not mistaken for a candidate separator.
+    def srcset_kind(value):
+        decoded = html.unescape(value or "")
+        pos, size = 0, len(decoded)
+        kind = ""
+        while pos < size:
+            while pos < size and decoded[pos] in " \t\r\n\f,":
+                pos += 1
+            if pos >= size:
+                break
+            start = pos
+            while pos < size and decoded[pos] not in " \t\r\n\f":
+                pos += 1
+            url = decoded[start:pos]
+            found = _theme_url_kind(url.rstrip(","))
+            if found == "dangerous":
+                return "dangerous"
+            kind = kind or found
+            if url.endswith(","):
+                continue
+            while pos < size and decoded[pos] != ",":
+                pos += 1
+        return kind
+
+    def clean_srcset(match):
+        kind = srcset_kind(attr_value(match))
+        if not kind:
+            return match.group(0)
+        removed.append("dangerous-urls" if kind == "dangerous"
+                       else "external-resource")
+        return ""
+
     html_text = re.sub(
-        r"\sstyle\s*=\s*(?:\"[^\"]*(?:expression|javascript:)[^\"]*\"|"
-        r"'[^']*(?:expression|javascript:)[^']*')",
-        "", html_text, flags=re.IGNORECASE)
+        r"[\s/](?P<name>srcset|imagesrcset)"
+        r"\s*=\s*(?:\"(?P<dq>[^\"]*)\"|'(?P<sq>[^']*)'|"
+        r"(?P<uq>[^\s\"'<>]+))",
+        clean_srcset, html_text, flags=re.IGNORECASE)
+
+    # Inline style: same CSS cleaning as <style> blocks, so an
+    # external url()/@import escape cannot hide in style="…"
+    # while the rest of the declaration block survives.
+    def clean_style_attr(match):
+        value = attr_value(match)
+        compact = re.sub(
+            r"[\x00-\x20\x7f]+", "",
+            html.unescape(value)).lower()
+        if "javascript:" in compact or "vbscript:" in compact:
+            removed.append("dangerous-urls")
+            return ""
+        cleaned = _clean_theme_css(value, inline=True)
+        if cleaned == value:
+            return match.group(0)
+        removed.append("external-resource")
+        return '%s%s="%s"' % (
+            match.group("sep"), match.group("name"),
+            cleaned.replace('"', "&quot;"))
+
+    html_text = re.sub(
+        r"(?P<sep>[\s/])(?P<name>style)"
+        r"\s*=\s*(?:\"(?P<dq>[^\"]*)\"|'(?P<sq>[^']*)'|"
+        r"(?P<uq>[^\s\"'<>]+))",
+        clean_style_attr, html_text, flags=re.IGNORECASE)
     return _relocate_theme_styles(html_text.strip()), \
         sorted(set(removed))
 
@@ -31317,8 +31666,12 @@ def _reg_password_note(app, conn, user, lang, action_url="",
                   % (esc(_guide["private_dns_status"]),
                      esc(_guide["cert_status"]),
                      esc("DoH: " + _guide["doh_status"])))
-    _dns_html += _dns_row("Primary DNS", _primary) + \
-        _dns_row("Secondary DNS", _secondary)
+    _dns_html += _dns_row("Primary DNS", _primary)
+    if _secondary:
+        _dns_html += _dns_row("Secondary DNS", _secondary)
+    elif _primary:
+        _dns_html += ('<p class="muted small">%s</p>'
+                      % esc(single_dns_note(en)))
     for _label, _value in (("DoH URL", _guide["doh_url"]),
                            ("Public IP" if en else "IP عمومی",
                             _guide["public_ip"])):
@@ -31611,8 +31964,12 @@ def subscription_values(conn, user, reseller, req):
         if user["expires_at"] else "—",
         "subscription_url": "",
         "configs": "\n".join(configs),
-        "dns_servers": (dns + "\n" + secondary_dns)
-        if dns else secondary_dns,
+        "dns_servers": "\n".join(
+            x for x in (dns, secondary_dns) if x),
+        "dns_primary": dns,
+        "dns_secondary": secondary_dns,
+        "dns_pair_status": guide["dns_pair_status"],
+        "single_dns_note": guide["single_dns_note"],
         "doh_url": guide["doh_url"],
         "doh_ready": guide["doh_ready"],
         "doh_status": guide["doh_status"],
@@ -32921,6 +33278,9 @@ def parse_node_fields(req):
             ("domain", ("domain",)),
             # The Go agent reports public_ip/bind_ip, not server_ip.
             ("server_ip", ("server_ip", "public_ip", "bind_ip", "ip")),
+            # Second address of the same host, reported only
+            # while plain DNS really serves there (round 22).
+            ("secondary_public_ip", ("secondary_public_ip",)),
             ("version", ("version", "node_version")),
             ("arch", ("arch",)),
             ("reported_status",
@@ -32947,6 +33307,10 @@ def parse_node_fields(req):
         fields[name] = value
     fields["domain"] = normalize_domain(fields["domain"])
     fields["server_ip"] = normalize_ip(fields["server_ip"])
+    _sec = _own_dns_value(fields.get("secondary_public_ip"))
+    fields["secondary_public_ip"] = (
+        _sec if _is_ip(_sec)
+        and _sec != fields["server_ip"] else "")
     fields["version"] = fields["version"][:64]
     fields["arch"] = fields["arch"] \
         if fields["arch"] in ("amd64", "arm64") else ""
@@ -33111,7 +33475,7 @@ def parse_node_fields(req):
     health = health or {}
     health_status = health.get(
         "status", health.get("state", data.get("health_status", "")))
-    health_message = health.get("message", "")
+    health_message = health.get("message")
     error = data.get("error", data.get(
         "last_error", health.get("last_error")))
     for value in (health_status, health_message):
@@ -33122,7 +33486,9 @@ def parse_node_fields(req):
                               or len(error) > 1024):
         return None
     fields["health_status"] = (health_status or "").strip()[:64]
-    fields["health_message"] = (health_message or "").strip()[:512]
+    # None = not reported (keep), "" = explicitly cleared.
+    fields["health_message"] = None if health_message is None \
+        else health_message.strip()[:512]
     # None = not reported (keep), "" = explicitly cleared.
     fields["error"] = None if error is None else error.strip()[:1024]
     for name, aliases in (("cpu_percent", ("cpu_percent",)),
@@ -33172,14 +33538,15 @@ def parse_node_fields(req):
     else:
         return None
     update_status = data.get(
-        "update_status", fields["_agent_usage"].get("update_status",
-                                                   ""))
-    if update_status is None:
-        update_status = ""
-    if not isinstance(update_status, str) or \
-            len(update_status) > 128:
+        "update_status", fields["_agent_usage"].get("update_status"))
+    # None = not reported (keep unless stale, below), "" =
+    # explicitly cleared by a current node after restart/update.
+    if update_status is not None and (
+            not isinstance(update_status, str)
+            or len(update_status) > 128):
         return None
-    fields["update_status"] = update_status.strip()[:128]
+    fields["update_status"] = None if update_status is None \
+        else update_status.strip()[:128]
     # Panel-requested reinstall report (fixed contract):
     # reinstall_status {id, state, message, updated_at}. Strictly
     # shaped like every other heartbeat field; unknown keys are
@@ -33393,6 +33760,11 @@ def _record_gateway_report(conn, gateway, fields, now):
         "last_reported_domain=CASE WHEN ?<>'' THEN ? "
         "ELSE last_reported_domain END,"
         "last_reported_ip=CASE WHEN ?<>'' THEN ? ELSE last_reported_ip END,"
+        # Round 22: a heartbeat that stops reporting the second
+        # address (removed, bind failed, older node) clears it,
+        # so a dead secondary is never delivered.
+        "last_reported_secondary_ip=?,"
+        
         "version=CASE WHEN ?<>'' THEN ? ELSE version END,"
         "arch=CASE WHEN ?<>'' THEN ? ELSE arch END,"
         "last_client_count=COALESCE(?,last_client_count),"
@@ -33401,14 +33773,12 @@ def _record_gateway_report(conn, gateway, fields, now):
         "ELSE last_reported_status END,"
         "last_health_status=CASE WHEN ?<>'' THEN ? "
         "ELSE last_health_status END,"
-        "last_health_message=CASE WHEN ?<>'' THEN ? "
-        "ELSE last_health_message END,"
+        "last_health_message=COALESCE(?,last_health_message),"
         "cpu_percent=COALESCE(?,cpu_percent),"
         "memory_percent=COALESCE(?,memory_percent),"
         "disk_percent=COALESCE(?,disk_percent),"
         "disk_free_mb=COALESCE(?,disk_free_mb),"
-        "update_status=CASE WHEN ?<>'' THEN ? "
-        "ELSE update_status END,"
+        "update_status=COALESCE(?,update_status),"
         "uptime_seconds=COALESCE(?,uptime_seconds),"
         "last_applied_config_version=COALESCE("
         "?,last_applied_config_version),"
@@ -33419,22 +33789,68 @@ def _record_gateway_report(conn, gateway, fields, now):
          fields["server_ip"], fields["server_ip"],
          fields["domain"], fields["domain"],
          fields["server_ip"], fields["server_ip"],
+         fields.get("secondary_public_ip", ""),
          fields["version"], fields["version"],
          fields.get("arch", ""), fields.get("arch", ""),
          fields["client_count"], fields["usage_bytes"],
          fields["reported_status"], fields["reported_status"],
          fields["health_status"], fields["health_status"],
-         fields["health_message"], fields["health_message"],
+         fields["health_message"],
          fields["cpu_percent"], fields["memory_percent"],
          fields.get("disk_percent"), fields.get("disk_free_mb"),
-         fields.get("update_status", ""),
-         fields.get("update_status", ""),
+         fields.get("update_status"),
          fields["uptime_seconds"], fields["applied_config_version"],
          json.dumps(fields.get("stats") or {})
          if fields.get("stats") else "",
          json.dumps(fields.get("stats") or {})
          if fields.get("stats") else "",
          now, gateway["id"]))
+    # An older node omits update_status after restart (omitempty),
+    # so a pre-update "downgrade refused" note used to survive a
+    # successful update forever. Once the reported running
+    # version reaches the version named in that note, it is
+    # history, not current health: clear it (and the same note
+    # mirrored into last_health_message).
+    if fields.get("update_status") is None:
+        _stale = gateway["update_status"] or ""
+        _m = re.search(
+            r"downgrade refused", _stale, re.I)
+        _vm = re.search(
+            r"running v?(\d+\.\d+\.\d+)", _stale, re.I)
+        if _m and _vm and fields.get("version") and \
+                _version_tuple(fields["version"]) >= \
+                _version_tuple(_vm.group(1)):
+            conn.execute(
+                "UPDATE gateways SET update_status='',"
+                "last_health_message=CASE WHEN "
+                "last_health_message LIKE '%downgrade refused%' "
+                "THEN '' ELSE last_health_message END "
+                "WHERE id=?", (gateway["id"],))
+    # A finished update clears its own directive (round 22): the
+    # host panel never cleared it, so every heartbeat re-sent the
+    # same target and the node re-reported "downgrade refused"
+    # forever. Reached-or-passed target clears directive+status;
+    # a rolled-back failure clears only the directive.
+    _target = gateway["update_version"] or ""
+    if _target:
+        _reported = fields.get("version") or ""
+        _ustatus = fields.get("update_status") or ""
+        _reached = bool(_reported) and \
+            _version_tuple(_reported) >= _version_tuple(_target)
+        _rolled = _ustatus.startswith("failed-rolled-back:") and \
+            _target in _ustatus
+        if _reached or _rolled:
+            conn.execute(
+                "UPDATE gateways SET update_version='',"
+                "update_url='',update_sha256='',"
+                "update_issued_at=0 WHERE id=?", (gateway["id"],))
+            if _reached:
+                conn.execute(
+                    "UPDATE gateways SET update_status='',"
+                    "last_health_message=CASE WHEN "
+                    "last_health_message LIKE '%downgrade refused%' "
+                    "THEN '' ELSE last_health_message END "
+                    "WHERE id=?", (gateway["id"],))
     if fields["error"] is not None:
         if fields["error"] and _is_heartbeat_transport_error(
                 fields["error"]):
@@ -35155,6 +35571,8 @@ def handle_api_sub(app, req, conn, token, host_reseller=None):
         "traffic_reset_cycle": user["traffic_reset_cycle"]
         if "traffic_reset_cycle" in user.keys() else "",
         "dns": {"primary": primary, "secondary": secondary,
+                "dns_pair_status": guide["dns_pair_status"],
+                "single_dns_note": guide["single_dns_note"],
                 "private_dns_hostname":
                     guide["private_dns_hostname"],
                 "private_dns_ready": guide["private_dns_ready"],
@@ -35168,6 +35586,7 @@ def handle_api_sub(app, req, conn, token, host_reseller=None):
                 "cert_status_key": guide["cert_status_key"],
                 "public_ip": guide["public_ip"]},
         "dns_servers": [v for v in (primary, secondary) if v],
+        "dns_pair_status": guide["dns_pair_status"],
         "registered_ips": parse_registered_ips(user["registered_ip"]),
         "current_ip": req.ip,
         "max_clients": int(user["max_clients"] or 0),
@@ -35189,6 +35608,7 @@ def _rest_delivery_fields(app, conn, user, identity=None):
     fields = {"subscription_url": "",
               "dns_primary": guide["primary"],
               "dns_secondary": guide["secondary"],
+              "dns_pair_status": guide["dns_pair_status"],
               "private_dns_hostname":
                   guide["private_dns_hostname"],
               "private_dns_ready": guide["private_dns_ready"],
@@ -35557,7 +35977,15 @@ _OPENAPI_CLIENT_PROPS = {
         "description": "Buyer subscription link; empty for "
                        "read-only keys"},
     "dns_primary": {"type": "string"},
-    "dns_secondary": {"type": "string"},
+    "dns_secondary": {
+        "type": "string",
+        "description": "Distinct second address of the same "
+                       "node, or empty for single-address "
+                       "delivery (leave the second field "
+                       "blank on every device/network)"},
+    "dns_pair_status": {
+        "type": "string",
+        "enum": ["pair", "single", "none"]},
     "ip_password": {
         "type": "string",
         "description": "IP-registration password; empty for "
@@ -36018,6 +36446,9 @@ def _rest_gateway_json(conn, gateway, now, nodes=None,
         "domain": gateway["domain"],
         "server_ip": gateway["server_ip"],
         "dns_primary": primary, "dns_secondary": secondary,
+        "dns_pair_status": guide["dns_pair_status"],
+        "last_reported_secondary_ip":
+            _gateway_field(gateway, "last_reported_secondary_ip"),
         "private_dns_hostname": guide["private_dns_hostname"],
         "private_dns_ready": guide["private_dns_ready"],
         "private_dns_status": guide["private_dns_status"],
@@ -38463,10 +38894,33 @@ def _handle_rest_api_inner(app, req, conn, version, rest):
             "error": {"code": "rate_limited",
                       "message": "too many failed attempts"},
             "status": "rate_limited"})
+    cors = [("Access-Control-Allow-Origin", "*"),
+            ("Access-Control-Allow-Methods",
+             "GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+            ("Access-Control-Allow-Headers",
+             "Content-Type, Authorization, X-API-Key, "
+             "Idempotency-Key, X-RMD-Envelope"),
+            ("Access-Control-Expose-Headers",
+             "X-RateLimit-Limit, X-RateLimit-Remaining, "
+             "X-RateLimit-Reset, Retry-After")]
+    if req.method == "OPTIONS":
+        return respond(req, 200, b"{}",
+                       "application/json; charset=utf-8",
+                       extra_headers=cors)
+    if rest == "version" and req.method in ("GET", "HEAD"):
+        # Public in both panels (docs/API-EN.md).
+        return json_respond(req, 200, {
+            "ok": True,
+            "data": {"panel": "RMD PANEL",
+                     "version": PANEL_VERSION,
+                     "api_version": version}},
+            extra_headers=cors)
     auth = (req.authorization or "").strip()
     parts = auth.split(None, 1)
     supplied = parts[1].strip() if len(parts) == 2 \
         and parts[0].lower() == "bearer" else ""
+    if not supplied:
+        supplied = (req.headers.get("x-api-key") or "").strip()
     now = app.now()
     identity = authenticate_api_key(conn, supplied, now)
     if identity is None:
@@ -38526,7 +38980,7 @@ def _handle_rest_api_inner(app, req, conn, version, rest):
         response = _handle_rest_api_legacy(
             app, req, conn, version, rest, identity)
     status_line, headers, body = response
-    headers = list(headers) + rate_headers
+    headers = list(headers) + rate_headers + cors
     return status_line, headers, body
 
 
@@ -38545,7 +38999,7 @@ def _dispatch_inner(app, req):
             # budget and the honest 503 never surfaces.
             conn.execute(
                 "PRAGMA busy_timeout=%d"
-                % min(2500, DB_BUSY_TIMEOUT_MS))
+                % min(1000, DB_BUSY_TIMEOUT_MS))
         # One batched settings read for the whole request shell
         # (was four separate SELECTs before routing even
         # started, on every request incl. login/status/heartbeat).
@@ -39400,8 +39854,19 @@ def dispatch(app, req):
     # charges and payments are not idempotent at this layer);
     # they keep the honest 503 + Retry-After below, after the
     # full busy_timeout queueing already happened inside SQLite.
+    # Heartbeat/join are replay-safe when the locked attempt
+    # rolled back (usage/report state is cumulative or
+    # idempotent, and a committed attempt returns instead of
+    # raising). A writer holding the lock past the short node
+    # busy_timeout (periodic/admin/bot traffic on slow shared
+    # hosting) failed the heartbeat outright. Two attempts were
+    # not enough under ordinary admin/bot/
+    # periodic writer traffic (live node: repeated 503
+    # database_busy for 30 minutes); eight short, jittered
+    # attempts fit inside the node timeout and almost always
+    # land between writers.
     attempts = 3 if req.method in ("GET", "HEAD") else \
-        2 if req.path in ("/api/node/heartbeat",
+        8 if req.path in ("/api/node/heartbeat",
                           "/api/node/join") else 1
     for attempt in range(attempts):
         try:
@@ -39425,7 +39890,13 @@ def dispatch(app, req):
                 # Session-touch bookkeeping must re-run on the
                 # fresh attempt, not stay marked done.
                 req._session_refreshed = False
-                time.sleep(0.25 * (attempt + 1))
+                if req.path in ("/api/node/heartbeat",
+                                "/api/node/join"):
+                    time.sleep(min(
+                        0.8, 0.05 * (2 ** attempt))
+                        + secrets.randbelow(100) / 1000.0)
+                else:
+                    time.sleep(0.25 * (attempt + 1))
                 continue
             # A locked database under load is a transient 503
             # with a safe message and an honest Retry-After,

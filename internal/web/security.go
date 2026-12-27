@@ -461,7 +461,7 @@ var (
 	// defanged output, so the value they see back is recognisably theirs.
 	themeCSSTagRe         = regexp.MustCompile(`(?i)<(/?)(style|script)`)
 	themeCSSImportRe      = regexp.MustCompile(`(?i)@import(?:[\s"'(]|url\()[^;{}]*;?`)
-	themeCSSExternalURLRe = regexp.MustCompile(`(?i)url\(\s*(?:["']?)\s*(?:https?:|//|javascript:|vbscript:|file:)[^"')]*["']?\s*\)`)
+	themeCSSExternalURLRe = regexp.MustCompile(`(?i)(?:url|image-set)\(\s*(?:["']?)\s*(?:https?:|//|javascript:|vbscript:|file:)[^"')]*["']?[^)]*\)`)
 	themeCSSExpressionRe  = regexp.MustCompile(`(?i)expression\s*\([^)]*\)`)
 )
 

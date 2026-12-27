@@ -125,7 +125,10 @@ export function telegramMessage(clientId: string, profileFa: string, expStr: str
 ${dohLink}`
     : ''
   const serverLine = usableDnsIP(dnsIP) || '(آدرس سرور تنظیم نشده است)'
-  const secondaryLine = usableDnsIP(dnsSecondary) || serverLine
+  const secondaryIP = usableDnsIP(dnsSecondary)
+  const secondaryLine = secondaryIP && secondaryIP !== serverLine
+    ? secondaryIP
+    : 'خالی بگذارید — این اشتراک فعلاً تک‌آدرس است (نه جفت کامل)؛ در همهٔ دستگاه‌ها و شبکه‌ها فقط Primary را وارد کنید، Primary را تکرار نکنید و DNS عمومی یا آدرس دیگری نگذارید. اگر دستگاه یا شبکه‌ای خانهٔ دوم خالی را قبول نمی‌کند، فروشنده/مدیر باید آدرس دوم همان سرور را فعال کند.'
   if (ipRegisterNoPassword) {
     // No secret value, label, instruction or secret-bearing
     // personal DoH link on the buyer card at all.

@@ -93,9 +93,9 @@ func TestRound18DNSPairMatrix(t *testing.T) {
 		{"disabled gateway", cl(own.ID, "n-off"), "", ""},
 		{"unapproved gateway", cl(own.ID, "n-pend"), "", ""},
 		{"logical disabled", cl(own.ID, "n-logoff"), "", ""},
-		{"master client master node", cl("", "n-master"), "203.0.113.30", "203.0.113.30"},
-		{"master client no node fallback", cl("", ""), "203.0.113.99", "203.0.113.99"},
-		{"master-mode on master node", cl(masterMode.ID, "n-master"), "203.0.113.30", "203.0.113.30"},
+		{"master client master node", cl("", "n-master"), "203.0.113.30", ""},
+		{"master client no node fallback", cl("", ""), "203.0.113.99", ""},
+		{"master-mode on master node", cl(masterMode.ID, "n-master"), "203.0.113.30", ""},
 		{"master-mode on own node", cl(masterMode.ID, "n-own"), "", ""},
 		{"unknown reseller fail closed", cl("ghost", "n-own"), "", ""},
 	}

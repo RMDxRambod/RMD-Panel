@@ -57,8 +57,20 @@ func webhookURLAllowed(raw string) error {
 		// authentication mechanism.
 		return fmt.Errorf("webhook URL must not contain credentials")
 	}
+	// Reject an invalid port at create/update (round 22):
+	// url.Parse accepts :0 and :99999, which were stored and
+	// then failed every delivery. Any explicit port must be
+	// a real TCP port, on loopback http URLs too.
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("webhook URL port must be between 1 and 65535")
+		}
+	} else if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("webhook URL port must be between 1 and 65535")
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if u.Scheme == "http" {
-		host := u.Hostname()
 		if host == "localhost" {
 			return nil
 		}
@@ -70,9 +82,20 @@ func webhookURLAllowed(raw string) error {
 	if u.Scheme != "https" {
 		return fmt.Errorf("webhook URL must be https")
 	}
-	// Reuse the gateway SSRF validation on the origin part.
-	origin := "https://" + u.Host
-	return validatePublicHTTPSBase(origin)
+	// Webhooks are operator receivers, not payment gateways:
+	// any port and a public IP literal are fine (host-panel
+	// parity); private/reserved literals are refused here and
+	// DNS answers are pinned global at delivery time.
+	if ip := net.ParseIP(host); ip != nil {
+		if !isGlobalIP(ip) {
+			return fmt.Errorf("webhook URL host must be a public address")
+		}
+		return nil
+	}
+	if host == "localhost" || !strings.Contains(host, ".") {
+		return fmt.Errorf("webhook URL host must be a public domain")
+	}
+	return nil
 }
 
 // redactWebhookURL strips any userinfo from a stored webhook URL
@@ -123,7 +146,7 @@ func webhookLoopbackURL(raw string) bool {
 	if err != nil {
 		return false
 	}
-	host := u.Hostname()
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if host == "localhost" {
 		return true
 	}

@@ -236,7 +236,7 @@ func TestRound20GuidePrimaryProvenOnly(t *testing.T) {
 		ServerIP:       "203.0.113.10", GuidePrimary: "198.51.100.99",
 		GuidePublicIP: "198.51.100.98"}
 	primary, secondary := gatewayDNSPair(g)
-	if primary != "203.0.113.10" || secondary != "203.0.113.10" {
+	if primary != "203.0.113.10" || secondary != "" {
 		t.Fatalf("pair = %s/%s", primary, secondary)
 	}
 	ws.sanitizeGuideDNS(g)

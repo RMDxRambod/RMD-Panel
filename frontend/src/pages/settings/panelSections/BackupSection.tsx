@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { api, downloadBlob, friendlyApiError, getToken, post, request, throwIf401 } from '../../../api/client'
-import { fmtNum, fmtUnixDateTime } from '../../../lib/locale'
+import { fmtNum, fmtUnixDateTime, localeNumberParserProps } from '../../../lib/locale'
 import { useSeedOnStoredChange } from '../../../lib/panel'
 import ReauthModal, { type Reauth } from '../../../components/ReauthModal'
 import { LoadError } from '../../../components/ui'
@@ -476,7 +476,7 @@ export default function BackupSection() {
           <div style={{ maxWidth: 220 }}>
             {field(
               L('Interval', 'بازه ارسال'),
-              <InputNumber value={bbInterval} min={1} max={720} addonAfter={L('hours', 'ساعت')} style={{ width: '100%' }} onChange={(v) => setBbInterval(v ?? 24)} />,
+              <InputNumber {...localeNumberParserProps} value={bbInterval} min={1} max={720} addonAfter={L('hours', 'ساعت')} style={{ width: '100%' }} onChange={(v) => setBbInterval(v ?? 24)} />,
             )}
           </div>
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>

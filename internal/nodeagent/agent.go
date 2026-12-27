@@ -286,6 +286,19 @@ func (a *Agent) ports() map[string]int {
 // publicIPForSelf is the address the SNI relay treats as itself: the
 // shared gateway public IP (the primary connection's confirmed
 // address in the single-panel shape).
+// secondaryPublicIP is the second address panels may deliver as
+// Secondary DNS: only while plain DNS really serves on the
+// configured secondary bind address of this same host.
+func (a *Agent) secondaryPublicIP() string {
+	if a.cfg == nil || a.cfg.SecondaryBindIP == "" || a.dnsServer == nil {
+		return ""
+	}
+	if !a.dnsServer.ExtraBindServing(a.cfg.SecondaryBindIP) {
+		return ""
+	}
+	return a.cfg.SecondaryPublicIP
+}
+
 func (a *Agent) publicIPForSelf() string {
 	if a.multiPanel() {
 		return a.cfg.PublicIP
@@ -365,6 +378,9 @@ func (a *Agent) prepare() error {
 		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 	a.dnsServer = dns.NewServer(a.gateway, tlsCfg, doh, a.cfg.BindIP, a.cfg.DNSPort, dotPort, dohPort)
+	if a.cfg.SecondaryBindIP != "" {
+		a.dnsServer.SetExtraBindHosts(a.cfg.SecondaryBindIP)
+	}
 	a.dnsServer.SetTransportHostname(a.knownTransportDomain())
 
 	sniSettings := database.SNIProxySettings{
@@ -617,16 +633,17 @@ func (a *Agent) joinConnectionLocked(ctx context.Context, conn *panelConnection,
 		name = conn.name
 	}
 	joinReq := JoinRequest{
-		JoinCode:   joinCode,
-		InstanceID: conn.instanceID,
-		Mode:       a.cfg.Mode,
-		Name:       name,
-		Version:    version.Display(),
-		BindIP:     a.cfg.BindIP,
-		PublicIP:   conn.publicIP(),
-		Domain:     conn.domain(),
-		Hostname:   detectHostname(),
-		Ports:      a.ports(),
+		JoinCode:          joinCode,
+		InstanceID:        conn.instanceID,
+		Mode:              a.cfg.Mode,
+		Name:              name,
+		Version:           version.Display(),
+		BindIP:            a.cfg.BindIP,
+		PublicIP:          conn.publicIP(),
+		SecondaryPublicIP: a.secondaryPublicIP(),
+		Domain:            conn.domain(),
+		Hostname:          detectHostname(),
+		Ports:             a.ports(),
 	}
 	if conn.identity != nil {
 		joinReq.PublicKey = conn.identity.publicKeyHex()
@@ -1600,8 +1617,16 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 		}
 		a.mu.Lock()
 		conn.lastErr = err.Error()
+		// Round 22: mark it as a heartbeat (transport/transient)
+		// error so the next heartbeat does not report this stale
+		// error back to the panel and the next panel answer
+		// clears it (see buildHeartbeatRequestFor).
+		conn.heartbeatErr = conn.lastErr
 		if a.serving && a.connAnyTenantServableLocked(conn) {
-			conn.state = "offline" // serving cached config, this panel unreachable
+			// Serving cached config: the node itself is serving;
+			// panel contact staleness is last_heartbeat_at, not a
+			// false offline health report on the next success.
+			conn.state = "serving"
 		} else if conn.enabled {
 			conn.state = "degraded"
 		}
@@ -1614,6 +1639,20 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 	a.mu.Lock()
 	conn.lastHeartbeat = time.Now()
 	conn.notePanelContact(conn.lastHeartbeat)
+	// Round 22: the panel answered, so a transient heartbeat
+	// error (database_busy, 429/5xx, network) is resolved and
+	// must not linger as lastErr through this success -- the
+	// ConfigUnchanged light path applies no snapshot, so the
+	// config-apply clear never ran and every later heartbeat
+	// kept reporting the stale error. A different lastErr (a
+	// real local failure) is untouched; failures later in this
+	// heartbeat record their own.
+	if conn.heartbeatErr != "" {
+		if conn.lastErr == conn.heartbeatErr {
+			conn.lastErr = ""
+		}
+		conn.heartbeatErr = ""
+	}
 	if resp.heartbeatIntervalSec() > 0 {
 		conn.heartbeatInterval = time.Duration(clampHeartbeatSec(resp.heartbeatIntervalSec())) * time.Second
 	}
@@ -1803,6 +1842,13 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 		conn.state = "serving"
 		conn.lastErr = ""
 	}
+	// A transient failure left state degraded/offline while the
+	// cached config kept serving; with its lastErr cleared by
+	// this success the derived state is the current truth.
+	if applyErr == nil && conn.lastErr == "" &&
+		(conn.state == "degraded" || conn.state == "offline") {
+		conn.state = a.deriveConnStateLocked(conn)
+	}
 	a.syncLegacyLocked()
 	a.mu.Unlock()
 	a.writeStatus()
@@ -1831,6 +1877,16 @@ func (a *Agent) buildHeartbeatRequest(cred *Credential) HeartbeatRequest {
 func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential) HeartbeatRequest {
 	a.mu.Lock()
 	state, enabled, cfgVersion, lastErr := conn.state, conn.enabled, conn.configVersion, conn.lastErr
+	// Round 22: never report a heartbeat transport/transient
+	// error back to the panel. If this request lands, that
+	// error (database_busy, a dropped connection) is already
+	// stale; if it fails too, the failure path records a fresh
+	// one. Local status keeps showing it until a panel answer
+	// clears it. A different lastErr is a real local failure
+	// and is still reported.
+	if conn.heartbeatErr != "" && lastErr == conn.heartbeatErr {
+		lastErr = ""
+	}
 	serverConfigHash := conn.serverConfigHash
 	serving := a.serving && a.connAnyTenantServableLocked(conn)
 	updateStatus := a.updateStatus
@@ -1922,23 +1978,24 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 		alerts = append(alerts, "last_error")
 	}
 	return HeartbeatRequest{
-		NodeID:         cred.NodeID,
-		InstanceID:     instanceID,
-		Mode:           a.cfg.Mode,
-		Name:           name,
-		Version:        version.Display(),
-		Arch:           runtime.GOARCH,
-		BindIP:         a.cfg.BindIP,
-		PublicIP:       publicIP,
-		Domain:         domain,
-		Hostname:       detectHostname(),
-		KeyFingerprint: fingerprint,
-		Ports:          a.ports(),
-		State:          state,
-		Enabled:        enabled,
-		Serving:        serving,
-		ConfigVersion:  cfgVersion,
-		ConfigHash:     serverConfigHash,
+		NodeID:            cred.NodeID,
+		InstanceID:        instanceID,
+		Mode:              a.cfg.Mode,
+		Name:              name,
+		Version:           version.Display(),
+		Arch:              runtime.GOARCH,
+		BindIP:            a.cfg.BindIP,
+		PublicIP:          publicIP,
+		SecondaryPublicIP: a.secondaryPublicIP(),
+		Domain:            domain,
+		Hostname:          detectHostname(),
+		KeyFingerprint:    fingerprint,
+		Ports:             a.ports(),
+		State:             state,
+		Enabled:           enabled,
+		Serving:           serving,
+		ConfigVersion:     cfgVersion,
+		ConfigHash:        serverConfigHash,
 		Health: HealthReport{
 			State:         state,
 			Serving:       serving,
@@ -2307,6 +2364,17 @@ func (a *Agent) connectionLoop(ctx context.Context, conn *panelConnection) {
 		pending := conn.cred != nil && !conn.cred.IsApproved()
 		a.mu.Unlock()
 		wait := heartbeatWait(interval, failures, pending, randFloat)
+		var transient *heartbeatTransientError
+		if errors.As(err, &transient) && transient.retryAfter > 0 {
+			wait = transient.retryAfter
+			if wait < 3*time.Second {
+				wait = 3 * time.Second
+			}
+			if wait > 30*time.Second {
+				wait = 30 * time.Second
+			}
+			wait = time.Duration(float64(wait) * (0.9 + 0.2*randFloat()))
+		}
 		select {
 		case <-ctx.Done():
 			return

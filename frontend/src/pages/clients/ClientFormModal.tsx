@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next'
 import { post, request } from '../../api/client'
 import type { ClientRow, PolicyEntry } from '../../api/types'
 import { gamingOnlyPlans, profileLabel } from '../../lib/panel'
-import { fmtDate } from '../../lib/locale'
+import { fmtDate, localeNumberParserProps } from '../../lib/locale'
 import { LoadError } from '../../components/ui'
 import { copyText, fromLocalInput, isProbablyIP, toLocalInput } from './helpers'
 
@@ -254,7 +254,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
         </Form.Item>
         {duration === 'manual' && (
           <Form.Item name="manualDays" label={t('clients.manualDaysLabel')}>
-            <InputNumber
+            <InputNumber {...localeNumberParserProps}
               min={1}
               step={1}
               style={{ width: '100%' }}
@@ -267,7 +267,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
 
         <Space align="start" style={{ display: 'flex', flexWrap: 'wrap' }} styles={{ item: { flex: '1 1 160px' } }}>
           <Form.Item name="traffic" label={t('clients.fTrafficShort')} extra={t('clients.fTrafficShortHint')}>
-            <InputNumber min={0} step={1} style={{ width: '100%' }} placeholder={t('clients.unlimited')} />
+            <InputNumber {...localeNumberParserProps} min={0} step={1} style={{ width: '100%' }} placeholder={t('clients.unlimited')} />
           </Form.Item>
           <Form.Item name="profile_plan" label={t('clients.fProfile')}>
             <Select

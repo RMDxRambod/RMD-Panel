@@ -444,6 +444,13 @@ type gatewayView struct {
 	DotCertExpiresAt int64         `json:"dot_cert_expires_at,omitempty"`
 	DotDNSRecord     *dotDNSRecord `json:"dot_dns_record,omitempty"`
 	DotGuide         string        `json:"dot_guide,omitempty"`
+	// DNS pair contract (round 22): the exact Primary/Secondary
+	// delivery would hand out for this gateway and its honest
+	// state — pair | single | none. Secondary is never a
+	// duplicate, another node, or a public resolver.
+	DNSPrimary    string `json:"dns_primary"`
+	DNSSecondary  string `json:"dns_secondary"`
+	DNSPairStatus string `json:"dns_pair_status"`
 }
 
 // viewGatewayForRole is viewGateway with the operator redaction:
@@ -571,6 +578,19 @@ func (ws *WebServer) viewGatewayNodes(g *database.Gateway, now int64, preloaded 
 	if !isInternalGateway(g) {
 		v.DotGuide = ws.dotGuideText(g, now)
 	}
+	if isInternalGateway(g) {
+		pub := ""
+		if ws.settings != nil {
+			pub = usableNodeIP(ws.settings.GetPublicIP())
+		}
+		v.DNSPrimary, v.DNSSecondary = ws.dnsPairForClient(nil, pub)
+	} else {
+		probe := gc
+		probe.Enabled = true
+		probe.ApprovalStatus = database.GatewayApproved
+		v.DNSPrimary, v.DNSSecondary = gatewayDNSPair(&probe)
+	}
+	v.DNSPairStatus = dnsPairStatus(v.DNSPrimary, v.DNSSecondary)
 	v.CanBenchmark = canBenchmarkGateway(g)
 	v.Benchmark = benchmarkViewFor(g, now)
 	if v.Benchmark != nil {
@@ -941,25 +961,28 @@ func downloadEnabledFor(c *database.Client) bool {
 // --- join / heartbeat ------------------------------------------------------------
 
 type nodeReport struct {
-	JoinCode       string         `json:"join_code"`
-	InstanceID     string         `json:"instance_id"`
-	NodeID         string         `json:"node_id"`
-	GatewayID      string         `json:"gateway_id"`
-	Mode           string         `json:"mode"`
-	Name           string         `json:"name"`
-	Version        string         `json:"version"`
-	Arch           string         `json:"arch"`
-	BindIP         string         `json:"bind_ip"`
-	PublicIP       string         `json:"public_ip"`
-	Domain         string         `json:"domain"`
-	Hostname       string         `json:"hostname"`
-	PublicKey      string         `json:"public_key"`
-	KeyFingerprint string         `json:"key_fingerprint"`
-	Ports          map[string]int `json:"ports"`
-	State          string         `json:"state"`
-	Enabled        bool           `json:"enabled"`
-	Serving        bool           `json:"serving"`
-	ConfigVersion  int64          `json:"config_version"`
+	JoinCode   string `json:"join_code"`
+	InstanceID string `json:"instance_id"`
+	NodeID     string `json:"node_id"`
+	GatewayID  string `json:"gateway_id"`
+	Mode       string `json:"mode"`
+	Name       string `json:"name"`
+	Version    string `json:"version"`
+	Arch       string `json:"arch"`
+	BindIP     string `json:"bind_ip"`
+	PublicIP   string `json:"public_ip"`
+	// SecondaryPublicIP: the node's second address, reported
+	// only while plain DNS really serves there (round 22).
+	SecondaryPublicIP string         `json:"secondary_public_ip"`
+	Domain            string         `json:"domain"`
+	Hostname          string         `json:"hostname"`
+	PublicKey         string         `json:"public_key"`
+	KeyFingerprint    string         `json:"key_fingerprint"`
+	Ports             map[string]int `json:"ports"`
+	State             string         `json:"state"`
+	Enabled           bool           `json:"enabled"`
+	Serving           bool           `json:"serving"`
+	ConfigVersion     int64          `json:"config_version"`
 	// ConfigHash is the stable hash of the snapshot the agent last
 	// applied (round 6): when it still matches, the heartbeat
 	// answer omits the full config.
@@ -993,7 +1016,7 @@ type nodeReport struct {
 			TrafficResetAt   int64    `json:"traffic_reset_at"`
 		} `json:"client_usage"`
 	} `json:"tenants"`
-	UpdateStatus string `json:"update_status"`
+	UpdateStatus *string `json:"update_status"`
 	// ReinstallStatus is the node's report on a panel-requested
 	// reinstall (see node_reinstall.go for the contract).
 	ReinstallStatus *nodeReinstallReport `json:"reinstall_status"`
@@ -1053,11 +1076,14 @@ func sanitizeNodeReport(rep *nodeReport) {
 	for _, v := range []*string{
 		&rep.JoinCode, &rep.InstanceID, &rep.NodeID, &rep.GatewayID,
 		&rep.Mode, &rep.Name, &rep.Version, &rep.Arch, &rep.BindIP,
-		&rep.PublicIP, &rep.Domain, &rep.Hostname, &rep.KeyFingerprint,
-		&rep.State, &rep.ConfigHash, &rep.Health.State, &rep.UpdateStatus,
+		&rep.PublicIP, &rep.SecondaryPublicIP, &rep.Domain, &rep.Hostname, &rep.KeyFingerprint,
+		&rep.State, &rep.ConfigHash, &rep.Health.State,
 		&rep.Transports.ACMEStatus, &rep.Transports.Hostname,
 	} {
 		cap256(v)
+	}
+	if rep.UpdateStatus != nil {
+		*rep.UpdateStatus = capNodeString(*rep.UpdateStatus, nodeReportStringCap)
 	}
 	rep.PublicKey = capNodeString(rep.PublicKey, 512)
 	rep.Health.LastError = capNodeString(rep.Health.LastError, nodeReportErrorCap)
@@ -1230,12 +1256,27 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	if g.UpdateVersion != "" {
 		reported := strings.TrimPrefix(strings.TrimSpace(rep.Version), "v")
 		target := strings.TrimPrefix(strings.TrimSpace(g.UpdateVersion), "v")
-		failed := strings.HasPrefix(rep.UpdateStatus, "failed-rolled-back:") &&
-			strings.Contains(rep.UpdateStatus, g.UpdateVersion)
-		if (reported != "" && reported == target) || failed {
+		reportedUpdate := ""
+		if rep.UpdateStatus != nil {
+			reportedUpdate = *rep.UpdateStatus
+		}
+		failed := strings.HasPrefix(reportedUpdate, "failed-rolled-back:") &&
+			strings.Contains(reportedUpdate, g.UpdateVersion)
+		reached := reported != "" && !nodeVersionOlderThan(reported, target)
+		if reached || failed {
 			g.UpdateVersion, g.UpdateURL, g.UpdateSHA256 = "", "", ""
 			if failed {
-				g.UpdateStatus = rep.UpdateStatus
+				g.UpdateStatus = reportedUpdate
+			}
+			if reached {
+				// The node passed the target (maybe via another
+				// panel): a downgrade note for it is history.
+				empty := ""
+				rep.UpdateStatus = &empty
+				g.UpdateStatus = ""
+				if strings.Contains(strings.ToLower(g.LastHealthMessage), "downgrade refused") {
+					g.LastHealthMessage = ""
+				}
 			}
 		}
 	}
@@ -1257,6 +1298,17 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	}
 	if ip := canonicalNodeIP(rep.PublicIP); ip != "" {
 		g.LastReportedIP = ip
+	}
+	// Round 22: the secondary is stored only as a usable,
+	// distinct address of this same gateway, and a heartbeat
+	// that stops reporting it (removed address, failed bind,
+	// older node) clears it — never deliver a dead second
+	// address, a duplicate, or a public resolver.
+	if ip := canonicalNodeIP(rep.SecondaryPublicIP); ip != "" &&
+		ip != g.LastReportedIP && ip != usableNodeIP(g.ServerIP) {
+		g.LastReportedSecondaryIP = ip
+	} else {
+		g.LastReportedSecondaryIP = ""
 	}
 	if rep.KeyFingerprint != "" {
 		g.KeyFingerprint = rep.KeyFingerprint
@@ -1285,8 +1337,24 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	} else if rep.Health.ConfigVersion > 0 {
 		g.LastAppliedConfigVersion = rep.Health.ConfigVersion
 	}
-	if rep.UpdateStatus != "" {
-		g.UpdateStatus = rep.UpdateStatus
+	if rep.UpdateStatus != nil {
+		// Explicit empty clears a stale note after restart/update;
+		// an older node omitting the field keeps panel-side state.
+		g.UpdateStatus = *rep.UpdateStatus
+	} else if strings.Contains(strings.ToLower(g.UpdateStatus), "downgrade refused") {
+		// Older nodes omit update_status after restart: once the
+		// running version reaches the version named in the stale
+		// downgrade note, that note is history.
+		if i := strings.Index(strings.ToLower(g.UpdateStatus), "running "); i >= 0 {
+			rest := strings.Fields(g.UpdateStatus[i+len("running "):])
+			if len(rest) > 0 && rep.Version != "" &&
+				!nodeVersionOlderThan(rep.Version, strings.Trim(rest[0], "v;,")) {
+				g.UpdateStatus = ""
+				if strings.Contains(strings.ToLower(g.LastHealthMessage), "downgrade refused") {
+					g.LastHealthMessage = ""
+				}
+			}
+		}
 	}
 	// Panel-requested reinstall report: only the current request
 	// id, forward transitions only (applyReinstallReport). A

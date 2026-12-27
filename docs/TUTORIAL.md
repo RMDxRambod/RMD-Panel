@@ -333,15 +333,15 @@ revocation does not work. Read [SECURITY.md](SECURITY.md) before enabling it.
 
 ## 8. Connect devices
 
-The subscriber sets **one number** — the server's IP — as their DNS. No app, no
+The subscriber sets the panel-shown DNS address(es): a real Primary/Secondary pair when `dns_pair_status` is `pair`, otherwise honestly single-address (`single`) with the second field blank on every device/network — never a repeated Primary, another node, or a public resolver. No app, no
 profile, no VPN. The **Connect Guide** tab (`/guide`) generates per-platform
 instructions you can paste straight into a chat.
 
 | Platform | Where to set it |
 | :--- | :--- |
 | **Windows 10/11** | Settings → Network → Ethernet/Wi-Fi → Hardware properties → DNS server assignment → Manual → IPv4, preferred `8.8.8.8` replaced by `<server-IP>`. |
-| **PlayStation 4/5** | Settings → Network → Settings → Set Up Internet → Custom → IP Auto, DHCP Host Do Not Specify, DNS Manual: Primary `<server-IP>`, Secondary `<server-IP>` (or leave secondary blank). |
-| **Xbox Series X/S** | Settings → General → Network Settings → Advanced Settings → DNS Settings → Manual, both fields `<server-IP>`. |
+| **PlayStation 4/5** | Settings → Network → Settings → Set Up Internet → Custom → IP Auto, DHCP Host Do Not Specify, DNS Manual: Primary `<server-IP>`, Secondary only the distinct second address shown by the panel (leave blank when single-address; never repeat the Primary). |
+| **Xbox Series X/S** | Settings → General → Network Settings → Advanced Settings → DNS Settings → Manual, Primary `<server-IP>`, Secondary only if shown (blank when single-address; never repeat the Primary). |
 | **Nintendo Switch** | System Settings → Internet → Change Settings → DNS Settings → Manual, Primary `<server-IP>`. |
 | **Android (Private DNS / DoT)** | Settings → Network → Private DNS → "custom" → `dns.example.com` — uses **port 853**, encrypted. The hostname, not the IP. |
 | **iOS / iPadOS** | A DoH profile, or a plain DNS IP under Settings → Wi-Fi → ⓘ → Configure DNS. |

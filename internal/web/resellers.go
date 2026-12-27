@@ -1461,12 +1461,36 @@ func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resell
 	if err := ws.checkResellerClientCaps(reseller, in, nil, now); err != nil {
 		return nil, err
 	}
+	// Round 22: a reseller may register the buyer's public IP
+	// manually at creation (host parity) — the portal form sends
+	// allowed_ips, older callers the singular ip. Validate BEFORE
+	// provisioning so a bad/private/over-cap/duplicate address
+	// creates nothing (no ownerless user, no billing row). The
+	// IP mutex serialises duplicate-check + save across tenants:
+	// two resellers claiming one address must not both win.
+	rawIPs := append([]string(nil), in.AllowedIPs...)
+	if strings.TrimSpace(in.IP) != "" {
+		rawIPs = append(rawIPs, in.IP)
+	}
+	ips, err := normalizeClientIPs(rawIPs, in.effectiveMaxClients())
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) > 0 {
+		resellerClientIPMu.Lock()
+		defer resellerClientIPMu.Unlock()
+		for _, ip := range ips {
+			if found, _ := ws.db.IPOwner(ip, ""); found {
+				return nil, errDuplicateClientIP
+			}
+		}
+	}
 	plan := in.ProfilePlan
 	if plan == "" {
 		plan = "gaming"
 	}
 	client, err := ws.clients.ProvisionClient(service.CreateClientRequest{
-		Name: strings.TrimSpace(in.Name), Days: in.Days, IP: in.IP,
+		Name: strings.TrimSpace(in.Name), Days: in.Days,
 		TrafficLimitGB: in.TrafficLimitGB, CustomPolicies: in.CustomPolicies,
 		ProfilePlan: plan, Note: in.Note,
 	})
@@ -1499,6 +1523,7 @@ func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resell
 	raw.OwnerResellerID = reseller.ID
 	raw.NodeID = in.NodeID
 	raw.MaxClients = in.effectiveMaxClients()
+	raw.AllowedIPs = ips
 	// Expiry cap: legacy expiry and/or purchased offer end.
 	if capAt := ws.resellerClientExpiryCap(reseller, now); capAt > 0 {
 		capTime := time.Unix(capAt, 0)
@@ -1675,6 +1700,46 @@ func (ws *WebServer) mutateOwnClient(reseller *database.Reseller, id string, fn 
 
 var errInvalidClientIP = errors.New("IP معتبر نیست یا از سقف تعداد کلاینت بیشتر است")
 
+// errPrivateClientIP is the host panel's exact wording: a router/LAN
+// address can never be the source the node sees, so registering it
+// would silently serve nobody.
+var errPrivateClientIP = errors.New("IP باید IP عمومی اینترنت باشد، نه آدرس داخلی روتر مثل 192.168؛ نود فقط IP عمومی را می‌بیند")
+
+// errDuplicateClientIP never names the owning account (isolation:
+// another tenant's user stays invisible, only the conflict shows).
+var errDuplicateClientIP = errors.New("این IP قبلاً برای اشتراک دیگری ثبت شده است؛ اول از آن اشتراک حذفش کنید یا IP دیگری بگذارید")
+
+// resellerClientIPMu serialises manual-IP duplicate-check + save
+// across resellers (create and edit). Lock order: per-reseller cap
+// lock -> this mutex; nothing takes it the other way round.
+var resellerClientIPMu sync.Mutex
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+var benchmarkingPrefix = netip.MustParsePrefix("198.18.0.0/15")
+
+func isNonPublicClientIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsPrivate() || addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() || addr.IsUnspecified() ||
+		(addr.Is4() && (cgnatPrefix.Contains(addr) ||
+			benchmarkingPrefix.Contains(addr)))
+}
+
+// normalizeIPDigits maps Persian/Arabic digits to ASCII (typed IPs
+// on a Persian keyboard), like the host panel's normalize_digits.
+func normalizeIPDigits(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '۰' && r <= '۹':
+			return '0' + (r - '۰')
+		case r >= '٠' && r <= '٩':
+			return '0' + (r - '٠')
+		}
+		return r
+	}, s)
+}
+
 func normalizeClientIPs(in []string, cap int) ([]string, error) {
 	if cap < 1 {
 		cap = 1
@@ -1684,11 +1749,15 @@ func normalizeClientIPs(in []string, cap int) ([]string, error) {
 		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
 			return r == ',' || r == ';' || r == ' ' || r == '\n' || r == '\t'
 		}) {
-			addr, err := netip.ParseAddr(strings.TrimSpace(part))
-			if err != nil {
+			addr, err := netip.ParseAddr(strings.Trim(
+				normalizeIPDigits(strings.TrimSpace(part)), "[]"))
+			if err != nil || addr.Zone() != "" {
 				return nil, errInvalidClientIP
 			}
-			v := addr.String()
+			if isNonPublicClientIP(addr) {
+				return nil, errPrivateClientIP
+			}
+			v := addr.Unmap().String()
 			found := false
 			for _, x := range out {
 				if x == v {
@@ -1707,7 +1776,9 @@ func normalizeClientIPs(in []string, cap int) ([]string, error) {
 }
 
 func writeMutateClientErr(w http.ResponseWriter, err error) {
-	if errors.Is(err, errInvalidClientIP) {
+	if errors.Is(err, errInvalidClientIP) ||
+		errors.Is(err, errPrivateClientIP) ||
+		errors.Is(err, errDuplicateClientIP) {
 		httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1971,6 +2042,29 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 		if err := ws.checkResellerClientCaps(reseller, in, client, now); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		// Round 22: manual IPs on edit get the same duplicate
+		// fence as create (another tenant's address must not be
+		// claimable by editing), checked before the mutation
+		// under the cross-tenant IP mutex. Private/router
+		// addresses are refused inside normalizeClientIPs.
+		if present("allowed_ips") {
+			ips, err := normalizeClientIPs(
+				in.AllowedIPs, in.effectiveMaxClients())
+			if err != nil {
+				writeMutateClientErr(w, err)
+				return
+			}
+			if len(ips) > 0 {
+				resellerClientIPMu.Lock()
+				defer resellerClientIPMu.Unlock()
+				for _, ip := range ips {
+					if found, _ := ws.db.IPOwner(ip, client.ID); found {
+						writeMutateClientErr(w, errDuplicateClientIP)
+						return
+					}
+				}
+			}
 		}
 		if err := ws.settleResellerBilling(reseller.ID, now); err != nil {
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)

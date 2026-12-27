@@ -1,3 +1,17 @@
+# RMD PANEL v1.0.72
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.72
+
+- **503 و database_busy heartbeat بسته شد**: پاسخ پنل Retry-After می‌دهد، نود با backoff دوباره تلاش می‌کند و خطای گذرای کهنه دیگر نود serving را برای همیشه ناسالم نشان نمی‌دهد. پیام قدیمی downgrade refused و directive آپدیت پاک‌نشده هم در هر دو پنل اصلاح شدند.
+- **جفت DNS در همهٔ شبکه‌ها و دستگاه‌ها معتبر شد**: Secondary هرگز تکرار Primary، نود دیگر یا ریزالور عمومی نیست. اگر سرور نود IPv4 دوم واقعی داشته باشد و DNS روی آن سرویس بدهد، همان آدرس دوم همان نود Secondary می‌شود؛ اگر آدرس دوم واقعی وجود ندارد تحویل صادقانه تک‌آدرس است و راهنما می‌گوید فقط Primary وارد و خانهٔ دوم خالی گذاشته شود.
+- **IP دستی زیرنماینده کامل شد**: نماینده هنگام ساخت کاربر IP دستی می‌گذارد، IP خصوصی داخلی روتر با خطای روشن رد می‌شود و سقف دستگاه و جداسازی نماینده‌ها حفظ می‌شود.
+- **دور بیست‌ودوم ممیزی**: بای‌پس تم، atomicity بکاپ و broadcast، chunking ربات، وب‌هوک، CSV، فرانت، API، مینی‌اپ و چند مسیر پول و تحویل اصلاح و تست رگرسیون گرفتند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.72: heartbeat database_busy/503 now carries Retry-After with node backoff, and stale transient errors no longer keep a serving node unhealthy forever; stale downgrade/update directives are cleared in both panels. DNS pairs are valid on every network/device: Secondary is never a duplicate, another node, or a public resolver — it is a real second serving address of the same node when one exists, otherwise delivery is honestly single-address with clear guidance. Resellers can set manual IPs at client creation with private-router-IP rejection, device caps, and isolation. Round 22 audit fixes cover theme sanitization, backup/broadcast atomicity, bot chunking, webhooks, CSV, frontend, API, and mini-app paths. The node install command is unchanged.
+
 # RMD PANEL v1.0.71
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

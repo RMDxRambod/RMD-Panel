@@ -1227,9 +1227,24 @@ type clientWire struct {
 	SubscriptionURL string `json:"subscription_url"`
 	DNSPrimary      string `json:"dns_primary"`
 	DNSSecondary    string `json:"dns_secondary"`
-	IPPassword      string `json:"ip_password"`
-	Username        string `json:"username"`
-	ClientLimit     int    `json:"client_limit"`
+	// DNSPairStatus: pair | single | none (round 22). "single"
+	// means only one address exists — dns_secondary is empty
+	// and must stay blank on every device/network.
+	DNSPairStatus string `json:"dns_pair_status"`
+	IPPassword    string `json:"ip_password"`
+	Username      string `json:"username"`
+	ClientLimit   int    `json:"client_limit"`
+}
+
+// apiPairStatus names the honest delivery state (round 22).
+func apiPairStatus(primary, secondary string) string {
+	if primary == "" {
+		return "none"
+	}
+	if secondary == "" || secondary == primary {
+		return "single"
+	}
+	return "pair"
 }
 
 // apiPublicResolverIPs mirrors internal/web's public-resolver set
@@ -1270,6 +1285,9 @@ type deliveryResolver struct {
 	// modes: reseller id -> node mode (owner filter, round 18).
 	modes    map[string]string
 	fallback string // master public IP; master-owned/no-node only
+	// fallbackSecondary: built-in node's second address while
+	// it really serves (round 22).
+	fallbackSecondary string
 }
 
 func (a *API) newDeliveryResolver() *deliveryResolver {
@@ -1280,6 +1298,7 @@ func (a *API) newDeliveryResolver() *deliveryResolver {
 	}
 	if a.settings != nil {
 		r.fallback, _ = a.settings.Endpoint()
+		r.fallbackSecondary = a.settings.AdvertisedSecondaryIP()
 	}
 	if a.db != nil {
 		if gateways, err := a.db.ListGateways(); err == nil {
@@ -1301,14 +1320,15 @@ func (a *API) newDeliveryResolver() *deliveryResolver {
 	return r
 }
 
-// pair applies the one Secondary rule (round 18, same as
-// internal/web dnsPairResolver): Secondary is an alternate
-// address of the SAME node serving this client, or a repeat of
-// the Primary — never another node's address, never the master
-// address for a reseller-owned client, never a public resolver
-// or a private/LAN address. A disabled/unapproved serving node
-// (or a disabled logical node, or another reseller's node) is
-// not advertised at all.
+// pair applies the one Secondary rule (round 22, same as
+// internal/web dnsPairResolver): Secondary is a DIFFERENT proven
+// address of the SAME node serving this client, else empty
+// (leave the router's second DNS field blank) — never a repeat
+// of the Primary, never another node's address, never the
+// master address for a reseller-owned client, never a public
+// resolver or a private/LAN address. A disabled/unapproved
+// serving node (or a disabled logical node, or another
+// reseller's node) is not advertised at all.
 func (r *deliveryResolver) pair(c *database.Client) (string, string) {
 	if c != nil && c.NodeID != "" {
 		node := r.nodes[c.NodeID]
@@ -1337,28 +1357,44 @@ func (r *deliveryResolver) pair(c *database.Client) (string, string) {
 				return "", ""
 			}
 		}
-		var ips []string
-		seen := map[string]bool{}
-		for _, v := range []string{g.ServerIP, g.LastReportedIP, g.GuidePrimary} {
-			if ip := apiUsableNodeIP(v); ip != "" && !seen[ip] {
-				seen[ip] = true
-				ips = append(ips, ip)
+		// Only proven addresses of this gateway: an operator-typed
+		// guide value could name another node and must not leak.
+		// The reported secondary (round 22) is the real second
+		// address of this same node while it serves there.
+		serverIP := apiUsableNodeIP(g.ServerIP)
+		reportedIP := apiUsableNodeIP(g.LastReportedIP)
+		if sec := apiUsableNodeIP(g.LastReportedSecondaryIP); sec != "" {
+			primary := reportedIP
+			if primary == "" || primary == sec {
+				primary = serverIP
 			}
+			if primary != "" && primary != sec {
+				return primary, sec
+			}
+			return primary, ""
 		}
-		if len(ips) == 0 {
+		primary := serverIP
+		if primary == "" {
+			primary = reportedIP
+		}
+		if primary == "" {
 			return "", ""
 		}
-		secondary := ips[0]
-		if len(ips) > 1 {
-			secondary = ips[1]
+		for _, cand := range []string{reportedIP, serverIP} {
+			if cand != "" && cand != primary {
+				return primary, cand
+			}
 		}
-		return ips[0], secondary
+		return primary, ""
 	}
 	if c != nil && c.OwnerResellerID != "" {
 		return "", ""
 	}
 	if p := apiUsableNodeIP(r.fallback); p != "" {
-		return p, p
+		if sec := apiUsableNodeIP(r.fallbackSecondary); sec != "" && sec != p {
+			return p, sec
+		}
+		return p, ""
 	}
 	return "", ""
 }
@@ -1395,7 +1431,8 @@ func (a *API) wireClientWith(r *http.Request, view service.ClientView, res *deli
 	return clientWire{
 		ClientView: view, SubscriptionURL: subURL,
 		DNSPrimary: primary, DNSSecondary: secondary,
-		IPPassword: ipPassword, Username: view.Name,
+		DNSPairStatus: apiPairStatus(primary, secondary),
+		IPPassword:    ipPassword, Username: view.Name,
 		ClientLimit: view.MaxClients,
 	}
 }

@@ -310,26 +310,39 @@ class SecondaryResolverTest(Round18Base):
                 "fd00::1", "fe80::1", "::1"):
             self.assertEqual(master._own_dns_value(value), "",
                              value)
-            self.assertEqual(self.pair(guide_secondary=value)[1],
-                             "203.0.113.5", value)
+            # Round 22: a rejected typed Secondary becomes
+            # empty (honest single-address), never the Primary
+            # repeated.
+            self.assertEqual(self.pair(guide_secondary=value),
+                             ("203.0.113.5", ""), value)
 
     def test_dead_second_node_not_used_online_preferred(self):
+        # Round 22: another node is NEVER the Secondary -- dead
+        # or online, it does not serve this client. Only a
+        # distinct second address of the SAME node completes
+        # the pair; otherwise honest single-address.
         old = int(time.time()) - 86400
         self.add_gateway("gw-dead", "203.0.113.6", heartbeat=old,
                          created=self.clock[0] + 1, node=True)
-        self.assertEqual(self.pair()[1], "203.0.113.5")
+        self.assertEqual(self.pair(), ("203.0.113.5", ""))
         self.add_gateway("gw-live", "203.0.113.7",
                          heartbeat=int(time.time()),
                          created=self.clock[0] + 2)
-        self.assertEqual(self.pair()[1], "203.0.113.7")
+        self.assertEqual(self.pair(), ("203.0.113.5", ""))
+        self.assertEqual(
+            self.pair(last_reported_secondary_ip="203.0.113.9"),
+            ("203.0.113.5", "203.0.113.9"))
 
     def test_serving_preferred_over_heartbeat_only(self):
+        # Round 22: serving/heartbeat state of OTHER nodes is
+        # irrelevant -- their addresses are never handed out
+        # as this client's Secondary.
         now = int(time.time())
         self.add_gateway("gw-hb", "203.0.113.6", heartbeat=now,
                          created=self.clock[0] + 1)
         self.add_gateway("gw-serve", "203.0.113.7", heartbeat=now,
                          created=self.clock[0] + 2, node=True)
-        self.assertEqual(self.pair()[1], "203.0.113.7")
+        self.assertEqual(self.pair(), ("203.0.113.5", ""))
 
     def test_guide_form_rejects_public_and_private(self):
         for value in ("1.1.1.1", "192.168.1.1",
@@ -589,9 +602,14 @@ class FrontEndTest(Round18Base):
         html = master._reg_password_note(
             self.panel_app, conn, user, "fa")
         conn.close()
+        # Round 22: Primary copy is the node's proven IP (the
+        # domain is not plain DNS), and there is no Secondary
+        # row/copy to repeat it -- single-address is labelled.
         self.assertIn('aria-label="Primary DNS"', html)
-        self.assertIn('data-copy="gw.example.com"', html)
+        self.assertNotIn('data-copy="gw.example.com"', html)
         self.assertIn('data-copy="203.0.113.5"', html)
+        self.assertNotIn('aria-label="Secondary DNS"', html)
+        self.assertIn("تک‌آدرس", html)
 
     def test_search_enter_and_select_labels_in_shell(self):
         body = self.client.get("/admin/sales?tab=texts")["body"]

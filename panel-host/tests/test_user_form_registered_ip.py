@@ -70,18 +70,15 @@ class UserFormRegisteredIpTest(unittest.TestCase):
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         return client
 
-    def test_create_forms_have_no_registered_ip_input(self):
+    def test_create_forms_have_registered_ip_input(self):
+        # Round 22: manual IP at creation, like the server portal.
         for path, client in (("/admin/users", self.client),
                              ("/admin/nodes", self.client)):
             body = client.get(path)["body"]
-            self.assertNotIn('name="registered_ip"', body, path)
-            self.assertNotIn("IPهای ثبت‌شده (با کاما)", body, path)
-            self.assertNotIn(
-                "Registered IPs (comma-separated)", body, path)
+            self.assertIn('name="registered_ip"', body, path)
         rc = self.make_reseller()
         body = rc.get("/reseller/users")["body"]
-        self.assertNotIn('name="registered_ip"', body)
-        self.assertNotIn("IPهای ثبت‌شده (با کاما)", body)
+        self.assertIn('name="registered_ip"', body)
 
     def test_create_and_edit_set_submitted_ip(self):
         resp = self.client.post_form("/admin/nodes/users/new", {

@@ -228,8 +228,18 @@ class ResourcesTest(ApiBase):
         data = json.loads(self.client.request(
             "GET", "/api/v2/gateways/gw1", headers=auth)["body"]
         )["data"]
+        # Round 22: plain DNS Primary is the node's proven IP,
+        # not the domain; no distinct second address of the
+        # same node means honest single-address (Secondary
+        # empty, never the Primary repeated / another node /
+        # a public resolver). public_ip stays suppressed
+        # behind the domain.
         self.assertEqual(data["gateway"]["dns_primary"],
-                         "dns.example.org")
+                         "203.0.113.7")
+        self.assertEqual(data["gateway"]["dns_secondary"], "")
+        self.assertEqual(data["gateway"]["dns_pair_status"],
+                         "single")
+        self.assertEqual(data["gateway"]["public_ip"], "")
         self.assertNotIn("credential", json.dumps(data))
         data = json.loads(self.client.request(
             "GET", "/api/v1/plans", headers=auth)["body"])["data"]

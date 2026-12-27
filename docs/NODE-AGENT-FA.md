@@ -93,7 +93,9 @@ nodeهای منطقی (tenantها) **bind جداگانه روی همان IP/port
 {
   "join_code": "…", "instance_id": "node-…", "mode": "gateway",
   "name": "…", "version": "v…", "bind_ip": "203.0.113.10",
-  "public_ip": "203.0.113.10", "domain": "gw.example.com",
+  "public_ip": "203.0.113.10",
+  "secondary_public_ip": "203.0.113.11",
+  "domain": "gw.example.com",
   "ports": {"dns": 53, "http": 80, "https": 443}
 }
 ```
@@ -119,7 +121,7 @@ nodeهای منطقی (tenantها) **bind جداگانه روی همان IP/port
 
 ### Heartbeat — `POST /api/node/heartbeat`
 
-بدنه: `node_id`، `instance_id`، `mode`، `version`، `bind_ip`، `public_ip`،
+بدنه: `node_id`، `instance_id`، `mode`، `version`، `bind_ip`، `public_ip`، `secondary_public_ip` (فقط وقتی DNS ساده روی آدرس دوم همان میزبان واقعاً سرویس می‌دهد؛ نبودنش یعنی پنل Secondary قبلی را پاک و تحویل را تک‌آدرس اعلام می‌کند)،
 `domain`، `ports`، `state`، `enabled`، `serving`، `config_version` اعمال‌شده،
 `health` (وضعیت، خطای آخر، وضعیت هر tenant)، `usage` کلی از شمارنده‌های
 واقعی هسته (کوئری DNS، رلهٔ فعال/کل، بایت ارسالی/دریافتی، کش، CPU/RAM،
@@ -272,3 +274,20 @@ DoT ‏(853) و DoH ‏(8443) اختیاری‌اند و فقط با `tls.cert_f
   جهت)، مصرف کاربر تجمعیِ ذخیره‌شده + pending؛ کوئری DNS به‌ازای tenant از
   آمار همان tenant. `boot_id` ری‌استارت شمارنده‌های since-boot را مشخص
   می‌کند.
+
+## آدرس دوم DNS همان نود (جفت واقعی، دور ۲۲)
+
+برای اینکه در همهٔ شبکه‌ها و دستگاه‌ها جفت Primary/Secondary معتبر تحویل داده شود، یک IPv4 عمومی دوم به **همان سرور نود** اضافه کنید و در `node.json` تنظیم کنید:
+
+```json
+{
+  "secondary_bind_ip": "203.0.113.11",
+  "secondary_public_ip": "203.0.113.11"
+}
+```
+
+- `secondary_bind_ip` آدرسی است که روی خود میزبان assign شده و DNS ساده (UDP+TCP پورت ۵۳) روی آن هم bind می‌شود. پشت NAT، `secondary_public_ip` فرم عمومی آن است؛ فقط یکی را بدهید، دیگری همان فرض می‌شود.
+- آدرس دوم باید با `bind_ip`/`public_ip` متفاوت باشد؛ تکراری صریحاً رد می‌شود.
+- UDP+TCP پورت ۵۳ را برای آدرس دوم در فایروال باز کنید و نود را ری‌استارت کنید.
+- نود فقط وقتی هر دو listener آدرس دوم واقعاً بالا باشند `secondary_public_ip` را در join/heartbeat گزارش می‌کند و پنل همان را Secondary تحویل می‌دهد. اگر آدرس هنوز assign نشده یا bind شکست بخورد، Primary سالم می‌ماند، Secondary تبلیغ نمی‌شود و تحویل صادقانه «تک‌آدرس» است؛ هرگز تکرار Primary، نود دیگر یا ریزالور عمومی داده نمی‌شود.
+- نصب مجدد/آپدیت با همان دستور نصب فعلی این دو فیلد را حفظ می‌کند؛ دستور نصب عوض نشده است.

@@ -8,7 +8,7 @@ import type { SalesPlan } from '../../../api/types'
 import { errText, gamingOnlyPlans, profileLabel, useSalesBot } from '../../../lib/panel'
 import { LoadError } from '../../../components/ui'
 import CapInput from '../../../components/CapInput'
-import { fmtNum, fmtUnixDateTime, localeNumberProps, statusLabel } from '../../../lib/locale'
+import { fmtNum, fmtUnixDateTime, localeNumberProps, statusLabel, localeNumberParserProps } from '../../../lib/locale'
 
 // Sales bot (Settings > Sales bot, also the "Orders / Sales bot" nav entry):
 // connection, plans & prices, card-to-card payment, then bot texts folded
@@ -652,8 +652,8 @@ export default function SalesBotSection({ part = 'all' }: { part?: SalesBotPart 
           <Space wrap align="center">
             <Switch checked={Boolean(cfgForm.trial_enabled)} onChange={(v) => cfgSet('trial_enabled', v)} aria-label={L('Trial', 'تست رایگان')} />
             <Typography.Text>{L('Trial', 'تست رایگان')}</Typography.Text>
-            <InputNumber value={cfgForm.trial_days === null ? null : Number(cfgForm.trial_days ?? 1)} min={0} step={1} precision={0} addonAfter={L('days', 'روز')} onChange={(v) => cfgSet('trial_days', typeof v === 'number' ? v : null)} aria-label={L('Trial duration (days)', 'مدت تست (روز)')} />
-            <InputNumber value={cfgForm.trial_quota_gb === null ? null : Number(cfgForm.trial_quota_gb ?? 0)} min={0} addonAfter="GB" onChange={(v) => cfgSet('trial_quota_gb', typeof v === 'number' ? v : null)} aria-label={L('Trial volume (GB, 0 = unlimited)', 'حجم تست (گیگ، ۰ = نامحدود)')} />
+            <InputNumber {...localeNumberParserProps} value={cfgForm.trial_days === null ? null : Number(cfgForm.trial_days ?? 1)} min={0} step={1} precision={0} addonAfter={L('days', 'روز')} onChange={(v) => cfgSet('trial_days', typeof v === 'number' ? v : null)} aria-label={L('Trial duration (days)', 'مدت تست (روز)')} />
+            <InputNumber {...localeNumberParserProps} value={cfgForm.trial_quota_gb === null ? null : Number(cfgForm.trial_quota_gb ?? 0)} min={0} addonAfter="GB" onChange={(v) => cfgSet('trial_quota_gb', typeof v === 'number' ? v : null)} aria-label={L('Trial volume (GB, 0 = unlimited)', 'حجم تست (گیگ، ۰ = نامحدود)')} />
             <Select
               aria-label={L('Trial profile', 'پروفایل تست')}
               value="gaming"

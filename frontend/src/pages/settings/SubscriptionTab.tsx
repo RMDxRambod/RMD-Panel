@@ -1,4 +1,5 @@
 import { App, Button, Card, Form, Input, InputNumber, Popconfirm, Space, Switch, Typography, Upload } from 'antd'
+import { localeNumberParserProps } from '../../lib/locale'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -75,7 +76,7 @@ export default function SubscriptionTab() {
           <Input dir="ltr" value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="sub.example.com" />
         </Form.Item>
         <Form.Item label={t('settings.subscription.port')} help={t('settings.subscription.portHelp')}>
-          <InputNumber min={0} max={65535} value={port} onChange={setPort} style={{ width: 140 }} />
+          <InputNumber {...localeNumberParserProps} min={0} max={65535} value={port} onChange={setPort} style={{ width: 140 }} />
         </Form.Item>
         <Form.Item label={t('settings.subscription.portalTitle')} help={fa ? 'حداکثر ۶۴ نویسه (سقف سرور)' : 'At most 64 characters (server limit)'}>
           <Input value={title} onChange={(e) => setTitle(e.target.value)} maxLength={64} showCount />

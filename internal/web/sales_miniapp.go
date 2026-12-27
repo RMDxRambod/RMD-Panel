@@ -1169,6 +1169,7 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		if primary, secondary := dnsResolver.pair(client); primary != "" {
 			entry["dns_primary"] = primary
 			entry["dns_secondary"] = secondary
+			entry["dns_pair_status"] = dnsPairStatus(primary, secondary)
 		}
 		entry["registered_ips"] = client.AllowedIPs
 		entry["auto_renew"] = sub.AutoRenew

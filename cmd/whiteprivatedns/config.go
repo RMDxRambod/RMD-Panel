@@ -61,13 +61,16 @@ type AccessConfig struct {
 // writes) and the legacy "sni_proxy" spelling.
 type fileConfig struct {
 	Server *struct {
-		PublicIP      *string `json:"public_ip"`
-		BindHost      *string `json:"bind_host"`
-		WebPort       *int    `json:"web_port"`
-		AdminUsername *string `json:"admin_username"`
-		AdminPassword *string `json:"admin_password"`
-		APIKey        *string `json:"api_key"`
-		APIBind       *string `json:"api_bind"`
+		PublicIP *string `json:"public_ip"`
+		// SecondaryPublicIP: second address of this same server
+		// for a real DNS pair (round 22).
+		SecondaryPublicIP *string `json:"secondary_public_ip"`
+		BindHost          *string `json:"bind_host"`
+		WebPort           *int    `json:"web_port"`
+		AdminUsername     *string `json:"admin_username"`
+		AdminPassword     *string `json:"admin_password"`
+		APIKey            *string `json:"api_key"`
+		APIBind           *string `json:"api_bind"`
 	} `json:"server"`
 	DNS *struct {
 		Enabled       *bool     `json:"enabled"`
@@ -121,6 +124,9 @@ func applyConfigFile(path string, server *database.ServerSettings, dns *database
 	if s := cfg.Server; s != nil {
 		if s.PublicIP != nil {
 			server.PublicIP = *s.PublicIP
+		}
+		if s.SecondaryPublicIP != nil {
+			server.SecondaryPublicIP = *s.SecondaryPublicIP
 		}
 		if s.BindHost != nil {
 			server.BindHost = *s.BindHost

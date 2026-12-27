@@ -54,8 +54,12 @@ type JoinRequest struct {
 	Version    string `json:"version"`
 	BindIP     string `json:"bind_ip"`
 	PublicIP   string `json:"public_ip"`
-	Domain     string `json:"domain,omitempty"`
-	Hostname   string `json:"hostname,omitempty"`
+	// SecondaryPublicIP is reported only while plain DNS really
+	// serves on the node's second address (round 22); empty
+	// means this node has no second address to deliver.
+	SecondaryPublicIP string `json:"secondary_public_ip,omitempty"`
+	Domain            string `json:"domain,omitempty"`
+	Hostname          string `json:"hostname,omitempty"`
 	// The node-generated identity the admin approves: Ed25519 public key,
 	// its SHA-256 fingerprint, and a CSR for an issued certificate.
 	PublicKey      string `json:"public_key,omitempty"`
@@ -105,22 +109,26 @@ func (r *JoinResponse) credentialValue() string {
 }
 
 type HeartbeatRequest struct {
-	NodeID         string         `json:"node_id"`
-	InstanceID     string         `json:"instance_id"`
-	Mode           Mode           `json:"mode"`
-	Name           string         `json:"name,omitempty"`
-	Version        string         `json:"version"`
-	Arch           string         `json:"arch,omitempty"`
-	BindIP         string         `json:"bind_ip"`
-	PublicIP       string         `json:"public_ip"`
-	Domain         string         `json:"domain,omitempty"`
-	Hostname       string         `json:"hostname,omitempty"`
-	KeyFingerprint string         `json:"key_fingerprint,omitempty"`
-	Ports          map[string]int `json:"ports"`
-	State          string         `json:"state"`
-	Enabled        bool           `json:"enabled"`
-	Serving        bool           `json:"serving"`
-	ConfigVersion  int64          `json:"config_version"` // last successfully applied
+	NodeID     string `json:"node_id"`
+	InstanceID string `json:"instance_id"`
+	Mode       Mode   `json:"mode"`
+	Name       string `json:"name,omitempty"`
+	Version    string `json:"version"`
+	Arch       string `json:"arch,omitempty"`
+	BindIP     string `json:"bind_ip"`
+	PublicIP   string `json:"public_ip"`
+	// SecondaryPublicIP: see JoinRequest. Panels store it as the
+	// proven alternate address of this same gateway and clear it
+	// when a heartbeat stops reporting it.
+	SecondaryPublicIP string         `json:"secondary_public_ip,omitempty"`
+	Domain            string         `json:"domain,omitempty"`
+	Hostname          string         `json:"hostname,omitempty"`
+	KeyFingerprint    string         `json:"key_fingerprint,omitempty"`
+	Ports             map[string]int `json:"ports"`
+	State             string         `json:"state"`
+	Enabled           bool           `json:"enabled"`
+	Serving           bool           `json:"serving"`
+	ConfigVersion     int64          `json:"config_version"` // last successfully applied
 	// ConfigHash is the panel's stable hash of the applied
 	// snapshot (round 6): matching it lets the panel answer
 	// without re-sending the full config.
@@ -129,7 +137,7 @@ type HeartbeatRequest struct {
 	Usage        NodeUsage     `json:"usage"`
 	Tenants      []TenantUsage `json:"tenants,omitempty"`
 	Alerts       []string      `json:"alerts,omitempty"`
-	UpdateStatus string        `json:"update_status,omitempty"`
+	UpdateStatus string        `json:"update_status"`
 	// ReinstallStatus reports a panel-requested reinstall back to
 	// the panel that asked (contract in reinstall.go).
 	ReinstallStatus *ReinstallStatus `json:"reinstall_status,omitempty"`
@@ -161,9 +169,9 @@ type TransportReport struct {
 	DoHRunning bool   `json:"doh_running"`
 	DoTRunning bool   `json:"dot_running"`
 	Available  bool   `json:"available"`
-	Error      string `json:"error,omitempty"`
+	Error      string `json:"error"`
 	CertExpiry int64  `json:"cert_not_after,omitempty"`
-	ACMEStatus string `json:"acme_status,omitempty"`
+	ACMEStatus string `json:"acme_status"`
 	// Hostname is the gateway's shared DoT/Private-DNS hostname
 	// (round 20): one name + certificate for the whole gateway,
 	// reported to every panel so each panel shows the real
@@ -177,7 +185,7 @@ type HealthReport struct {
 	Serving       bool           `json:"serving"`
 	Enabled       bool           `json:"enabled"`
 	ConfigVersion int64          `json:"config_version"`
-	LastError     string         `json:"last_error,omitempty"`
+	LastError     string         `json:"last_error"`
 	UptimeSec     int64          `json:"uptime_sec"`
 	Tenants       []TenantStatus `json:"tenants,omitempty"`
 }
@@ -281,7 +289,8 @@ type HeartbeatResponse struct {
 	Reinstall *ReinstallDirective `json:"reinstall,omitempty"`
 	// Benchmark is a panel-requested upstream benchmark directive
 	// for this connection (contract in benchmark.go).
-	Benchmark *BenchmarkDirective `json:"benchmark,omitempty"`
+	Benchmark         *BenchmarkDirective `json:"benchmark,omitempty"`
+	RetryAfterSeconds int                 `json:"retry_after_seconds,omitempty"`
 }
 
 // heartbeatIntervalSec accepts both field-name variants.
@@ -452,6 +461,19 @@ func (e *heartbeatFailClosedError) blockedState() string {
 	}
 }
 
+// heartbeatTransientError is a 429/5xx panel answer (for example
+// database_busy) with the panel's Retry-After. The node keeps
+// serving cached config and retries on that short cadence
+// instead of backing off to five minutes and reading offline /
+// DoT-not-ready long after the panel recovered.
+type heartbeatTransientError struct {
+	err        error
+	retryAfter time.Duration
+}
+
+func (e *heartbeatTransientError) Error() string { return e.err.Error() }
+func (e *heartbeatTransientError) Unwrap() error { return e.err }
+
 func failClosedHeartbeat(code int, resp *HeartbeatResponse) error {
 	status, msg := "", ""
 	if resp != nil {
@@ -581,17 +603,40 @@ func validateBaseURL(raw string) error {
 	return fmt.Errorf("panel_url must be https (got scheme %q)", u.Scheme)
 }
 
-func (c *centralClient) post(ctx context.Context, path, bearer string, payload, out any) (int, error) {
+func parseRetryAfter(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		if secs > 300 {
+			secs = 300
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if when, err := http.ParseTime(raw); err == nil {
+		d := time.Until(when)
+		if d > 0 {
+			if d > 5*time.Minute {
+				d = 5 * time.Minute
+			}
+			return d
+		}
+	}
+	return 0
+}
+
+func (c *centralClient) post(ctx context.Context, path, bearer string, payload, out any) (int, time.Duration, error) {
 	if err := validateBaseURL(c.baseURL); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
 	if err != nil {
-		return 0, fmt.Errorf("build central request: %w", err)
+		return 0, 0, fmt.Errorf("build central request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "RMD-NODE/"+version.Display())
@@ -613,23 +658,24 @@ func (c *centralClient) post(ctx context.Context, path, bearer string, payload, 
 	if err != nil {
 		// The error may carry the URL (host) but never the payload, so
 		// the join code / credential cannot leak through it.
-		return 0, fmt.Errorf("could not reach central service: %w", err)
+		return 0, 0, fmt.Errorf("could not reach central service: %w", err)
 	}
 	defer resp.Body.Close()
+	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return resp.StatusCode, fmt.Errorf("central service answered HTTP %d redirect to %q; set panel_url to the final panel address (redirects are not followed on the management channel)", resp.StatusCode, resp.Header.Get("Location"))
+		return resp.StatusCode, retryAfter, fmt.Errorf("central service answered HTTP %d redirect to %q; set panel_url to the final panel address (redirects are not followed on the management channel)", resp.StatusCode, resp.Header.Get("Location"))
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
-		return resp.StatusCode, fmt.Errorf("read central response: %w", err)
+		return resp.StatusCode, retryAfter, fmt.Errorf("read central response: %w", err)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		return resp.StatusCode, fmt.Errorf("central service answered HTTP %d with an empty body", resp.StatusCode)
+		return resp.StatusCode, retryAfter, fmt.Errorf("central service answered HTTP %d with an empty body", resp.StatusCode)
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return resp.StatusCode, fmt.Errorf("central service answered HTTP %d with a non-JSON body", resp.StatusCode)
+		return resp.StatusCode, retryAfter, fmt.Errorf("central service answered HTTP %d with a non-JSON body", resp.StatusCode)
 	}
-	return resp.StatusCode, nil
+	return resp.StatusCode, retryAfter, nil
 }
 
 func centralRefusal(op string, code int, status, msg string) error {
@@ -654,7 +700,7 @@ func centralRefusal(op string, code int, status, msg string) error {
 // retried with the same code + instance_id (see contract note above).
 func (c *centralClient) Join(ctx context.Context, req JoinRequest) (*JoinResponse, error) {
 	var resp JoinResponse
-	code, err := c.post(ctx, "/api/node/join", "", req, &resp)
+	code, _, err := c.post(ctx, "/api/node/join", "", req, &resp)
 	if err != nil {
 		return nil, err
 	}
@@ -693,7 +739,7 @@ func (c *centralClient) Join(ctx context.Context, req JoinRequest) (*JoinRespons
 // the applied config_version is behind, the full versioned snapshot.
 func (c *centralClient) Heartbeat(ctx context.Context, cred *Credential, req HeartbeatRequest) (*HeartbeatResponse, error) {
 	var resp HeartbeatResponse
-	code, err := c.post(ctx, "/api/node/heartbeat", cred.Credential, req, &resp)
+	code, retryAfter, err := c.post(ctx, "/api/node/heartbeat", cred.Credential, req, &resp)
 	if err != nil {
 		// An auth-shaped refusal fails closed even when its body was
 		// empty or non-JSON (a deleted node behind a plain web server
@@ -703,6 +749,14 @@ func (c *centralClient) Heartbeat(ctx context.Context, cred *Credential, req Hea
 		if code == http.StatusUnauthorized || code == http.StatusForbidden ||
 			code == http.StatusNotFound {
 			return nil, failClosedHeartbeat(code, nil)
+		}
+		if code == http.StatusTooManyRequests || code >= 500 {
+			// Non-JSON 503 from an intermediary is still transient
+			// with a short retry, never the long offline backoff.
+			if retryAfter <= 0 {
+				retryAfter = 3 * time.Second
+			}
+			return nil, &heartbeatTransientError{err: err, retryAfter: retryAfter}
 		}
 		return nil, err
 	}
@@ -714,7 +768,16 @@ func (c *centralClient) Heartbeat(ctx context.Context, cred *Credential, req Hea
 	// be able to close the node with a stray decision-shaped body, and
 	// the cached config keeps serving until the panel answers properly.
 	if code == http.StatusTooManyRequests || code >= 500 {
-		return nil, centralRefusal("heartbeat", code, resp.Status, resp.Error)
+		if retryAfter <= 0 && resp.RetryAfterSeconds > 0 {
+			retryAfter = time.Duration(resp.RetryAfterSeconds) * time.Second
+		}
+		if retryAfter <= 0 {
+			retryAfter = 3 * time.Second
+		}
+		return nil, &heartbeatTransientError{
+			err:        centralRefusal("heartbeat", code, resp.Status, resp.Error),
+			retryAfter: retryAfter,
+		}
 	}
 	// Decision states arrive as a refusal status with a JSON body the
 	// agent must still act on (pending, rejected, disabled, expired,
@@ -797,7 +860,7 @@ func (e *RotateRefusal) Error() string {
 
 func (c *centralClient) rotateCredential(ctx context.Context, path, bearer string, req RotateCredentialRequest) (*RotateCredentialResponse, error) {
 	var resp RotateCredentialResponse
-	code, err := c.post(ctx, path, bearer, req, &resp)
+	code, _, err := c.post(ctx, path, bearer, req, &resp)
 	if err != nil {
 		if code != 0 {
 			// An HTTP answer with an unreadable body (an older

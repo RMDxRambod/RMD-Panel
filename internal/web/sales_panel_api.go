@@ -470,8 +470,18 @@ func csvSafe(v string) string {
 	if v == "" {
 		return v
 	}
+	// \v and \f are whitespace a spreadsheet may skip before a
+	// formula trigger, and '|' / '%' are formula/DDE triggers
+	// in their own right (round 22).
+	trimmed := strings.TrimLeft(v, " \t\r\n\v\f")
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@', '|', '%':
+			return "'" + v
+		}
+	}
 	switch v[0] {
-	case '=', '+', '-', '@', '\t', '\r':
+	case '\t', '\r', '\v', '\f':
 		return "'" + v
 	}
 	return v

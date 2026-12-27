@@ -123,6 +123,10 @@ interface GatewayRow extends NodeReinstallFields, NodeBenchmarkFields {
   status: string
   domain?: string
   server_ip?: string
+  last_reported_secondary_ip?: string
+  dns_primary?: string
+  dns_secondary?: string
+  dns_pair_status?: 'pair' | 'single' | 'none'
   version?: string
   usage_bytes?: number
   last_heartbeat_at?: number
@@ -853,6 +857,17 @@ export function Servers() {
                 {!g.is_internal && g.approval_status !== 'pending_approval' && (
                   <Space wrap>{deleteAction(g)}</Space>
                 )}
+                <Alert type={g.dns_pair_status === 'pair' ? 'success' : 'warning'} showIcon
+                  message={L(f,
+                    `جفت DNS این نود: Primary ${g.dns_primary || '—'} · Secondary ${g.dns_secondary || '—'} · وضعیت: ${g.dns_pair_status === 'pair' ? 'جفت واقعی' : g.dns_pair_status === 'single' ? 'تک‌آدرس (جفت کامل نیست)' : 'بدون آدرس'}`,
+                    `This node's DNS pair: Primary ${g.dns_primary || '—'} · Secondary ${g.dns_secondary || '—'} · status: ${g.dns_pair_status === 'pair' ? 'real pair' : g.dns_pair_status === 'single' ? 'single-address (not a full pair)' : 'no address'}`)}
+                  description={g.dns_pair_status === 'pair' ? undefined : L(f,
+                    g.is_internal
+                      ? 'برای جفت واقعی در همهٔ شبکه‌ها: یک IPv4 عمومی دوم به همین سرور اضافه کنید، در تنظیمات ← عمومی «آدرس دوم DNS همین سرور» واردش کنید، UDP+TCP پورت ۵۳ را باز کنید و پنل را ری‌استارت کنید. تا آن موقع خانهٔ دوم در همهٔ دستگاه‌ها خالی می‌ماند؛ Primary تکرار نمی‌شود و DNS عمومی/نود دیگر داده نمی‌شود.'
+                      : 'برای جفت واقعی در همهٔ شبکه‌ها: یک IPv4 عمومی دوم به همین سرور نود اضافه کنید، در node.json نود secondary_bind_ip (و در صورت NAT، secondary_public_ip) را با همان آدرس دوم تنظیم کنید، UDP+TCP پورت ۵۳ را باز کنید و نود را ری‌استارت کنید؛ بعد از heartbeat بعدی پنل آن را به‌عنوان Secondary تحویل می‌دهد. تا آن موقع خانهٔ دوم در همهٔ دستگاه‌ها خالی می‌ماند؛ Primary تکرار نمی‌شود و DNS عمومی/نود دیگر داده نمی‌شود.',
+                    g.is_internal
+                      ? 'For a real pair on every network: add a second public IPv4 to this same server, enter it under Settings → General as the second DNS address, open UDP+TCP 53, and restart the panel. Until then the second field stays blank on every device; the Primary is never repeated and no public DNS/other node is handed out.'
+                      : 'For a real pair on every network: add a second public IPv4 to this same node server, set secondary_bind_ip in the node node.json (plus secondary_public_ip behind NAT) to that second address, open UDP+TCP 53, and restart the node; after the next heartbeat the panel delivers it as Secondary. Until then the second field stays blank on every device; the Primary is never repeated and no public DNS/other node is handed out.')} />
                 {!g.is_internal && (
                   <Space direction="vertical" size={8} style={{ width: '100%' }}>
                     <Space wrap>

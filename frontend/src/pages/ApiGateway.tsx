@@ -9,7 +9,7 @@ import CopyButton from '../components/CopyButton'
 import { LoadError } from '../components/ui'
 import ReauthModal, { type Reauth } from '../components/ReauthModal'
 import { errText, useConfig } from '../lib/panel'
-import { fmtUnixDateTime } from '../lib/locale'
+import { fmtUnixDateTime, localeNumberParserProps } from '../lib/locale'
 
 const mask = (k: string) => (k.length > 14 ? `${k.slice(0, 10)}${'•'.repeat(24)}` : '•'.repeat(24))
 
@@ -443,7 +443,7 @@ function ScopedKeysCard() {
             options={API_SCOPES.map((s) => ({ value: s, label: s }))}
             placeholder={L('scopes', 'دسترسی‌ها')}
           />
-          <InputNumber value={rate} min={1} max={10000} status={rate === null ? 'error' : undefined}
+          <InputNumber {...localeNumberParserProps} value={rate} min={1} max={10000} status={rate === null ? 'error' : undefined}
             aria-invalid={rate === null || undefined} aria-label={L('Rate limit (requests/minute)', 'سقف درخواست در دقیقه')}
             onChange={(v) => setRate(typeof v === 'number' ? v : null)} addonAfter={L('/min', 'در دقیقه')} />
           <Button type="primary" loading={create.isPending} disabled={scopes.length === 0 || rate === null || create.isPending} onClick={() => { if (!create.isPending && rate !== null) setReauthFor({ kind: 'create' }) }}>
@@ -543,7 +543,7 @@ function ScopedKeysCard() {
           </div>
           <div>
             <Typography.Text>{L('Rate limit (requests/minute)', 'سقف درخواست در دقیقه')}</Typography.Text>
-            <InputNumber
+            <InputNumber {...localeNumberParserProps}
               value={editRate}
               min={0}
               max={10000}

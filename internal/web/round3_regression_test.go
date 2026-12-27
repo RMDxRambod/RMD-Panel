@@ -349,6 +349,9 @@ func TestGatewayJoinRotateDirectiveRejectRound3(t *testing.T) {
 	// version, and when it reports the rolled-back failure.
 	for _, tc := range []struct{ version, status string }{
 		{"2.0.0", ""},
+		// Round 22: node passed the target via another panel;
+		// directive and its downgrade note both clear.
+		{"2.0.1", "failed: update 2.0.0 is not newer than running 2.0.1; downgrade refused"},
 		{"1.0.0", "failed-rolled-back:2.0.0"},
 	} {
 		gw, _ = ws.db.GetGateway(gwID)
@@ -367,6 +370,9 @@ func TestGatewayJoinRotateDirectiveRejectRound3(t *testing.T) {
 		gw, _ = ws.db.GetGateway(gwID)
 		if gw.UpdateVersion != "" {
 			t.Fatalf("directive not cleared after %v: %+v", tc, gw)
+		}
+		if tc.version == "2.0.1" && gw.UpdateStatus != "" {
+			t.Fatalf("stale downgrade status kept: %q", gw.UpdateStatus)
 		}
 	}
 }

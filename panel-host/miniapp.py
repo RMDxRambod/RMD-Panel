@@ -254,6 +254,21 @@ _EN_MESSAGES = {
         "The panel free trial was already used.",
     "🎁 تست رایگان پنل فعال شد.": "🎁 Panel free trial activated.",
     "اول پنل بسازید.": "Create a panel first.",
+    "لینک پرداخت آماده است؛ فقط همین لینک را پرداخت کنید.":
+        "The payment link is ready; press the pay button.",
+    "لینک پرداخت تازه ساخته شد؛ فقط همین لینک را پرداخت کنید و لینک‌های قبلی را پرداخت نکنید.":
+        "A fresh payment link was created; only this link is valid.",
+    "✅ قوانین قبول شد.": "✅ Rules accepted.",
+    "دسترسی شما محدود شده است.": "Your access is restricted.",
+    "درخواست نامعتبر است.": "The request is not valid.",
+    "کلید تکرار درخواست لازم است؛ مینی‌اپ را دوباره باز کنید.":
+        "A request key is required; reopen the mini-app.",
+    "✅ پرداخت و تحویل انجام شد.":
+        "✅ Payment and delivery completed.",
+    "لینک پرداخت این سفارش ساخته نشد؛ سفارش شما سر جایش است، از بخش سفارش‌ها «ادامه پرداخت» را بزنید.":
+        "The payment link could not be created; your order is intact, press continue payment in orders.",
+    "درخواست قبلی هنوز در حال انجام است؛ کمی بعد دوباره تلاش کنید.":
+        "The previous request is still running; try again shortly.",
 }
 _EN_PATTERNS = (
     (r"برای خرید اول در کانال‌های ربات عضو شوید: (.+)",
@@ -971,8 +986,8 @@ class MiniApp:
             if user["node_id"] else None
         _gateway = master.get_gateway(
             conn, _node["gateway_id"]) if _node else None
-        # Secondary: second node's IP, else this node's IP
-        # repeated -- never a public resolver.
+        # Round 22: Secondary is the distinct second address
+        # of this same node, else empty + single-address note.
         dns_primary, dns_secondary = master.gateway_dns_pair(
             _gateway, conn=conn,
             reseller_id=(self.scope if self.scope != MAIN
@@ -1002,6 +1017,13 @@ class MiniApp:
             "subscription_url": url,
             "dns_primary": dns_primary,
             "dns_secondary": dns_secondary,
+            "dns_pair_status": master.dns_pair_status(
+                dns_primary, dns_secondary),
+            "single_dns_note": (
+                master.single_dns_note(lang == "en")
+                if master.dns_pair_status(
+                    dns_primary, dns_secondary) == "single"
+                else ""),
             "reg_password": password,
             "ip_register_no_password": no_password,
             "auto_renew": bool(user["auto_renew"])
@@ -3472,7 +3494,7 @@ function vSubs(){
   '<button class="danger" aria-label="'+esc(t("deleteIpAria",{ip:ip}))+'" onclick="confirmDeleteIp(\\''+s.id+'\\',\\''+esc(ip)+'\\')">'+t("delete")+'</button></div>').join("")
   :'<p class="muted">—</p>')+
  (s.dns_primary?'<span class="muted">Primary DNS</span><div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(s.dns_primary)+'</span><button class="ghost" aria-label="Copy Primary DNS" onclick="copySub(\\''+s.id+'\\',\\'dns_primary\\')">'+t("copyLink")+'</button></div>':"")+
- (s.dns_secondary?'<span class="muted">Secondary DNS</span><div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(s.dns_secondary)+'</span><button class="ghost" aria-label="Copy Secondary DNS" onclick="copySub(\\''+s.id+'\\',\\'dns_secondary\\')">'+t("copyLink")+'</button></div>':"")+
+ (s.dns_secondary?'<span class="muted">Secondary DNS</span><div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(s.dns_secondary)+'</span><button class="ghost" aria-label="Copy Secondary DNS" onclick="copySub(\\''+s.id+'\\',\\'dns_secondary\\')">'+t("copyLink")+'</button></div>' :(s.dns_primary&&s.single_dns_note?'<p class="muted" role="note">'+esc(s.single_dns_note)+'</p>':""))+
  '<span class="muted">'+t("subLink")+'</span><div class="mono">'+esc(s.subscription_url)+'</div>'+
  '<div class="row"><button class="ghost" onclick="copySub(\\''+s.id+'\\',\\'subscription_url\\')">'+t("copyLink")+'</button>'+
  '<a class="btn-link ghost" href="'+esc(s.subscription_url)+'" target="_blank" rel="noopener">'+t("open")+'</a></div>'+

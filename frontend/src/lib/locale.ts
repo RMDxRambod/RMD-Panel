@@ -20,11 +20,20 @@ export const parseLocaleNumber = (v: string | undefined): number | null => {
   const cleaned = String(v ?? '')
     .replace(/[۰-۹]/g, (c) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(c)))
     .replace(/[٠-٩]/g, (c) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(c)))
-    .replace(/[٫،]/g, '.')
-    .replace(/[^0-9.-]/g, '')
-  if (!cleaned || cleaned === '-' || cleaned === '.') return null
+    .replace(/٫/g, '.')
+    .replace(/[،,\s_٬]/g, '')
+  // Strict: "1e5" is invalid input, never 15; letters or a
+  // second sign/dot reject instead of being stripped away.
+  // An explicit leading '+' is a real sign ("+5" is 5).
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(cleaned)) return null
   const n = Number(cleaned)
   return Number.isFinite(n) ? n : null
+}
+
+// Parser-only variant for fields without a locale formatter:
+// Persian digits still parse instead of bouncing the field.
+export const localeNumberParserProps = {
+  parser: (v: string | undefined) => parseLocaleNumber(v) as unknown as number,
 }
 
 export const localeNumberProps = (fa: boolean) => ({

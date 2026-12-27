@@ -97,6 +97,7 @@ type v2ClientDTO struct {
 	SubscriptionURL string `json:"subscription_url"`
 	DNSPrimary      string `json:"dns_primary"`
 	DNSSecondary    string `json:"dns_secondary"`
+	DNSPairStatus   string `json:"dns_pair_status"`
 	IPPassword      string `json:"ip_password"`
 	Username        string `json:"username"`
 	ClientLimit     int    `json:"client_limit"`
@@ -629,6 +630,7 @@ func (a *API) v2ViewToDTOWith(r *http.Request, c service.ClientView, res *delive
 	}
 	dto.SubscriptionURL, dto.DNSPrimary, dto.DNSSecondary, dto.IPPassword =
 		a.deliveryFieldsWith(r, &c.Client, res)
+	dto.DNSPairStatus = apiPairStatus(dto.DNSPrimary, dto.DNSSecondary)
 	dto.Username = c.Name
 	dto.ClientLimit = c.MaxClients
 	return dto

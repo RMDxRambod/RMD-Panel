@@ -837,8 +837,17 @@ class ApiParityRound5Test(unittest.TestCase):
         data = json.loads(resp["body"])["data"]
         # exactly what integrations/examples read
         self.assertTrue(data["subscription_url"].startswith("http"))
-        self.assertEqual(data["dns_primary"], "dns.example.org")
-        self.assertEqual(data["dns_secondary"], "203.0.113.7")
+        # Round 22: Primary is the node's proven IP (domain is
+        # not a numeric plain-DNS address); with no distinct
+        # second address of the same node, Secondary is empty
+        # and delivery is honestly single-address -- never a
+        # repeat, another node, or a public resolver. The
+        # separate public_ip field stays suppressed behind
+        # the domain.
+        self.assertEqual(data["dns_primary"], "203.0.113.7")
+        self.assertEqual(data["dns_secondary"], "")
+        self.assertEqual(data["dns_pair_status"], "single")
+        self.assertEqual(data["public_ip"], "")
         self.assertTrue(data["ip_password"])
         self.assertEqual(data["client_limit"], 2)
         self.assertEqual(data["max_clients"], 2)
@@ -868,7 +877,9 @@ class ApiParityRound5Test(unittest.TestCase):
         client = json.loads(resp["body"])["client"]
         self.assertEqual(client["subscription_url"], "")
         self.assertEqual(client["ip_password"], "")
-        self.assertEqual(client["dns_primary"], "dns.example.org")
+        self.assertEqual(client["dns_primary"], "203.0.113.7")
+        self.assertEqual(client["dns_secondary"], "")
+        self.assertEqual(client["dns_pair_status"], "single")
         self.assertEqual(client["client_limit"], 1)
         # clients:write alone reads clients (write implies read of
         # its own resource) and sees the delivery fields...

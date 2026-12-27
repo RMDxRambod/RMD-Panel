@@ -234,21 +234,26 @@ type Gateway struct {
 	KeyFingerprint string `json:"key_fingerprint,omitempty"`
 	PublicKey      string `json:"public_key,omitempty"`
 
-	LastReportedDomain string  `json:"last_reported_domain,omitempty"`
-	LastReportedIP     string  `json:"last_reported_ip,omitempty"`
-	LastClientCount    int64   `json:"last_client_count,omitempty"`
-	UsageBytes         int64   `json:"usage_bytes,omitempty"`
-	LastReportedStatus string  `json:"last_reported_status,omitempty"`
-	LastHealthStatus   string  `json:"last_health_status,omitempty"`
-	LastHealthMessage  string  `json:"last_health_message,omitempty"`
-	LastError          string  `json:"last_error,omitempty"`
-	LastErrorAt        int64   `json:"last_error_at,omitempty"`
-	CPUPercent         float64 `json:"cpu_percent,omitempty"`
-	MemoryPercent      float64 `json:"memory_percent,omitempty"`
-	DiskPercent        float64 `json:"disk_percent,omitempty"`
-	DiskFreeMB         float64 `json:"disk_free_mb,omitempty"`
-	UptimeSeconds      int64   `json:"uptime_seconds,omitempty"`
-	StatsJSON          string  `json:"stats_json,omitempty"`
+	LastReportedDomain string `json:"last_reported_domain,omitempty"`
+	LastReportedIP     string `json:"last_reported_ip,omitempty"`
+	// LastReportedSecondaryIP is the SECOND address of this same
+	// gateway, reported only while plain DNS really serves there
+	// (round 22). Cleared by any heartbeat that stops reporting
+	// it, so a removed second address is never delivered.
+	LastReportedSecondaryIP string  `json:"last_reported_secondary_ip,omitempty"`
+	LastClientCount         int64   `json:"last_client_count,omitempty"`
+	UsageBytes              int64   `json:"usage_bytes,omitempty"`
+	LastReportedStatus      string  `json:"last_reported_status,omitempty"`
+	LastHealthStatus        string  `json:"last_health_status,omitempty"`
+	LastHealthMessage       string  `json:"last_health_message,omitempty"`
+	LastError               string  `json:"last_error,omitempty"`
+	LastErrorAt             int64   `json:"last_error_at,omitempty"`
+	CPUPercent              float64 `json:"cpu_percent,omitempty"`
+	MemoryPercent           float64 `json:"memory_percent,omitempty"`
+	DiskPercent             float64 `json:"disk_percent,omitempty"`
+	DiskFreeMB              float64 `json:"disk_free_mb,omitempty"`
+	UptimeSeconds           int64   `json:"uptime_seconds,omitempty"`
+	StatsJSON               string  `json:"stats_json,omitempty"`
 
 	ConfigVersion            int64  `json:"config_version"`
 	CacheFlushSeq            int64  `json:"cache_flush_seq,omitempty"`

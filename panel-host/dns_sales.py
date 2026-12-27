@@ -2944,14 +2944,20 @@ def process_auto_receipts(app, conn, transport=None):
     return done
 
 
+def _like_escape(text):
+    return text.replace("\\", "\\\\").replace(
+        "%", "\\%").replace("_", "\\_")
+
+
 def search_buyers(conn, scope, query, limit=10):
     query = (query or "").strip().lstrip("@").lower()
     if not query:
         return []
-    like = "%" + query + "%"
+    like = "%" + _like_escape(query) + "%"
     return conn.execute(
         "SELECT * FROM sales_bot_users WHERE scope=? AND "
-        "(telegram_user_id LIKE ? OR lower(username) LIKE ?) "
+        "(telegram_user_id LIKE ? ESCAPE '\\' OR "
+        "lower(username) LIKE ? ESCAPE '\\') "
         "ORDER BY updated_at DESC LIMIT ?",
         (scope, like, like, int(limit))).fetchall()
 
@@ -2962,12 +2968,13 @@ def search_orders(conn, scope, query, limit=10):
         query = query[4:]
     if not query:
         return []
-    like = "%" + query + "%"
+    like = "%" + _like_escape(query) + "%"
     return conn.execute(
         "SELECT * FROM sales_orders WHERE owner=? AND "
-        "(lower(id) LIKE ? OR telegram_user_id LIKE ? OR "
-        "lower(telegram_username) LIKE ? OR "
-        "lower(offer_title) LIKE ?) "
+        "(lower(id) LIKE ? ESCAPE '\\' OR "
+        "telegram_user_id LIKE ? ESCAPE '\\' OR "
+        "lower(telegram_username) LIKE ? ESCAPE '\\' OR "
+        "lower(offer_title) LIKE ? ESCAPE '\\') "
         "ORDER BY created_at DESC LIMIT ?",
         (scope, like, like, like, like, int(limit))).fetchall()
 
@@ -4531,8 +4538,9 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
         if node else None
     # gateway_dns_pair already falls back to last_reported_ip,
     # so bot delivery shows the same pair as every surface.
-    # Secondary is the second node's IP, else this node's IP
-    # repeated -- never a public resolver.
+    # Round 22: Secondary is the distinct second address of
+    # this same node, else empty + honest single-address note
+    # -- never a repeat, another node, or a public resolver.
     dns_addr, dns_secondary = master.gateway_dns_pair(
         gateway, conn=conn,
         reseller_id=(owner if owner and owner != MAIN
@@ -4564,6 +4572,8 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
         if dns_secondary:
             lines += ["Secondary DNS: <code>%s</code>"
                       % esc(dns_secondary)]
+        elif dns_addr:
+            lines += [master.single_dns_note(lang == "en")]
         lines += ["",
                   "لینک اشتراک را باز کنید و «ثبت IP من» را "
                   "بزنید؛ سپس DNS را روی دستگاه تنظیم کنید."
@@ -4595,6 +4605,8 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
         if dns_secondary:
             lines += ["Secondary DNS: <code>%s</code>"
                       % esc(dns_secondary)]
+        elif dns_addr:
+            lines += [master.single_dns_note(lang == "en")]
         lines += ["",
                   "Open the link and press “Register my IP”, "
                   "then set the DNS on your device."
@@ -5951,6 +5963,194 @@ def _localize_education(items, defaults_fa, defaults_en, lang):
                                item.get("body")), item))
             for item in items]
 
+def _utf16_len(text):
+    """Length in UTF-16 code units (Telegram's counting):
+    astral characters (most emoji) count as two."""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
+
+
+def _telegram_chunks(text, limit=4000):
+    """Split an over-long buyer text into Telegram-sized chunks.
+
+    Telegram caps a message at 4096 characters counted in
+    UTF-16 code units after HTML entities are parsed, so a
+    3000-emoji text (6000 units) or an ``&amp;``-heavy text
+    must be measured by visible length, not ``len(text)``.
+    Long welcome/rules/FAQ/custom texts (stored up to 8000
+    chars) used to exceed the cap and the whole screen --
+    including its buttons -- was rejected.
+
+    Splitting is line-aware, never cuts an entity or a tag,
+    and closes/reopens open markup (<b>, <a href=…>, …) at
+    chunk boundaries so every chunk is valid Telegram HTML.
+    """
+    text = text or ""
+    limit = max(2, int(limit))
+    tokens = []
+    for match in re.finditer(
+            r"</?[a-zA-Z][^>]*>"
+            r"|&(?:#\d+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);"
+            r"|[^<&]+|.", text, re.DOTALL):
+        raw = match.group(0)
+        if len(raw) > 1 and raw[0] == "<" and \
+                (raw[1].isalpha() or raw[1] == "/"):
+            name = re.match(r"</?([a-zA-Z][a-zA-Z0-9-]*)",
+                            raw).group(1).lower()
+            kind = "close" if raw.startswith("</") else \
+                "void" if raw.endswith("/>") else "open"
+            tokens.append((kind, raw, 0, name))
+        elif len(raw) > 2 and raw[0] == "&" and raw.endswith(";"):
+            tokens.append(("entity", raw,
+                           _utf16_len(html.unescape(raw)), ""))
+        else:
+            tokens.append(("text", raw, _utf16_len(raw), ""))
+    if sum(token[2] for token in tokens) <= 4096:
+        return [text]
+
+    chunks = []
+    current = []          # raw parts of the chunk being built
+    current_len = 0       # its visible UTF-16 length
+    stack = []            # (name, raw) open tags at its end
+    line = []             # tokens of the line being accumulated
+    line_len = 0
+    line_stack = []       # open tags at the end of that line
+
+    def closers(open_stack):
+        return "".join("</%s>" % name
+                       for name, _raw in reversed(open_stack))
+
+    def reopeners(open_stack):
+        return "".join(raw for _name, raw in open_stack)
+
+    def flush():
+        nonlocal current, current_len
+        if not current:
+            return
+        chunks.append("".join(current) + closers(stack))
+        current = [reopeners(stack)] if stack else []
+        current_len = 0
+
+    def hard_split_line():
+        """A single line longer than the limit: fill chunks
+        with it, cutting only between code points (never
+        inside an entity/tag, and not inside a grapheme
+        cluster when that can be avoided)."""
+        nonlocal current, current_len, stack
+        if current:
+            flush()
+        piece = []
+        piece_len = 0
+        piece_stack = list(stack)
+        prefix = reopeners(piece_stack)
+
+        def finish_piece():
+            nonlocal piece, piece_len, prefix
+            chunks.append(prefix + "".join(piece)
+                          + closers(piece_stack))
+            piece = []
+            piece_len = 0
+            prefix = reopeners(piece_stack)
+
+        glue = ("\u0300-\u036f\u200c\u200d\u20d0-\u20ff"
+                "\ufe00-\ufe0f\U0001f3fb-\U0001f3ff")
+        for kind, raw, visible, name in line:
+            if kind == "text":
+                rest = raw
+                while rest:
+                    room = limit - piece_len
+                    if room <= 0:
+                        finish_piece()
+                        continue
+                    take, used = "", 0
+                    for ch in rest:
+                        width = 2 if ord(ch) > 0xFFFF else 1
+                        if used + width > room:
+                            break
+                        take += ch
+                        used += width
+                    if not take:
+                        finish_piece()
+                        continue
+                    # Keep combining marks / ZWJ sequences /
+                    # variation selectors with their base.
+                    while len(take) > 1 and len(take) < len(rest) \
+                            and (re.match("[%s]" % glue,
+                                          rest[len(take)])
+                                 or take[-1] in "\u200c\u200d"):
+                        take = take[:-1]
+                    piece.append(take)
+                    piece_len += _utf16_len(take)
+                    rest = rest[len(take):]
+                    if rest:
+                        finish_piece()
+            elif kind == "entity":
+                if piece and piece_len + visible > limit:
+                    finish_piece()
+                piece.append(raw)
+                piece_len += visible
+            elif kind == "open":
+                piece_stack.append((name, raw))
+                piece.append(raw)
+            elif kind == "close":
+                for idx in range(len(piece_stack) - 1, -1, -1):
+                    if piece_stack[idx][0] == name:
+                        del piece_stack[idx:]
+                        break
+                piece.append(raw)
+            else:  # void
+                piece.append(raw)
+        # The last piece stays open: following lines may join it.
+        current = ([prefix] if prefix else []) + piece
+        current_len = piece_len
+        stack = piece_stack
+
+    def complete_line():
+        nonlocal current_len, stack, line, line_len, line_stack
+        if line_len > limit:
+            hard_split_line()
+        else:
+            separator = 1 if current else 0
+            if current and \
+                    current_len + separator + line_len > limit:
+                flush()
+                separator = 0
+            if separator:
+                current.append("\n")
+            current.extend(raw for _k, raw, _v, _n in line)
+            current_len += separator + line_len
+            stack = line_stack
+        line = []
+        line_len = 0
+        line_stack = list(stack)
+
+    for kind, raw, visible, name in tokens:
+        if kind == "text" and "\n" in raw:
+            segments = raw.split("\n")
+            for index, segment in enumerate(segments):
+                if index:
+                    complete_line()
+                if segment:
+                    line.append(("text", segment,
+                                 _utf16_len(segment), ""))
+                    line_len += _utf16_len(segment)
+            continue
+        if kind == "open":
+            line_stack.append((name, raw))
+        elif kind == "close":
+            for idx in range(len(line_stack) - 1, -1, -1):
+                if line_stack[idx][0] == name:
+                    del line_stack[idx:]
+                    break
+            else:
+                continue  # unmatched close: invalid HTML, drop
+        line.append((kind, raw, visible, name))
+        line_len += visible
+    complete_line()
+    if current:
+        chunks.append("".join(current) + closers(stack))
+    return chunks or [""]
+
+
 class DnsSalesBot:
     """Sales bot for one scope ('main' or a reseller id)."""
 
@@ -5989,11 +6189,20 @@ class DnsSalesBot:
 
     def send(self, token, chat_id, text, markup=None,
              effect_id=""):
+        chunks = _telegram_chunks(scrub_buyer_text(text))
+        if len(chunks) > 1:
+            result = None
+            for index, chunk in enumerate(chunks):
+                result = self.send(
+                    token, chat_id, chunk,
+                    markup if index == len(chunks) - 1 else None,
+                    effect_id if index == 0 else "")
+            return result
         # Buyer-copy scrubber on every outgoing message (and
         # button label): seller custom texts and broadcasts
         # ride this path, exactly like the server panel.
         payload = {"chat_id": chat_id,
-                   "text": scrub_buyer_text(text),
+                   "text": chunks[0],
                    "parse_mode": "HTML"}
         if markup is not None:
             payload["reply_markup"] = _scrub_markup(markup)
@@ -6042,6 +6251,15 @@ class DnsSalesBot:
         # behind with live buttons: its keyboard is stripped
         # once the new screen is out, so a stale tap cannot
         # restart/clear the flow the new screen started.
+        # Visible UTF-16 length, not len(text): an emoji-heavy
+        # screen under 4096 Python chars can still exceed
+        # Telegram's cap and fail the edit outright.
+        if len(_telegram_chunks(scrub_buyer_text(text))) > 1:
+            result = self.send(token, chat_id, text, markup,
+                               effect_id=effect_id)
+            if message_id:
+                self._strip_keyboard(token, chat_id, message_id)
+            return result
         if message_id and not (effect_id and not force_edit):
             try:
                 self.api(token, "editMessageText", {
@@ -6418,7 +6636,7 @@ class DnsSalesBot:
     def show_rules(self, conn, settings, token, chat_id, lang,
                    message_id=None):
         text = "%s\n\n%s" % (esc(welcome_text(settings, lang)),
-                             esc(rules_text(settings, lang)[:3500]))
+                             esc(rules_text(settings, lang)))
         markup = kb([btn(tr(lang, "accept"), "ds:rules:accept")])
         self.present(token, chat_id, text, markup, message_id)
 
@@ -10483,6 +10701,7 @@ class DnsSalesBot:
             return fail("فقط ادمین اصلی می‌تواند این کار را انجام دهد.")
         if state == "awaiting_broadcast":
             self.clear_session(conn, user_id)
+            conn.commit()
             sent = broadcast(self.app, conn, self.scope,
                              data.get("audience", "dns"), text,
                              transport=self.transport)
@@ -11828,6 +12047,11 @@ class DnsSalesBot:
         if state == "awaiting_broadcast" and \
                 self.is_admin(settings, user_id, conn):
             self.clear_session(conn, user_id)
+            # Commit our own session clear before the paced
+            # send loop: _broadcast_chunk must not commit a
+            # caller's pending writes, and holding the write
+            # lock across the broadcast starves heartbeat.
+            conn.commit()
             raw = message.get("text") or ""
             text = raw.strip() if isinstance(raw, str) else ""
             sent = broadcast(self.app, conn, self.scope,
@@ -12182,10 +12406,9 @@ class DnsSalesBot:
 
     def _charge_amount_message(self, conn, settings, token,
                                chat_id, lang, user, text):
-        digits = "".join(ch for ch in text.translate(
-            str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
-            if ch.isdigit())
-        amount = int(digits or 0)
+        # Strict: "100000.5" must not become 1000005 and
+        # "-100000" must not become +100000 (round 22).
+        amount = parse_amount_text(text) or 0
         cfg = settings.get("config") or {}
         if not cfg.get("pay_wallet", True) or \
                 not payment_methods(settings, "wallet"):
@@ -13307,6 +13530,9 @@ class DnsSalesBot:
                          effect_id=self._effect(settings,
                                                 "ticket"))
         elif action == "faq":
+            # No 3500-char truncation: FAQ is stored up to
+            # 8000 chars and present()/chunking delivers the
+            # whole text across messages, buttons on the last.
             _section = self.menu_section(
                 conn, parts[2] if len(parts) > 2 else "dns")
             _suffix = "" if _section == "dns" else ":panel"
@@ -13316,7 +13542,7 @@ class DnsSalesBot:
                 esc(faq_text(
                     settings, lang, _section,
                     no_password=master.ip_register_no_password(
-                        conn))[:3500]),
+                        conn))),
                 kb([btn("⬅️ آموزش استفاده"
                         if lang == "fa" else "⬅️ How to use",
                         "ds:education" + _suffix)],
@@ -13370,7 +13596,7 @@ class DnsSalesBot:
             self.send_section_banner(settings, token, chat_id,
                                      "rules")
             self.present(token, chat_id,
-                         esc(rules_text(settings, lang)[:3500]),
+                         esc(rules_text(settings, lang)),
                          kb([btn(tr(lang, "menu"), "ds:menu")]),
                          message_id)
         elif action == "adm":
@@ -14267,6 +14493,16 @@ def _broadcast_chunk(app, conn, scope, audience, text,
             "WHERE owner=? AND kind='dns' AND status='approved'",
             (scope,)).fetchall() if r[0] not in blocked]
     ids = sorted({str(i) for i in ids if str(i)})
+    # Never hold the write lock across the send loop -- but
+    # never commit the caller's transaction either: a pending
+    # caller write committed here could no longer roll back
+    # with the rest of the caller's unit. Callers therefore
+    # commit their own session/state writes before calling
+    # (bot broadcast prompt, scheduled-broadcast claim); this
+    # chunk only reads (autocommit SELECTs hold no snapshot
+    # once fetched), so with that contract no lock is held
+    # across the paced sends and no stale snapshot can turn
+    # the caller's post-broadcast write into database_busy.
     if cursor:
         ids = [i for i in ids if i > str(cursor)]
     bot = DnsSalesBot(app, scope, transport=transport)
@@ -16183,14 +16419,11 @@ def handle_discount_action(app, req, conn, owner, base,
         code = re.sub(r"[^A-Za-z0-9_-]", "",
                       (req.form.get("gift_code") or "")
                       .strip()).upper()
-        amount = max(0, int(re.sub(
-            r"\D", "", req.form.get("gift_amount") or "") or 0))
-        max_uses = max(1, int(re.sub(
-            r"\D", "", req.form.get("gift_max_uses") or "")
-            or 1))
-        valid_days = max(0, int(re.sub(
-            r"\D", "", req.form.get("gift_valid_days") or "")
-            or 0))
+        amount = parse_amount_text(req.form.get("gift_amount")) or 0
+        max_uses = max(1, parse_amount_text(
+            req.form.get("gift_max_uses")) or 1)
+        valid_days = parse_amount_text(
+            req.form.get("gift_valid_days")) or 0
         if not code or amount <= 0:
             return _sales_error(req, owner, base,
                                 "کد هدیه نامعتبر است.")
@@ -16212,20 +16445,17 @@ def handle_discount_action(app, req, conn, owner, base,
     if action == "new":
         code = re.sub(r"[^A-Za-z0-9_-]", "",
                       (req.form.get("code") or "").strip()).upper()
-        percent = max(0, min(100, int(re.sub(
-            r"\D", "", req.form.get("percent") or "") or 0)))
-        amount = max(0, int(re.sub(
-            r"\D", "", req.form.get("amount") or "") or 0))
-        max_uses = max(0, int(re.sub(
-            r"\D", "", req.form.get("max_uses") or "") or 0))
+        percent = max(0, min(100, parse_amount_text(
+            req.form.get("percent")) or 0))
+        amount = parse_amount_text(req.form.get("amount")) or 0
+        max_uses = parse_amount_text(req.form.get("max_uses")) or 0
         if not code or (percent == 0 and amount == 0):
             return _sales_error(req, owner, base,
                                 "کد تخفیف نامعتبر است.")
-        starts_in = max(0, int(re.sub(
-            r"\D", "", req.form.get("starts_in_days") or "")
-            or 0))
-        valid_days = max(0, int(re.sub(
-            r"\D", "", req.form.get("valid_days") or "") or 0))
+        starts_in = parse_amount_text(
+            req.form.get("starts_in_days")) or 0
+        valid_days = parse_amount_text(
+            req.form.get("valid_days")) or 0
         starts_at = app.now() + starts_in * 86400
         conn.execute(
             "INSERT INTO sales_discounts(id,owner,code,percent,"

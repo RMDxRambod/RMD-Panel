@@ -916,6 +916,16 @@ func main() {
 	// port answers /dns-query and the public portal routes, and never the
 	// admin namespace (Mantis v2.1.0 finding #1).
 	dnsServer := dns.NewServer(dnsHandler, tlsConfig, webServer.BuildDoHHandler(), serverSettings.BindHost, dnsSettings.Port, dnsSettings.DoTPort, dnsSettings.DoHPort)
+	// Round 22: a second address of this same server gets its
+	// own plain-DNS listener (best-effort) so delivery can be a
+	// real pair on every network. With a wildcard bind_host the
+	// primary listener already covers it.
+	if sec := serverSettings.GetSecondaryPublicIP(); sec != "" {
+		bind := serverSettings.BindHost
+		if bind != "" && bind != "0.0.0.0" && bind != "::" && bind != sec {
+			dnsServer.SetExtraBindHosts(sec)
+		}
+	}
 	dnsServer.SetTransportHostname(transportHost)
 	if dotHolder != nil {
 		dnsServer.SetDOTCertSource(dotHolder)
@@ -932,7 +942,7 @@ func main() {
 	// back to the panel pair. Set + rebind under the DNS server's own lock is
 	// what keeps the stored record and the live listeners the same fact.
 	webServer.SetSNISettings(sniSettings)
-	defaultEngine := &defaultNodeEngine{sni: sniServer, dns: dnsServer}
+	defaultEngine := &defaultNodeEngine{sni: sniServer, dns: dnsServer, settings: serverSettings}
 	webServer.SetDefaultNodeEngine(defaultEngine)
 	controlAdapter.defaultEngine = defaultEngine
 	webServer.SetDOTCertHolder(dotHolder, func(src *internalWeb.CertHolder) error {
@@ -976,7 +986,13 @@ func main() {
 	}
 
 	if dnsSettings.Enabled {
-		if err := dnsServer.Start(); err != nil {
+		startErr := dnsServer.Start()
+		// Round 22: publish the secondary verdict now (not at
+		// exit): advertised only if plain DNS really serves on
+		// the second address after this start attempt.
+		defaultEngine.syncSecondary()
+		if startErr != nil {
+			err := startErr
 			// A busy 53 (separate node already installed) must not
 			// crash-loop the panel: the web panel stays up, the
 			// default node shows offline with this error, and the

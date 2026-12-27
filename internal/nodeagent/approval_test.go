@@ -196,8 +196,8 @@ func TestHeartbeatReconnectKeepsServingCached(t *testing.T) {
 	agent.mu.Lock()
 	serving, state := agent.serving, agent.state
 	agent.mu.Unlock()
-	if !serving || state != "offline" {
-		t.Fatalf("offline node serving=%v state=%q", serving, state)
+	if !serving || state != "serving" {
+		t.Fatalf("cached-serving node serving=%v state=%q", serving, state)
 	}
 	if got := answerIP(queryDNS(t, cfg.DNSPort, "store.steampowered.com")); got != "127.0.0.1" {
 		t.Fatalf("offline DNS answer = %q", got)

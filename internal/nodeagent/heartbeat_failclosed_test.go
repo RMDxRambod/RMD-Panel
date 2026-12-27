@@ -206,8 +206,8 @@ func TestHeartbeatFailClosedClosesAndTransportKeepsServing(t *testing.T) {
 		if err := agent.heartbeatOnce(context.Background()); err == nil {
 			t.Fatalf("%s heartbeat succeeded, want transport error", tc.name)
 		}
-		if serving, st := state(); !serving || st != "offline" {
-			t.Fatalf("%s: serving=%v state=%q, want serving/offline", tc.name, serving, st)
+		if serving, st := state(); !serving || st != "serving" {
+			t.Fatalf("%s: serving=%v state=%q, want serving/serving", tc.name, serving, st)
 		}
 	}
 	agent.client.baseURL = "http://127.0.0.1:1"

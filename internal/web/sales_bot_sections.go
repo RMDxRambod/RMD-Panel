@@ -291,13 +291,13 @@ func (rt *salesBotRuntime) showSectionEducation(chatID int64, lang, section stri
 		"📚 <b>آموزش استفاده از اشتراک DNS</b>\n\n"+
 			"۱) لینک اشتراک‌تان را باز کنید؛ روی کارت تحویل و در «اشتراک‌های من» هست.\n"+
 			step2FA+
-			"۳) آدرس‌های DNS نمایش‌داده‌شده در لینک (Primary و Secondary) را روی کنسول، موبایل یا کامپیوترتان تنظیم کنید؛ راهنمای هر دستگاه داخل همان لینک آمده است.\n"+
+			"۳) آدرس(های) DNS نمایش‌داده‌شده در لینک را روی کنسول، موبایل یا کامپیوترتان تنظیم کنید؛ اگر Secondary نمایش داده نشده، اشتراک تک‌آدرس است و خانهٔ دوم در همهٔ دستگاه‌ها و شبکه‌ها خالی بماند (Primary تکرار نشود). راهنمای هر دستگاه داخل همان لینک آمده است.\n"+
 			"۴) اگر اینترنت یا آی‌پی‌تان عوض شد، دوباره وارد لینک شوید و آی‌پی جدید را ثبت کنید.\n\n"+
 			"اگر جایی گیر کردید، از بخش پشتیبانی همین ربات پیام بدهید.",
 		"📚 <b>How to use your DNS subscription</b>\n\n"+
 			"1) Open your subscription link; it is on the delivery card and under My subscriptions.\n"+
 			step2EN+
-			"3) Set the DNS addresses shown in the link (Primary and Secondary) on your console, mobile or PC; per-device steps are inside the link.\n"+
+			"3) Set the DNS address(es) shown in the link on your console, mobile or PC; if no Secondary is shown the subscription is single-address and the second field stays blank on every device and network (do not repeat the Primary). Per-device steps are inside the link.\n"+
 			"4) If your connection or IP changes, open the link again and register the new IP.\n\n"+
 			"If you get stuck, message support in this bot.")
 	if rt.ws.ownNodeMissing() {

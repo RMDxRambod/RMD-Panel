@@ -430,7 +430,14 @@ func (ws *WebServer) SetDNSPublicIPUpdater(update func(string)) {
 // masked until clicked, and builds the copy-paste curl snippets from it — and
 // there is no other route that hands it back.
 type serverSettingsView struct {
-	PublicIP          string `json:"public_ip"`
+	PublicIP string `json:"public_ip"`
+	// SecondaryPublicIP is the configured second address of
+	// this same server (round 22); SecondaryServing is the
+	// live verdict — configured-but-not-serving is never
+	// advertised and needs a restart after assignment.
+	SecondaryPublicIP string `json:"secondary_public_ip"`
+	SecondaryServing  bool   `json:"secondary_serving"`
+	DNSPairStatus     string `json:"dns_pair_status"`
 	BindHost          string `json:"bind_host"`
 	WebPort           int    `json:"web_port"`
 	AdminUsername     string `json:"admin_username"`
@@ -453,8 +460,19 @@ type serverSettingsView struct {
 // half-applied, and it deliberately carries no password verifier to copy.
 func (ws *WebServer) settingsView() serverSettingsView {
 	s := ws.settings.Snapshot()
+	status := "none"
+	if usableNodeIP(s.PublicIP) != "" {
+		status = "single"
+		if s.SecondaryServing && usableNodeIP(s.SecondaryPublicIP) != "" &&
+			usableNodeIP(s.SecondaryPublicIP) != usableNodeIP(s.PublicIP) {
+			status = "pair"
+		}
+	}
 	return serverSettingsView{
 		PublicIP:           s.PublicIP,
+		SecondaryPublicIP:  s.SecondaryPublicIP,
+		SecondaryServing:   s.SecondaryServing,
+		DNSPairStatus:      status,
 		BindHost:           s.BindHost,
 		WebPort:            s.WebPort,
 		AdminUsername:      s.AdminUsername,
@@ -1774,6 +1792,7 @@ func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"doh_ready":                   contract.DoHReady,
 		"dns_primary":                 dnsPrimary,
 		"dns_secondary":               dnsSecondary,
+		"dns_pair_status":             dnsPairStatus(dnsPrimary, dnsSecondary),
 		"public_doh_url":              ws.publicDoHURL(),
 		"ip_register_no_password":     ws.ipRegisterNoPassword(),
 		// Auth state for the settings panel's 2FA prompts: the snapshot type
@@ -2209,12 +2228,13 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 		dnsPrimary, dnsSecondary := ws.dnsPairForClient(nil, pubIP)
 		allowedPlans, _ := ws.allowedPlans()
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"clients":       ws.clientViewsFor(r, list),
-			"allow_all":     ws.clients.IsAllowAll(),
-			"public_ip":     pubIP,
-			"dns_primary":   dnsPrimary,
-			"dns_secondary": dnsSecondary,
-			"allowed_plans": allowedPlans,
+			"clients":         ws.clientViewsFor(r, list),
+			"allow_all":       ws.clients.IsAllowAll(),
+			"public_ip":       pubIP,
+			"dns_primary":     dnsPrimary,
+			"dns_secondary":   dnsSecondary,
+			"dns_pair_status": dnsPairStatus(dnsPrimary, dnsSecondary),
+			"allowed_plans":   allowedPlans,
 		})
 
 	case http.MethodPost:
@@ -2811,10 +2831,12 @@ func (ws *WebServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		var req struct {
-			PublicIP             string `json:"public_ip"`
-			APIBind              string `json:"api_bind"`
-			SessionIdleMinutes   *int   `json:"session_idle_minutes"`
-			IPRegisterNoPassword *bool  `json:"ip_register_no_password"`
+			PublicIP string `json:"public_ip"`
+			// Pointer: omitted = leave alone, "" = clear.
+			SecondaryPublicIP    *string `json:"secondary_public_ip"`
+			APIBind              string  `json:"api_bind"`
+			SessionIdleMinutes   *int    `json:"session_idle_minutes"`
+			IPRegisterNoPassword *bool   `json:"ip_register_no_password"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			// Swallowing this used to make a malformed body look like a successful
@@ -2850,6 +2872,25 @@ func (ws *WebServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "public_ip must be this server's own IP, not a public DNS resolver")
 			return
 		}
+		secondaryIP := ""
+		if req.SecondaryPublicIP != nil {
+			secondaryIP = strings.TrimSpace(*req.SecondaryPublicIP)
+			if secondaryIP != "" {
+				if usableNodeIP(secondaryIP) == "" {
+					httpx.WriteJSONError(w, http.StatusBadRequest, "secondary_public_ip must be a second public IPv4 address of this same server, not a public DNS resolver")
+					return
+				}
+				secondaryIP = usableNodeIP(secondaryIP)
+				effectivePrimary := publicIP
+				if effectivePrimary == "" {
+					effectivePrimary = ws.settings.GetPublicIP()
+				}
+				if secondaryIP == usableNodeIP(effectivePrimary) {
+					httpx.WriteJSONError(w, http.StatusBadRequest, "secondary_public_ip must differ from public_ip — a duplicate secondary is rejected by devices and networks")
+					return
+				}
+			}
+		}
 
 		apiBind := strings.TrimSpace(req.APIBind)
 		// Only these two are meaningful, and the value is load-bearing: the REST
@@ -2871,6 +2912,9 @@ func (ws *WebServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 				// must not blank out the advertised IP.
 				if publicIP != "" {
 					m.PublicIP = publicIP
+				}
+				if req.SecondaryPublicIP != nil {
+					m.SecondaryPublicIP = secondaryIP
 				}
 				if apiBind != "" {
 					m.APIBind = apiBind

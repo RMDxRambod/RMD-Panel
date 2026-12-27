@@ -328,11 +328,11 @@ class Advanced1032Test(unittest.TestCase):
         self.assertEqual(resp["status"], 200, resp["body"])
         data = json.loads(resp["body"])
         self.assertEqual(data["status"], "active")
-        self.assertEqual(data["dns"]["primary"], "dns.example.org")
-        # Single node: secondary repeats the node IP, never a
-        # public resolver.
-        self.assertEqual(data["dns"]["secondary"],
-                         "203.0.113.7")
+        # Round 22: typed guide hostname is not proof; the
+        # proven node IP is Primary, honest single-address.
+        self.assertEqual(data["dns"]["primary"], "203.0.113.7")
+        self.assertEqual(data["dns"]["secondary"], "")
+        self.assertEqual(data["dns"]["dns_pair_status"], "single")
         self.assertEqual(data["registered_ips"], ["198.51.100.5"])
         self.assertEqual(data["usage_bytes"], 1073741824)
         self.assertNotIn("sub_token", resp["body"])
@@ -490,15 +490,22 @@ class Advanced1032Test(unittest.TestCase):
         self.assertIn("cache_clear_requested", body)
         self.assertIn("لاگ رویدادها", body)
         # connection guide
+        # Round 22: unproven typed guide pair rejected.
         resp = self.client.post_form("/admin/advanced/guide/gw1", {
             "guide_primary": "dns1.example.org",
             "guide_secondary": "203.0.113.8",
             "guide_doh_url": "https://dns.example.org/dns-query",
             "guide_public_ip": "203.0.113.7"})
+        self.assertEqual(resp["status"], 400, resp["body"][:300])
+        resp = self.client.post_form("/admin/advanced/guide/gw1", {
+            "guide_primary": "203.0.113.7",
+            "guide_secondary": "",
+            "guide_doh_url": "https://dns.example.org/dns-query",
+            "guide_public_ip": "203.0.113.7"})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         body = self.advanced()
         self.assertIn("راهنمای اتصال ادمین", body)
-        self.assertIn("dns1.example.org", body)
+        self.assertIn("203.0.113.7", body)
         self.assertIn("https://dns.example.org/dns-query", body)
         resp = self.client.post_form("/admin/advanced/guide/gw1", {
             "guide_doh_url": "http://insecure.example.org/dns-query"})

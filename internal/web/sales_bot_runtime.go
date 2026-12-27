@@ -4164,8 +4164,8 @@ func (rt *salesBotRuntime) dnsLines(lang string, dnsClient *database.Client) []s
 	var out []string
 	seen := map[string]bool{}
 	add := func(label, value string) {
-		// Dedupe per label: Secondary legitimately repeats the
-		// Primary IP when there is no second node.
+		// Dedupe per label. Secondary is a distinct address of
+		// the same node or absent (round 22) — never a repeat.
 		if value == "" || seen[label+"\x00"+value] {
 			return
 		}
@@ -4175,7 +4175,11 @@ func (rt *salesBotRuntime) dnsLines(lang string, dnsClient *database.Client) []s
 	primary, secondary := rt.ws.dnsPairForClient(dnsClient, rt.ws.settings.GetPublicIP())
 	if primary != "" {
 		add("Primary DNS", primary)
-		add("Secondary DNS", secondary)
+		if secondary != "" {
+			add("Secondary DNS", secondary)
+		} else {
+			out = append(out, singleDNSNote(lang))
+		}
 	}
 	add("DoH", rt.ws.dohURLForClient(dnsClient))
 	host := rt.ws.resellerSubDomain(dnsClient)

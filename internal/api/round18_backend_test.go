@@ -53,8 +53,8 @@ func TestRound18DeliveryFields(t *testing.T) {
 		{"own no node no leak", cl(own.ID, ""), "", ""},
 		{"own on master node", cl(own.ID, "n-master"), "", ""},
 		{"private gateway IP", cl(own.ID, "n-priv"), "", ""},
-		{"master-mode master node", cl(mm.ID, "n-master"), "203.0.113.30", "203.0.113.30"},
-		{"master fallback repeat", cl("", ""), "203.0.113.99", "203.0.113.99"},
+		{"master-mode master node", cl(mm.ID, "n-master"), "203.0.113.30", ""},
+		{"master fallback single", cl("", ""), "203.0.113.99", ""},
 	}
 	for _, tc := range cases {
 		_, p, sec, _ := apiInst.deliveryFields(req, tc.client)

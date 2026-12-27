@@ -291,10 +291,11 @@ func TestReactionCatalogueComplete(t *testing.T) {
 func TestSecondaryDNSNeverPublicResolver(t *testing.T) {
 	ws, rt := sectionRuntime(t, "")
 	_ = rt
-	// No second node: secondary repeats the primary.
+	// Round 22: no second address of the same node means
+	// honest single-address delivery, never a repeat.
 	primary, secondary := ws.dnsPairForClient(nil, "203.0.113.10")
-	if primary != "203.0.113.10" || secondary != "203.0.113.10" {
-		t.Fatalf("pair = %q/%q, want repeat of primary", primary, secondary)
+	if primary != "203.0.113.10" || secondary != "" {
+		t.Fatalf("pair = %q/%q, want single-address", primary, secondary)
 	}
 	// A stored public resolver as the advertised IP is refused.
 	primary, secondary = ws.dnsPairForClient(nil, "1.1.1.1")
@@ -306,20 +307,23 @@ func TestSecondaryDNSNeverPublicResolver(t *testing.T) {
 		GuidePrimary: "8.8.8.8", GuideSecondary: "1.1.1.1",
 		GuideDoHURL: "https://cloudflare-dns.com/dns-query", GuidePublicIP: "9.9.9.9"}
 	ws.sanitizeGuideDNS(g)
-	if g.GuidePrimary != "203.0.113.10" || g.GuideSecondary != "203.0.113.10" {
+	if g.GuidePrimary != "203.0.113.10" || g.GuideSecondary != "" {
 		t.Fatalf("guide pair = %q/%q", g.GuidePrimary, g.GuideSecondary)
 	}
 	if g.GuideDoHURL != "" || isPublicResolver(g.GuidePublicIP) {
 		t.Fatalf("guide doh/public ip not repaired: %q %q", g.GuideDoHURL, g.GuidePublicIP)
 	}
-	// Round 18: a stored secondary is kept only when it is the
-	// serving node's alternate address (or the primary itself);
-	// any other node's address is replaced by a repeat.
+	// Round 22: a stored secondary is kept only when it is the
+	// serving node's distinct alternate address; a duplicate
+	// or any other node's address becomes empty.
 	if got := sanitizeSecondaryDNS("203.0.113.10", "198.51.100.7", "198.51.100.7"); got != "198.51.100.7" {
 		t.Fatalf("serving-node alternate secondary replaced: %q", got)
 	}
-	if got := sanitizeSecondaryDNS("203.0.113.10", "198.51.100.7", ""); got != "203.0.113.10" {
-		t.Fatalf("foreign secondary not replaced by repeat: %q", got)
+	if got := sanitizeSecondaryDNS("203.0.113.10", "198.51.100.7", ""); got != "" {
+		t.Fatalf("foreign secondary not cleared: %q", got)
+	}
+	if got := sanitizeSecondaryDNS("203.0.113.10", "203.0.113.10", ""); got != "" {
+		t.Fatalf("duplicate secondary not cleared: %q", got)
 	}
 	if got := sanitizeSecondaryDNS("203.0.113.10", "8.8.4.4", "198.51.100.7"); got != "198.51.100.7" {
 		t.Fatalf("public secondary not replaced by alternate: %q", got)
@@ -339,8 +343,9 @@ func TestPortalAndDeliverySecondary(t *testing.T) {
 	if strings.Contains(lines, "1.1.1.1") || strings.Contains(lines, "8.8.8.8") {
 		t.Fatalf("delivery card hands out a public resolver:\n%s", lines)
 	}
-	if !strings.Contains(lines, "Secondary") {
-		t.Fatalf("delivery card has no Secondary line:\n%s", lines)
+	if strings.Contains(lines, "Secondary DNS:") ||
+		!strings.Contains(lines, "تک‌آدرس") {
+		t.Fatalf("delivery card not honest single-address:\n%s", lines)
 	}
 	// Portal template carries no hard-coded public secondary.
 	src, err := os.ReadFile("portal.go")

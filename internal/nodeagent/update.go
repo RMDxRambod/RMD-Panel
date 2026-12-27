@@ -273,16 +273,55 @@ func (a *Agent) updateWorker(gate *updateGate) {
 			// status/key own the report, not this outcome.
 		case err != nil:
 			a.updateStatus = "failed: " + err.Error()
-			// Allow a later heartbeat to retry the same directive.
-			a.updateKey = ""
+			if isTerminalUpdateError(err) {
+				// Deterministic refusal (bad URL/version/SHA):
+				// retrying the same issuance every heartbeat only
+				// re-logs the same failure. Keep the key so this
+				// issuance runs once; a re-issue may retry.
+			} else {
+				// Allow a later heartbeat to retry the same directive.
+				a.updateKey = ""
+			}
 			log.Printf("[Node] update staging failed: %v", err)
 		default:
-			a.updateStatus = status
+			if strings.HasPrefix(status, "already on ") {
+				// Neutral terminal: the node is already at/past
+				// the target, so there is nothing to report.
+				// Storing it left a stale already-on status in
+				// every later heartbeat for the panel to keep
+				// as current health. The key stays, so the same
+				// issuance is not re-validated each heartbeat.
+				a.updateStatus = ""
+			} else {
+				a.updateStatus = status
+			}
 			log.Printf("[Node] update %s", status)
 		}
 		a.mu.Unlock()
 		a.writeStatus()
 	}
+}
+
+// isTerminalUpdateError reports deterministic directive defects
+// that no retry of the same issuance can fix. A checksum
+// mismatch is one: the downloaded official asset does not match
+// the directive's SHA-256, so re-downloading the same issuance
+// on every heartbeat only repeats the same mismatch (round 22).
+// A re-issue (new IssuedAt, corrected checksum) may retry.
+func isTerminalUpdateError(err error) bool {
+	msg := err.Error()
+	for _, frag := range []string{
+		"is not a release version", "sha256 malformed",
+		"update URL", "untrusted", "downgrade refused",
+		"checksum mismatch",
+		"not an ELF binary", "not an executable binary",
+		"architecture mismatch",
+	} {
+		if strings.Contains(msg, frag) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Agent) stageUpdate(ctx context.Context,
@@ -291,17 +330,33 @@ func (a *Agent) stageUpdate(ctx context.Context,
 	// the staged binary and its metadata.
 	a.updateMu.Lock()
 	defer a.updateMu.Unlock()
-	if err := validateUpdateURL(d.URL, d.Version); err != nil {
-		return "", err
-	}
+	// Validate the directive itself before any state shortcut
+	// (round 22): version, then checksum shape, then the
+	// official-asset URL bound to that version. The old order
+	// validated the URL against an unparsed version and let
+	// the already-on/rolled-back shortcuts mask a malformed
+	// checksum as a neutral success.
 	if _, ok := parseUpdateVersion(d.Version); !ok {
 		return "", fmt.Errorf("update version %q is not a release version", d.Version)
+	}
+	want := strings.ToLower(strings.TrimSpace(d.SHA256))
+	if len(want) != 64 {
+		return "", fmt.Errorf("update sha256 malformed")
+	}
+	if _, err := hex.DecodeString(want); err != nil {
+		return "", fmt.Errorf("update sha256 malformed")
+	}
+	if err := validateUpdateURL(d.URL, d.Version); err != nil {
+		return "", err
 	}
 	// Anti-downgrade vs the RUNNING binary first (fresh installs
 	// have no applied record to compare with).
 	if rv := runningVersion(); rv != "" {
 		if _, ok := parseUpdateVersion(rv); ok && !updateVersionNewer(d.Version, rv) {
-			return "", fmt.Errorf("update %s is not newer than running %s; downgrade refused", d.Version, rv)
+			// Already at/past the target (updated via another
+			// panel or reinstall): neutral, terminal, no failure
+			// note for the panel to keep as current health.
+			return "already on " + rv, nil
 		}
 	}
 	// Anti-downgrade: once an update has been applied, a panel may
@@ -314,13 +369,11 @@ func (a *Agent) stageUpdate(ctx context.Context,
 			return "", fmt.Errorf("applied update state is corrupt and was preserved; refusing to stage: %w", err)
 		}
 		if applied.Version != "" && !updateVersionNewer(d.Version, applied.Version) {
-			return "", fmt.Errorf("update %s is not newer than applied %s; downgrade refused",
-				d.Version, applied.Version)
+			return "already on " + applied.Version, nil
 		}
 	} else if !os.IsNotExist(err) {
 		return "", fmt.Errorf("read applied update state: %w", err)
 	}
-	want := strings.ToLower(strings.TrimSpace(d.SHA256))
 	if raw, err := readStateFileBounded(a.cfg.failedUpdateMeta(), 64<<10); err == nil {
 		var failed stagedUpdate
 		if err := json.Unmarshal(raw, &failed); err != nil {
@@ -339,12 +392,6 @@ func (a *Agent) stageUpdate(ctx context.Context,
 		// Oversized/non-regular/unreadable failed-state may
 		// hide the rolled-back issuance; refuse to stage.
 		return "", fmt.Errorf("read failed update state: %w", err)
-	}
-	if len(want) != 64 {
-		return "", fmt.Errorf("update sha256 malformed")
-	}
-	if _, err := hex.DecodeString(want); err != nil {
-		return "", fmt.Errorf("update sha256 malformed")
 	}
 	// Already staged and intact: nothing to download again.
 	// The binary checksum alone decides (round 11): when the

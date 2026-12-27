@@ -191,17 +191,28 @@ class Fixes1030Test(unittest.TestCase):
 
     # 2) one DNS pair everywhere -----------------------------------
     def test_gateway_dns_pair_helper(self):
+        # Round 22: Secondary is only a DIFFERENT proven address
+        # of the same node -- never a repeat of the Primary,
+        # never the (misleading, non-numeric) domain handed out
+        # as plain DNS, never a public resolver. One proven
+        # address is honest single-address delivery. The raw IP
+        # was already the Secondary behind a domain before
+        # round 22, so Primary=IP discloses nothing new; the
+        # separate public_ip field stays suppressed behind a
+        # domain (round 13).
         pair = master.gateway_dns_pair
         self.assertEqual(
             pair({"domain": "gw.example.com",
                   "server_ip": "203.0.113.5"}),
-            ("gw.example.com", "203.0.113.5"))
+            ("203.0.113.5", ""))
         self.assertEqual(
             pair({"domain": "", "server_ip": "203.0.113.5"}),
-            ("203.0.113.5", "203.0.113.5"))
+            ("203.0.113.5", ""))
+        # No proven IP at all: legacy hostname Primary only,
+        # Secondary still empty (never repeated).
         self.assertEqual(
             pair({"domain": "gw.example.com", "server_ip": ""}),
-            ("gw.example.com", "gw.example.com"))
+            ("gw.example.com", ""))
         self.assertEqual(pair({"domain": "", "server_ip": ""}),
                          ("", ""))
         self.assertEqual(pair(None), ("", ""))
@@ -212,22 +223,24 @@ class Fixes1030Test(unittest.TestCase):
             pair({"domain": "  gw.example.com  ",
                   "server_ip": "203.0.113.5",
                   "last_reported_ip": "198.51.100.7"}),
-            ("gw.example.com", "203.0.113.5"))
+            # Different proven address of the SAME gateway is
+            # the Secondary (server vs last reported).
+            ("203.0.113.5", "198.51.100.7"))
         self.assertEqual(
             pair({"domain": "   ",
                   "server_ip": " 203.0.113.5 ",
                   "last_reported_ip": "198.51.100.7"}),
-            ("203.0.113.5", "203.0.113.5"))
+            ("203.0.113.5", "198.51.100.7"))
         self.assertEqual(
             pair({"domain": " ", "server_ip": None,
                   "last_reported_ip": " 198.51.100.7 "}),
-            ("198.51.100.7", "198.51.100.7"))
+            ("198.51.100.7", ""))
         # Safe access: missing keys / None values in a dict, and
         # a Row whose query did not select every column.
         self.assertEqual(pair({}), ("", ""))
         self.assertEqual(
             pair({"last_reported_ip": "198.51.100.7"}),
-            ("198.51.100.7", "198.51.100.7"))
+            ("198.51.100.7", ""))
         mem = sqlite3.connect(":memory:")
         mem.row_factory = sqlite3.Row
         try:
@@ -235,7 +248,7 @@ class Fixes1030Test(unittest.TestCase):
                 "SELECT '   ' AS domain, "
                 "' 203.0.113.9 ' AS server_ip").fetchone()
             self.assertEqual(pair(row),
-                             ("203.0.113.9", "203.0.113.9"))
+                             ("203.0.113.9", ""))
             row = mem.execute(
                 "SELECT '   ' AS domain").fetchone()
             self.assertEqual(pair(row), ("", ""))
@@ -256,15 +269,16 @@ class Fixes1030Test(unittest.TestCase):
         values = master.subscription_values(
             conn, user, None,
             types.SimpleNamespace(lang="fa", ip="198.51.100.1"))
-        self.assertEqual(values["dns_servers"],
-                         "198.51.100.7\n198.51.100.7")
+        # Round 22: single-address, Primary never repeated.
+        self.assertEqual(values["dns_servers"], "198.51.100.7")
+        self.assertEqual(values["dns_pair_status"], "single")
         text = dns_sales.dns_delivery_text(
             self.panel_app, conn, user, "main")
         conn.close()
         self.assertIn(
             "Primary DNS: <code>198.51.100.7</code>", text)
-        self.assertIn(
-            "Secondary DNS: <code>198.51.100.7</code>", text)
+        self.assertNotIn("Secondary DNS:", text)
+        self.assertIn("تک‌آدرس", text)
 
     def test_rich_page_and_values_use_same_dns_pair(self):
         # Seeded gateway: domain gw.example.com, IP 203.0.113.5.
@@ -276,24 +290,32 @@ class Fixes1030Test(unittest.TestCase):
         values = master.subscription_values(
             conn, user, None,
             types.SimpleNamespace(lang="fa", ip="198.51.100.1"))
-        self.assertEqual(values["dns_servers"],
-                         "gw.example.com\n203.0.113.5")
+        # Round 22: plain DNS Primary is the node's proven IP
+        # (the domain is not a numeric DNS address), Secondary
+        # empty -- honest single-address, no repeat.
+        self.assertEqual(values["dns_servers"], "203.0.113.5")
+        self.assertEqual(values["dns_pair_status"], "single")
+        # Behind a domain the separate public_ip field stays
+        # undisclosed (pre-round-22 contract).
+        self.assertEqual(values["public_ip"], "")
         note = master._reg_password_note(
             self.panel_app, conn, user, "fa")
         conn.close()
-        self.assertIn('value="gw.example.com"', note)
-        # Secondary is the node's own IP (single node), never
-        # a public resolver.
+        self.assertNotIn('value="gw.example.com"', note)
+        # Primary is the node's own IP, no Secondary row, never
+        # a public resolver; single-address is labelled.
         self.assertIn('value="203.0.113.5"', note)
+        self.assertNotIn('aria-label="Secondary DNS"', note)
+        self.assertIn("تک‌آدرس", note)
         self.assertNotIn("1.1.1.1", note)
         page = self.client.get("/sub/" + token)
         self.assertEqual(page["status"], 200)
         self.assertIn(
             '<span>Primary</span><code dir="ltr">'
-            'gw.example.com</code>', page["body"])
-        self.assertIn(
-            '<span>Secondary</span><code dir="ltr">'
             '203.0.113.5</code>', page["body"])
+        self.assertNotIn(
+            '<span>Secondary</span>', page["body"])
+        self.assertIn("only one DNS address", page["body"])
         self.assertNotIn("1.1.1.1", page["body"])
 
     # 3) gateway_txn unique / atomic claim -------------------------

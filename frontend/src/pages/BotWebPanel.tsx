@@ -29,7 +29,7 @@ import { PageHeader } from '../components/ui'
 import { errText } from '../lib/panel'
 import { SALES_TREE, salesHref } from '../lib/salesTree'
 import { EFFECT_CATEGORIES, EFFECT_CATEGORIES_EN, EFFECT_SECTIONS, TELEGRAM_EFFECTS, TELEGRAM_REACTIONS } from '../lib/telegramEffects'
-import { fmtNum, fmtUnixDateTime, localeNumberProps, statusLabel } from '../lib/locale'
+import { fmtNum, fmtUnixDateTime, localeNumberProps, statusLabel, localeNumberParserProps } from '../lib/locale'
 import SalesBotSection from './settings/panelSections/SalesBotSection'
 import CapInput from '../components/CapInput'
 import {
@@ -310,7 +310,7 @@ const grid = (children: ReactNode) => (
 function Num({ ctx, k, label, min, max, suffix }: { ctx: Ctx; k: string; label: string; min?: number; max?: number; suffix?: string }) {
   return (
     <Field label={label}>
-      <InputNumber
+      <InputNumber {...localeNumberParserProps}
         value={ctx.shop[k] === null || ctx.shop[k] === undefined ? null : Number(ctx.shop[k])}
         min={min}
         max={max}
@@ -775,10 +775,10 @@ function Users({ ctx }: { ctx: Ctx }) {
             />
           </Field>
           <Field label={L('Amount per user (Toman)', 'مبلغ هر کاربر (تومان)')}>
-            <InputNumber value={bulk.amount} min={0} step={1} precision={0} onChange={(v) => setBulk({ ...bulk, amount: v ?? 0 })} />
+            <InputNumber {...localeNumberParserProps} value={bulk.amount} min={0} step={1} precision={0} onChange={(v) => setBulk({ ...bulk, amount: v ?? 0 })} />
           </Field>
           <Field label={L('Extend subscriptions (days)', 'تمدید اشتراک‌ها (روز)')}>
-            <InputNumber value={bulk.days} min={0} step={1} precision={0} onChange={(v) => setBulk({ ...bulk, days: v ?? 0 })} />
+            <InputNumber {...localeNumberParserProps} value={bulk.days} min={0} step={1} precision={0} onChange={(v) => setBulk({ ...bulk, days: v ?? 0 })} />
           </Field>
           <Popconfirm
             title={L(
@@ -961,7 +961,7 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
               </Button>
             </Popconfirm>
             <Field label={L('Delay (hours)', 'تأخیر (ساعت)')}>
-              <InputNumber value={delay} min={0} step={1} precision={0} onChange={(v) => setDelay(v ?? 0)} />
+              <InputNumber {...localeNumberParserProps} value={delay} min={0} step={1} precision={0} onChange={(v) => setDelay(v ?? 0)} />
             </Field>
             <Popconfirm
               title={delay <= 0
@@ -1079,7 +1079,7 @@ function SalesMode({ ctx }: { ctx: Ctx }) {
               <Num ctx={ctx} k="panel_trial_days" label={L('Free panel trial duration (days)', 'مدت تست رایگان پنل (روز)')} min={1} max={30} />
               <Num ctx={ctx} k="panel_trial_max_users" label={L('Free panel trial user cap (users)', 'سقف کاربر تست رایگان پنل (کاربر)')} min={1} />
               <Field label={L('Pending order cap per buyer (0 = unlimited)', 'سقف سفارش در انتظار هر خریدار (۰ = نامحدود)')}>
-                <InputNumber
+                <InputNumber {...localeNumberParserProps}
                   value={ctx.shop.pending_limit === null ? null : (ctx.shop.pending_limit ?? 3)}
                   min={0}
                   step={1}
@@ -1130,7 +1130,7 @@ function Plans({ ctx }: { ctx: Ctx }) {
       <Card title={L('Bulk price change', 'تغییر گروهی قیمت')}>
         <Space wrap align="end">
           <Field label={L('Percent (+/-)', 'درصد (مثبت/منفی)')}>
-            <InputNumber value={percent} min={-90} max={500} step={1} precision={0} onChange={(v) => setPercent(v ?? 0)} />
+            <InputNumber {...localeNumberParserProps} value={percent} min={-90} max={500} step={1} precision={0} onChange={(v) => setPercent(v ?? 0)} />
           </Field>
           <Space>
             <Switch checked={enabledOnly} onChange={setEnabledOnly} aria-label={L('Enabled plans only', 'فقط پلن‌های فعال')} />
@@ -1714,10 +1714,10 @@ function Wallet({ ctx }: { ctx: Ctx }) {
         </Row>
         <Space wrap align="end" style={{ marginTop: 16 }}>
           <Field label={L('Telegram user ID', 'آیدی عددی کاربر')}>
-            <InputNumber value={userId} onChange={setUserId} style={{ width: '100%', maxWidth: 200 }} />
+            <InputNumber {...localeNumberParserProps} value={userId} onChange={setUserId} style={{ width: '100%', maxWidth: 200 }} />
           </Field>
           <Field label={L('Delta (Toman, +/-)', 'مبلغ تغییر (تومان، +/-)')}>
-            <InputNumber value={delta} step={1} precision={0} onChange={(v) => setDelta(v ?? 0)} style={{ width: '100%', maxWidth: 200 }} />
+            <InputNumber {...localeNumberParserProps} value={delta} step={1} precision={0} onChange={(v) => setDelta(v ?? 0)} style={{ width: '100%', maxWidth: 200 }} />
           </Field>
           <Popconfirm
             title={L(
@@ -1812,7 +1812,7 @@ function Discount({ ctx }: { ctx: Ctx }) {
             />
           </Field>
           <Field label={L('Value', 'مقدار')}>
-            <InputNumber value={coupon.value} min={1} step={1} precision={0} max={coupon.kind === 'percent' ? 100 : undefined} onChange={(v) => setCoupon({ ...coupon, value: coupon.kind === 'percent' ? Math.min(v ?? 0, 100) : (v ?? 0) })} />
+            <InputNumber {...localeNumberParserProps} value={coupon.value} min={1} step={1} precision={0} max={coupon.kind === 'percent' ? 100 : undefined} onChange={(v) => setCoupon({ ...coupon, value: coupon.kind === 'percent' ? Math.min(v ?? 0, 100) : (v ?? 0) })} />
           </Field>
           <Field
             label={L('Max uses (minimum 1)', 'سقف استفاده (حداقل ۱)')}
@@ -1821,7 +1821,7 @@ function Discount({ ctx }: { ctx: Ctx }) {
               'صفر نامحدود نیست؛ سرور آن را ۱ ذخیره می‌کند. برای استفادهٔ زیاد، عدد بزرگ وارد کنید.',
             )}
           >
-            <InputNumber value={coupon.max_uses ?? 1} min={1} step={1} precision={0} onChange={(v) => setCoupon({ ...coupon, max_uses: v ?? 1 })} />
+            <InputNumber {...localeNumberParserProps} value={coupon.max_uses ?? 1} min={1} step={1} precision={0} onChange={(v) => setCoupon({ ...coupon, max_uses: v ?? 1 })} />
           </Field>
           <Button type="primary" loading={ctx.busy} disabled={!coupon.code || ctx.busy || (coupon.kind === 'percent' && coupon.value > 100)} onClick={() => ctx.doAct('coupon_save', { ...coupon, max_uses: Math.max(1, Number(coupon.max_uses ?? 1)) }, () => setCoupon({ code: '', kind: 'percent', value: 10, max_uses: 1, enabled: true }))}>
             {L('Save code', 'ذخیره کد')}
@@ -1981,7 +1981,7 @@ function Join({ ctx }: { ctx: Ctx }) {
               <Text ctx={ctx} k="report_chat" label={L('Report group (@name or ID)', 'گروه گزارش (@نام یا آیدی)')} ltr />
               {(['buy', 'ticket', 'error'] as const).map((k) => (
                 <Field key={k} label={`${L('Topic', 'تاپیک')} ${k}`}>
-                  <InputNumber value={Number(topics[k] ?? 0)} min={0} style={{ width: '100%' }} onChange={(v) => setTopic(k, v)} />
+                  <InputNumber {...localeNumberParserProps} value={Number(topics[k] ?? 0)} min={0} style={{ width: '100%' }} onChange={(v) => setTopic(k, v)} />
                 </Field>
               ))}
             </>,

@@ -92,7 +92,9 @@ func TestStageUpdateChecksumAndReject(t *testing.T) {
 		t.Fatalf("staged accept: %q %v", status, err)
 	}
 	// Anti-downgrade: once v1.0.30 is applied, v1.0.29 (and a
-	// re-push of v1.0.30) must be refused.
+	// re-push of v1.0.30) must not stage; round 22 reports the
+	// neutral terminal "already on" instead of a failure note
+	// the panel kept as current health forever.
 	applied := []byte(`{"version":"v1.0.30","sha256":"` + good +
 		`","staged_at":2}`)
 	if err := os.WriteFile(cfg.appliedUpdateMeta(), applied,
@@ -100,11 +102,11 @@ func TestStageUpdateChecksumAndReject(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, v := range []string{"v1.0.29", "v1.0.30"} {
-		if _, err := agent.stageUpdate(context.Background(),
+		status, err := agent.stageUpdate(context.Background(),
 			&UpdateDirective{Version: v, URL: srv.URL + "/releases/download/" + v + "/rmd-panel-linux-amd64",
-				SHA256: good}); err == nil ||
-			!strings.Contains(err.Error(), "downgrade") {
-			t.Fatalf("downgrade to %s must be refused: %v", v, err)
+				SHA256: good})
+		if err != nil || !strings.Contains(status, "already on") {
+			t.Fatalf("downgrade to %s must be neutral already-on: %q %v", v, status, err)
 		}
 	}
 }

@@ -142,7 +142,7 @@ termEnd:'پایان مدت پنل',usersCount:'کاربران شما',userCap:'�
 daysLeft:'روز مانده',expired:'منقضی شده',loading:'در حال بارگذاری…',loadFail:'بارگذاری انجام نشد؛ به‌روزرسانی را بزنید.',
 createUser:'ساخت کاربر جدید',name:'نام کاربر',days:'مدت (روز)',gb:'حجم (گیگ؛ ۰ یعنی نامحدود)',devices:'تعداد دستگاه',plan:'پلن',gaming:'گیمینگ',node:'سرور',defaultNode:'پیش‌فرض',note:'یادداشت',
 create:'ساخت کاربر',created:'کاربر ساخته شد؛ لینک اشتراک و رمز ثبت را به خریدار بدهید:',createdNoPassword:'کاربر ساخته شد؛ لینک اشتراک را به خریدار بدهید:',search:'جست‌وجوی کاربر',noUsers:'هنوز کاربری ندارید.',noMatch:'کاربری با این جست‌وجو پیدا نشد.',
-subLink:'لینک اشتراک',regSecret:'رمز ثبت IP',regIps:'ثبت IP (با کاما جدا کنید؛ خالی یعنی بازنشانی)',ipsList:'IPهای ثبت‌شده',copyLink:'کپی لینک',copySecret:'کپی رمز ثبت',copied:'کپی شد',copyFail:'کپی نشد؛ دستی انتخاب و کپی کنید',
+subLink:'لینک اشتراک',regSecret:'رمز ثبت IP',regIps:'ثبت IP (با کاما جدا کنید؛ خالی یعنی بازنشانی)',regIpsCreate:'ثبت IP دستی (اختیاری؛ با کاما جدا کنید)',regIpsHint:'IP عمومی اینترنت مشتری را وارد کنید، نه آدرس داخلی روتر مثل 192.168؛ خالی بگذارید تا خود مشتری از لینک اشتراک ثبت کند.',ipsList:'IPهای ثبت‌شده',copyLink:'کپی لینک',copySecret:'کپی رمز ثبت',copied:'کپی شد',copyFail:'کپی نشد؛ دستی انتخاب و کپی کنید',
 newSecret:'رمز ثبت تازه',newSecretQ:'رمز ثبت تازه ساخته شود؟ رمز قبلی از کار می‌افتد.',edit:'ویرایش',save:'ذخیره',cancel:'انصراف',del:'حذف',delUserQ:'این کاربر حذف شود؟ لینک اشتراکش از کار می‌افتد و بازگشتی ندارد.',
 renew:'تمدید',renewDays:'تمدید (روز)',enable:'فعال‌سازی',disable:'غیرفعال‌سازی',resetTraffic:'صفرکردن مصرف',resetQ:'مصرف این کاربر صفر شود؟',
 editDays:'مدت از امروز (روز؛ خالی یعنی بدون تغییر)',expiry:'انقضا',used:'مصرف',enabledTag:'فعال',disabledTag:'غیرفعال',quotaTag:'حجم تمام شده',ips:'آی‌پی ثبت‌شده',done:'انجام شد',failed:'انجام نشد؛ دوباره تلاش کنید.',
@@ -182,7 +182,7 @@ termEnd:'Panel term ends',usersCount:'Your users',userCap:'User cap',unlimited:'
 daysLeft:'days left',expired:'Expired',loading:'Loading…',loadFail:'Loading failed; press Refresh.',
 createUser:'Create a new user',name:'User name',days:'Duration (days)',gb:'Volume (GB; 0 = unlimited)',devices:'Devices',plan:'Plan',gaming:'Gaming',node:'Server',defaultNode:'Default',note:'Note',
 create:'Create user',created:'User created; give the subscription link and registration secret to the buyer:',createdNoPassword:'User created; give the subscription link to the buyer:',search:'Search users',noUsers:'No users yet.',noMatch:'No user matches this search.',
-subLink:'Subscription link',regSecret:'IP registration password',regIps:'Register IP (comma-separated; empty resets)',ipsList:'Registered IPs',copyLink:'Copy link',copySecret:'Copy secret',copied:'Copied',copyFail:'Copy failed; select and copy manually',
+subLink:'Subscription link',regSecret:'IP registration password',regIps:'Register IP (comma-separated; empty resets)',regIpsCreate:'Manual IP registration (optional; comma-separated)',regIpsHint:'Enter the buyer public internet IP, not a router/LAN address like 192.168; leave empty for the buyer to register from the subscription link.',ipsList:'Registered IPs',copyLink:'Copy link',copySecret:'Copy secret',copied:'Copied',copyFail:'Copy failed; select and copy manually',
 newSecret:'New registration secret',newSecretQ:'Create a new registration secret? The old one stops working.',edit:'Edit',save:'Save',cancel:'Cancel',del:'Delete',delUserQ:'Delete this user? Their subscription link stops working; there is no undo.',
 renew:'Renew',renewDays:'Renew (days)',enable:'Enable',disable:'Disable',resetTraffic:'Reset usage',resetQ:'Reset this user usage to zero?',
 editDays:'Duration from today (days; empty = unchanged)',expiry:'Expiry',used:'Used',enabledTag:'Enabled',disabledTag:'Disabled',quotaTag:'Volume exhausted',ips:'registered IPs',done:'Done',failed:'Failed; try again.',
@@ -323,6 +323,8 @@ function usersHtml(){var cs=(S.clients||[]).filter(function(c){return !S.search|
   '<span><label for="c-plan">'+t('plan')+'</label><select id="c-plan">'+planOptions('gaming')+'</select></span>'+
   '<span><label for="c-node">'+t('node')+'</label><select id="c-node">'+nodeOptions('')+'</select></span>'+
   '<span><label for="c-note">'+t('note')+'</label><input id="c-note"></span></div>'+
+  '<label for="c-ips">'+t('regIpsCreate')+'</label><input id="c-ips" dir="ltr" autocomplete="off" placeholder="203.0.113.10">'+
+  '<div class="muted">'+t('regIpsHint')+'</div>'+
   '<button type="submit" '+(S.busy?'disabled':'')+'>'+t('create')+'</button></form>'+
   (S.created?'<h3>'+t(S.ipNoPassword?'createdNoPassword':'created')+'</h3>'+clientCard(S.created):'')+'</div>'+
   '<div class="card"><h2>'+t('users')+' ('+num((S.clients||[]).length)+')</h2>'+
@@ -572,7 +574,8 @@ document.addEventListener('submit',function(e){var f=e.target;if(!f.getAttribute
     if(!r.ok||!r.data.token){say(t('badLogin'),true);render(true);return;}
     S.token=r.data.token;localStorage.setItem('reseller_token',S.token);say('');return loadAll();}));}
   else if(kind==='create-client'){done(api('clients',{method:'POST',body:JSON.stringify({name:val('c-name'),days:numVal('c-days'),traffic_limit_gb:numVal('c-gb'),
-    max_clients:Math.min(5,Math.max(1,numVal('c-dev')||1)),profile_plan:val('c-plan')||'gaming',node_id:val('c-node'),note:val('c-note')})}).then(function(r){
+    max_clients:Math.min(5,Math.max(1,numVal('c-dev')||1)),profile_plan:val('c-plan')||'gaming',node_id:val('c-node'),note:val('c-note'),
+    allowed_ips:val('c-ips').split(/[,;\s]+/).filter(Boolean)})}).then(function(r){
     if(r.ok){S.created=r.data;say(t(S.ipNoPassword?'createdNoPassword':'created'));return loadAll();}say(errText(r),true);render(true);}));}
   else if(kind==='edit-client'){var body={name:val('e-name'),traffic_limit_gb:numVal('e-gb'),max_clients:Math.min(5,Math.max(1,numVal('e-dev')||1)),
     profile_plan:val('e-plan')||'gaming',node_id:val('e-node'),note:val('e-note'),

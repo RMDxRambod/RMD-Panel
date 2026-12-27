@@ -41,12 +41,19 @@ from test_panel_host import (  # noqa: E402
 
 
 class _LockHolder:
-    """Hold the SQLite write lock from another connection."""
+    """Hold the SQLite write lock from another connection.
+
+    ``hold_seconds=None`` holds until the context exits
+    (event-driven, not a guessed duration): a test that must
+    prove behaviour under a stuck writer cannot race the
+    retry budget against a fixed sleep.
+    """
 
     def __init__(self, db_path, hold_seconds):
         self.db_path = db_path
         self.hold_seconds = hold_seconds
         self.acquired = threading.Event()
+        self.release = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self):
@@ -57,7 +64,11 @@ class _LockHolder:
                 "INSERT INTO settings(key,value) VALUES('lock_probe','1') "
                 "ON CONFLICT(key) DO UPDATE SET value='1'")
             self.acquired.set()
-            time.sleep(self.hold_seconds)
+            if self.hold_seconds is None:
+                # Bounded so a failed test cannot hang the suite.
+                self.release.wait(60)
+            else:
+                time.sleep(self.hold_seconds)
             conn.commit()
         finally:
             conn.close()
@@ -68,6 +79,7 @@ class _LockHolder:
         return self
 
     def __exit__(self, *exc):
+        self.release.set()
         self.thread.join(10)
         return False
 
@@ -132,7 +144,17 @@ class Busy503Test(unittest.TestCase):
         self.assertEqual(sessions, 1)
 
     def test_stuck_writer_still_honest_503_with_retry_after(self):
-        with _LockHolder(self.db_path, 2.0):
+        # Round 22: heartbeat retries 8 short attempts so
+        # ordinary writer traffic no longer 503s it; a writer
+        # stuck past that whole budget still gets the honest
+        # 503 + Retry-After. The lock is held until the
+        # response returns (not for a fixed number of seconds
+        # racing the retry budget -- at the old 6.0s hold the
+        # last retry could land after release and answer 401,
+        # making the test borderline), and the busy budget is
+        # shrunk so the retry sleeps dominate the duration.
+        master.DB_BUSY_TIMEOUT_MS = 50
+        with _LockHolder(self.db_path, None):
             resp = self.client.request(
                 "POST", "/api/node/heartbeat",
                 json_body={"gateway_id": "x"},

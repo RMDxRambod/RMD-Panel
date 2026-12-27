@@ -42,7 +42,12 @@ func TestRound5CreateUserContract(t *testing.T) {
 		if data == nil {
 			data = out
 		}
-		for _, field := range []string{"subscription_url", "dns_primary", "dns_secondary", "ip_password"} {
+		// Round 22: single-address delivery: dns_secondary
+		// present but empty, dns_pair_status=single.
+		if data["dns_secondary"] != "" || data["dns_pair_status"] != "single" {
+			t.Errorf("%s create pair = %v/%v", v, data["dns_secondary"], data["dns_pair_status"])
+		}
+		for _, field := range []string{"subscription_url", "dns_primary", "ip_password"} {
 			if s, _ := data[field].(string); s == "" {
 				t.Errorf("%s create missing %s: %v", v, field, data)
 			}

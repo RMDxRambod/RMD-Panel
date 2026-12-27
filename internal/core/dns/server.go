@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -111,9 +112,21 @@ type Server struct {
 	dohServeGen   atomic.Int64
 	dohServingGen atomic.Int64
 	bindHost      string
-	port          int
-	dotPort       int
-	dohPort       int
+	// extraBindHosts are additional plain-DNS addresses of the
+	// SAME host (round 22 secondary address): a second public IP
+	// assigned to this server, bound on UDP+TCP 53 so it can be
+	// delivered as the Secondary DNS on every network. DoT/DoH
+	// and the SNI relay stay on bindHost; proxied answers still
+	// point at the primary public IP.
+	extraBindHosts []string
+	extraServers   []*dns.Server
+	extraConns     []net.PacketConn
+	extraLns       []net.Listener
+	extraMu        sync.Mutex
+	extraServing   map[string]int
+	port           int
+	dotPort        int
+	dohPort        int
 
 	// dotCertSource is the DoT/DoH listeners' dedicated certificate (the
 	// custom DoH/DoT domain). nil means both ride tlsConfig — the panel pair.
@@ -269,6 +282,7 @@ func (s *Server) start(strict bool) error {
 			log.Printf("[DNS] TCP server stopped: %v", err)
 		}
 	}()
+	s.startExtraBindHosts()
 
 	if strict {
 		// DoT/DoH bind under tlsMu like RebindTLS does, so the fields they
@@ -288,6 +302,99 @@ func (s *Server) start(strict bool) error {
 	s.startHTTPS()
 	s.tlsMu.Unlock()
 	return nil
+}
+
+// SetExtraBindHosts records additional plain-DNS bind addresses
+// of this same host (the secondary DNS address). Call before
+// Start. Wildcards and duplicates of the primary bind are
+// dropped: the secondary must be one specific other address.
+func (s *Server) SetExtraBindHosts(hosts ...string) {
+	s.tlsMu.Lock()
+	defer s.tlsMu.Unlock()
+	seen := map[string]bool{s.bindHost: true, "": true, "0.0.0.0": true, "::": true}
+	s.extraBindHosts = nil
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		s.extraBindHosts = append(s.extraBindHosts, h)
+	}
+}
+
+// ExtraBindServing reports whether both UDP and TCP plain-DNS
+// listeners are really bound and serving on host. Only then may
+// a panel deliver that address as Secondary DNS; a configured
+// address that is not assigned to this host yet (bind failed)
+// must never be advertised.
+func (s *Server) ExtraBindServing(host string) bool {
+	s.extraMu.Lock()
+	defer s.extraMu.Unlock()
+	return s.extraServing[strings.TrimSpace(host)] >= 2
+}
+
+func (s *Server) extraServeDone(host string) {
+	s.extraMu.Lock()
+	if s.extraServing[host] > 0 {
+		s.extraServing[host]--
+	}
+	s.extraMu.Unlock()
+}
+
+// startExtraBindHosts binds UDP+TCP plain DNS on each extra
+// address. Best-effort by design: a secondary address that is
+// not assigned to this host yet must not take the primary DNS
+// down with it — it is logged, left unserved, and
+// ExtraBindServing stays false so nothing advertises it.
+func (s *Server) startExtraBindHosts() {
+	s.tlsMu.Lock()
+	hosts := append([]string(nil), s.extraBindHosts...)
+	s.tlsMu.Unlock()
+	for _, host := range hosts {
+		addr := net.JoinHostPort(host, strconv.Itoa(s.port))
+		pc, err := net.ListenPacket("udp", addr)
+		if err != nil {
+			log.Printf("[DNS] Secondary DNS address %s not serving (UDP bind failed): %v", addr, err)
+			continue
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			_ = pc.Close()
+			log.Printf("[DNS] Secondary DNS address %s not serving (TCP bind failed): %v", addr, err)
+			continue
+		}
+		udpSrv := &dns.Server{PacketConn: pc, Handler: s.handler}
+		tcpSrv := &dns.Server{
+			Listener:      netutil.LimitListener(ln, maxTCPConns),
+			Handler:       s.handler,
+			IdleTimeout:   idle(tcpIdleTimeout),
+			MaxTCPQueries: -1,
+		}
+		s.extraMu.Lock()
+		if s.extraServing == nil {
+			s.extraServing = map[string]int{}
+		}
+		s.extraServing[host] += 2
+		s.extraMu.Unlock()
+		s.extraServers = append(s.extraServers, udpSrv, tcpSrv)
+		s.extraConns = append(s.extraConns, pc)
+		s.extraLns = append(s.extraLns, ln)
+		go func() {
+			defer s.extraServeDone(host)
+			log.Printf("[DNS] Starting secondary UDP listener on %s", addr)
+			if err := udpSrv.ActivateAndServe(); err != nil {
+				log.Printf("[DNS] Secondary UDP server %s stopped: %v", addr, err)
+			}
+		}()
+		go func() {
+			defer s.extraServeDone(host)
+			log.Printf("[DNS] Starting secondary TCP listener on %s", addr)
+			if err := tcpSrv.ActivateAndServe(); err != nil {
+				log.Printf("[DNS] Secondary TCP server %s stopped: %v", addr, err)
+			}
+		}()
+	}
 }
 
 // SetTransportHostname records the name the DoT/DoH certificate
@@ -688,7 +795,7 @@ func (s *Server) Stop() {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
 
-	for _, srv := range []*dns.Server{s.udpServer, s.tcpServer} {
+	for _, srv := range append([]*dns.Server{s.udpServer, s.tcpServer}, s.extraServers...) {
 		if srv != nil {
 			_ = srv.ShutdownContext(ctx)
 		}
@@ -704,6 +811,16 @@ func (s *Server) Stop() {
 		_ = s.tcpLn.Close()
 		s.tcpLn = nil
 	}
+	for _, pc := range s.extraConns {
+		_ = pc.Close()
+	}
+	for _, ln := range s.extraLns {
+		_ = ln.Close()
+	}
+	s.extraServers, s.extraConns, s.extraLns = nil, nil, nil
+	s.extraMu.Lock()
+	s.extraServing = nil
+	s.extraMu.Unlock()
 	s.udpServer, s.tcpServer = nil, nil
 	// The TLS listeners' fields are mutated under tlsMu (RebindTLS); shutdown
 	// reads them under the same lock so a concurrent rebind cannot leave a
