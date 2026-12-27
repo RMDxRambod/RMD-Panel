@@ -334,6 +334,10 @@ type Gateway struct {
 	// for the whole gateway, identical in every panel.
 	TransportHostname string `json:"transport_hostname,omitempty"`
 	TransportShared   bool   `json:"transport_shared,omitempty"`
+	DoHProbeOK        bool   `json:"doh_probe_ok,omitempty"`
+	DoTProbeOK        bool   `json:"dot_probe_ok,omitempty"`
+	ProbeCheckedAt    int64  `json:"probe_checked_at,omitempty"`
+	ProbeError        string `json:"probe_error,omitempty"`
 	// RecentQueriesJSON is the node's last heartbeat query-log batch
 	// (admin-only display; never sent to resellers or buyers).
 	RecentQueriesJSON string `json:"recent_queries_json,omitempty"`

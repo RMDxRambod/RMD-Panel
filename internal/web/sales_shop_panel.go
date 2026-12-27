@@ -1925,6 +1925,7 @@ func (rt *salesBotRuntime) createPanelOrderProductCoupon(u *salesBotUser, kind, 
 	switch payMethod {
 	case "wallet":
 		if !rt.walletEnabled() || u.WalletBalance < amount {
+			rt.releaseCouponUse(order)
 			return nil, "", "", &checkoutError{"wallet_low"}
 		}
 		order.Status = "pending"
@@ -1969,6 +1970,7 @@ func (rt *salesBotRuntime) createPanelOrderProductCoupon(u *salesBotUser, kind, 
 		return order, payURL, note, nil
 	case "card", "wallet_card":
 		if !sbValidCard(rt.cfg.CardNumber) {
+			rt.releaseCouponUse(order)
 			return nil, "", "", &checkoutError{"card_unavailable"}
 		}
 		order.Status = "pending"
@@ -1989,6 +1991,7 @@ func (rt *salesBotRuntime) createPanelOrderProductCoupon(u *salesBotUser, kind, 
 		}
 		return order, "", note, nil
 	}
+	rt.releaseCouponUse(order)
 	return nil, "", "", &checkoutError{"plan_unavailable"}
 }
 

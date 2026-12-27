@@ -1,0 +1,246 @@
+package dns
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+// TransportProbe is a real end-to-end check of the encrypted
+// listeners (round 23). A bound socket and a live serve goroutine
+// do not prove a customer can connect: a provider firewall, a
+// NAT rule, or a wrong public address refuses 853/8443 while the
+// process happily reports "running". Ready therefore requires a
+// fresh successful probe of the public hostname: TLS handshake
+// with certificate verification plus a real DNS question/answer
+// over DoT and DoH. A REFUSED answer still proves the transport
+// (the probe source is not a registered subscriber); silence,
+// refusal, or a bad certificate does not.
+type TransportProbe struct {
+	DoHOK     bool
+	DoTOK     bool
+	CheckedAt int64
+	Error     string
+}
+
+const (
+	transportProbeInterval = 60 * time.Second
+	transportProbeFresh    = 150 * time.Second
+	transportProbeTimeout  = 4 * time.Second
+)
+
+func (s *Server) probeSnapshot() TransportProbe {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	return s.probe
+}
+
+// TransportProbeState returns the last probe result.
+func (s *Server) TransportProbeState() TransportProbe {
+	return s.probeSnapshot()
+}
+
+func (s *Server) probeFreshOK(doh bool) bool {
+	p := s.probeSnapshot()
+	if p.CheckedAt == 0 || time.Since(time.Unix(p.CheckedAt, 0)) > transportProbeFresh {
+		return false
+	}
+	if doh {
+		return p.DoHOK
+	}
+	return p.DoTOK
+}
+
+func probeQuery() (*dns.Msg, []byte, error) {
+	m := new(dns.Msg)
+	m.SetQuestion("example.com.", dns.TypeA)
+	m.RecursionDesired = true
+	raw, err := m.Pack()
+	return m, raw, err
+}
+
+func validProbeAnswer(req *dns.Msg, raw []byte) error {
+	resp := new(dns.Msg)
+	if err := resp.Unpack(raw); err != nil {
+		return fmt.Errorf("invalid DNS answer: %w", err)
+	}
+	if resp.Id != req.Id || !resp.Response {
+		return fmt.Errorf("DNS answer does not match probe question")
+	}
+	return nil
+}
+
+func probeDoT(ctx context.Context, host string, port int) error {
+	req, raw, err := probeQuery()
+	if err != nil {
+		return err
+	}
+	dialer := &net.Dialer{Timeout: transportProbeTimeout}
+	tlsCfg := &tls.Config{ServerName: host, NextProtos: []string{alpnDoT}, MinVersion: tls.VersionTLS12}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, strconv.Itoa(port)), tlsCfg)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(transportProbeTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+	var lenBuf [2]byte
+	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(raw)))
+	if _, err := conn.Write(append(lenBuf[:], raw...)); err != nil {
+		return err
+	}
+	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		return err
+	}
+	n := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if n <= 0 || n > 65535 {
+		return fmt.Errorf("invalid DoT answer length %d", n)
+	}
+	answer := make([]byte, n)
+	if _, err := io.ReadFull(conn, answer); err != nil {
+		return err
+	}
+	return validProbeAnswer(req, answer)
+}
+
+func probeDoH(ctx context.Context, host string, port int) error {
+	req, raw, err := probeQuery()
+	if err != nil {
+		return err
+	}
+	transport := &http.Transport{
+		TLSClientConfig:   &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
+		DialContext:       (&net.Dialer{Timeout: transportProbeTimeout}).DialContext,
+		DisableKeepAlives: true,
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: transportProbeTimeout}
+	url := "https://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/dns-query?dns=" +
+		base64.RawURLEncoding.EncodeToString(raw)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Accept", "application/dns-message")
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("DoH HTTP %d", resp.StatusCode)
+	}
+	return validProbeAnswer(req, body)
+}
+
+// ProbeTransports runs one synchronous public-hostname probe and
+// records it. Exported for tests and for an explicit re-check
+// after a certificate/listener change.
+func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
+	s.probeRunMu.Lock()
+	defer s.probeRunMu.Unlock()
+	s.tlsMu.Lock()
+	host := strings.ToLower(strings.TrimSpace(s.certHostname))
+	dohWanted, dotWanted := s.dohWanted, s.dotWanted
+	dohPort, dotPort := s.dohPort, s.dotPort
+	running := s.running
+	s.tlsMu.Unlock()
+
+	probe := TransportProbe{}
+	var errs []string
+	if !running {
+		probe.Error = "DNS server is not running"
+	} else if host == "" {
+		probe.Error = "no DoH/DoT hostname is configured"
+	} else {
+		if dotWanted && dotPort > 0 {
+			if err := probeDoT(ctx, host, dotPort); err != nil {
+				errs = append(errs, fmt.Sprintf("DoT %s:%d: %v", host, dotPort, err))
+			} else {
+				probe.DoTOK = true
+			}
+		}
+		if dohWanted && dohPort > 0 {
+			if err := probeDoH(ctx, host, dohPort); err != nil {
+				errs = append(errs, fmt.Sprintf("DoH %s:%d: %v", host, dohPort, err))
+			} else {
+				probe.DoHOK = true
+			}
+		}
+		if len(errs) > 0 {
+			probe.Error = strings.Join(errs, "; ") +
+				" (listener may be bound locally but unreachable publicly: check firewall/provider rules for TCP 853/8443 and the hostname A record)"
+		}
+	}
+	probe.CheckedAt = time.Now().Unix()
+	s.probeMu.Lock()
+	s.probe = probe
+	s.probeMu.Unlock()
+	return probe
+}
+
+func (s *Server) startTransportProbeLoop() {
+	s.probeMu.Lock()
+	if s.probeCancel != nil {
+		s.probeMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.probeCancel = cancel
+	s.probeMu.Unlock()
+	go func() {
+		// First check quickly after bind, then once a minute.
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				probeCtx, probeCancel := context.WithTimeout(ctx, 12*time.Second)
+				s.ProbeTransports(probeCtx)
+				probeCancel()
+				timer.Reset(transportProbeInterval)
+			}
+		}
+	}()
+}
+
+func (s *Server) stopTransportProbeLoop() {
+	s.probeMu.Lock()
+	cancel := s.probeCancel
+	s.probeCancel = nil
+	s.probe = TransportProbe{}
+	s.probeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// kickTransportProbe re-checks soon after a listener/certificate
+// change instead of waiting for the minute tick.
+func (s *Server) kickTransportProbe() {
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		s.ProbeTransports(ctx)
+	}()
+}

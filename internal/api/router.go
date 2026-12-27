@@ -663,7 +663,10 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			Enabled *bool `json:"enabled"`
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err.Error() != "EOF" {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
 		current, err := a.clients.GetClient(clientID)
 		if err != nil {
 			httpx.WriteJSONError(w, http.StatusNotFound, "Client not found")

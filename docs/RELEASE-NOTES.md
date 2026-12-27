@@ -1,3 +1,16 @@
+# RMD PANEL v1.0.73
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.73
+
+- **آمادهٔ دروغین DoH/DoT بسته شد**: نود هر دقیقه hostname عمومی را با TLS و کوئری واقعی DNS روی 853 و 8443 تست می‌کند. پنل فقط با probe تازهٔ موفق آماده نشان می‌دهد؛ اگر فایروال یا ارائه‌دهنده پورت را بسته باشد خطای روشن و راه بررسی فایروال و رکورد A دیده می‌شود.
+- **CPU نود واقعی شد**: درصد CPU از پروسس نود و quota آن خوانده می‌شود، نه کل هاست و همسایه‌ها؛ نمونه‌برداری پایدار شد و Go با GOMAXPROCS/GOMEMLIMIT متناسب سقف منابع اجرا می‌شود. بازسازی دوبارهٔ matcher در هر apply هم حذف شد.
+- **دور بیست‌وسوم ممیزی**: کهنگی transports در heartbeat، کش تسویهٔ PAYG، اثبات مالکیت TXT، سوختن کوپن سفارش ناموفق، idempotency بین v1/v2، rebind listener اشتراک، برچسب آمادهٔ فرانت و overflow لاگ اصلاح شدند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.73: DoH/DoT ready now requires a fresh successful public-hostname TLS+DNS probe on 853/8443, with honest firewall/A-record errors instead of bound-socket false ready. Node CPU is process/quota based with stable sampling, Go resource limits match the unit quota, and duplicate matcher rebuilds are gone. Round 23 audit fixes stale transport reports, PAYG config-cache settlement, TXT ownership, coupon burn on failed panel orders, v1/v2 idempotency aliases, subscriber-listener rebind, frontend ready tags and log overflow. The node install command is unchanged.
+
 # RMD PANEL v1.0.72
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

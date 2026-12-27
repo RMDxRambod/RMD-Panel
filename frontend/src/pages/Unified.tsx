@@ -961,14 +961,14 @@ export function Servers() {
                         aria-label={L(f, `فعال بودن DoH نود ${g.name}`, `DoH enabled on node ${g.name}`)}
                         onChange={(v) => void gatewayAction(g, v ? 'doh-enable' : 'doh-disable')} />
                       {g.doh_enabled === undefined && <Tag color="orange">{L(f, 'وضعیت DoH نامشخص است', 'DoH state unknown')}</Tag>}
-                      <Tag color={g.doh_running === true ? 'green' : 'default'}>{g.doh_running === undefined ? L(f, 'اجرا نامشخص', 'Running unknown') : g.doh_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
+                      <Tag color={g.online && g.enabled && g.doh_enabled && g.doh_running === true && !g.transports_error ? 'green' : 'default'}>{g.doh_running === undefined ? L(f, 'اجرا نامشخص', 'Running unknown') : g.doh_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
                       <span>{L(f, 'نام میزبان Private DNS (DoT):', 'Private DNS hostname (DoT):')}</span>
                       <Switch size="small" checked={g.dot_enabled === true} disabled={readOnly || rowBusy(g.id) || g.dot_enabled === undefined}
                         aria-label={L(f, `فعال بودن DoT نود ${g.name}`, `DoT enabled on node ${g.name}`)}
                         onChange={(v) => void gatewayAction(g, v ? 'dot-enable' : 'dot-disable')} />
                       {g.dot_enabled === undefined && <Tag color="orange">{L(f, 'وضعیت DoT نامشخص است', 'DoT state unknown')}</Tag>}
-                      <Tag color={g.dot_running === true ? 'green' : 'default'}>{g.dot_running === undefined ? L(f, 'اجرا نامشخص', 'Running unknown') : g.dot_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
-                      {g.acme_domain && g.dot_running === true && g.transports_available === true && <Tag color="green">{g.acme_domain}</Tag>}
+                      <Tag color={g.online && g.enabled && g.dot_enabled && g.dot_running === true && !g.transports_error ? 'green' : 'default'}>{g.dot_running === undefined ? L(f, 'اجرا نامشخص', 'Running unknown') : g.dot_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
+                      {g.acme_domain && g.online && g.enabled && g.dot_enabled && g.dot_running === true && g.transports_available === true && !g.transports_error && (!g.cert_not_after || g.cert_not_after > Date.now() / 1000) && <Tag color="green">{g.acme_domain}</Tag>}
                       {g.transports_available === false && <Tag color="orange">{L(f, 'گواهی معتبر DoH/DoT ندارد — نام میزبان Private DNS تبلیغ نمی‌شود', 'No valid DoH/DoT certificate — Private DNS hostname is not advertised')}</Tag>}
                       {g.transports_available === undefined && <Tag color="orange">{L(f, 'آمادگی DoH/DoT نامشخص است', 'DoH/DoT readiness unknown')}</Tag>}
                       {g.cert_not_after ? <Typography.Text type="secondary">{L(f, 'انقضای گواهی', 'Cert expiry')}: {fmtDate(f, new Date(g.cert_not_after * 1000))}</Typography.Text> : null}

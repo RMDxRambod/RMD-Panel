@@ -2046,7 +2046,7 @@ func (a *Agent) nodeUsageFor(conn *panelConnection, tenants []TenantUsage) NodeU
 			u.RelaysRefused, u.RelaysUnreadable = a.proxyServer.GuardStats()
 		}
 	}
-	if cpu := sysmetrics.CPUPercent(); cpu >= 0 {
+	if cpu := sysmetrics.ProcessCPUPercent(); cpu >= 0 {
 		u.CPUPercent = cpu
 	}
 	if used, total, pct := sysmetrics.Memory(); pct >= 0 {

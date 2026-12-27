@@ -252,7 +252,7 @@ test('21. viewer/operator gating and admin route guard', () => {
 
 test('22. mobile overflow, menu highlight, fa popconfirms, ACME, misc', () => {
   assert.doesNotMatch(logs, /470/)
-  assert.match(logs, /scroll=\{\{ x: wide \? 930 : Math\.max\(260, Math\.min\(380, vw - 48\)\)/)
+  assert.match(logs, /scroll=\{\{ x: wide \? 930 : 426/)
   assert.doesNotMatch(bot, /style=\{\{ width: 280 \}\}/)
   assert.doesNotMatch(apiGateway, /style=\{\{ width: 280 \}\}/)
   assert.match(bot, /width: '100%', maxWidth: 280/)

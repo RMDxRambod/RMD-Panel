@@ -77,6 +77,7 @@ func TestTransportsDeferUntilValidCertPublished(t *testing.T) {
 	if err := s.EnsureTLSListeners(); err != nil {
 		t.Fatalf("EnsureTLSListeners: %v", err)
 	}
+	markProbeOK(s)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		doh, dot, avail := s.TransportsState()

@@ -178,6 +178,11 @@ type TransportReport struct {
 	// ready hostname. Shared marks a multi-panel gateway.
 	Hostname string `json:"hostname,omitempty"`
 	Shared   bool   `json:"shared,omitempty"`
+	// Round 23 public probe: ready requires fresh success.
+	DoHProbeOK     bool   `json:"doh_probe_ok"`
+	DoTProbeOK     bool   `json:"dot_probe_ok"`
+	ProbeCheckedAt int64  `json:"probe_checked_at,omitempty"`
+	ProbeError     string `json:"probe_error,omitempty"`
 }
 
 type HealthReport struct {

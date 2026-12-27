@@ -1492,7 +1492,13 @@ func (ws *WebServer) bindSubscriberListener(ctx context.Context, fatal bool) err
 	}
 	subPort := ws.subSettings.GetPort()
 	if subPort <= 0 || subPort == ws.settings.WebPort {
-		// Zero means "the panel's own port", which the panel already serves.
+		// Zero/panel port: retire any dedicated listener.
+		if ws.subServer != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = ws.subServer.Shutdown(shutdownCtx)
+			cancel()
+			ws.subServer = nil
+		}
 		return nil
 	}
 
@@ -1509,6 +1515,14 @@ func (ws *WebServer) bindSubscriberListener(ctx context.Context, fatal bool) err
 	// were already persisted, so the operator's links kept pointing at a dark
 	// port until the daemon was restarted. Binding first means a failed
 	// replacement leaves the working listener exactly where it was.
+	// Same-address rebind: retire our own listener first or
+	// Listen fails EADDRINUSE against ourselves.
+	if ws.subServer != nil && ws.subServer.Addr == subAddr {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = ws.subServer.Shutdown(shutdownCtx)
+		cancel()
+		ws.subServer = nil
+	}
 	subLn, err := net.Listen("tcp", subAddr)
 	if err != nil {
 		return failSubscriberBind(fatal, fmt.Errorf("subscriber listener on port %d: %w", subPort, err))
@@ -1526,7 +1540,7 @@ func (ws *WebServer) bindSubscriberListener(ctx context.Context, fatal bool) err
 		ws.subServer = nil
 	}
 
-	ws.subServer = &http.Server{
+	subServer := &http.Server{
 		Addr:              subAddr,
 		Handler:           ws.subscriberSurface(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -1537,19 +1551,20 @@ func (ws *WebServer) bindSubscriberListener(ctx context.Context, fatal bool) err
 	}
 	subScheme := "http"
 	if subTLS != nil {
-		ws.subServer.TLSConfig = subTLS
+		subServer.TLSConfig = subTLS
 		subScheme = "https"
 	}
+	ws.subServer = subServer
 	log.Printf("[Web] Subscriber portal listening on %s://%s/ (public routes only)", strings.ToUpper(subScheme), subAddr)
 	if subTLS != nil {
 		go func() {
-			if err := ws.subServer.ServeTLS(netutil.LimitListener(subLn, 512), "", ""); err != nil && err != http.ErrServerClosed {
+			if err := subServer.ServeTLS(netutil.LimitListener(subLn, 512), "", ""); err != nil && err != http.ErrServerClosed {
 				log.Printf("[Web] Subscriber listener error: %v", err)
 			}
 		}()
 	} else {
 		go func() {
-			if err := ws.subServer.Serve(netutil.LimitListener(subLn, 512)); err != nil && err != http.ErrServerClosed {
+			if err := subServer.Serve(netutil.LimitListener(subLn, 512)); err != nil && err != http.ErrServerClosed {
 				log.Printf("[Web] Subscriber listener error: %v", err)
 			}
 		}()

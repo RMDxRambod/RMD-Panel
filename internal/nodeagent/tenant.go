@@ -518,14 +518,9 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 			rateLimitFor(t.cfg, remote), prev.handler)
 		liveMatcher = nextMatcher
 	} else {
-		if _, err := configureMatcher(liveMatcher, remote); err != nil {
-			// Already validated offline above; unreachable in
-			// practice. Restore the previous matcher config so
-			// serving stays on the old snapshot.
-			_, _ = configureMatcher(liveMatcher, prev.remote)
-			t.publishMu.Unlock()
-			return fail(fmt.Errorf("tenant %s: plan definitions: %w", t.id, err))
-		}
+		// Adopt the offline-validated indexes; configuring the
+		// live matcher again re-indexed every preset twice.
+		liveMatcher.ReplaceWith(nextMatcher)
 		if want := rateLimitFor(t.cfg, remote); handler.RateLimitQPS() != want {
 			handler.SetRateLimit(want)
 		}

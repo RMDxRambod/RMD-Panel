@@ -116,6 +116,8 @@ func TestTransportToggle1038(t *testing.T) {
 		}
 	}
 	defer s.Stop()
+	s.SetTransportHostname("localhost")
+	markProbeOK(s)
 	doh, dot, avail := s.TransportsState()
 	if !doh || !dot || !avail {
 		t.Fatalf("initial transports doh=%v dot=%v avail=%v", doh, dot, avail)
@@ -139,6 +141,7 @@ func TestTransportToggle1038(t *testing.T) {
 	if err := s.SetDoHEnabled(true); err != nil {
 		t.Fatal(err)
 	}
+	markProbeOK(s)
 	if err := s.SetDoTEnabled(false); err != nil {
 		t.Fatal(err)
 	}

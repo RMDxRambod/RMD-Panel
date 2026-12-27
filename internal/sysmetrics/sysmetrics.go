@@ -31,13 +31,13 @@ var (
 )
 
 // cpuMinSampleInterval is the shortest window a CPU delta is
-// computed over (round 20). /proc/stat counters tick at ~10ms;
-// callers polling microseconds apart (two panel heartbeats on a
-// multi-panel node, the stats sampler racing a heartbeat) used
-// to difference a 1-jiffy window and report a confident 100%
-// on an idle box. Inside the window the last computed value is
-// returned and the baseline is left untouched.
-const cpuMinSampleInterval = 500 * time.Millisecond
+// computed over (rounds 20/23). /proc/stat counters tick at
+// ~10ms; callers polling close together (two panel heartbeats
+// on a multi-panel node, the stats sampler racing a heartbeat)
+// used to difference a sub-second burst and report a confident
+// 85-100% on a mostly idle box. Inside the window the last
+// computed value is returned and the baseline is left untouched.
+const cpuMinSampleInterval = 5 * time.Second
 
 // CPUPercent returns machine-wide CPU utilization (0-100) as the busy-time
 // delta between this call and the previous one. The first call establishes
@@ -69,10 +69,10 @@ func CPUPercent() float64 {
 		vals[i-1] = v
 	}
 	idle := vals[3] + vals[4] // idle + iowait
-	total := uint64(0)
-	for _, v := range vals {
-		total += v
-	}
+	// guest/guest_nice are already inside user/nice; counting
+	// them again inflated utilization on virtualized nodes.
+	total := vals[0] + vals[1] + vals[2] + vals[3] + vals[4] +
+		vals[5] + vals[6] + vals[7]
 
 	now := time.Now()
 	mu.Lock()
@@ -105,24 +105,26 @@ func CPUPercent() float64 {
 		pvals[i-1] = v
 	}
 	pIdle := pvals[3] + pvals[4]
-	pTotal := uint64(0)
-	for _, v := range pvals {
-		pTotal += v
-	}
+	pTotal := pvals[0] + pvals[1] + pvals[2] + pvals[3] +
+		pvals[4] + pvals[5] + pvals[6] + pvals[7]
 
 	// The counters must move forward. On some virtualized setups (lxcfs and
 	// friends) /proc/stat resets while the daemon keeps running; an unsigned
 	// wrap would otherwise turn into a huge delta and a confidently wrong
 	// headline number. Re-baseline instead and report nothing for this frame.
-	if total < pTotal || idle < pIdle {
+	if total < pTotal || idle < pIdle || vals[7] < pvals[7] {
 		return Unavailable
 	}
 	dTotal := total - pTotal
 	dIdle := idle - pIdle
-	if dTotal == 0 {
+	dSteal := vals[7] - pvals[7]
+	if dTotal == 0 || dIdle+dSteal >= dTotal {
 		return 0
 	}
-	pct := 100 * float64(dTotal-dIdle) / float64(dTotal)
+	// Steal is time the hypervisor took the vCPU away, not work
+	// this node did; counting it as busy pinned virtualized
+	// nodes at 85-99% while the process was idle.
+	pct := 100 * float64(dTotal-dIdle-dSteal) / float64(dTotal)
 	if pct < 0 {
 		pct = 0
 	}

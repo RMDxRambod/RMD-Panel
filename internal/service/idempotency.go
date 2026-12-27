@@ -86,7 +86,14 @@ func RunPublicIdempotent(db *database.DB, w http.ResponseWriter, r *http.Request
 	bodyHash := hex.EncodeToString(bodySum[:])
 	publicIdempotencyMu.Lock()
 	defer publicIdempotencyMu.Unlock()
-	sum := sha256.Sum256([]byte(callerID + "|" + r.Method + "|" + r.URL.Path + "|" + header))
+	path := r.URL.Path
+	for _, prefix := range []string{"/api/v1/", "/api/v2/"} {
+		if strings.HasPrefix(path, prefix) {
+			path = "/api/" + strings.TrimPrefix(path, prefix)
+			break
+		}
+	}
+	sum := sha256.Sum256([]byte(callerID + "|" + r.Method + "|" + path + "|" + header))
 	hash := hex.EncodeToString(sum[:])
 	now := time.Now().Unix()
 	st := db.LoadPublicAPIState()

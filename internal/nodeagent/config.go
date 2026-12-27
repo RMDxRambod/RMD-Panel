@@ -947,11 +947,15 @@ func (c *InstanceConfig) BindSpecs() []BindSpec {
 			specs = append(specs, BindSpec{"tcp", net.JoinHostPort(c.BindIP, itoa(gp.port)), gp.what})
 		}
 	}
-	if c.TLS != nil {
-		specs = append(specs,
-			BindSpec{"tcp", net.JoinHostPort(c.BindIP, itoa(c.TLS.DoTPort)), "DoT"},
-			BindSpec{"tcp", net.JoinHostPort(c.BindIP, itoa(c.TLS.DoHPort)), "DoH"},
-		)
+	// Round 23: --disable-extra-ports must not preflight (and
+	// crash-loop on) 853/8443 it will never bind.
+	if c.TLS != nil && !c.TransportsDisabled {
+		if c.TLS.DoTPort > 0 {
+			specs = append(specs, BindSpec{"tcp", net.JoinHostPort(c.BindIP, itoa(c.TLS.DoTPort)), "DoT"})
+		}
+		if c.TLS.DoHPort > 0 {
+			specs = append(specs, BindSpec{"tcp", net.JoinHostPort(c.BindIP, itoa(c.TLS.DoHPort)), "DoH"})
+		}
 	}
 	return specs
 }

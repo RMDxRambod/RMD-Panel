@@ -1036,8 +1036,12 @@ type nodeReport struct {
 		ACMEStatus string `json:"acme_status"`
 		// Hostname/Shared: the gateway's shared DoT hostname
 		// reported by the node (round 20 multi-panel).
-		Hostname string `json:"hostname"`
-		Shared   bool   `json:"shared"`
+		Hostname       string `json:"hostname"`
+		Shared         bool   `json:"shared"`
+		DoHProbeOK     bool   `json:"doh_probe_ok"`
+		DoTProbeOK     bool   `json:"dot_probe_ok"`
+		ProbeCheckedAt int64  `json:"probe_checked_at"`
+		ProbeError     string `json:"probe_error"`
 	} `json:"transports"`
 }
 
@@ -1367,6 +1371,10 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	applyBenchmarkReport(g, rep.BenchmarkResult, now)
 	g.DoHRunning = rep.Transports.DoHRunning
 	g.DoTRunning = rep.Transports.DoTRunning
+	g.DoHProbeOK = rep.Transports.DoHProbeOK
+	g.DoTProbeOK = rep.Transports.DoTProbeOK
+	g.ProbeCheckedAt = rep.Transports.ProbeCheckedAt
+	g.ProbeError = capNodeString(rep.Transports.ProbeError, nodeReportErrorCap)
 	g.TransportsAvail = rep.Transports.Available
 	g.TransportsError = rep.Transports.Error
 	if rep.Transports.CertExpiry > 0 {

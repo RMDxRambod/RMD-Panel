@@ -3051,6 +3051,17 @@ ensure_node_certificate() {
 
 write_unit() { # write_unit <path>
     local path="$1"
+    # Round 23: Go must know the cgroup quota. Without this it
+    # sized GOMAXPROCS/GC for every host core under a 1-core
+    # CPUQuota and thrashed. GOMEMLIMIT is ~80% of MemoryMax.
+    local _cpu_num="${CPU_QUOTA%\%}" _gomaxprocs=1 _mem_kb="" _gomemlimit="614MiB"
+    case "${_cpu_num}" in ''|*[!0-9]*) _cpu_num=100 ;; esac
+    _gomaxprocs=$(( (10#${_cpu_num} + 99) / 100 ))
+    [ "${_gomaxprocs}" -ge 1 ] || _gomaxprocs=1
+    _mem_kb="$(memory_max_kb 2>/dev/null || true)"
+    case "${_mem_kb}" in ''|*[!0-9]*) ;; *)
+        _gomemlimit="$(( _mem_kb * 4 / 5 / 1024 ))MiB" ;;
+    esac
     cat > "${path}" <<EOF
 [Unit]
 Description=RMD NODE ${INST_NAME} (${MODE}, bind ${BIND_IP}, outbound join, pending approval until enabled)
@@ -3068,6 +3079,8 @@ Group=${INST_USER}
 WorkingDirectory=$(systemd_escape_path "${INST_DIR_REAL}")
 EnvironmentFile=$(systemd_escape_path "${INST_ETC_REAL}/node.env")
 Environment=WHITEPRIVATEDNS_UPDATE_CHECK=0
+Environment=GOMAXPROCS=${_gomaxprocs}
+Environment=GOMEMLIMIT=${_gomemlimit}
 ExecStart=$(systemd_escape_path "${INST_DIR_REAL}/bin/rmd-node") node -config $(systemd_escape_path "${INST_DIR_REAL}/node.json")
 Restart=on-failure
 RestartSec=10s

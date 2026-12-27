@@ -156,6 +156,12 @@ type Server struct {
 	// or leave a listener down with the bind failure only logged. startDoT and
 	// startHTTPS read dotCertSource, so they are called under it too.
 	tlsMu sync.Mutex
+
+	// probeMu guards the round-23 public transport probe.
+	probeMu     sync.Mutex
+	probe       TransportProbe
+	probeCancel context.CancelFunc
+	probeRunMu  sync.Mutex
 }
 
 func NewServer(
@@ -295,12 +301,14 @@ func (s *Server) start(strict bool) error {
 			s.Stop()
 			return fail(err)
 		}
+		s.startTransportProbeLoop()
 		return nil
 	}
 	s.tlsMu.Lock()
 	s.startDoT()
 	s.startHTTPS()
 	s.tlsMu.Unlock()
+	s.startTransportProbeLoop()
 	return nil
 }
 
@@ -401,8 +409,13 @@ func (s *Server) startExtraBindHosts() {
 // must cover. Call before Start, or with RebindTLS after a change.
 func (s *Server) SetTransportHostname(host string) {
 	s.tlsMu.Lock()
+	changed := s.certHostname != host
 	s.certHostname = host
+	running := s.running
 	s.tlsMu.Unlock()
+	if changed && running {
+		s.kickTransportProbe()
+	}
 }
 
 // transportCertLocked resolves the certificate the listeners would
@@ -725,8 +738,12 @@ func (s *Server) TransportsState() (bool, bool, bool) {
 	s.tlsMu.Lock()
 	defer s.tlsMu.Unlock()
 	valid := s.transportCertStatusLocked() == "valid"
-	return s.dohServer != nil && s.dohIsServing() && valid,
-		s.dotServer != nil && s.dotIsServing() && valid, valid
+	// Round 23: bound+serving is not ready. A fresh public
+	// hostname probe must prove customers can really connect;
+	// a firewall-refused 853/8443 used to report ready.
+	available := valid && s.certHostname != "" && (s.dohWanted || s.dotWanted)
+	return s.dohServer != nil && s.dohIsServing() && available && s.probeFreshOK(true),
+		s.dotServer != nil && s.dotIsServing() && available && s.probeFreshOK(false), available
 }
 
 // SetTLSConfig installs (or replaces) the DoT/DoH certificate and
@@ -792,6 +809,7 @@ func (s *Server) setTransport(doh bool, want bool) error {
 // afterwards (the node agent's disable/enable cycle); fields are cleared
 // so a restart binds fresh sockets instead of reusing shut-down ones.
 func (s *Server) Stop() {
+	s.stopTransportProbeLoop()
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
 

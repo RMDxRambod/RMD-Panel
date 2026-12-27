@@ -414,6 +414,37 @@ func NewMatcher() *Matcher {
 	return m
 }
 
+// ReplaceWith atomically adopts an offline-built matcher's
+// indexes (round 23). Tenant apply used to build nextMatcher
+// offline for validation and then configure the live matcher a
+// second time, re-indexing every preset twice per apply.
+func (m *Matcher) ReplaceWith(next *Matcher) {
+	if next == nil || next == m {
+		return
+	}
+	next.mu.RLock()
+	disabledRules := next.disabledRules
+	direct, realtime, blocked := next.direct, next.realtime, next.blocked
+	proxied, downloads, locked := next.proxied, next.downloads, next.lockedDomains
+	customRecords := next.customRecords
+	proxyDisabled := next.proxyDisabled
+	plan, plans, configured := next.plan, next.plans, next.planConfigured
+	allowedKeys, allowedNames := next.allowedKeys, next.allowedNames
+	planDefinitions := next.planDefinitions
+	next.mu.RUnlock()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.disabledRules = disabledRules
+	m.direct, m.realtime, m.blocked = direct, realtime, blocked
+	m.proxied, m.downloads, m.lockedDomains = proxied, downloads, locked
+	m.customRecords = customRecords
+	m.proxyDisabled = proxyDisabled
+	m.plan, m.plans, m.planConfigured = plan, plans, configured
+	m.allowedKeys, m.allowedNames = allowedKeys, allowedNames
+	m.planDefinitions = planDefinitions
+}
+
 // LoadDefaultPresets rebuilds the built-in preset indexes. It discards custom rule
 // lists; a caller holding both should use SetCustomRules, which restores the
 // presets and the custom rules together.

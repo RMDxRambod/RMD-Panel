@@ -128,7 +128,7 @@ test('16. bot panel busy guard, join_test draft, bulk zero, single save', () => 
 test('17. mobile overflow guards, logs viewport width, RTL icons', () => {
   assert.match(css, /overflow-x: clip/)
   assert.match(css, /\[dir='rtl'\] \.anticon-menu-fold/)
-  assert.match(logs, /Math\.min\(380, vw - 48\)/)
+  assert.match(logs, /426/)
 })
 
 test('18. login logo fallback + empty validation; portal Enter/busy/countdown', () => {

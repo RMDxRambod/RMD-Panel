@@ -766,11 +766,18 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 		ACMEStatus: a.acmeStatus, Hostname: a.acmeDomain, Shared: a.multiPanel()}
 	if a.dnsServer != nil {
 		rep.DoHRunning, rep.DoTRunning, rep.Available = a.dnsServer.TransportsState()
+		probe := a.dnsServer.TransportProbeState()
+		rep.DoHProbeOK, rep.DoTProbeOK = probe.DoHOK, probe.DoTOK
+		rep.ProbeCheckedAt, rep.ProbeError = probe.CheckedAt, probe.Error
+		if probe.Error != "" && rep.Error == "" {
+			rep.Error = probe.Error
+		}
 	}
 	// Ready only with a valid, unexpired certificate: an expired
 	// pair still bound to a socket is not ready.
 	if a.certNotAfter <= time.Now().Unix() {
 		rep.DoHRunning, rep.DoTRunning, rep.Available = false, false, false
+		rep.DoHProbeOK, rep.DoTProbeOK = false, false
 	}
 	return rep
 }

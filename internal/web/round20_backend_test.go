@@ -136,6 +136,7 @@ func TestRound20DotViewAndBuyerContract(t *testing.T) {
 		ServerIP: "203.0.113.10", ConfigVersion: 1,
 		ACMEDomain: "dot.reseller.ir", TransportHostname: "shared.gateway.ir",
 		TransportShared: true, TransportsAvail: true, DoTRunning: true, DoHRunning: true,
+		DoHProbeOK: true, DoTProbeOK: true, ProbeCheckedAt: now,
 		CertNotAfter: now + 86400, LastHeartbeatAt: now,
 		LastReportedStatus: "offline", LastHealthStatus: "serving",
 		CreatedAt: now, UpdatedAt: now}

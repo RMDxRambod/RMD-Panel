@@ -2882,6 +2882,11 @@ def _migrate_db_inner(conn):
             # whole gateway, same in every connected panel.
             ("transports_hostname", "TEXT NOT NULL DEFAULT ''"),
             ("transports_shared", "INTEGER NOT NULL DEFAULT 0"),
+            # Round 23: public DoH/DoT probe proof.
+            ("doh_probe_ok", "INTEGER NOT NULL DEFAULT 0"),
+            ("dot_probe_ok", "INTEGER NOT NULL DEFAULT 0"),
+            ("probe_checked_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("probe_error", "TEXT NOT NULL DEFAULT ''"),
             ("acme_requested_at", "INTEGER"),
             ("cert_not_after", "INTEGER"),
             ("acme_domain", "TEXT NOT NULL DEFAULT ''"),
@@ -18355,10 +18360,21 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         _gateway_raw_field(gateway, "doh_running"))
     serving = _gateway_serving_now(
         gateway, conn, now, reseller_id)
+    probe_checked = int(_gateway_raw_field(
+        gateway, "probe_checked_at") or 0)
+    probe_fresh = probe_checked > now - 180
+    dot_probe_ok = _transport_flag(
+        _gateway_raw_field(gateway, "dot_probe_ok"))
+    doh_probe_ok = _transport_flag(
+        _gateway_raw_field(gateway, "doh_probe_ok"))
+    probe_error = str(_gateway_raw_field(
+        gateway, "probe_error") or "")
     dot_ready = bool(cert_valid and dot_enabled and dot_running
-                     and serving and not suppressed)
+                     and serving and not suppressed
+                     and probe_fresh and dot_probe_ok)
     doh_ready = bool(cert_valid and doh_enabled and doh_running
-                     and serving and not suppressed)
+                     and serving and not suppressed
+                     and probe_fresh and doh_probe_ok)
     private_dns_hostname = acme_domain if dot_ready else ""
 
     def _transport_status(label, ready, enabled, running):
@@ -18377,6 +18393,17 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
             return ("%s is not running on the node yet." % label
                     if en else
                     "%s هنوز روی نود در حال اجرا نیست." % label)
+        if not probe_fresh or not (
+                dot_probe_ok if "DoT" in label else doh_probe_ok):
+            return (("%s listener is bound but the public "
+                     "connection test failed: %s Check firewall/"
+                     "provider rules for TCP 853/8443 and the "
+                     "hostname A record." % (label, probe_error))
+                    if en else
+                    ("%s روی نود بالا آمده ولی تست اتصال عمومی "
+                     "ناموفق بود: %s فایروال/قوانین ارائه‌دهنده "
+                     "برای TCP 853/8443 و رکورد A hostname را "
+                     "بررسی کنید." % (label, probe_error)))
         if not serving:
             return ("The node is offline or not serving right "
                     "now, so %s is not usable yet." % label
@@ -19249,6 +19276,11 @@ def gateway_config(conn, gateway, now=None, app=None,
     # Cache validity boundary: next time-driven flip inside
     # the snapshot (client/reseller/trial expiry), <= 24h.
     valid_until = now + 24 * 3600
+    if wallets:
+        # PAYG/manual exhaustion is time-driven and billing only
+        # runs on a full build; a 24h unchanged cache served an
+        # exhausted panel. Rebuild at most every 15 minutes.
+        valid_until = min(valid_until, now + 900)
     for _user in all_users:
         _exp = _user.get("expires_at")
         if _exp and now < int(_exp) < valid_until:
@@ -21615,7 +21647,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.72"
+PANEL_VERSION = "1.0.73"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -28493,7 +28525,6 @@ def _reseller_check_user_values(app, conn, reseller, node_id, values,
     fresh = get_reseller(conn, reseller["id"])
     if fresh is not None:
         reseller = fresh
-    lang = "en"
     if node_id not in reseller_allowed_node_ids(conn, reseller["id"]):
         # Mode changes grandfather existing users on their old node;
         # creating/moving to a non-allowed node stays blocked.
@@ -32512,8 +32543,12 @@ def check_domain_txt(app, domain, expected_token):
     """TXT ownership check; see _doh_records for the SSRF boundary."""
     if not valid_domain(domain):
         return False
+    token = str(expected_token or "").strip()
+    if len(token) < 16:
+        return False
     records = _doh_records(app, "_rmd-verify." + domain, "TXT")
-    return any(expected_token in record for record in records)
+    return any(record.strip().strip('"').strip() == token
+               for record in records)
 
 
 def check_domain_dns(app, domain):
@@ -33686,6 +33721,12 @@ def parse_node_fields(req):
         cert_expiry = _node_int_field(transports, "cert_not_after")
         if cert_expiry == "invalid":
             return None
+        probe_error = transports.get("probe_error", "")
+        if not isinstance(probe_error, str) or len(probe_error) > 1024:
+            return None
+        probe_checked = _node_int_field(transports, "probe_checked_at")
+        if probe_checked == "invalid":
+            return None
         shared_host = transports.get("hostname", "")
         if not isinstance(shared_host, str) or \
                 len(shared_host) > 253:
@@ -33705,6 +33746,10 @@ def parse_node_fields(req):
             "acme_status": acme_status.strip()[:512],
             "hostname": shared_host,
             "shared": bool(transports.get("shared")),
+            "doh_probe_ok": bool(transports.get("doh_probe_ok")),
+            "dot_probe_ok": bool(transports.get("dot_probe_ok")),
+            "probe_checked_at": probe_checked or 0,
+            "probe_error": probe_error.strip()[:1024],
         }
     del fields["_agent_usage"]
     users_usage = []
@@ -33877,12 +33922,22 @@ def _record_gateway_report(conn, gateway, fields, now):
             "UPDATE gateways SET recent_queries_json=?,"
             "recent_queries_at=? WHERE id=?",
             (json.dumps(fields["recent_queries"]), now, gateway["id"]))
+    if not fields.get("transports"):
+        # Round 23: a heartbeat without transports must not keep
+        # stale ready/running/certificate state alive.
+        conn.execute(
+            "UPDATE gateways SET doh_running=0,dot_running=0,"
+            "transports_available=0,doh_probe_ok=0,dot_probe_ok=0,"
+            "probe_checked_at=0,probe_error='',cert_not_after=NULL,"
+            "acme_status='' WHERE id=?", (gateway["id"],))
     if fields.get("transports"):
         t = fields["transports"]
         conn.execute(
             "UPDATE gateways SET doh_running=?,dot_running=?,"
             "transports_available=?,transports_error=?,"
             "transports_hostname=?,transports_shared=?,"
+            "doh_probe_ok=?,dot_probe_ok=?,probe_checked_at=?,"
+            "probe_error=?,"
             "cert_not_after=COALESCE(?,cert_not_after),"
             "acme_status=CASE WHEN ?<>'' THEN ? ELSE acme_status END "
             "WHERE id=?",
@@ -33891,6 +33946,10 @@ def _record_gateway_report(conn, gateway, fields, now):
              1 if t["available"] else 0, t["error"],
              t.get("hostname", ""),
              1 if t.get("shared") else 0,
+             1 if t.get("doh_probe_ok") else 0,
+             1 if t.get("dot_probe_ok") else 0,
+             now if t.get("probe_checked_at") else 0,
+             t.get("probe_error", ""),
              t["cert_not_after"], t["acme_status"], t["acme_status"],
              gateway["id"]))
     if fields["health_status"] and \
