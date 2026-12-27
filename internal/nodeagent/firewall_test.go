@@ -118,9 +118,9 @@ func TestFirewallIptablesIdempotentExactRule(t *testing.T) {
 	}
 	joined := strings.Join(f.calls, "\n")
 	for _, want := range []string{
-		"iptables -I INPUT 1 -p tcp --dport 853",
-		"iptables -I INPUT 1 -p tcp --dport 8443",
-		"ip6tables -I INPUT 1 -p tcp --dport 853",
+		"iptables --wait 5 -I INPUT 1 -p tcp --dport 853",
+		"iptables --wait 5 -I INPUT 1 -p tcp --dport 8443",
+		"ip6tables --wait 5 -I INPUT 1 -p tcp --dport 853",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing %q in calls:\n%s", want, joined)
@@ -134,7 +134,7 @@ func TestFirewallIptablesIdempotentExactRule(t *testing.T) {
 	// Second run with the rules present adds nothing.
 	f2 := &fakeFirewall{
 		tools:   map[string]bool{"iptables": true, "ip6tables": true},
-		outputs: map[string]string{"iptables -C": "", "ip6tables -C": ""},
+		outputs: map[string]string{"iptables --wait 5 -C": "", "ip6tables --wait 5 -C": ""},
 	}
 	if err := firewallTestEnsurer(f2).ensure(context.Background(), cfg); err != nil {
 		t.Fatal(err)
@@ -230,5 +230,21 @@ func TestFirewallNonRootHonestError(t *testing.T) {
 	}
 	if len(f.calls) != 0 {
 		t.Fatalf("firewall tool run without root: %v", f.calls)
+	}
+}
+
+// Round 27: counter/set nft rules are recognised, no duplicates.
+func TestRound27NftCounterSetRulePresent(t *testing.T) {
+	ruleset := "table inet filter {\n\tchain input {\n" +
+		"\t\ttype filter hook input priority 0; policy drop;\n" +
+		"\t\ttcp dport { 853, 8443 } counter accept\n\t}\n}\n"
+	ch := nftChain{"inet", "filter", "input"}
+	for _, p := range []int{853, 8443} {
+		if !nftRulePresent(ruleset, ch, p) {
+			t.Fatalf("port %d rule not recognised", p)
+		}
+	}
+	if nftRulePresent(ruleset, ch, 22) {
+		t.Fatal("phantom rule recognised")
 	}
 }

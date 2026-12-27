@@ -180,7 +180,9 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 			out.Hostname = host
 			out.Ready = true
 		}
-		if override := validDoHOverride(g.GuideDoHURL); override != "" &&
+		// Round 27: unprobed override never replaces a
+		// probe-proven direct DoH URL.
+		if override := validDoHOverride(g.GuideDoHURL); override != "" && !out.DoHReady &&
 			!(resellerOwned && isMasterDomainHost(master, mustHostname(override))) &&
 			!(resellerOwned && mustHostname(override) == ws.rawResellerSubDomain(client)) {
 			out.DoHURL = override
@@ -269,7 +271,7 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 		out.Hostname = host
 		out.Ready = true
 	}
-	if override := ws.publicDoHOverride(); override != "" &&
+	if override := ws.publicDoHOverride(); override != "" && !out.DoHReady &&
 		!(resellerOwned && isMasterDomainHost(master, mustHostname(override))) {
 		out.DoHURL = override
 	} else if out.DoHReady {

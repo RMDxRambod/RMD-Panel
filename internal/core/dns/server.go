@@ -533,21 +533,38 @@ func (s *Server) EnsureTLSListeners() error {
 	if !s.running {
 		return nil
 	}
-	s.invalidateTransportProbe()
+	// Round 27: reconcile calls this every 30s. Invalidating the
+	// probe unconditionally made ready flap forever (heartbeat
+	// snapshots landed between invalidation and the re-probe),
+	// even though both listeners were healthy. Only a listener
+	// that actually (re)starts invalidates its verdict.
 	var errs []error
+	restartedDoT, restartedDoH := false, false
 	if s.dotWanted && (s.dotServer == nil || !s.dotIsServing()) {
+		restartedDoT = true
 		s.closeDoTLocked() // dead serve loop: free our own socket first
 		if err := s.startDoT(); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	if s.dohWanted && (s.dohServer == nil || !s.dohIsServing()) {
+		restartedDoH = true
 		s.closeDoHLocked()
 		if err := s.startHTTPS(); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	s.kickTransportProbe()
+	if restartedDoT || restartedDoH {
+		// Only the restarted transport loses its verdict; the
+		// healthy one's ready must not flap (round 27 audit).
+		if restartedDoT {
+			s.invalidateOneTransportProbe(false)
+		}
+		if restartedDoH {
+			s.invalidateOneTransportProbe(true)
+		}
+		s.kickTransportProbe()
+	}
 	return errors.Join(errs...)
 }
 

@@ -126,6 +126,11 @@ class GatewayGuideTest(unittest.TestCase):
         self.assertTrue(guide["dot_ready"])
         self.assertEqual(guide["private_dns_hostname"], HOSTNAME)
         self.assertIn("راستی‌آزمایی خارجی", guide["private_dns_status"])
+        # Round 27: same for DoH (panel egress 8443 blocked).
+        guide = self.guide(external_doh_probe_ok=0,
+                           external_doh_inconclusive=1)
+        self.assertTrue(guide["doh_ready"])
+        self.assertIn("راستی‌آزمایی خارجی", guide["doh_status"])
         # Round 26: each transport status quotes only its own
         # probe error (live bug: DoH status quoted the DoT EOF
         # while DoH answered real queries).

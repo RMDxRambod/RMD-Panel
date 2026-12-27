@@ -1,3 +1,15 @@
+# RMD PANEL v1.0.77
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.77
+
+- **DoH روی هاست اشتراکی دیگر ready دروغینِ آماده‌نیست نمی‌گیرد و DoT نوسان نمی‌کند**: probe خارجی پنل برای DoH هم مثل DoT کنترل هم‌پورت دارد؛ اگر خروجی TCP 8443 هاست پنل بسته باشد و کنترل سالم شناخته‌شده هم نیاید، نتیجه «نامشخص» با هشدار صریح است و ready بر پایهٔ probe تازهٔ خود نود اعلام می‌شود. reconcile نود هر ۳۰ ثانیه دیگر probe سالم listenerها را باطل نمی‌کند، نتیجهٔ probe خارجی از زمان پایان سنجیده می‌شود و هر بخش probe بودجهٔ زمانی جدا دارد.
+- **دور بیست‌وهفتم ممیزی**: override دستی DoH دیگر URL مستقیمِ probe‌شده و سالم را کنار نمی‌زند؛ سقف و حذف تکراری آدرس‌های SNI relay؛ retry یک‌دقیقه‌ای فایروال ناموفق، `--wait` برای iptables، بودجهٔ جدا برای دستورهای فایروال و تشخیص قانون nft با counter/set؛ و فلیک مرز زمانی تست TOTP اصلاح شدند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.77: panel external DoH probing now has the same same-port control as DoT, so blocked shared-host egress on TCP 8443 reads inconclusive with an explicit warning instead of false not-ready forever, and the 30s node reconcile no longer invalidates a healthy transport probe (the live DoT ready flap). External probe results are stamped at completion with per-leg time budgets. Round 27 audit: unprobed manual DoH overrides no longer replace a probe-proven direct URL, SNI relay address scan/dial caps with dedup, one-minute failed-firewall retry with iptables --wait, per-command firewall budgets and nft counter/set rule recognition, and the TOTP step-boundary test flake. The node install command is unchanged.
+
 # RMD PANEL v1.0.76
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

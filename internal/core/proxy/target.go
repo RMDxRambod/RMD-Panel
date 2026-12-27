@@ -22,6 +22,15 @@ var (
 // maxHostnameLen is the DNS limit on a presentation-format name.
 const maxHostnameLen = 253
 
+// Round 27: a proxied name can return hundreds of A/AAAA records;
+// vetting/dialing all of them per relay is a mild DoS amplifier.
+// Scan a bounded prefix (a poisoned address inside it still
+// condemns the name), dedup, and dial at most maxDialAddrs.
+const (
+	maxResolvedScan = 256
+	maxDialAddrs    = 16
+)
+
 // blockedPrefixes are the ranges a relay must never reach: loopback and
 // link-local (this daemon's own services, and 169.254.169.254 cloud metadata),
 // RFC 1918 and CGNAT (the operator's LAN), plus the reserved and benchmark
@@ -289,7 +298,11 @@ func (g *targetGuard) resolve(ctx context.Context, host string) (string, []netip
 		return "", nil, fmt.Errorf("proxy: resolving %s: %w", name, err)
 	}
 
-	allowed := make([]netip.Addr, 0, len(resolved))
+	if len(resolved) > maxResolvedScan {
+		resolved = resolved[:maxResolvedScan]
+	}
+	allowed := make([]netip.Addr, 0, maxDialAddrs)
+	seen := make(map[netip.Addr]struct{}, maxDialAddrs)
 	for _, addr := range resolved {
 		// A single poisoned answer condemns the whole name: a rebinding attacker
 		// returns one public and one private address and relies on the proxy
@@ -297,7 +310,13 @@ func (g *targetGuard) resolve(ctx context.Context, host string) (string, []netip
 		if err := g.vet(name, addr.Unmap()); err != nil {
 			return "", nil, err
 		}
-		allowed = append(allowed, addr.Unmap())
+		if _, dup := seen[addr.Unmap()]; dup {
+			continue
+		}
+		seen[addr.Unmap()] = struct{}{}
+		if len(allowed) < maxDialAddrs {
+			allowed = append(allowed, addr.Unmap())
+		}
 	}
 	if len(allowed) == 0 {
 		return "", nil, fmt.Errorf("%w: %s has no usable addresses", ErrTargetBlocked, name)

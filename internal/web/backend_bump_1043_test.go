@@ -430,6 +430,13 @@ func TestTOTPEnableDisableSpendCode(t *testing.T) {
 	ws.SetAuthSettings(&database.AuthSettings{})
 	h := ws.buildAdminHandler()
 	tok := bearerFor(t, h)
+	// Round 27: codes below are derived from successive
+	// totpStepStart() calls; crossing a 30s boundary mid-test
+	// (slow race-detector runs) made enable/login/disable codes
+	// collide or age out. Start with most of a step left.
+	if rem := time.Now().Unix() % 30; rem > 20 {
+		time.Sleep(time.Duration(31-rem) * time.Second)
+	}
 	secret := enrollAndEnable(t, h, tok)
 	enableCode := codeFor(t, secret, totpStepStart().Add(-30*time.Second))
 	if ws.totpReplay.spendFor("admin", enableCode) {

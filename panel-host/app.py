@@ -4954,6 +4954,7 @@ def kick_bot_webhook_sync(app):
     maybe_sync_bot_webhook remain the cross-worker throttle.
     cfg['periodic_sync']=True runs inline (tests / tiny installs).
     """
+
     def _run():
         conn = None
         try:
@@ -18515,6 +18516,11 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
             doh_url = ""
         else:
             doh_override = True
+    if doh_ready:
+        # Round 27: an unprobed manual override must not replace
+        # a probe-proven direct DoH URL; a dead override used to
+        # hand buyers a broken DoH forever.
+        doh_url, doh_override = "", False
     if not doh_url and doh_ready:
         _doh_port = int(_gateway_raw_field(gateway, "doh_port") or 0)
         if not 1 <= _doh_port <= 65535:
@@ -33934,6 +33940,16 @@ def _external_transport_probe(host, doh_port, dot_port=853):
     out = {"dot_ok": False, "doh_ok": False, "dot_error": "",
            "doh_error": "", "dot_inconclusive": False,
            "doh_inconclusive": False}
+    # Round 27: overall deadline — sequential legs over up to 8
+    # addresses each could run past the 180s freshness window
+    # and flap ready while the new probe was still running.
+    _deadline = time.monotonic() + 25
+
+    def _timeout():
+        left = _deadline - time.monotonic()
+        if left <= 0:
+            raise OSError("external probe deadline exceeded")
+        return min(4.0, left)
 
     def _resolve(name):
         infos = _socket.getaddrinfo(name, None,
@@ -33970,10 +33986,10 @@ def _external_transport_probe(host, doh_port, dot_port=853):
                 ctx = _ssl.create_default_context()
                 ctx.set_alpn_protocols(["dot"])
                 with _socket.create_connection(
-                        (ip, port), timeout=4) as raw:
+                        (ip, port), timeout=_timeout()) as raw:
                     with ctx.wrap_socket(
                             raw, server_hostname=name) as tls:
-                        tls.settimeout(4)
+                        tls.settimeout(_timeout())
                         tls.sendall(
                             _struct.pack("!H", len(query)) + query)
                         head = _read_full(tls, 2)
@@ -33994,9 +34010,9 @@ def _external_transport_probe(host, doh_port, dot_port=853):
         for ip in _resolve(name):
             try:
                 ctx = _ssl.create_default_context()
-                raw = _socket.create_connection((ip, port), timeout=4)
+                raw = _socket.create_connection((ip, port), timeout=_timeout())
                 tls = ctx.wrap_socket(raw, server_hostname=name)
-                conn = _http.HTTPConnection(name, port, timeout=4)
+                conn = _http.HTTPConnection(name, port, timeout=_timeout())
                 conn.sock = tls
                 path = "/dns-query?dns=" + _b64.urlsafe_b64encode(
                     query).decode().rstrip("=")
@@ -34048,6 +34064,21 @@ def _external_transport_probe(host, doh_port, dot_port=853):
             host, doh_port, doh_exc)
         if _local_egress_block(doh_exc):
             out["doh_inconclusive"] = True
+        elif doh_port in (8443, 443):
+            # Round 27: same egress trap as DoT — shared-host
+            # panels commonly cannot dial outbound 8443 either
+            # (live 1.0.76: DoH answered a phone, panel probe
+            # refused). Same-port control to a known-healthy
+            # public DoH endpoint; only ports it actually
+            # serves count, a custom port proves nothing.
+            control_exc = _probe_doh("cloudflare-dns.com", doh_port)
+            if control_exc is not None:
+                out["doh_inconclusive"] = True
+                out["doh_error"] += (
+                    " (control DoH probe also failed: %s; panel "
+                    "outbound TCP %d appears blocked, external "
+                    "DoH verification inconclusive)"
+                    % (control_exc, doh_port))
     return out
 
 
@@ -34090,6 +34121,8 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
                 _row_value(gateway, "dot_enabled"),
                 int(transports.get("cert_not_after") or 0))
 
+    started_at = int(now)
+
     def _run():
         try:
             with _EXTERNAL_PROBE_SEM:
@@ -34113,7 +34146,7 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
                         "AND COALESCE(dot_port,0) IN (0,?) "
                         "AND doh_enabled IS ? AND dot_enabled IS ? "
                         "AND COALESCE(cert_not_after,0)=? "
-                        "AND external_probe_checked_at<?",
+                        "AND external_probe_checked_at<=?",
                         (1 if result["dot_ok"] else 0,
                          1 if result["doh_ok"] else 0,
                          1 if result["dot_inconclusive"] else 0,
@@ -34121,7 +34154,7 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
                          int(time.time()), error, gid,
                          snapshot[0], snapshot[1], snapshot[2],
                          snapshot[3], snapshot[4], snapshot[5],
-                         int(time.time()) + 1))
+                         started_at))
                     conn.commit()
                 finally:
                     conn.close()

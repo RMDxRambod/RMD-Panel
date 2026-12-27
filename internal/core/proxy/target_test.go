@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -204,5 +205,31 @@ func TestTargetGuardRefusesConfiguredPublicAddress(t *testing.T) {
 	}
 	if err := g.vet("ok.example", netip.MustParseAddr("93.184.216.34")); err != nil {
 		t.Fatalf("unrelated address refused: %v", err)
+	}
+}
+
+// Round 27: hundreds of records must not fan out unbounded dials.
+func TestRound27ResolveCapsAndDedups(t *testing.T) {
+	var answers []string
+	for i := 0; i < 500; i++ {
+		answers = append(answers, "8.8.8.8")
+	}
+	for i := 0; i < 100; i++ {
+		answers = append(answers, "1.1.1."+fmt.Sprint(i))
+	}
+	g := testGuard(map[string][]string{"many.example.com": answers}, nil)
+	_, addrs, err := g.resolve(context.Background(), "many.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) > maxDialAddrs {
+		t.Fatalf("addrs = %d, want <= %d", len(addrs), maxDialAddrs)
+	}
+	seen := map[string]bool{}
+	for _, a := range addrs {
+		if seen[a.String()] {
+			t.Fatalf("duplicate addr %s", a)
+		}
+		seen[a.String()] = true
 	}
 }

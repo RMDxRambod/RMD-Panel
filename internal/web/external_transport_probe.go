@@ -61,7 +61,7 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 			delete(externalProbeInFlight, id)
 			externalProbeMu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		probe := coredns.ProbeTransportsExternal(ctx, host, dotPort, dohPort)
 		gatewayMu.Lock()

@@ -174,12 +174,18 @@ func probeDoT(ctx context.Context, host string, port int) error {
 }
 
 func probeDoTAddr(ctx context.Context, host string, ip net.IP, port int, req *dns.Msg, raw []byte) error {
-	dialer := &net.Dialer{Timeout: transportProbeTimeout}
-	tlsCfg := &tls.Config{ServerName: host, NextProtos: []string{alpnDoT}, MinVersion: tls.VersionTLS12}
-	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(port)), tlsCfg)
+	// Round 27: honor ctx — DialWithDialer ignored it, so 8
+	// blackholed addresses blew past the caller's budget and
+	// the freshness window.
+	dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: transportProbeTimeout},
+		Config:    &tls.Config{ServerName: host, NextProtos: []string{alpnDoT}, MinVersion: tls.VersionTLS12},
+	}
+	rawConn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
 	if err != nil {
 		return err
 	}
+	conn := rawConn
 	defer conn.Close()
 	deadline := time.Now().Add(transportProbeTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
@@ -268,16 +274,24 @@ func probeDoHAddr(ctx context.Context, host string, ip net.IP, port int, req *dn
 // the node probing its own public IP can hairpin locally and bypass
 // a provider firewall, so ready also needs this check from outside.
 func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort int) TransportProbe {
-	probe := TransportProbe{CheckedAt: time.Now().Unix()}
+	probe := TransportProbe{}
 	var errs []string
+	// Round 27: each leg gets its own bounded budget inside the
+	// caller's ctx, so a blackholed node leg cannot starve the
+	// control leg into a false inconclusive (expired ctx).
+	leg := func(fn func(context.Context) error) error {
+		lctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		return fn(lctx)
+	}
 	if dotPort > 0 {
-		if err := probeDoT(ctx, host, dotPort); err != nil {
+		if err := leg(func(c context.Context) error { return probeDoT(c, host, dotPort) }); err != nil {
 			msg := fmt.Sprintf("external DoT %s:%d: %v", host, dotPort, err)
 			// Round 26 control probe: shared-host panels often
 			// cannot dial outbound 853 at all. If a known-healthy
 			// public DoT endpoint fails too, this panel cannot
 			// verify DoT; inconclusive, not a node failure.
-			if cerr := probeDoT(ctx, "dns.google", 853); cerr != nil {
+			if cerr := leg(func(c context.Context) error { return probeDoT(c, "dns.google", 853) }); cerr != nil && ctx.Err() == nil {
 				probe.DoTInconclusive = true
 				msg += fmt.Sprintf(" (control DoT probe also failed: %v; panel outbound TCP 853 appears blocked, external DoT verification inconclusive)", cerr)
 			}
@@ -287,12 +301,32 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 		}
 	}
 	if dohPort > 0 {
-		if err := probeDoH(ctx, host, dohPort); err != nil {
-			errs = append(errs, fmt.Sprintf("external DoH %s:%d: %v", host, dohPort, err))
+		if err := leg(func(c context.Context) error { return probeDoH(c, host, dohPort) }); err != nil {
+			msg := fmt.Sprintf("external DoH %s:%d: %v", host, dohPort, err)
+			// Round 27: same egress trap as DoT. Shared-host
+			// panels commonly cannot dial outbound 8443 either;
+			// live 1.0.76 DoH answered real queries from a phone
+			// while the panel probe got connection refused and
+			// ready never lit. A same-port control probe to a
+			// known-healthy public DoH endpoint distinguishes
+			// "node unreachable" from "panel egress blocked".
+			// Only ports that endpoint actually serves count:
+			// a custom port failing there proves nothing.
+			if dohPort == 8443 || dohPort == 443 {
+				if cerr := leg(func(c context.Context) error { return probeDoH(c, "cloudflare-dns.com", dohPort) }); cerr != nil && ctx.Err() == nil {
+					probe.DoHInconclusive = true
+					msg += fmt.Sprintf(" (control DoH probe also failed: %v; panel outbound TCP %d appears blocked, external DoH verification inconclusive)", cerr, dohPort)
+				}
+			}
+			errs = append(errs, msg)
 		} else {
 			probe.DoHOK = true
 		}
 	}
+	// Stamp completion, not start: with control probes the run
+	// can take seconds, and a start stamp ate the freshness
+	// window and flapped ready (round 27).
+	probe.CheckedAt = time.Now().Unix()
 	probe.Error = strings.Join(errs, "; ")
 	return probe
 }

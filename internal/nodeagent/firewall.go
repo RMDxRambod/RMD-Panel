@@ -103,6 +103,12 @@ type firewallEnsurer struct {
 	now      func() time.Time
 }
 
+func (e *firewallEnsurer) runCmd(ctx context.Context, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return e.run(ctx, name, args...)
+}
+
 // EnsureTransportFirewall opens the exact DoT/DoH TCP ports in
 // the host firewall and persists the outcome for heartbeat
 // reporting. It must run as root (installer / root helper).
@@ -115,7 +121,9 @@ func EnsureTransportFirewall(ctx context.Context, cfg *InstanceConfig) error {
 }
 
 func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	// Round 27: 15s total starved the second port when ufw was
+	// slow; per-command 10s caps (runCmd) inside a 45s budget.
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	ports := cfg.transportPorts()
 	st := firewallStatus{Ports: ports, CheckedAt: e.now().Unix()}
@@ -142,10 +150,10 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 
 	// Active managers own the ruleset: use them and only them.
 	if _, err := e.lookPath("ufw"); err == nil {
-		out, _ := e.run(ctx, "ufw", "status")
+		out, _ := e.runCmd(ctx, "ufw", "status")
 		if strings.Contains(strings.ToLower(out), "status: active") {
 			for _, p := range ports {
-				if _, err := e.run(ctx, "ufw", "allow",
+				if _, err := e.runCmd(ctx, "ufw", "allow",
 					fmt.Sprintf("%d/tcp", p)); err != nil {
 					return finish(fmt.Errorf(
 						"بازکردن TCP %d در ufw ناموفق بود: %v؛ دستی بزنید: sudo ufw allow %d/tcp",
@@ -157,19 +165,19 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 		}
 	}
 	if _, err := e.lookPath("firewall-cmd"); err == nil {
-		out, _ := e.run(ctx, "firewall-cmd", "--state")
+		out, _ := e.runCmd(ctx, "firewall-cmd", "--state")
 		if strings.TrimSpace(out) == "running" {
 			for _, p := range ports {
 				spec := fmt.Sprintf("%d/tcp", p)
 				// Runtime + permanent, never --reload (a reload
 				// would drop other services' runtime-only rules).
-				if _, err := e.run(ctx, "firewall-cmd",
+				if _, err := e.runCmd(ctx, "firewall-cmd",
 					"--add-port="+spec); err != nil {
 					return finish(fmt.Errorf(
 						"بازکردن TCP %d در firewalld ناموفق بود: %v؛ دستی بزنید: sudo firewall-cmd --add-port=%s && sudo firewall-cmd --permanent --add-port=%s",
 						p, err, spec, spec))
 				}
-				if _, err := e.run(ctx, "firewall-cmd",
+				if _, err := e.runCmd(ctx, "firewall-cmd",
 					"--permanent", "--add-port="+spec); err != nil {
 					return finish(fmt.Errorf(
 						"ثبت دائمی TCP %d در firewalld ناموفق بود: %v؛ دستی بزنید: sudo firewall-cmd --permanent --add-port=%s",
@@ -191,18 +199,18 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 				args := []string{"-p", "tcp", "--dport",
 					fmt.Sprint(p), "-m", "comment", "--comment",
 					"rmd-node-dot-doh", "-j", "ACCEPT"}
-				if _, err := e.run(ctx, tool,
-					append([]string{"-C", "INPUT"}, args...)...); err == nil {
+				if _, err := e.runCmd(ctx, tool,
+					append([]string{"--wait", "5", "-C", "INPUT"}, args...)...); err == nil {
 					continue // exact rule already there
 				}
-				out, err := e.run(ctx, tool,
-					append([]string{"-I", "INPUT", "1"}, args...)...)
+				out, err := e.runCmd(ctx, tool,
+					append([]string{"--wait", "5", "-I", "INPUT", "1"}, args...)...)
 				if err != nil {
 					// xt_comment may be missing: retry without it.
 					plain := []string{"-p", "tcp", "--dport", fmt.Sprint(p), "-j", "ACCEPT"}
-					if _, err2 := e.run(ctx, tool, append([]string{"-C", "INPUT"}, plain...)...); err2 == nil {
+					if _, err2 := e.runCmd(ctx, tool, append([]string{"--wait", "5", "-C", "INPUT"}, plain...)...); err2 == nil {
 						err = nil
-					} else if out2, err2 := e.run(ctx, tool, append([]string{"-I", "INPUT", "1"}, plain...)...); err2 == nil {
+					} else if out2, err2 := e.runCmd(ctx, tool, append([]string{"--wait", "5", "-I", "INPUT", "1"}, plain...)...); err2 == nil {
 						err = nil
 					} else {
 						out, err = out2, err2
@@ -225,7 +233,7 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 	// nftables-only host: add the exact rule to existing base
 	// input chains; never create tables/chains or change policy.
 	if _, err := e.lookPath("nft"); err == nil {
-		out, err := e.run(ctx, "nft", "list", "ruleset")
+		out, err := e.runCmd(ctx, "nft", "list", "ruleset")
 		if err != nil {
 			return finish(fmt.Errorf(
 				"خواندن قوانین nftables ناموفق بود: %v؛ پورت‌های TCP %s را در فایروال سرور باز کنید",
@@ -242,7 +250,7 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 				if nftRulePresent(out, ch, p) {
 					continue
 				}
-				if _, err := e.run(ctx, "nft", "insert", "rule",
+				if _, err := e.runCmd(ctx, "nft", "insert", "rule",
 					ch.family, ch.table, ch.chain,
 					"tcp", "dport", fmt.Sprint(p),
 					"accept", "comment", `"rmd-node-dot-doh"`); err != nil {
@@ -261,14 +269,14 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 	// now — say so honestly instead of claiming success.
 	if _, err := e.lookPath("ufw"); err == nil {
 		for _, p := range ports {
-			_, _ = e.run(ctx, "ufw", "allow", fmt.Sprintf("%d/tcp", p))
+			_, _ = e.runCmd(ctx, "ufw", "allow", fmt.Sprintf("%d/tcp", p))
 		}
 		st.Backends = append(st.Backends, "ufw (inactive, rule recorded)")
 		return finish(fmt.Errorf("ufw غیرفعال است و قانون فقط ثبت شد؛ ورودی TCP %s هنوز از این مسیر باز نشده است", joinPorts(ports)))
 	}
 	if _, err := e.lookPath("firewall-cmd"); err == nil {
 		for _, p := range ports {
-			_, _ = e.run(ctx, "firewall-cmd", "--permanent",
+			_, _ = e.runCmd(ctx, "firewall-cmd", "--permanent",
 				fmt.Sprintf("--add-port=%d/tcp", p))
 		}
 		st.Backends = append(st.Backends, "firewalld (not running, rule recorded)")
@@ -318,7 +326,11 @@ func nftInputChains(ruleset string) []nftChain {
 }
 
 func nftRulePresent(ruleset string, ch nftChain, port int) bool {
-	needle := fmt.Sprintf("tcp dport %d accept", port)
+	// Round 27: existing rules may carry counter/log or a port
+	// set ({ 853, 8443 }); the exact-substring check missed them
+	// and every retry inserted another duplicate rule.
+	needleRe := regexp.MustCompile(fmt.Sprintf(
+		`tcp dport (?:%d|\{[^}]*\b%d\b[^}]*\})[^\n]*\baccept\b`, port, port))
 	inTable, inChain := false, false
 	for _, line := range strings.Split(ruleset, "\n") {
 		if m := nftTableRe.FindStringSubmatch(line); m != nil {
@@ -330,7 +342,7 @@ func nftRulePresent(ruleset string, ch nftChain, port int) bool {
 			inChain = inTable && m[1] == ch.chain
 			continue
 		}
-		if inChain && strings.Contains(line, needle) {
+		if inChain && needleRe.MatchString(line) {
 			return true
 		}
 	}
@@ -371,11 +383,20 @@ func (a *Agent) persistTransportsDesired(dohOn, dotOn bool) {
 	changed := !a.transportsKnown ||
 		a.transportsDoH != dohOn || a.transportsDoT != dotOn
 	a.transportsKnown, a.transportsDoH, a.transportsDoT = true, dohOn, dotOn
+	// Round 27: a failed ensure (xtables lock, timeout) retries
+	// within a minute, not ten; a healthy one re-asserts every
+	// ten. The timestamp moves only after a successful write —
+	// a swallowed write error used to suppress retry silently.
+	retryAfter := 10 * time.Minute
+	if st := a.cfg.loadFirewallStatus(); !st.OK && st.CheckedAt > 0 {
+		retryAfter = time.Minute
+	}
 	if (dohOn || dotOn) &&
-		(changed || time.Since(a.firewallReqAt) > 10*time.Minute) {
-		a.firewallReqAt = time.Now()
+		(changed || time.Since(a.firewallReqAt) > retryAfter) {
 		req, _ := json.Marshal(map[string]int64{
 			"requested_at": time.Now().Unix()})
-		_ = writeFileAtomic(a.cfg.firewallRequestPath(), req, 0o644)
+		if writeFileAtomic(a.cfg.firewallRequestPath(), req, 0o644) == nil {
+			a.firewallReqAt = time.Now()
+		}
 	}
 }

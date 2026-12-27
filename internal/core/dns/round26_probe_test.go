@@ -2,6 +2,9 @@ package dns
 
 import (
 	"net"
+	"net/http"
+
+	miekgdns "github.com/miekg/dns"
 	"testing"
 )
 
@@ -34,5 +37,23 @@ func TestRound26InvalidateTransportProbe(t *testing.T) {
 	s.invalidateTransportProbe()
 	if got := s.TransportProbeState(); got.DoHOK || got.DoTOK || got.CheckedAt != 0 {
 		t.Fatalf("probe not invalidated: %+v", got)
+	}
+}
+
+// Round 27: reconcile calls EnsureTLSListeners every 30s; with
+// healthy listeners it must not invalidate the probe verdict
+// (live 1.0.76 ready flapped between heartbeats).
+func TestRound27EnsureHealthyKeepsProbe(t *testing.T) {
+	s := &Server{dohWanted: true, dotWanted: true, running: true}
+	s.dotServer = &miekgdns.Server{}
+	s.dohServer = &http.Server{}
+	s.dotServingGen.Store(s.dotServeGen.Add(1))
+	s.dohServingGen.Store(s.dohServeGen.Add(1))
+	s.probe = TransportProbe{DoHOK: true, DoTOK: true, CheckedAt: 12345}
+	if err := s.EnsureTLSListeners(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.TransportProbeState(); !got.DoHOK || !got.DoTOK || got.CheckedAt != 12345 {
+		t.Fatalf("healthy Ensure invalidated probe: %+v", got)
 	}
 }
