@@ -342,10 +342,15 @@ type Gateway struct {
 	ExternalDoTProbeOK     bool   `json:"external_dot_probe_ok,omitempty"`
 	ExternalProbeCheckedAt int64  `json:"external_probe_checked_at,omitempty"`
 	ExternalProbeError     string `json:"external_probe_error,omitempty"`
-	FirewallOK             bool   `json:"firewall_ok,omitempty"`
-	FirewallError          string `json:"firewall_error,omitempty"`
-	DoHPort                int    `json:"doh_port,omitempty"`
-	DoTPort                int    `json:"dot_port,omitempty"`
+	// Round 26: panel egress blocked (control probe failed too);
+	// external verification inconclusive, ready rests on the
+	// node's fresh probe with a warning.
+	ExternalDoHInconclusive bool   `json:"external_doh_inconclusive,omitempty"`
+	ExternalDoTInconclusive bool   `json:"external_dot_inconclusive,omitempty"`
+	FirewallOK              bool   `json:"firewall_ok,omitempty"`
+	FirewallError           string `json:"firewall_error,omitempty"`
+	DoHPort                 int    `json:"doh_port,omitempty"`
+	DoTPort                 int    `json:"dot_port,omitempty"`
 	// RecentQueriesJSON is the node's last heartbeat query-log batch
 	// (admin-only display; never sent to resellers or buyers).
 	RecentQueriesJSON string `json:"recent_queries_json,omitempty"`

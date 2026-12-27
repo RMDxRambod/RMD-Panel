@@ -1786,6 +1786,17 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 			conn.serverConfigHash = resp.ConfigHash
 			a.mu.Unlock()
 		}
+	} else if resp.ConfigUnchanged && resp.ConfigVersion > a.connectionConfigVersion(conn) {
+		// Round 26: unchanged with a NEWER panel version must
+		// never be accepted — recording the hash stranded the
+		// node on the old snapshot forever (applied v25 while
+		// the panel was on v26). Drop the hash so the next
+		// heartbeat fetches the full snapshot, and say so.
+		a.mu.Lock()
+		conn.serverConfigHash = ""
+		conn.lastErr = fmt.Sprintf("central reports config v%d unchanged but applied is v%d; requesting full snapshot", resp.ConfigVersion, conn.configVersion)
+		a.syncLegacyLocked()
+		a.mu.Unlock()
 	} else if resp.ConfigUnchanged {
 		// Light response (round 6): the panel confirmed the
 		// applied snapshot is current; nothing to apply.
@@ -2307,7 +2318,19 @@ func (a *Agent) reconcileTick() {
 	wasServing := a.serving
 	a.reconcileLocked()
 	changed := wasServing != a.serving
+	serving := a.serving
 	a.mu.Unlock()
+	if serving {
+		// Round 26 self-heal: a wanted DoT/DoH listener that
+		// died (or never bound) while plain DNS kept serving
+		// was never repaired — reconcile only restarted the
+		// whole stack when nothing served, and the unchanged
+		// heartbeat path applied nothing. Ensure is a no-op
+		// for healthy listeners.
+		if err := a.dnsServer.EnsureTLSListeners(); err != nil {
+			log.Printf("[Node] DoT/DoH listener repair failed: %v", err)
+		}
+	}
 	if changed {
 		a.writeStatus()
 	}

@@ -27,10 +27,17 @@ import (
 // (the probe source is not a registered subscriber); silence,
 // refusal, or a bad certificate does not.
 type TransportProbe struct {
-	DoHOK     bool
-	DoTOK     bool
-	CheckedAt int64
-	Error     string
+	DoHOK bool
+	DoTOK bool
+	// Inconclusive (round 26): the panel's own egress to the
+	// port is blocked (control probe to a known-healthy public
+	// endpoint failed too), so external verification from this
+	// panel is impossible; ready rests on the node's fresh
+	// probe with an explicit warning, not a false not-ready.
+	DoHInconclusive bool
+	DoTInconclusive bool
+	CheckedAt       int64
+	Error           string
 }
 
 const (
@@ -89,11 +96,59 @@ func publicProbeIPs(ctx context.Context, host string) ([]net.IP, error) {
 		return nil, fmt.Errorf("no addresses for %s", host)
 	}
 	for _, ip := range ips {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		if !isPublicProbeIP(ip) {
 			return nil, fmt.Errorf("refusing non-public probe address %s for %s", ip, host)
 		}
 	}
+	if len(ips) > 8 {
+		ips = ips[:8]
+	}
 	return ips, nil
+}
+
+// isPublicProbeIP rejects every non-routable range (round 26:
+// CGNAT, TEST-NET, benchmarking, reserved/broadcast and the
+// IPv6 equivalents used to pass, turning the panel probe into
+// an SSRF oracle into the panel provider's network).
+func isPublicProbeIP(ip net.IP) bool {
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		switch {
+		case v4[0] == 0: // 0.0.0.0/8
+			return false
+		case v4[0] == 100 && v4[1]&0xc0 == 64: // 100.64.0.0/10 CGNAT
+			return false
+		case v4[0] == 192 && v4[1] == 0 && v4[2] == 0: // 192.0.0.0/24
+			return false
+		case v4[0] == 192 && v4[1] == 0 && v4[2] == 2: // TEST-NET-1
+			return false
+		case v4[0] == 198 && v4[1]&0xfe == 18: // 198.18.0.0/15
+			return false
+		case v4[0] == 198 && v4[1] == 51 && v4[2] == 100: // TEST-NET-2
+			return false
+		case v4[0] == 203 && v4[1] == 0 && v4[2] == 113: // TEST-NET-3
+			return false
+		case v4[0] >= 240: // 240.0.0.0/4 reserved + broadcast
+			return false
+		}
+		return true
+	}
+	// IPv6: documentation, discard-only, deprecated site-local.
+	if len(ip) == net.IPv6len {
+		if ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8 {
+			return false
+		}
+		if ip[0] == 0x01 && ip[1] == 0x00 && ip[2] == 0 && ip[3] == 0 {
+			return false
+		}
+		if ip[0] == 0xfe && ip[1]&0xc0 == 0xc0 {
+			return false
+		}
+	}
+	return true
 }
 
 func probeDoT(ctx context.Context, host string, port int) error {
@@ -105,9 +160,23 @@ func probeDoT(ctx context.Context, host string, port int) error {
 	if err != nil {
 		return err
 	}
+	// Round 26: try every vetted address; a dead first A/AAAA
+	// record must not fail a healthy hostname.
+	var lastErr error
+	for _, ip := range ips {
+		if err := probeDoTAddr(ctx, host, ip, port, req, raw); err != nil {
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	return lastErr
+}
+
+func probeDoTAddr(ctx context.Context, host string, ip net.IP, port int, req *dns.Msg, raw []byte) error {
 	dialer := &net.Dialer{Timeout: transportProbeTimeout}
 	tlsCfg := &tls.Config{ServerName: host, NextProtos: []string{alpnDoT}, MinVersion: tls.VersionTLS12}
-	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(ips[0].String(), strconv.Itoa(port)), tlsCfg)
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(port)), tlsCfg)
 	if err != nil {
 		return err
 	}
@@ -145,7 +214,19 @@ func probeDoH(ctx context.Context, host string, port int) error {
 	if err != nil {
 		return err
 	}
-	pinned := net.JoinHostPort(ips[0].String(), strconv.Itoa(port))
+	var lastErr error
+	for _, ip := range ips {
+		if err := probeDoHAddr(ctx, host, ip, port, req, raw); err != nil {
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	return lastErr
+}
+
+func probeDoHAddr(ctx context.Context, host string, ip net.IP, port int, req *dns.Msg, raw []byte) error {
+	pinned := net.JoinHostPort(ip.String(), strconv.Itoa(port))
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -191,7 +272,16 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 	var errs []string
 	if dotPort > 0 {
 		if err := probeDoT(ctx, host, dotPort); err != nil {
-			errs = append(errs, fmt.Sprintf("external DoT %s:%d: %v", host, dotPort, err))
+			msg := fmt.Sprintf("external DoT %s:%d: %v", host, dotPort, err)
+			// Round 26 control probe: shared-host panels often
+			// cannot dial outbound 853 at all. If a known-healthy
+			// public DoT endpoint fails too, this panel cannot
+			// verify DoT; inconclusive, not a node failure.
+			if cerr := probeDoT(ctx, "dns.google", 853); cerr != nil {
+				probe.DoTInconclusive = true
+				msg += fmt.Sprintf(" (control DoT probe also failed: %v; panel outbound TCP 853 appears blocked, external DoT verification inconclusive)", cerr)
+			}
+			errs = append(errs, msg)
 		} else {
 			probe.DoTOK = true
 		}
@@ -210,9 +300,36 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 // ProbeTransports runs one synchronous public-hostname probe and
 // records it. Exported for tests and for an explicit re-check
 // after a certificate/listener change.
+// invalidateTransportProbe drops the stored result and bars
+// any in-flight probe from writing one (round 26).
+func (s *Server) invalidateTransportProbe() {
+	s.probeGen.Add(1)
+	s.probeMu.Lock()
+	s.probe = TransportProbe{}
+	s.probeMu.Unlock()
+}
+
+// invalidateOneTransportProbe clears only the toggled transport's
+// verdict (round 26): turning DoH off must not un-ready a healthy
+// DoT whose listener never changed. The generation bump still
+// discards any in-flight probe result.
+func (s *Server) invalidateOneTransportProbe(doh bool) {
+	s.probeGen.Add(1)
+	s.probeMu.Lock()
+	if doh {
+		s.probe.DoHOK = false
+		s.probe.DoHInconclusive = false
+	} else {
+		s.probe.DoTOK = false
+		s.probe.DoTInconclusive = false
+	}
+	s.probeMu.Unlock()
+}
+
 func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 	s.probeRunMu.Lock()
 	defer s.probeRunMu.Unlock()
+	gen := s.probeGen.Load()
 	s.tlsMu.Lock()
 	host := strings.ToLower(strings.TrimSpace(s.certHostname))
 	dohWanted, dotWanted := s.dohWanted, s.dotWanted
@@ -247,9 +364,14 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 		}
 	}
 	probe.CheckedAt = time.Now().Unix()
-	s.probeMu.Lock()
-	s.probe = probe
-	s.probeMu.Unlock()
+	// Round 26: only the generation that started this probe may
+	// publish it; Stop/toggle/rebind during the probe means the
+	// result describes a listener that no longer exists.
+	if s.probeGen.Load() == gen {
+		s.probeMu.Lock()
+		s.probe = probe
+		s.probeMu.Unlock()
+	}
 	return probe
 }
 
@@ -281,6 +403,7 @@ func (s *Server) startTransportProbeLoop() {
 }
 
 func (s *Server) stopTransportProbeLoop() {
+	s.probeGen.Add(1)
 	s.probeMu.Lock()
 	cancel := s.probeCancel
 	s.probeCancel = nil

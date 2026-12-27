@@ -1,3 +1,15 @@
+# RMD PANEL v1.0.76
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.76
+
+- **probe خارجی DoT روی هاست اشتراکی دیگر ready را برای همیشه نمی‌بندد**: خروجی TCP 853 هاست پنل معمولاً بسته است و probe خارجی با EOF می‌افتاد، درحالی‌که DoH کوئری واقعی جواب می‌داد و مشتری وصل می‌شد. حالا وقتی probe نود می‌افتد، یک probe کنترلی به endpoint سالم شناخته‌شدهٔ DoT زده می‌شود؛ اگر کنترل هم افتاد، نتیجه «نامشخص» است و ready بر پایهٔ probe تازهٔ خود نود با هشدار صریح اعلام می‌شود. اگر کنترل موفق و نود ناموفق بود، گیت مثل قبل می‌ماند. خطای هر transport جدا نشان داده می‌شود (دیگر وضعیت DoH خطای DoT را نقل نمی‌کند) و همهٔ IPهای تأییدشدهٔ hostname امتحان می‌شوند.
+- **دور بیست‌وششم ممیزی**: probe کهنه بعد از Stop/Start و خاموش/روشن و rebind با generation باطل و بلافاصله دوباره گرفته می‌شود؛ تازگی probe نود در هر دو پنل دوطرفه و بدون جعل با heartbeat تکراری شد؛ ready پنل سرور خاموش‌بودن transport در همان پنل و غیرفعال‌بودن گیت‌وی را هم می‌بیند؛ بازه‌های CGNAT و TEST-NET و رزرو در probe رد می‌شوند؛ SNI relay رکوردهای چندتکهٔ ClientHello را بازسازی می‌کند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.76: the panel-side external DoT probe no longer blocks ready forever on shared hosting, where outbound TCP 853 is commonly blocked (live case: DoH answered a real query from a phone while the panel DoT probe got EOF). A control probe to a known-healthy public DoT endpoint now distinguishes node-unreachable from panel-egress-blocked; the latter is inconclusive and ready rests on the node's fresh probe with an explicit warning, while a successful control keeps the gate. Per-transport probe errors are shown separately and every vetted hostname address is tried. Round 26 audit: probe generation invalidation across Stop/Start/toggle/rebind with immediate re-probe, two-sided probe freshness without heartbeat forgery in both panels, server-panel ready honoring per-panel transport disable and gateway disable, CGNAT/TEST-NET/reserved probe-address rejection, and multi-record ClientHello SNI reassembly. The node install command is unchanged.
+
 # RMD PANEL v1.0.75
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

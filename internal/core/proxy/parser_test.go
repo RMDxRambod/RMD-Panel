@@ -201,3 +201,31 @@ func FuzzExtractHTTPHost(f *testing.F) {
 		}
 	})
 }
+
+// Round 26: a ClientHello fragmented across several TLS records
+// (SNI in a later record, split inside the name) must still
+// parse, and handshakeComplete must wait for the full payload.
+func TestExtractSNIMultiRecordRound26(t *testing.T) {
+	hello := clientHello(t, &tls.Config{ServerName: "frag.example.com", MinVersion: tls.VersionTLS12})
+	payload := hello[5:]
+	var framed []byte
+	// Split into 3 records, first cut inside the fixed hello part.
+	cuts := []int{40, len(payload) - 5, len(payload)}
+	prev := 0
+	for _, cut := range cuts {
+		chunk := payload[prev:cut]
+		framed = append(framed, 0x16, 0x03, 0x01, byte(len(chunk)>>8), byte(len(chunk)))
+		framed = append(framed, chunk...)
+		prev = cut
+	}
+	if handshakeComplete(framed[:len(framed)-3], true) {
+		t.Fatal("handshakeComplete true before full multi-record payload")
+	}
+	if !handshakeComplete(framed, true) {
+		t.Fatal("handshakeComplete false for full multi-record payload")
+	}
+	got, err := ExtractSNI(framed)
+	if err != nil || got != "frag.example.com" {
+		t.Fatalf("ExtractSNI(multi-record) = (%q, %v)", got, err)
+	}
+}

@@ -2895,6 +2895,12 @@ def _migrate_db_inner(conn):
             ("external_dot_probe_ok", "INTEGER NOT NULL DEFAULT 0"),
             ("external_probe_checked_at", "INTEGER NOT NULL DEFAULT 0"),
             ("external_probe_error", "TEXT NOT NULL DEFAULT ''"),
+            # Round 26: shared-host egress to 853 is often blocked;
+            # a failed control probe makes the external verdict
+            # inconclusive instead of a false not-ready forever.
+            ("external_dot_inconclusive", "INTEGER NOT NULL DEFAULT 0"),
+            ("external_doh_inconclusive", "INTEGER NOT NULL DEFAULT 0"),
+            ("probe_reported_at", "INTEGER NOT NULL DEFAULT 0"),
             ("firewall_ok", "INTEGER NOT NULL DEFAULT 0"),
             ("firewall_error", "TEXT NOT NULL DEFAULT ''"),
             ("doh_port", "INTEGER NOT NULL DEFAULT 0"),
@@ -18377,7 +18383,7 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         gateway, conn, now, reseller_id)
     probe_checked = int(_gateway_raw_field(
         gateway, "probe_checked_at") or 0)
-    probe_fresh = probe_checked > now - 180
+    probe_fresh = now - 180 < probe_checked <= now + 300
     dot_probe_ok = _transport_flag(
         _gateway_raw_field(gateway, "dot_probe_ok"))
     doh_probe_ok = _transport_flag(
@@ -18386,31 +18392,66 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         gateway, "probe_error") or "")
     firewall_error = str(_gateway_raw_field(
         gateway, "firewall_error") or "")
-    if firewall_error and firewall_error not in probe_error:
-        probe_error = (probe_error + " " + firewall_error).strip()
     ext_checked = int(_gateway_raw_field(
         gateway, "external_probe_checked_at") or 0)
-    ext_fresh = ext_checked > now - 180
+    ext_fresh = now - 180 < ext_checked <= now + 300
     ext_dot_ok = _transport_flag(_gateway_raw_field(
         gateway, "external_dot_probe_ok"))
     ext_doh_ok = _transport_flag(_gateway_raw_field(
         gateway, "external_doh_probe_ok"))
+    # Round 26: inconclusive = panel egress blocked (control
+    # probe failed too); ready then rests on the node's fresh
+    # probe, with an explicit warning instead of a false
+    # not-ready forever on shared hosting.
+    ext_dot_inc = _transport_flag(_gateway_raw_field(
+        gateway, "external_dot_inconclusive"))
+    ext_doh_inc = _transport_flag(_gateway_raw_field(
+        gateway, "external_doh_inconclusive"))
     ext_error = str(_gateway_raw_field(
         gateway, "external_probe_error") or "")
-    if ext_error and ext_error not in probe_error:
-        probe_error = (probe_error + " " + ext_error).strip()
+
+    def _split_probe_error(label):
+        # Node + external errors are stored combined with
+        # DoT/DoH prefixes; each transport's status must show
+        # only its own error (round 26 live bug: the DoH status
+        # quoted the DoT EOF while DoH answered real queries).
+        parts = []
+        for chunk in (probe_error + "; " + ext_error).split("; "):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            if label in chunk or ("DoT" not in chunk
+                                  and "DoH" not in chunk):
+                parts.append(chunk)
+        if firewall_error and firewall_error not in parts:
+            parts.append(firewall_error)
+        return "; ".join(parts)
+
+    dot_probe_error = _split_probe_error("DoT")
+    doh_probe_error = _split_probe_error("DoH")
     dot_ready = bool(cert_valid and dot_enabled and dot_running
                      and serving and not suppressed
                      and probe_fresh and dot_probe_ok
-                     and ext_fresh and ext_dot_ok)
+                     and ext_fresh and (ext_dot_ok or ext_dot_inc))
     doh_ready = bool(cert_valid and doh_enabled and doh_running
                      and serving and not suppressed
                      and probe_fresh and doh_probe_ok
-                     and ext_fresh and ext_doh_ok)
+                     and ext_fresh and (ext_doh_ok or ext_doh_inc))
     private_dns_hostname = acme_domain if dot_ready else ""
 
     def _transport_status(label, ready, enabled, running):
         if ready:
+            inc = ext_dot_inc if "DoT" in label else ext_doh_inc
+            if inc:
+                return (("Active and ready to use. External "
+                         "verification from this panel was "
+                         "inconclusive (panel outbound port "
+                         "blocked); readiness rests on the node's "
+                         "fresh probe.") if en else
+                        ("فعال و آمادهٔ استفاده است. راستی‌آزمایی "
+                         "خارجی از این پنل ممکن نبود (خروجی پورت "
+                         "پنل بسته است)؛ آماده‌بودن بر پایهٔ تست "
+                         "تازهٔ خود نود است."))
             return ("Active and ready to use." if en else
                     "فعال و آمادهٔ استفاده است.")
         if suppressed:
@@ -18426,17 +18467,21 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                     if en else
                     "%s هنوز روی نود در حال اجرا نیست." % label)
         if not probe_fresh or not ext_fresh or not (
-                (dot_probe_ok and ext_dot_ok) if "DoT" in label
-                else (doh_probe_ok and ext_doh_ok)):
+                (dot_probe_ok and (ext_dot_ok or ext_dot_inc))
+                if "DoT" in label
+                else (doh_probe_ok and (ext_doh_ok or ext_doh_inc))):
+            own_error = (dot_probe_error if "DoT" in label
+                         else doh_probe_error)
+            port = 853 if "DoT" in label else 8443
             return (("%s listener is bound but the public "
                      "connection test failed: %s Check firewall/"
-                     "provider rules for TCP 853/8443 and the "
-                     "hostname A record." % (label, probe_error))
+                     "provider rules for TCP %d and the "
+                     "hostname A record." % (label, own_error, port))
                     if en else
                     ("%s روی نود بالا آمده ولی تست اتصال عمومی "
                      "ناموفق بود: %s فایروال/قوانین ارائه‌دهنده "
-                     "برای TCP 853/8443 و رکورد A hostname را "
-                     "بررسی کنید." % (label, probe_error)))
+                     "برای TCP %d و رکورد A hostname را "
+                     "بررسی کنید." % (label, own_error, port)))
         if not serving:
             return ("The node is offline or not serving right "
                     "now, so %s is not usable yet." % label
@@ -21689,7 +21734,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.75"
+PANEL_VERSION = "1.0.76"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -30711,13 +30756,15 @@ def _sub_guide_html(en, primary="", secondary="", guide=None,
 
 def _subscription_rich_page(req, conn, user, reseller, values, style,
                             sample, sub_token, reg_message, reg_ok,
-                            status, embeddable, dns_test=None):
+                            status, embeddable, dns_test=None,
+                            now=None):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     accent = style["accent"]
     if reseller and normalize_neon_color(reseller["neon_color"]):
         accent = normalize_neon_color(reseller["neon_color"])
-    now = int(time.time())
+    if now is None:
+        now = int(time.time())
     cap = user["traffic_cap_bytes"] or 0
     used = user["usage_bytes"] or 0
     percent = min(100, round(used * 100 / cap)) if cap else 0
@@ -30734,7 +30781,7 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
     guide_data = gateway_guide(
         gateway, conn=conn,
         reseller_id=reseller["id"] if reseller else None,
-        lang=lang)
+        now=now, lang=lang)
     primary, secondary = guide_data["primary"], guide_data["secondary"]
     # Only real DNS values get a copy button: copying a
     # placeholder ("—" / "") and showing ✓ misleads the buyer.
@@ -31709,7 +31756,7 @@ def _reg_password_note(app, conn, user, lang, action_url="",
     _guide = gateway_guide(
         _gw, conn=conn,
         reseller_id=_gateway_field(user, "reseller_id"),
-        lang=lang)
+        now=app.now(), lang=lang)
     _primary, _secondary = _guide["primary"], _guide["secondary"]
     # Only a real value gets a copy button: copying "—"/"" and
     # showing "copied" (or a dead button) misleads the admin.
@@ -31984,10 +32031,11 @@ def register_ip_form_html(req, token, current_ip, message="",
     return html_out
 
 
-def subscription_values(conn, user, reseller, req):
+def subscription_values(conn, user, reseller, req, now=None):
     node = get_logical_node(conn, user["node_id"])
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
-    now = int(time.time())
+    if now is None:
+        now = int(time.time())
     status = user_status_key(user, now)
     if reseller is not None and status == "active":
         _wallet, _active = reseller_wallet_state(
@@ -31997,7 +32045,7 @@ def subscription_values(conn, user, reseller, req):
     guide = gateway_guide(
         gateway, conn=conn,
         reseller_id=reseller["id"] if reseller else None,
-        lang=getattr(req, "lang", "fa"))
+        now=now, lang=getattr(req, "lang", "fa"))
     dns, secondary_dns = guide["primary"], guide["secondary"]
     configs = [dns] if dns else []
     portal = sub_portal_settings(conn)
@@ -32139,12 +32187,12 @@ def active_theme_html(conn, reseller):
 
 
 def subscription_page(req, conn, user, reseller, sample=False,
-                      force_theme_id=None, embeddable=False,
+                      force_theme_id=None, embeddable=False, now=None,
                       sub_token="", reg_message="", reg_ok=False,
                       status=200, dns_test=None):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
-    values = subscription_values(conn, user, reseller, req)
+    values = subscription_values(conn, user, reseller, req, now=now)
     theme_html = "" if force_theme_id else \
         active_theme_html(conn, reseller)
     if theme_html:
@@ -32231,7 +32279,8 @@ def subscription_page(req, conn, user, reseller, sample=False,
             style["bg"] = bg
     return _subscription_rich_page(
         req, conn, user, reseller, values, style, sample, sub_token,
-        reg_message, reg_ok, status, embeddable, dns_test=dns_test)
+        reg_message, reg_ok, status, embeddable, dns_test=dns_test,
+        now=now)
 
 def _sub_error_response(req, status):
     """Neutral Persian HTML error for browsers; JSON for API
@@ -32285,7 +32334,7 @@ def handle_subscription(app, req, conn, token, host_reseller=None):
         # A custom domain only ever serves its own reseller's users.
         return _sub_error_response(req, 404)
     return subscription_page(req, conn, user, reseller,
-                             sub_token=token)
+                             now=app.now(), sub_token=token)
 
 
 def apply_registered_ip_change(conn, user_id, current_ip,
@@ -32396,7 +32445,7 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
         # the password comes from, and do not count this against
         # the rate limit.
         return subscription_page(
-            req, conn, user, reseller, sub_token=token, status=403,
+            req, conn, user, reseller, now=app.now(), sub_token=token, status=403,
             reg_message=(
                 "No IP registration password exists for this "
                 "subscription yet. Ask the seller for your "
@@ -32408,7 +32457,7 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
                 "کنید. نیازی به ساخت دوبارهٔ اشتراک نیست."))
     if not password and not no_password:
         return subscription_page(
-            req, conn, user, reseller, sub_token=token, status=403,
+            req, conn, user, reseller, now=app.now(), sub_token=token, status=403,
             reg_message=(
                 "Enter the IP registration password you received "
                 "from the seller." if en else
@@ -32419,7 +32468,7 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
                            subject=token_subject)
         conn.commit()
         return subscription_page(
-            req, conn, user, reseller, sub_token=token, status=403,
+            req, conn, user, reseller, now=app.now(), sub_token=token, status=403,
             reg_message=("Registration password is wrong." if en
                          else "رمز ثبت IP اشتباه است."))
     if user_status_key(user, app.now()) != "active" or (
@@ -32427,7 +32476,7 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
             and int(user["usage_bytes"] or 0)
             >= int(user["traffic_cap_bytes"])):
         return subscription_page(
-            req, conn, user, reseller, sub_token=token, status=403,
+            req, conn, user, reseller, now=app.now(), sub_token=token, status=403,
             reg_message=(
                 "This subscription is not active." if en else
                 "این اشتراک فعال نیست."))
@@ -32440,7 +32489,7 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
         current_ip = str(addr)
     except ValueError:
         return subscription_page(
-            req, conn, user, reseller, sub_token=token,
+            req, conn, user, reseller, now=app.now(), sub_token=token,
             reg_message=(
                 "That IP is not a valid public IP." if en else
                 "این IP معتبر و عمومی نیست؛ IP ایران خودت را درست وارد کن."))
@@ -32455,7 +32504,7 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
     if action.startswith("delete:") and \
             req.form.get("confirm_delete") != "1":
         return subscription_page(
-            req, conn, user, reseller, sub_token=token,
+            req, conn, user, reseller, now=app.now(), sub_token=token,
             reg_message=(
                 "Tick the confirmation to delete this IP."
                 if en else
@@ -32472,7 +32521,7 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
         # silently sharing the IP.
         conn.rollback()
         return subscription_page(
-            req, conn, user, reseller, sub_token=token,
+            req, conn, user, reseller, now=app.now(), sub_token=token,
             reg_message=(
                 "This IP is already registered to another "
                 "subscription on this server. Contact the "
@@ -32483,13 +32532,13 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
     if outcome == "not_registered":
         conn.rollback()
         return subscription_page(
-            req, conn, user, reseller, sub_token=token,
+            req, conn, user, reseller, now=app.now(), sub_token=token,
             reg_message=("That IP is not registered." if en else
                          "این IP ثبت نشده است."))
     if outcome == "full":
         conn.rollback()
         return subscription_page(
-            req, conn, user, reseller, sub_token=token,
+            req, conn, user, reseller, now=app.now(), sub_token=token,
             reg_message=(
                 "Your IP limit is full (%d of %d). Delete one IP or "
                 "replace the oldest IP." % (len(ips), cap) if en else
@@ -32520,7 +32569,7 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
     user = conn.execute("SELECT * FROM node_users WHERE id=?",
                         (user["id"],)).fetchone()
     return subscription_page(
-        req, conn, user, reseller, sub_token=token,
+        req, conn, user, reseller, now=app.now(), sub_token=token,
         reg_message=message, reg_ok=True)
 
 
@@ -33265,7 +33314,8 @@ def handle_reseller_theme_action(app, req, conn, reseller, theme_id,
                                     status=404)
     if action == "preview":
         user = _sample_user(conn, reseller)
-        values = subscription_values(conn, user, reseller, req)
+        values = subscription_values(conn, user, reseller, req,
+                                     now=app.now())
         return respond(
             req, 200,
             ensure_theme_document_head(
@@ -33851,13 +33901,27 @@ def _node_rate_limited(app, req, conn, kind):
 
 
 def _external_transport_probe(host, doh_port, dot_port=853):
-    """Panel-side DoT/DoH probe (round 25). Returns (dot_ok, doh_ok, error).
+    """Panel-side DoT/DoH probe (rounds 25-26).
 
-    SSRF-safe: every resolved address must be public, the socket
-    is pinned to a vetted IP (SNI/Host stay the hostname), and
-    redirects are never followed.
+    Returns dict(dot_ok, doh_ok, dot_error, doh_error,
+    dot_inconclusive, doh_inconclusive).
+
+    SSRF-safe: every resolved address must be public, sockets are
+    pinned to vetted IPs (SNI/Host stay the hostname), redirects
+    are never followed, and every vetted address is tried (a dead
+    first A/AAAA record must not fail a healthy hostname).
+
+    Round 26: on shared hosting the panel's own outbound TCP 853
+    is commonly blocked, so the external probe failed forever and
+    ready never lit up while customers connected fine (live
+    1.0.75 case: DoH answered a real query from a phone, panel
+    DoT probe EOF). When the node probe fails, a control probe to
+    a known-healthy public DoT endpoint distinguishes "node
+    unreachable" from "panel egress blocked": if the control also
+    fails, the verdict is inconclusive, not a failure.
     """
     import base64 as _b64
+    import errno as _errno
     import http.client as _http
     import ipaddress as _ipaddr
     import socket as _socket
@@ -33867,80 +33931,139 @@ def _external_transport_probe(host, doh_port, dot_port=853):
              + b"".join(bytes([len(x)]) + x.encode()
                         for x in "example.com".split("."))
              + b"\x00" + _struct.pack("!HH", 1, 1))
-    errors = []
-    dot_ok = doh_ok = False
-    try:
-        infos = _socket.getaddrinfo(host, None, proto=_socket.IPPROTO_TCP)
+    out = {"dot_ok": False, "doh_ok": False, "dot_error": "",
+           "doh_error": "", "dot_inconclusive": False,
+           "doh_inconclusive": False}
+
+    def _resolve(name):
+        infos = _socket.getaddrinfo(name, None,
+                                    proto=_socket.IPPROTO_TCP)
         ips = []
         for info in infos:
             ip = info[4][0]
             addr = _ipaddr.ip_address(ip)
             if (addr.is_loopback or addr.is_private
                     or addr.is_link_local or addr.is_multicast
-                    or addr.is_unspecified or addr.is_reserved):
-                raise OSError("refusing non-public probe address %s" % ip)
+                    or addr.is_unspecified or addr.is_reserved
+                    or addr in _ipaddr.ip_network("100.64.0.0/10")):
+                raise OSError(
+                    "refusing non-public probe address %s" % ip)
             if ip not in ips:
                 ips.append(ip)
         if not ips:
-            raise OSError("no addresses for %s" % host)
-        pinned = ips[0]
-    except Exception as exc:
-        return False, False, "external probe %s: %s" % (host, exc)
-    try:
-        ctx = _ssl.create_default_context()
-        ctx.set_alpn_protocols(["dot"])
-        with _socket.create_connection((pinned, dot_port), timeout=4) as raw:
-            with ctx.wrap_socket(raw, server_hostname=host) as tls:
-                tls.settimeout(4)
-                tls.sendall(_struct.pack("!H", len(query)) + query)
-                head = tls.recv(2)
-                if len(head) != 2:
-                    raise OSError("short DoT answer")
-                size = _struct.unpack("!H", head)[0]
-                body = b""
-                while len(body) < size:
-                    chunk = tls.recv(size - len(body))
-                    if not chunk:
-                        break
-                    body += chunk
-                if len(body) != size or size < 12 or body[0:2] != query[0:2]:
-                    raise OSError("invalid DoT answer")
-        dot_ok = True
-    except Exception as exc:
-        errors.append("external DoT %s:%d: %s" % (host, dot_port, exc))
-    try:
-        ctx = _ssl.create_default_context()
-        raw = _socket.create_connection((pinned, doh_port), timeout=4)
-        tls = ctx.wrap_socket(raw, server_hostname=host)
-        conn = _http.HTTPConnection(host, doh_port, timeout=4)
-        conn.sock = tls
-        path = "/dns-query?dns=" + _b64.urlsafe_b64encode(
-            query).decode().rstrip("=")
-        conn.request("GET", path, headers={
-            "Accept": "application/dns-message", "Host": host})
-        resp = conn.getresponse()
-        body = resp.read(65536)
-        conn.close()
-        if resp.status == 401:
-            doh_ok = True  # token gate proves transport
-        elif resp.status != 200 or len(body) < 12 or body[0:2] != query[0:2]:
-            raise OSError("invalid DoH answer HTTP %d" % resp.status)
+            raise OSError("no addresses for %s" % name)
+        return ips[:8]
+
+    def _read_full(sock, size):
+        body = b""
+        while len(body) < size:
+            chunk = sock.recv(size - len(body))
+            if not chunk:
+                break
+            body += chunk
+        return body
+
+    def _probe_dot(name, port):
+        last = None
+        for ip in _resolve(name):
+            try:
+                ctx = _ssl.create_default_context()
+                ctx.set_alpn_protocols(["dot"])
+                with _socket.create_connection(
+                        (ip, port), timeout=4) as raw:
+                    with ctx.wrap_socket(
+                            raw, server_hostname=name) as tls:
+                        tls.settimeout(4)
+                        tls.sendall(
+                            _struct.pack("!H", len(query)) + query)
+                        head = _read_full(tls, 2)
+                        if len(head) != 2:
+                            raise OSError("short DoT answer")
+                        size = _struct.unpack("!H", head)[0]
+                        body = _read_full(tls, size)
+                        if len(body) != size or size < 12 \
+                                or body[0:2] != query[0:2]:
+                            raise OSError("invalid DoT answer")
+                return None
+            except Exception as exc:  # try next vetted address
+                last = exc
+        return last
+
+    def _probe_doh(name, port):
+        last = None
+        for ip in _resolve(name):
+            try:
+                ctx = _ssl.create_default_context()
+                raw = _socket.create_connection((ip, port), timeout=4)
+                tls = ctx.wrap_socket(raw, server_hostname=name)
+                conn = _http.HTTPConnection(name, port, timeout=4)
+                conn.sock = tls
+                path = "/dns-query?dns=" + _b64.urlsafe_b64encode(
+                    query).decode().rstrip("=")
+                conn.request("GET", path, headers={
+                    "Accept": "application/dns-message",
+                    "Host": name})
+                resp = conn.getresponse()
+                body = resp.read(65536)
+                conn.close()
+                if resp.status == 401:
+                    return None  # token gate proves transport
+                if resp.status != 200 or len(body) < 12 \
+                        or body[0:2] != query[0:2]:
+                    raise OSError(
+                        "invalid DoH answer HTTP %d" % resp.status)
+                return None
+            except Exception as exc:
+                last = exc
+        return last
+
+    def _local_egress_block(exc):
+        return isinstance(exc, OSError) and exc.errno in (
+            _errno.EPERM, _errno.EACCES)
+
+    dot_exc = _probe_dot(host, dot_port)
+    if dot_exc is None:
+        out["dot_ok"] = True
+    else:
+        out["dot_error"] = "external DoT %s:%d: %s" % (
+            host, dot_port, dot_exc)
+        if _local_egress_block(dot_exc):
+            out["dot_inconclusive"] = True
         else:
-            doh_ok = True
-    except Exception as exc:
-        errors.append("external DoH %s:%d: %s" % (host, doh_port, exc))
-    return dot_ok, doh_ok, "; ".join(errors)[:1024]
+            # Control: a known-healthy public DoT endpoint on the
+            # same port. If that fails too, this panel cannot
+            # verify DoT from here (shared-host egress policy).
+            control_exc = _probe_dot("dns.google", 853)
+            if control_exc is not None:
+                out["dot_inconclusive"] = True
+                out["dot_error"] += (
+                    " (control DoT probe also failed: %s; panel "
+                    "outbound TCP 853 appears blocked, external "
+                    "DoT verification inconclusive)" % control_exc)
+    doh_exc = _probe_doh(host, doh_port)
+    if doh_exc is None:
+        out["doh_ok"] = True
+    else:
+        out["doh_error"] = "external DoH %s:%d: %s" % (
+            host, doh_port, doh_exc)
+        if _local_egress_block(doh_exc):
+            out["doh_inconclusive"] = True
+    return out
 
 
 _EXTERNAL_PROBE_IN_FLIGHT = set()
 _EXTERNAL_PROBE_LOCK = threading.Lock()
+_EXTERNAL_PROBE_SEM = threading.BoundedSemaphore(4)
 
 
 def _maybe_external_transport_probe(app, gateway, fields, now):
     transports = fields.get("transports") or {}
     host = transports.get("hostname") or ""
-    if not host or not (transports.get("dot_running")
-                        or transports.get("doh_running")):
+    # Round 26: gate on DESIRED (panel-enabled), not running —
+    # running itself needs a fresh probe, so gating on it was a
+    # deadlock that left the external verdict stale forever.
+    if not host or not (_row_value(gateway, "dot_enabled")
+                        or _row_value(gateway, "doh_enabled")):
         return
     if int(transports.get("cert_not_after") or 0) <= now:
         return
@@ -33951,28 +34074,54 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
     if checked > now - 60:
         return
     gid = gateway["id"]
+    db_path = str(app.cfg.get("db_path") or "")
+    flight_key = (db_path, gid)
     with _EXTERNAL_PROBE_LOCK:
-        if gid in _EXTERNAL_PROBE_IN_FLIGHT:
+        if flight_key in _EXTERNAL_PROBE_IN_FLIGHT:
             return
-        _EXTERNAL_PROBE_IN_FLIGHT.add(gid)
+        _EXTERNAL_PROBE_IN_FLIGHT.add(flight_key)
     doh_port = int(fields.get("doh_port") or 0) or 8443
     dot_port = int(fields.get("dot_port") or 0) or 853
-    db_path = str(app.cfg.get("db_path") or "")
+    # Snapshot everything the verdict depends on; a result that
+    # lands after a hostname/port/enable/cert change is stale and
+    # must not resurrect ready (round 26).
+    snapshot = (host, doh_port, dot_port,
+                _row_value(gateway, "doh_enabled"),
+                _row_value(gateway, "dot_enabled"),
+                int(transports.get("cert_not_after") or 0))
 
     def _run():
         try:
-            dot_ok, doh_ok, error = _external_transport_probe(host, doh_port, dot_port)
+            with _EXTERNAL_PROBE_SEM:
+                result = _external_transport_probe(
+                    host, doh_port, dot_port)
+            error = "; ".join(
+                e for e in (result["dot_error"],
+                            result["doh_error"]) if e)[:1024]
             if db_path and db_path != ":memory:":
                 conn = sqlite3.connect(db_path, timeout=10)
                 try:
                     conn.execute(
                         "UPDATE gateways SET external_dot_probe_ok=?,"
                         "external_doh_probe_ok=?,"
+                        "external_dot_inconclusive=?,"
+                        "external_doh_inconclusive=?,"
                         "external_probe_checked_at=?,"
                         "external_probe_error=? WHERE id=? "
-                        "AND transports_hostname=?",
-                        (1 if dot_ok else 0, 1 if doh_ok else 0,
-                         int(time.time()), error, gid, host))
+                        "AND transports_hostname=? "
+                        "AND COALESCE(doh_port,0) IN (0,?) "
+                        "AND COALESCE(dot_port,0) IN (0,?) "
+                        "AND doh_enabled IS ? AND dot_enabled IS ? "
+                        "AND COALESCE(cert_not_after,0)=? "
+                        "AND external_probe_checked_at<?",
+                        (1 if result["dot_ok"] else 0,
+                         1 if result["doh_ok"] else 0,
+                         1 if result["dot_inconclusive"] else 0,
+                         1 if result["doh_inconclusive"] else 0,
+                         int(time.time()), error, gid,
+                         snapshot[0], snapshot[1], snapshot[2],
+                         snapshot[3], snapshot[4], snapshot[5],
+                         int(time.time()) + 1))
                     conn.commit()
                 finally:
                     conn.close()
@@ -33980,10 +34129,9 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
             pass
         finally:
             with _EXTERNAL_PROBE_LOCK:
-                _EXTERNAL_PROBE_IN_FLIGHT.discard(gid)
+                _EXTERNAL_PROBE_IN_FLIGHT.discard(flight_key)
 
     threading.Thread(target=_run, daemon=True).start()
-
 
 def _record_gateway_report(conn, gateway, fields, now):
     """Store reported identity/usage/health/error from join/heartbeat."""
@@ -34122,11 +34270,28 @@ def _record_gateway_report(conn, gateway, fields, now):
             "acme_status='' WHERE id=?", (gateway["id"],))
     if fields.get("transports"):
         t = fields["transports"]
+        # Round 26: probe freshness must not be forged by
+        # rewriting probe_checked_at to panel-now on every
+        # heartbeat. Record panel time only when the node's
+        # reported probe timestamp actually changes; a dead
+        # probe loop repeating a stale stamp goes stale here.
+        reported_probe_at = int(t.get("probe_checked_at") or 0)
+        prev_reported = int(_row_value(
+            gateway, "probe_reported_at") or 0)
+        prev_checked = int(_row_value(
+            gateway, "probe_checked_at") or 0)
+        if not reported_probe_at:
+            probe_checked_at = 0
+        elif reported_probe_at != prev_reported:
+            probe_checked_at = now
+        else:
+            probe_checked_at = prev_checked
         conn.execute(
             "UPDATE gateways SET doh_running=?,dot_running=?,"
             "transports_available=?,transports_error=?,"
             "transports_hostname=?,transports_shared=?,"
             "doh_probe_ok=?,dot_probe_ok=?,probe_checked_at=?,"
+            "probe_reported_at=?,"
             "probe_error=?,firewall_ok=?,firewall_error=?,"
             "doh_port=CASE WHEN ?>0 THEN ? ELSE doh_port END,"
             "dot_port=CASE WHEN ?>0 THEN ? ELSE dot_port END,"
@@ -34140,7 +34305,7 @@ def _record_gateway_report(conn, gateway, fields, now):
              1 if t.get("shared") else 0,
              1 if t.get("doh_probe_ok") else 0,
              1 if t.get("dot_probe_ok") else 0,
-             now if t.get("probe_checked_at") else 0,
+             probe_checked_at, reported_probe_at,
              t.get("probe_error", ""),
              1 if t.get("firewall_ok") else 0,
              t.get("firewall_error", ""),
@@ -35767,7 +35932,7 @@ def handle_dns_test(app, req, conn, token, host_reseller=None):
             or (req.query.get("format") or "") == "json":
         return json_respond(req, 200, result)
     return subscription_page(
-        req, conn, user, reseller, sub_token=token,
+        req, conn, user, reseller, now=app.now(), sub_token=token,
         dns_test=result)
 
 
@@ -35802,7 +35967,7 @@ def handle_api_sub(app, req, conn, token, host_reseller=None):
     guide = gateway_guide(
         gateway, conn=conn,
         reseller_id=reseller["id"] if reseller else None,
-        lang=getattr(req, "lang", "fa"))
+        now=now, lang=getattr(req, "lang", "fa"))
     primary, secondary = guide["primary"], guide["secondary"]
     cap = int(user["traffic_cap_bytes"] or 0)
     used = int(user["usage_bytes"] or 0)
@@ -35860,7 +36025,8 @@ def _rest_delivery_fields(app, conn, user, identity=None):
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
     guide = gateway_guide(
         gateway, conn=conn,
-        reseller_id=_gateway_field(user, "reseller_id"))
+        reseller_id=_gateway_field(user, "reseller_id"),
+        now=app.now() if app is not None else None)
     fields = {"subscription_url": "",
               "dns_primary": guide["primary"],
               "dns_secondary": guide["secondary"],
@@ -36689,7 +36855,7 @@ def _rest_page(req, items, total):
 
 def _rest_gateway_json(conn, gateway, now, nodes=None,
                        user_counts=None):
-    guide = gateway_guide(gateway, conn=conn)
+    guide = gateway_guide(gateway, conn=conn, now=now)
     primary, secondary = guide["primary"], guide["secondary"]
     return {
         "id": gateway["id"], "name": gateway["name"],

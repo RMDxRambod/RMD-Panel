@@ -101,33 +101,53 @@ func (c *cursor) rest() []byte { return c.b[c.pos:] }
 // is read through a bounds-checked cursor, and a truncated record yields an error
 // rather than a partially parsed name.
 func ExtractSNI(data []byte) (string, error) {
-	rec := &cursor{b: data}
-	typ, ok := rec.u8()
-	if !ok {
-		return "", ErrTruncated
+	// Round 26: a ClientHello may be fragmented across several
+	// TLS records (and exceed one record with post-quantum key
+	// shares); reassemble handshake payloads until hsLen is
+	// satisfied instead of confining the parse to record one.
+	var payload []byte
+	rest := data
+	for {
+		rec := &cursor{b: rest}
+		typ, ok := rec.u8()
+		if !ok {
+			return "", ErrTruncated
+		}
+		if typ != tlsHandshakeRecord {
+			return "", fmt.Errorf("%w: record type 0x%02x", ErrNotTLS, typ)
+		}
+		if _, ok := rec.take(2); !ok {
+			return "", ErrTruncated
+		}
+		recordLen, ok := rec.u16()
+		if !ok {
+			return "", ErrTruncated
+		}
+		if recordLen == 0 || recordLen > maxTLSRecord {
+			return "", fmt.Errorf("%w: record length %d", ErrNotTLS, recordLen)
+		}
+		body := rec.rest()
+		if len(body) > recordLen {
+			payload = append(payload, body[:recordLen]...)
+			rest = body[recordLen:]
+		} else {
+			payload = append(payload, body...)
+			rest = nil
+		}
+		if len(payload) >= 4 {
+			hsLen := int(payload[1])<<16 | int(payload[2])<<8 | int(payload[3])
+			if len(payload) >= 4+hsLen {
+				break
+			}
+		}
+		if len(rest) == 0 {
+			break // truncated: parser below reports it honestly
+		}
+		if len(payload) > 64*1024 {
+			return "", fmt.Errorf("%w: handshake too large", ErrNotTLS)
+		}
 	}
-	if typ != tlsHandshakeRecord {
-		return "", fmt.Errorf("%w: record type 0x%02x", ErrNotTLS, typ)
-	}
-	if _, ok := rec.take(2); !ok { // legacy_record_version
-		return "", ErrTruncated
-	}
-	recordLen, ok := rec.u16()
-	if !ok {
-		return "", ErrTruncated
-	}
-	if recordLen == 0 || recordLen > maxTLSRecord {
-		return "", fmt.Errorf("%w: record length %d", ErrNotTLS, recordLen)
-	}
-
-	// Confine the handshake to the record it claims to be in, while tolerating a
-	// record that has not fully arrived: readHandshake stops early when the peer
-	// closes, and a hello whose SNI is already present is still usable.
-	hs := &cursor{b: rec.rest()}
-	if len(hs.b) > recordLen {
-		hs.b = hs.b[:recordLen]
-	}
-
+	hs := &cursor{b: payload}
 	hsType, ok := hs.u8()
 	if !ok {
 		return "", ErrTruncated

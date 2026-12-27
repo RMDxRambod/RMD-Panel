@@ -20,7 +20,8 @@ class Round23HostTest(unittest.TestCase):
         self.assertFalse(guide["doh_ready"])
         self.assertEqual(guide["private_dns_hostname"], "")
         self.assertEqual(guide["doh_url"], "")
-        self.assertIn("853/8443", guide["private_dns_status"])
+        self.assertIn("TCP 853", guide["private_dns_status"])
+        self.assertIn("TCP 8443", guide["doh_status"])
 
     def test_empty_txt_token_never_verifies(self):
         self.assertFalse(panel.check_domain_txt(

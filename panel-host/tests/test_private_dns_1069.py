@@ -118,6 +118,26 @@ class GatewayGuideTest(unittest.TestCase):
         guide = self.guide(external_probe_checked_at=NOW - 181)
         self.assertFalse(guide["dot_ready"])
         self.assertFalse(guide["doh_ready"])
+        # Round 26: panel egress blocked (control probe failed
+        # too) is inconclusive, not a false not-ready forever;
+        # ready rests on the node's fresh probe with a warning.
+        guide = self.guide(external_dot_probe_ok=0,
+                           external_dot_inconclusive=1)
+        self.assertTrue(guide["dot_ready"])
+        self.assertEqual(guide["private_dns_hostname"], HOSTNAME)
+        self.assertIn("راستی‌آزمایی خارجی", guide["private_dns_status"])
+        # Round 26: each transport status quotes only its own
+        # probe error (live bug: DoH status quoted the DoT EOF
+        # while DoH answered real queries).
+        guide = self.guide(
+            external_dot_probe_ok=0, external_doh_probe_ok=0,
+            external_probe_error=(
+                "external DoT %s:853: EOF; "
+                "external DoH %s:8443: refused" % (HOSTNAME, HOSTNAME)))
+        self.assertIn("853: EOF", guide["private_dns_status"])
+        self.assertNotIn("8443", guide["private_dns_status"])
+        self.assertIn("8443: refused", guide["doh_status"])
+        self.assertNotIn("853: EOF", guide["doh_status"])
         # Missing transport keys never count as really enabled.
         gw = ready_gateway()
         del gw["dot_enabled"], gw["doh_running"]
@@ -341,7 +361,7 @@ class PrivateDnsPanelTest(unittest.TestCase):
             ).fetchone()
             req = types.SimpleNamespace(lang="fa", ip=CLIENT_IP)
             values = panel.subscription_values(
-                conn, user, None, req)
+                conn, user, None, req, now=NOW)
             self.assertEqual(values["private_dns_hostname"],
                              HOSTNAME)
             self.assertTrue(values["dot_ready"])

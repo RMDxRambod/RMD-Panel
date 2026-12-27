@@ -171,8 +171,8 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 		default:
 			out.CertStatus = service.CertStatusValid
 		}
-		out.DoTReady = certValid && g.DoTRunning && g.DoTProbeOK && g.ProbeCheckedAt > time.Now().Unix()-180 && g.ExternalDoTProbeOK && externalProbeFresh(g, time.Now().Unix())
-		out.DoHReady = certValid && g.DoHRunning && g.DoHProbeOK && g.ProbeCheckedAt > time.Now().Unix()-180 && g.ExternalDoHProbeOK && externalProbeFresh(g, time.Now().Unix())
+		out.DoTReady = certValid && boolOrDefault(g.DoTEnabled, true) && g.DoTRunning && g.DoTProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix()) && (g.ExternalDoTProbeOK || g.ExternalDoTInconclusive) && externalProbeFresh(g, time.Now().Unix())
+		out.DoHReady = certValid && boolOrDefault(g.DoHEnabled, true) && g.DoHRunning && g.DoHProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix()) && (g.ExternalDoHProbeOK || g.ExternalDoHInconclusive) && externalProbeFresh(g, time.Now().Unix())
 		if certValid && !out.DoTReady && !out.DoHReady {
 			out.CertStatus = service.CertStatusListenerDown
 		}

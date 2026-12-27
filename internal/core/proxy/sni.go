@@ -26,7 +26,7 @@ const (
 	// ClientHello carrying post-quantum key shares runs past 2 KiB, and it may
 	// arrive split across TCP segments, so the buffer covers a full TLS record
 	// and the read below loops until the record is complete.
-	handshakeBufSize = 16 * 1024
+	handshakeBufSize = 64 * 1024
 	relayBufSize     = 32 * 1024
 
 	// maxConcurrentRelays caps how many relays run at once. Each one holds two
@@ -1206,15 +1206,43 @@ func tuneTCP(conn net.Conn) {
 // handshakeComplete reports whether buf already holds everything the parsers
 // need, so readHandshake can stop instead of blocking for the full deadline.
 func handshakeComplete(buf []byte, isTLS bool) bool {
-	if isTLS {
-		if len(buf) < 5 {
+	if !isTLS {
+		return bytes.Contains(buf, []byte("\r\n\r\n")) || bytes.Contains(buf, []byte("\n\n"))
+	}
+	// Round 26: complete only when the handshake payload (hsLen
+	// from the first record) has fully arrived, across however
+	// many TLS records carry it.
+	payload, hsLen := 0, -1
+	rest := buf
+	for {
+		if len(rest) < 5 {
 			return false
 		}
-		// TLS record header: type, version(2), length(2).
-		recordLen := int(buf[3])<<8 | int(buf[4])
-		return len(buf) >= 5+recordLen
+		if rest[0] != 0x16 {
+			return true // not TLS: let the parser say so
+		}
+		recordLen := int(rest[3])<<8 | int(rest[4])
+		if recordLen == 0 || recordLen > 1<<14 {
+			return true
+		}
+		if len(rest) < 5+recordLen {
+			return false
+		}
+		if hsLen < 0 {
+			if recordLen < 4 || rest[5] != 0x01 {
+				return true // not a ClientHello: parser decides
+			}
+			hsLen = int(rest[6])<<16 | int(rest[7])<<8 | int(rest[8])
+		}
+		payload += recordLen
+		if payload >= 4+hsLen {
+			return true
+		}
+		rest = rest[5+recordLen:]
+		if len(rest) == 0 {
+			return false
+		}
 	}
-	return bytes.Contains(buf, []byte("\r\n\r\n")) || bytes.Contains(buf, []byte("\n\n"))
 }
 
 // GetStats reports active relays, the lifetime relay count and bytes relayed in

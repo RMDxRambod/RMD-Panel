@@ -162,6 +162,12 @@ type Server struct {
 	probe       TransportProbe
 	probeCancel context.CancelFunc
 	probeRunMu  sync.Mutex
+	// probeGen (round 26) invalidates an in-flight probe result
+	// when the listener lifecycle moves (Stop/Start, toggle,
+	// rebind, hostname/cert change): a probe that started
+	// against the old listener must not resurrect fresh ready
+	// for the new one.
+	probeGen atomic.Int64
 }
 
 func NewServer(
@@ -527,6 +533,7 @@ func (s *Server) EnsureTLSListeners() error {
 	if !s.running {
 		return nil
 	}
+	s.invalidateTransportProbe()
 	var errs []error
 	if s.dotWanted && (s.dotServer == nil || !s.dotIsServing()) {
 		s.closeDoTLocked() // dead serve loop: free our own socket first
@@ -540,6 +547,7 @@ func (s *Server) EnsureTLSListeners() error {
 			errs = append(errs, err)
 		}
 	}
+	s.kickTransportProbe()
 	return errors.Join(errs...)
 }
 
@@ -635,6 +643,7 @@ func (s *Server) RebindTLS() error {
 		// stored and applies when the engine starts again.
 		return nil
 	}
+	s.invalidateTransportProbe()
 	s.closeDoTLocked()
 	s.closeDoHLocked()
 	var errs []error
@@ -644,6 +653,7 @@ func (s *Server) RebindTLS() error {
 	if err := s.startHTTPS(); err != nil {
 		errs = append(errs, err)
 	}
+	s.kickTransportProbe()
 	return errors.Join(errs...)
 }
 
@@ -775,13 +785,25 @@ func (s *Server) SetDoTEnabled(want bool) error { return s.setTransport(false, w
 func (s *Server) setTransport(doh bool, want bool) error {
 	s.tlsMu.Lock()
 	defer s.tlsMu.Unlock()
+	changed := false
 	if doh {
+		changed = s.dohWanted != want
 		s.dohWanted = want
 	} else {
+		changed = s.dotWanted != want
 		s.dotWanted = want
 	}
 	if !s.running {
 		return nil
+	}
+	// Round 26: applyTransports re-asserts the desired state on
+	// every heartbeat; only a real transition (or a dead serve
+	// loop being restarted below) invalidates the probe.
+	restarting := want && ((doh && (s.dohServer == nil || !s.dohIsServing())) ||
+		(!doh && (s.dotServer == nil || !s.dotIsServing())))
+	if changed || restarting {
+		s.invalidateOneTransportProbe(doh)
+		defer s.kickTransportProbe()
 	}
 	if doh {
 		if !want {

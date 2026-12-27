@@ -17,6 +17,13 @@ import (
 var externalProbeMu sync.Mutex
 var externalProbeInFlight = map[string]bool{}
 
+// probeFreshAt is the two-sided freshness window (round 26): a
+// node clock running ahead must not keep a stale probe "fresh"
+// for the size of the skew.
+func probeFreshAt(checkedAt, now int64) bool {
+	return checkedAt > now-180 && checkedAt <= now+300
+}
+
 func externalProbeFresh(g *database.Gateway, now int64) bool {
 	return g != nil && g.ExternalProbeCheckedAt > now-180 && g.ExternalProbeCheckedAt <= now+300
 }
@@ -27,7 +34,7 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 	}
 	host := ws.gatewayDotHostname(g)
 	now := time.Now().Unix()
-	if host == "" || g.CertNotAfter <= now || (!g.DoTRunning && !g.DoHRunning) {
+	if host == "" || g.CertNotAfter <= now || (!boolOrDefault(g.DoTEnabled, true) && !boolOrDefault(g.DoHEnabled, true)) { // round 26: desired, not running (running needs the probe: deadlock)
 		return
 	}
 	if g.ExternalProbeCheckedAt > now-60 {
@@ -63,8 +70,25 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 		if err != nil || cur == nil || ws.gatewayDotHostname(cur) != host {
 			return
 		}
+		// Round 26: a verdict from before a port/enable/cert
+		// change is stale; do not resurrect ready with it.
+		curDoH, curDoT := cur.DoHPort, cur.DoTPort
+		if curDoH < 1 || curDoH > 65535 {
+			curDoH = 8443
+		}
+		if curDoT < 1 || curDoT > 65535 {
+			curDoT = 853
+		}
+		if curDoH != dohPort || curDoT != dotPort ||
+			boolOrDefault(cur.DoHEnabled, true) != boolOrDefault(g.DoHEnabled, true) ||
+			boolOrDefault(cur.DoTEnabled, true) != boolOrDefault(g.DoTEnabled, true) ||
+			cur.CertNotAfter != g.CertNotAfter {
+			return
+		}
 		cur.ExternalDoTProbeOK = probe.DoTOK
 		cur.ExternalDoHProbeOK = probe.DoHOK
+		cur.ExternalDoTInconclusive = probe.DoTInconclusive
+		cur.ExternalDoHInconclusive = probe.DoHInconclusive
 		cur.ExternalProbeCheckedAt = probe.CheckedAt
 		cur.ExternalProbeError = capNodeString(probe.Error, nodeReportErrorCap)
 		_ = ws.db.SaveGateway(*cur)
