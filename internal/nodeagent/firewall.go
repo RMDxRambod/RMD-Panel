@@ -115,6 +115,8 @@ func EnsureTransportFirewall(ctx context.Context, cfg *InstanceConfig) error {
 }
 
 func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	ports := cfg.transportPorts()
 	st := firewallStatus{Ports: ports, CheckedAt: e.now().Unix()}
 	finish := func(err error) error {
@@ -193,11 +195,21 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 					append([]string{"-C", "INPUT"}, args...)...); err == nil {
 					continue // exact rule already there
 				}
-				if _, err := e.run(ctx, tool,
-					append([]string{"-I", "INPUT", "1"}, args...)...); err != nil {
-					if tool == "ip6tables" {
-						// No IPv6 stack: the IPv4 rule is the
-						// one that matters for this node.
+				out, err := e.run(ctx, tool,
+					append([]string{"-I", "INPUT", "1"}, args...)...)
+				if err != nil {
+					// xt_comment may be missing: retry without it.
+					plain := []string{"-p", "tcp", "--dport", fmt.Sprint(p), "-j", "ACCEPT"}
+					if _, err2 := e.run(ctx, tool, append([]string{"-C", "INPUT"}, plain...)...); err2 == nil {
+						err = nil
+					} else if out2, err2 := e.run(ctx, tool, append([]string{"-I", "INPUT", "1"}, plain...)...); err2 == nil {
+						err = nil
+					} else {
+						out, err = out2, err2
+					}
+				}
+				if err != nil {
+					if tool == "ip6tables" && (strings.Contains(strings.ToLower(out), "ipv6") || strings.Contains(strings.ToLower(out), "protocol not supported") || strings.Contains(strings.ToLower(out), "address family not supported")) {
 						continue
 					}
 					return finish(fmt.Errorf(
@@ -230,12 +242,12 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 				if nftRulePresent(out, ch, p) {
 					continue
 				}
-				if _, err := e.run(ctx, "nft", "add", "rule",
+				if _, err := e.run(ctx, "nft", "insert", "rule",
 					ch.family, ch.table, ch.chain,
 					"tcp", "dport", fmt.Sprint(p),
 					"accept", "comment", `"rmd-node-dot-doh"`); err != nil {
 					return finish(fmt.Errorf(
-						"بازکردن TCP %d در nftables ناموفق بود: %v؛ دستی بزنید: sudo nft add rule %s %s %s tcp dport %d accept",
+						"بازکردن TCP %d در nftables ناموفق بود: %v؛ دستی بزنید: sudo nft insert rule %s %s %s tcp dport %d accept",
 						p, err, ch.family, ch.table, ch.chain, p))
 				}
 			}
@@ -252,7 +264,7 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 			_, _ = e.run(ctx, "ufw", "allow", fmt.Sprintf("%d/tcp", p))
 		}
 		st.Backends = append(st.Backends, "ufw (inactive, rule recorded)")
-		return finish(nil)
+		return finish(fmt.Errorf("ufw غیرفعال است و قانون فقط ثبت شد؛ ورودی TCP %s هنوز از این مسیر باز نشده است", joinPorts(ports)))
 	}
 	if _, err := e.lookPath("firewall-cmd"); err == nil {
 		for _, p := range ports {
@@ -260,7 +272,7 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 				fmt.Sprintf("--add-port=%d/tcp", p))
 		}
 		st.Backends = append(st.Backends, "firewalld (not running, rule recorded)")
-		return finish(nil)
+		return finish(fmt.Errorf("firewalld در حال اجرا نیست و قانون فقط ثبت شد؛ ورودی TCP %s هنوز از این مسیر باز نشده است", joinPorts(ports)))
 	}
 
 	return finish(fmt.Errorf(
@@ -306,17 +318,19 @@ func nftInputChains(ruleset string) []nftChain {
 }
 
 func nftRulePresent(ruleset string, ch nftChain, port int) bool {
-	// Conservative: an accept for this exact dport anywhere in
-	// the same table counts; a duplicate accept would be
-	// harmless but idempotence is cleaner.
 	needle := fmt.Sprintf("tcp dport %d accept", port)
-	inTable := false
+	inTable, inChain := false, false
 	for _, line := range strings.Split(ruleset, "\n") {
 		if m := nftTableRe.FindStringSubmatch(line); m != nil {
 			inTable = m[1] == ch.family && m[2] == ch.table
+			inChain = false
 			continue
 		}
-		if inTable && strings.Contains(line, needle) {
+		if m := nftChainRe.FindStringSubmatch(line); m != nil {
+			inChain = inTable && m[1] == ch.chain
+			continue
+		}
+		if inChain && strings.Contains(line, needle) {
 			return true
 		}
 	}

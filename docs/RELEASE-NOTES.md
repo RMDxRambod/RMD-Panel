@@ -1,3 +1,15 @@
+# RMD PANEL v1.0.75
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.75
+
+- **آمادهٔ DoT/DoH با probe خارجی پنل ثابت می‌شود**: probe خود نود می‌توانست با hairpin محلی فایروال ارائه‌دهنده را دور بزند. حالا هر دو پنل هاست و سرور بعد از heartbeat از بیرون با TLS، ALPN و کوئری واقعی DNS روی پورت‌های واقعی DoT/DoH تست می‌گیرند و ready فقط با probe تازهٔ موفق نود و پنل اعلام می‌شود. probe خارجی SSRF-safe است: IP غیرعمومی رد، اتصال به IP تأییدشده pin و redirect دنبال نمی‌شود.
+- **دور بیست‌وپنجم ممیزی**: timeout فایروال، درج nftables در ابتدای زنجیرهٔ input و تشخیص قانون همان زنجیره، خطای ip6tables و ufw/firewalld غیرفعال صادقانه، به‌روزرسانی hostname بدون صدور تازه، پورت سفارشی DoT و توکن DoH در probe اصلاح شدند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.75: DoT/DoH ready now also requires a fresh panel-side external TLS+DNS probe in both host and server panels, because a node self-probe can hairpin locally and bypass a provider firewall. The external probe is SSRF-safe (non-public IPs refused, vetted IP pinned, redirects never followed) and uses the node's real DoT/DoH ports. Round 25 audit fixes firewall timeouts, nftables insert/chain matching, honest ip6tables/inactive-manager status, hostname adoption without re-issuance, and DoH-token probe handling. The node install command is unchanged.
+
 # RMD PANEL v1.0.74
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

@@ -2889,9 +2889,16 @@ def _migrate_db_inner(conn):
             ("probe_error", "TEXT NOT NULL DEFAULT ''"),
             # Round 24: root installer/update helper opens TCP
             # 853/8443; its outcome is reported honestly.
+            # Round 25: panel-side external probe (node self-probe
+            # can hairpin and bypass provider firewall).
+            ("external_doh_probe_ok", "INTEGER NOT NULL DEFAULT 0"),
+            ("external_dot_probe_ok", "INTEGER NOT NULL DEFAULT 0"),
+            ("external_probe_checked_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("external_probe_error", "TEXT NOT NULL DEFAULT ''"),
             ("firewall_ok", "INTEGER NOT NULL DEFAULT 0"),
             ("firewall_error", "TEXT NOT NULL DEFAULT ''"),
             ("doh_port", "INTEGER NOT NULL DEFAULT 0"),
+            ("dot_port", "INTEGER NOT NULL DEFAULT 0"),
             ("acme_requested_at", "INTEGER"),
             ("cert_not_after", "INTEGER"),
             ("acme_domain", "TEXT NOT NULL DEFAULT ''"),
@@ -18381,12 +18388,25 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         gateway, "firewall_error") or "")
     if firewall_error and firewall_error not in probe_error:
         probe_error = (probe_error + " " + firewall_error).strip()
+    ext_checked = int(_gateway_raw_field(
+        gateway, "external_probe_checked_at") or 0)
+    ext_fresh = ext_checked > now - 180
+    ext_dot_ok = _transport_flag(_gateway_raw_field(
+        gateway, "external_dot_probe_ok"))
+    ext_doh_ok = _transport_flag(_gateway_raw_field(
+        gateway, "external_doh_probe_ok"))
+    ext_error = str(_gateway_raw_field(
+        gateway, "external_probe_error") or "")
+    if ext_error and ext_error not in probe_error:
+        probe_error = (probe_error + " " + ext_error).strip()
     dot_ready = bool(cert_valid and dot_enabled and dot_running
                      and serving and not suppressed
-                     and probe_fresh and dot_probe_ok)
+                     and probe_fresh and dot_probe_ok
+                     and ext_fresh and ext_dot_ok)
     doh_ready = bool(cert_valid and doh_enabled and doh_running
                      and serving and not suppressed
-                     and probe_fresh and doh_probe_ok)
+                     and probe_fresh and doh_probe_ok
+                     and ext_fresh and ext_doh_ok)
     private_dns_hostname = acme_domain if dot_ready else ""
 
     def _transport_status(label, ready, enabled, running):
@@ -18405,8 +18425,9 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
             return ("%s is not running on the node yet." % label
                     if en else
                     "%s هنوز روی نود در حال اجرا نیست." % label)
-        if not probe_fresh or not (
-                dot_probe_ok if "DoT" in label else doh_probe_ok):
+        if not probe_fresh or not ext_fresh or not (
+                (dot_probe_ok and ext_dot_ok) if "DoT" in label
+                else (doh_probe_ok and ext_doh_ok)):
             return (("%s listener is bound but the public "
                      "connection test failed: %s Check firewall/"
                      "provider rules for TCP 853/8443 and the "
@@ -21668,7 +21689,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.74"
+PANEL_VERSION = "1.0.75"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -33369,6 +33390,10 @@ def parse_node_fields(req):
     fields["doh_port"] = (_doh_port if isinstance(_doh_port, int)
                           and not isinstance(_doh_port, bool)
                           and 1 <= _doh_port <= 65535 else 0)
+    _dot_port = _ports.get("dot") if isinstance(_ports, dict) else None
+    fields["dot_port"] = (_dot_port if isinstance(_dot_port, int)
+                          and not isinstance(_dot_port, bool)
+                          and 1 <= _dot_port <= 65535 else 0)
     fields["version"] = fields["version"][:64]
     fields["arch"] = fields["arch"] \
         if fields["arch"] in ("amd64", "arm64") else ""
@@ -33825,6 +33850,141 @@ def _node_rate_limited(app, req, conn, kind):
         >= API_MAX_FAILURES
 
 
+def _external_transport_probe(host, doh_port, dot_port=853):
+    """Panel-side DoT/DoH probe (round 25). Returns (dot_ok, doh_ok, error).
+
+    SSRF-safe: every resolved address must be public, the socket
+    is pinned to a vetted IP (SNI/Host stay the hostname), and
+    redirects are never followed.
+    """
+    import base64 as _b64
+    import http.client as _http
+    import ipaddress as _ipaddr
+    import socket as _socket
+    import ssl as _ssl
+    import struct as _struct
+    query = (_struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
+             + b"".join(bytes([len(x)]) + x.encode()
+                        for x in "example.com".split("."))
+             + b"\x00" + _struct.pack("!HH", 1, 1))
+    errors = []
+    dot_ok = doh_ok = False
+    try:
+        infos = _socket.getaddrinfo(host, None, proto=_socket.IPPROTO_TCP)
+        ips = []
+        for info in infos:
+            ip = info[4][0]
+            addr = _ipaddr.ip_address(ip)
+            if (addr.is_loopback or addr.is_private
+                    or addr.is_link_local or addr.is_multicast
+                    or addr.is_unspecified or addr.is_reserved):
+                raise OSError("refusing non-public probe address %s" % ip)
+            if ip not in ips:
+                ips.append(ip)
+        if not ips:
+            raise OSError("no addresses for %s" % host)
+        pinned = ips[0]
+    except Exception as exc:
+        return False, False, "external probe %s: %s" % (host, exc)
+    try:
+        ctx = _ssl.create_default_context()
+        ctx.set_alpn_protocols(["dot"])
+        with _socket.create_connection((pinned, dot_port), timeout=4) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host) as tls:
+                tls.settimeout(4)
+                tls.sendall(_struct.pack("!H", len(query)) + query)
+                head = tls.recv(2)
+                if len(head) != 2:
+                    raise OSError("short DoT answer")
+                size = _struct.unpack("!H", head)[0]
+                body = b""
+                while len(body) < size:
+                    chunk = tls.recv(size - len(body))
+                    if not chunk:
+                        break
+                    body += chunk
+                if len(body) != size or size < 12 or body[0:2] != query[0:2]:
+                    raise OSError("invalid DoT answer")
+        dot_ok = True
+    except Exception as exc:
+        errors.append("external DoT %s:%d: %s" % (host, dot_port, exc))
+    try:
+        ctx = _ssl.create_default_context()
+        raw = _socket.create_connection((pinned, doh_port), timeout=4)
+        tls = ctx.wrap_socket(raw, server_hostname=host)
+        conn = _http.HTTPConnection(host, doh_port, timeout=4)
+        conn.sock = tls
+        path = "/dns-query?dns=" + _b64.urlsafe_b64encode(
+            query).decode().rstrip("=")
+        conn.request("GET", path, headers={
+            "Accept": "application/dns-message", "Host": host})
+        resp = conn.getresponse()
+        body = resp.read(65536)
+        conn.close()
+        if resp.status == 401:
+            doh_ok = True  # token gate proves transport
+        elif resp.status != 200 or len(body) < 12 or body[0:2] != query[0:2]:
+            raise OSError("invalid DoH answer HTTP %d" % resp.status)
+        else:
+            doh_ok = True
+    except Exception as exc:
+        errors.append("external DoH %s:%d: %s" % (host, doh_port, exc))
+    return dot_ok, doh_ok, "; ".join(errors)[:1024]
+
+
+_EXTERNAL_PROBE_IN_FLIGHT = set()
+_EXTERNAL_PROBE_LOCK = threading.Lock()
+
+
+def _maybe_external_transport_probe(app, gateway, fields, now):
+    transports = fields.get("transports") or {}
+    host = transports.get("hostname") or ""
+    if not host or not (transports.get("dot_running")
+                        or transports.get("doh_running")):
+        return
+    if int(transports.get("cert_not_after") or 0) <= now:
+        return
+    try:
+        checked = int(gateway["external_probe_checked_at"] or 0)
+    except Exception:
+        checked = 0
+    if checked > now - 60:
+        return
+    gid = gateway["id"]
+    with _EXTERNAL_PROBE_LOCK:
+        if gid in _EXTERNAL_PROBE_IN_FLIGHT:
+            return
+        _EXTERNAL_PROBE_IN_FLIGHT.add(gid)
+    doh_port = int(fields.get("doh_port") or 0) or 8443
+    dot_port = int(fields.get("dot_port") or 0) or 853
+    db_path = str(app.cfg.get("db_path") or "")
+
+    def _run():
+        try:
+            dot_ok, doh_ok, error = _external_transport_probe(host, doh_port, dot_port)
+            if db_path and db_path != ":memory:":
+                conn = sqlite3.connect(db_path, timeout=10)
+                try:
+                    conn.execute(
+                        "UPDATE gateways SET external_dot_probe_ok=?,"
+                        "external_doh_probe_ok=?,"
+                        "external_probe_checked_at=?,"
+                        "external_probe_error=? WHERE id=? "
+                        "AND transports_hostname=?",
+                        (1 if dot_ok else 0, 1 if doh_ok else 0,
+                         int(time.time()), error, gid, host))
+                    conn.commit()
+                finally:
+                    conn.close()
+        except Exception:
+            pass
+        finally:
+            with _EXTERNAL_PROBE_LOCK:
+                _EXTERNAL_PROBE_IN_FLIGHT.discard(gid)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def _record_gateway_report(conn, gateway, fields, now):
     """Store reported identity/usage/health/error from join/heartbeat."""
     conn.execute(
@@ -33969,6 +34129,7 @@ def _record_gateway_report(conn, gateway, fields, now):
             "doh_probe_ok=?,dot_probe_ok=?,probe_checked_at=?,"
             "probe_error=?,firewall_ok=?,firewall_error=?,"
             "doh_port=CASE WHEN ?>0 THEN ? ELSE doh_port END,"
+            "dot_port=CASE WHEN ?>0 THEN ? ELSE dot_port END,"
             "cert_not_after=COALESCE(?,cert_not_after),"
             "acme_status=CASE WHEN ?<>'' THEN ? ELSE acme_status END "
             "WHERE id=?",
@@ -33984,6 +34145,7 @@ def _record_gateway_report(conn, gateway, fields, now):
              1 if t.get("firewall_ok") else 0,
              t.get("firewall_error", ""),
              fields.get("doh_port") or 0, fields.get("doh_port") or 0,
+             fields.get("dot_port") or 0, fields.get("dot_port") or 0,
              t["cert_not_after"], t["acme_status"], t["acme_status"],
              gateway["id"]))
     if fields["health_status"] and \
@@ -34443,6 +34605,7 @@ def handle_api_node_heartbeat(app, req, conn):
             (fields["instance_id"], gateway["id"]))
     approval = gateway["approval_status"] or "awaiting_join"
     _record_gateway_report(conn, gateway, fields, now)
+    _maybe_external_transport_probe(app, gateway, fields, now)
     if credential_kind == "provisional" and \
             gateway["provisional_credential_enc"]:
         # The provisional credential has been collected and

@@ -332,15 +332,20 @@ type Gateway struct {
 	// TransportHostname is the shared DoT hostname the node
 	// reports (round 20 multi-panel): one hostname/certificate
 	// for the whole gateway, identical in every panel.
-	TransportHostname string `json:"transport_hostname,omitempty"`
-	TransportShared   bool   `json:"transport_shared,omitempty"`
-	DoHProbeOK        bool   `json:"doh_probe_ok,omitempty"`
-	DoTProbeOK        bool   `json:"dot_probe_ok,omitempty"`
-	ProbeCheckedAt    int64  `json:"probe_checked_at,omitempty"`
-	ProbeError        string `json:"probe_error,omitempty"`
-	FirewallOK        bool   `json:"firewall_ok,omitempty"`
-	FirewallError     string `json:"firewall_error,omitempty"`
-	DoHPort           int    `json:"doh_port,omitempty"`
+	TransportHostname      string `json:"transport_hostname,omitempty"`
+	TransportShared        bool   `json:"transport_shared,omitempty"`
+	DoHProbeOK             bool   `json:"doh_probe_ok,omitempty"`
+	DoTProbeOK             bool   `json:"dot_probe_ok,omitempty"`
+	ProbeCheckedAt         int64  `json:"probe_checked_at,omitempty"`
+	ProbeError             string `json:"probe_error,omitempty"`
+	ExternalDoHProbeOK     bool   `json:"external_doh_probe_ok,omitempty"`
+	ExternalDoTProbeOK     bool   `json:"external_dot_probe_ok,omitempty"`
+	ExternalProbeCheckedAt int64  `json:"external_probe_checked_at,omitempty"`
+	ExternalProbeError     string `json:"external_probe_error,omitempty"`
+	FirewallOK             bool   `json:"firewall_ok,omitempty"`
+	FirewallError          string `json:"firewall_error,omitempty"`
+	DoHPort                int    `json:"doh_port,omitempty"`
+	DoTPort                int    `json:"dot_port,omitempty"`
 	// RecentQueriesJSON is the node's last heartbeat query-log batch
 	// (admin-only display; never sent to resellers or buyers).
 	RecentQueriesJSON string `json:"recent_queries_json,omitempty"`

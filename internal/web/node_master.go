@@ -1382,6 +1382,9 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	if p := rep.Ports["doh"]; p >= 1 && p <= 65535 {
 		g.DoHPort = p
 	}
+	if p := rep.Ports["dot"]; p >= 1 && p <= 65535 {
+		g.DoTPort = p
+	}
 	g.TransportsAvail = rep.Transports.Available
 	g.TransportsError = rep.Transports.Error
 	if rep.Transports.CertExpiry > 0 {
@@ -1583,6 +1586,7 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 			}
 			if credential != "" {
 				_ = ws.recordGatewayReportLocked(gateway, &rep, now)
+				ws.maybeExternalTransportProbe(gateway)
 				fresh, ok := ws.reloadGateway(w, gateway.ID)
 				if !ok {
 					return
@@ -1784,6 +1788,7 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		nodeAPIError(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
+	ws.maybeExternalTransportProbe(gateway)
 	fresh, ok := ws.reloadGateway(w, gateway.ID)
 	if !ok {
 		return

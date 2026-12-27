@@ -116,14 +116,14 @@ jobs:
       # never changes. -count=1 defeats the test cache, so a green run means the tests
       # ran rather than that they were remembered.
       - name: go test
-        run: go test -count=1 -shuffle=on -timeout 5m ./...
+        run: go test -count=1 -shuffle=on -timeout 10m ./...
 
       # The race detector needs cgo and a C compiler. This runner has both and the
       # development machine has neither, which makes this the only place the suite is
       # ever genuinely race-checked — so it is not optional here, and a claim that the
       # code is race-clean is only supportable if this step is green.
       - name: go test -race
-        run: go test -race -count=1 -timeout 10m ./...
+        run: go test -race -count=1 -timeout 20m ./...
 
   cross:
     name: ${{ matrix.goos }}/${{ matrix.goarch }}

@@ -351,6 +351,10 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 	domainMismatch := domain != a.acmeDomain
 	if domainMismatch && !explicit && a.acmeCertCovers(domain) && !renewDue {
 		a.acmeDomain = domain
+		if a.dnsServer != nil {
+			a.dnsServer.SetTransportHostname(domain)
+			a.dnsServer.KickTransportProbe()
+		}
 		if t.ACMESeq > conn.acmeSeqApplied {
 			conn.acmeSeqApplied = t.ACMESeq
 		}

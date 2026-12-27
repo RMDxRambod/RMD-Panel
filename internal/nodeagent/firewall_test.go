@@ -150,6 +150,10 @@ func TestFirewallNftablesOnlyInputChain(t *testing.T) {
 		"\t\ttype filter hook input priority 0; policy drop;\n" +
 		"\t\ttcp dport 22 accept\n" +
 		"\t}\n" +
+		"\tchain output {\n" +
+		"\t\ttype filter hook output priority 0; policy accept;\n" +
+		"\t\ttcp dport 853 accept\n" +
+		"\t}\n" +
 		"\tchain forward {\n" +
 		"\t\ttype filter hook forward priority 0; policy drop;\n" +
 		"\t}\n}\n"
@@ -163,8 +167,8 @@ func TestFirewallNftablesOnlyInputChain(t *testing.T) {
 	}
 	joined := strings.Join(f.calls, "\n")
 	for _, want := range []string{
-		"nft add rule inet filter input tcp dport 853 accept",
-		"nft add rule inet filter input tcp dport 8443 accept",
+		"nft insert rule inet filter input tcp dport 853 accept",
+		"nft insert rule inet filter input tcp dport 8443 accept",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing %q in calls:\n%s", want, joined)

@@ -42,6 +42,8 @@ def ready_gateway(**overrides):
         "doh_running": 1, "dot_running": 1,
         "doh_probe_ok": 1, "dot_probe_ok": 1,
         "probe_checked_at": NOW, "probe_error": "",
+        "external_doh_probe_ok": 1, "external_dot_probe_ok": 1,
+        "external_probe_checked_at": NOW, "external_probe_error": "",
         "transports_available": 1, "transports_error": "",
         "enabled": 1, "approval_status": "approved",
         "last_heartbeat_at": NOW,
@@ -108,6 +110,14 @@ class GatewayGuideTest(unittest.TestCase):
             self.assertFalse(guide["doh_ready"])
             self.assertEqual(guide["private_dns_hostname"],
                              HOSTNAME, overrides)
+        # Round 25: node self-probe alone is not ready; the
+        # panel-side external probe must be fresh and successful.
+        guide = self.guide(external_dot_probe_ok=0)
+        self.assertFalse(guide["dot_ready"])
+        self.assertEqual(guide["private_dns_hostname"], "")
+        guide = self.guide(external_probe_checked_at=NOW - 181)
+        self.assertFalse(guide["dot_ready"])
+        self.assertFalse(guide["doh_ready"])
         # Missing transport keys never count as really enabled.
         gw = ready_gateway()
         del gw["dot_enabled"], gw["doh_running"]
@@ -222,6 +232,8 @@ class PrivateDnsPanelTest(unittest.TestCase):
             "doh_running": 1, "dot_running": 1,
         "doh_probe_ok": 1, "dot_probe_ok": 1,
         "probe_checked_at": NOW, "probe_error": "",
+        "external_doh_probe_ok": 1, "external_dot_probe_ok": 1,
+        "external_probe_checked_at": NOW, "external_probe_error": "",
             "transports_available": 1,
             "last_heartbeat_at": NOW,
             "last_health_status": "serving",

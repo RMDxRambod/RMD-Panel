@@ -107,11 +107,12 @@ func (f *fakePanel) lastHB() fakeHeartbeat {
 // on loopback lab ports plus the two join code files, and loads it.
 func multiPanelLabConfig(t *testing.T, alphaURL, betaURL string) (*InstanceConfig, string) {
 	t.Helper()
+	ports := freeTCPPorts(t, 3)
 	path := writeInstanceConfig(t, map[string]any{
 		"bind_ip":                 "127.0.0.1",
-		"dns_port":                freeTCPPort(t),
-		"http_port":               freeTCPPort(t),
-		"https_port":              freeTCPPort(t),
+		"dns_port":                ports[0],
+		"http_port":               ports[1],
+		"https_port":              ports[2],
 		"game_chat_tls_port":      -1,
 		"game_chat_xmpp_port":     -1,
 		"riot_rtm_port":           -1,

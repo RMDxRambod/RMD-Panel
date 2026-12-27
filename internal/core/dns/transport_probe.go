@@ -80,14 +80,34 @@ func validProbeAnswer(req *dns.Msg, raw []byte) error {
 	return nil
 }
 
+func publicProbeIPs(ctx context.Context, host string) ([]net.IP, error) {
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no addresses for %s", host)
+	}
+	for _, ip := range ips {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return nil, fmt.Errorf("refusing non-public probe address %s for %s", ip, host)
+		}
+	}
+	return ips, nil
+}
+
 func probeDoT(ctx context.Context, host string, port int) error {
 	req, raw, err := probeQuery()
 	if err != nil {
 		return err
 	}
+	ips, err := publicProbeIPs(ctx, host)
+	if err != nil {
+		return err
+	}
 	dialer := &net.Dialer{Timeout: transportProbeTimeout}
 	tlsCfg := &tls.Config{ServerName: host, NextProtos: []string{alpnDoT}, MinVersion: tls.VersionTLS12}
-	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, strconv.Itoa(port)), tlsCfg)
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(ips[0].String(), strconv.Itoa(port)), tlsCfg)
 	if err != nil {
 		return err
 	}
@@ -121,13 +141,21 @@ func probeDoH(ctx context.Context, host string, port int) error {
 	if err != nil {
 		return err
 	}
+	ips, err := publicProbeIPs(ctx, host)
+	if err != nil {
+		return err
+	}
+	pinned := net.JoinHostPort(ips[0].String(), strconv.Itoa(port))
 	transport := &http.Transport{
-		TLSClientConfig:   &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
-		DialContext:       (&net.Dialer{Timeout: transportProbeTimeout}).DialContext,
+		TLSClientConfig: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: transportProbeTimeout}).DialContext(ctx, network, pinned)
+		},
 		DisableKeepAlives: true,
 	}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: transportProbeTimeout}
+	client := &http.Client{Transport: transport, Timeout: transportProbeTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }}
 	url := "https://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/dns-query?dns=" +
 		base64.RawURLEncoding.EncodeToString(raw)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -144,10 +172,39 @@ func probeDoH(ctx context.Context, host string, port int) error {
 	if err != nil {
 		return err
 	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		// Operator DoH token gate: TLS + HTTP reached the real
+		// DoH handler; transport is proven (round 25).
+		return nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("DoH HTTP %d", resp.StatusCode)
 	}
 	return validProbeAnswer(req, body)
+}
+
+// ProbeTransportsExternal is the panel-side external probe (round 25):
+// the node probing its own public IP can hairpin locally and bypass
+// a provider firewall, so ready also needs this check from outside.
+func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort int) TransportProbe {
+	probe := TransportProbe{CheckedAt: time.Now().Unix()}
+	var errs []string
+	if dotPort > 0 {
+		if err := probeDoT(ctx, host, dotPort); err != nil {
+			errs = append(errs, fmt.Sprintf("external DoT %s:%d: %v", host, dotPort, err))
+		} else {
+			probe.DoTOK = true
+		}
+	}
+	if dohPort > 0 {
+		if err := probeDoH(ctx, host, dohPort); err != nil {
+			errs = append(errs, fmt.Sprintf("external DoH %s:%d: %v", host, dohPort, err))
+		} else {
+			probe.DoHOK = true
+		}
+	}
+	probe.Error = strings.Join(errs, "; ")
+	return probe
 }
 
 // ProbeTransports runs one synchronous public-hostname probe and

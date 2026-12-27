@@ -35,10 +35,11 @@ func TestRound11AliasSymlinkPanelOverlapRejected(t *testing.T) {
 		filepath.Join(inst, "data", "alias")); err != nil {
 		t.Skipf("symlink: %v", err)
 	}
+	ports := freeTCPPorts(t, 3)
 	fields := map[string]any{
 		"mode": "gateway", "bind_ip": "127.0.0.1",
-		"dns_port": freeTCPPort(t), "http_port": freeTCPPort(t),
-		"https_port":              freeTCPPort(t),
+		"dns_port": ports[0], "http_port": ports[1],
+		"https_port":              ports[2],
 		"game_chat_tls_port":      -1,
 		"game_chat_xmpp_port":     -1,
 		"riot_rtm_port":           -1,

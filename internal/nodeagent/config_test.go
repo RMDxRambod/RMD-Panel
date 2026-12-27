@@ -26,25 +26,41 @@ func writeInstanceConfig(t *testing.T, fields map[string]any) string {
 
 func freeTCPPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	return freeTCPPorts(t, 1)[0]
+}
+
+// freeTCPPorts holds every listener open at once so the kernel cannot
+// hand the same ephemeral port twice (round 25 flake).
+func freeTCPPorts(t *testing.T, n int) []int {
+	t.Helper()
+	var held []net.Listener
+	ports := make([]int, 0, n)
+	for i := 0; i < n; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, ln)
+		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	for _, ln := range held {
+		_ = ln.Close()
+	}
+	return ports
 }
 
 // labConfig is a loopback instance on ephemeral ports, explicitly marked
 // non-standard the way a test/lab setup must be.
 func labConfig(t *testing.T, extra map[string]any) *InstanceConfig {
 	t.Helper()
+	ports := freeTCPPorts(t, 3)
+	dnsPort, httpPort, httpsPort := ports[0], ports[1], ports[2]
 	fields := map[string]any{
 		"mode":                    "gateway",
 		"bind_ip":                 "127.0.0.1",
-		"dns_port":                freeTCPPort(t),
-		"http_port":               freeTCPPort(t),
-		"https_port":              freeTCPPort(t),
+		"dns_port":                dnsPort,
+		"http_port":               httpPort,
+		"https_port":              httpsPort,
 		"game_chat_tls_port":      -1,
 		"game_chat_xmpp_port":     -1,
 		"riot_rtm_port":           -1,
