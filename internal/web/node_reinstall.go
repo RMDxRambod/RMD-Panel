@@ -3,6 +3,7 @@ package web
 import (
 	"crypto/rand"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"whiteprivatedns/internal/database"
@@ -310,4 +311,57 @@ func applyReinstallReport(g *database.Gateway, rep *nodeReinstallReport, now int
 	}
 	g.ReinstallUpdatedAt = now
 	return true
+}
+
+// multiPanelUpdateBootstrapVersion is the first node release that
+// accepts a panel-pushed update on a multi-panel gateway (round
+// 21). Older shared nodes ignore the update directive, so the
+// panel bootstraps them through the reinstall directive they DO
+// accept: same token, official latest installer, every panel
+// connection and tenant preserved, installer rollback.
+const multiPanelUpdateBootstrapVersion = "1.0.71"
+
+func nodeVersionOlderThan(version, floor string) bool {
+	parse := func(v string) ([3]int, bool) {
+		var out [3]int
+		parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(v), "v"), ".")
+		if len(parts) != 3 {
+			return out, false
+		}
+		for i, part := range parts {
+			n, err := strconv.Atoi(part)
+			if err != nil || n < 0 {
+				return out, false
+			}
+			out[i] = n
+		}
+		return out, true
+	}
+	got, okGot := parse(version)
+	want, okWant := parse(floor)
+	if !okGot || !okWant {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if got[i] != want[i] {
+			return got[i] < want[i]
+		}
+	}
+	return false
+}
+
+// needsMultiPanelUpdateBootstrap reports whether an update request
+// for this gateway must ride the reinstall directive instead of
+// the update directive: a shared gateway whose binary predates
+// multi-panel panel updates, or one that already told us it
+// ignored the update as operator-managed.
+func needsMultiPanelUpdateBootstrap(g *database.Gateway) bool {
+	if g == nil || isInternalGateway(g) {
+		return false
+	}
+	if strings.Contains(g.UpdateStatus, "operator-managed") {
+		return true
+	}
+	return g.TransportShared &&
+		nodeVersionOlderThan(g.Version, multiPanelUpdateBootstrapVersion)
 }

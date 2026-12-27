@@ -73,7 +73,13 @@ type RemoteConfig struct {
 	Rules           map[string]bool     `json:"rules,omitempty"`
 	CustomBlocked   []string            `json:"custom_blocked,omitempty"`
 	CustomDirect    []string            `json:"custom_direct,omitempty"`
-	Clients         []RemoteClient      `json:"clients,omitempty"`
+	// RegisteredUserIPs is the legacy-shape twin of
+	// RemoteTenant.RegisteredUserIPs.
+	RegisteredUserIPs []string `json:"registered_user_ips,omitempty"`
+	// IPRegisterNoPassword is the legacy-shape twin of
+	// RemoteTenant.IPRegisterNoPassword.
+	IPRegisterNoPassword bool           `json:"ip_register_no_password,omitempty"`
+	Clients              []RemoteClient `json:"clients,omitempty"`
 }
 
 type RemoteTransports struct {
@@ -113,11 +119,25 @@ type RemoteTenant struct {
 	// ExpiresAt is this logical node's expiry; MaxClients and
 	// TrafficLimitGB/Bytes are its caps (0 = uncapped). A snapshot whose
 	// client list exceeds MaxClients is rejected whole.
-	ExpiresAt         FlexUnix       `json:"expires_at,omitempty"`
-	MaxClients        int            `json:"max_clients,omitempty"`
-	TrafficLimitGB    float64        `json:"traffic_limit_gb,omitempty"`
-	TrafficLimitBytes uint64         `json:"traffic_limit_bytes,omitempty"`
-	Clients           []RemoteClient `json:"clients,omitempty"`
+	ExpiresAt         FlexUnix `json:"expires_at,omitempty"`
+	MaxClients        int      `json:"max_clients,omitempty"`
+	TrafficLimitGB    float64  `json:"traffic_limit_gb,omitempty"`
+	TrafficLimitBytes uint64   `json:"traffic_limit_bytes,omitempty"`
+	// RegisteredUserIPs are node-level authorized source IPs/CIDRs
+	// for THIS tenant only (panel logical-node "registered IPs"):
+	// a matching source is routed to and authorized by this tenant
+	// even with no subscriber account, under the tenant's gaming
+	// plan. A real subscriber account for the same address (in any
+	// tenant) always wins, so a broad CIDR here can never steal or
+	// ambiguously block another tenant's registered subscriber.
+	RegisteredUserIPs []string `json:"registered_user_ips,omitempty"`
+	// IPRegisterNoPassword is the panel master's opt-in
+	// "register IP without password" for THIS tenant's panel:
+	// the node portal then registers by token alone and shows
+	// no secret field/text. Per-tenant, so panels sharing one
+	// gateway never inherit each other's choice.
+	IPRegisterNoPassword bool           `json:"ip_register_no_password,omitempty"`
+	Clients              []RemoteClient `json:"clients,omitempty"`
 }
 
 func (t *RemoteTenant) ID() string {
@@ -287,15 +307,17 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 			id = "default"
 		}
 		tenants = []RemoteTenant{{
-			TenantID:        id,
-			Domain:          rc.Domain,
-			AllowedPlans:    rc.AllowedPlans,
-			PlanDefinitions: rc.PlanDefinitions,
-			AllowAll:        rc.AllowAll,
-			Rules:           rc.Rules,
-			CustomBlocked:   rc.CustomBlocked,
-			CustomDirect:    rc.CustomDirect,
-			Clients:         rc.Clients,
+			TenantID:             id,
+			Domain:               rc.Domain,
+			AllowedPlans:         rc.AllowedPlans,
+			PlanDefinitions:      rc.PlanDefinitions,
+			AllowAll:             rc.AllowAll,
+			Rules:                rc.Rules,
+			CustomBlocked:        rc.CustomBlocked,
+			CustomDirect:         rc.CustomDirect,
+			RegisteredUserIPs:    rc.RegisteredUserIPs,
+			IPRegisterNoPassword: rc.IPRegisterNoPassword,
+			Clients:              rc.Clients,
 		}}
 	}
 	if mode == ModeDedicated && len(tenants) > 1 {
@@ -369,6 +391,7 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 		if err := validateUpstreams(id, t.Upstreams); err != nil {
 			return nil, err
 		}
+		t.RegisteredUserIPs = normalizeRegisteredUserIPs(id, t.RegisteredUserIPs, &out.warnings)
 		if t.ExpiresAt < 0 || t.MaxClients < 0 || t.TrafficLimitGB < 0 {
 			return nil, fmt.Errorf("tenant %s: expires_at/max_clients/traffic_limit_gb must not be negative", id)
 		}
@@ -514,6 +537,47 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 	}
 	out.tenants = tenants
 	return out, nil
+}
+
+const maxRegisteredUserIPs = 500
+
+// normalizeRegisteredUserIPs canonicalises node-level registered
+// IPs/CIDRs (bare IP stays bare, CIDR becomes its network address),
+// de-duplicates, caps at the panel's 500 and drops unparseable
+// entries with a warning — one bad entry must not freeze the whole
+// snapshot, and a dropped entry simply authorizes nobody.
+func normalizeRegisteredUserIPs(tenantID string, in []string, warnings *[]string) []string {
+	if len(in) > maxRegisteredUserIPs {
+		*warnings = append(*warnings, fmt.Sprintf("tenant %s: %d registered_user_ips over limit %d; truncated", tenantID, len(in), maxRegisteredUserIPs))
+		in = in[:maxRegisteredUserIPs]
+	}
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, raw := range in {
+		value := strings.TrimSpace(raw)
+		var canonical string
+		if strings.Contains(value, "/") {
+			_, network, err := net.ParseCIDR(value)
+			if err != nil {
+				*warnings = append(*warnings, fmt.Sprintf("tenant %s: registered_user_ip %q is not an IP/CIDR; dropped", tenantID, raw))
+				continue
+			}
+			ones, _ := network.Mask.Size()
+			canonical = fmt.Sprintf("%s/%d", network.IP.String(), ones)
+		} else {
+			ip := net.ParseIP(value)
+			if ip == nil {
+				*warnings = append(*warnings, fmt.Sprintf("tenant %s: registered_user_ip %q is not an IP/CIDR; dropped", tenantID, raw))
+				continue
+			}
+			canonical = ip.String()
+		}
+		if !seen[canonical] {
+			seen[canonical] = true
+			out = append(out, canonical)
+		}
+	}
+	return out
 }
 
 func validateDomains(tenantID, field string, domains []string) error {

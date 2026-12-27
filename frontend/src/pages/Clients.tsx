@@ -423,7 +423,7 @@ export default function Clients() {
     // client there is no local fallback: copying nothing beats
     // leaking the master domain.
     copyClient: async (c, kind) => {
-      let backend: { portal?: string; reg?: string; doh?: string; dnsPrimary?: string; dnsSecondary?: string } | undefined
+      let backend: { portal?: string; reg?: string; doh?: string; dnsPrimary?: string; dnsSecondary?: string; ipRegisterNoPassword?: boolean } | undefined
       try {
         // The dashboard session rides along: the backend serves the
         // per-client owner links to an owner session even when the
@@ -433,8 +433,8 @@ export default function Clients() {
           headers: { Authorization: `Bearer ${getToken()}` },
         })
         if (res.ok) {
-          const data = (await res.json()) as { subscription_link?: string; register_link?: string; doh_url?: string; server_dns?: string; server_dns_secondary?: string }
-          backend = { portal: data.subscription_link, reg: data.register_link, doh: data.doh_url, dnsPrimary: data.server_dns, dnsSecondary: data.server_dns_secondary }
+          const data = (await res.json()) as { subscription_link?: string; register_link?: string; doh_url?: string; server_dns?: string; server_dns_secondary?: string; ip_register_no_password?: boolean }
+          backend = { portal: data.subscription_link, reg: data.register_link, doh: data.doh_url, dnsPrimary: data.server_dns, dnsSecondary: data.server_dns_secondary, ipRegisterNoPassword: data.ip_register_no_password }
         }
       } catch {
         backend = undefined
@@ -454,7 +454,7 @@ export default function Clients() {
         )
         return
       }
-      const l = linksFor(c, origin, dohUrl, publicIp, backend)
+      const l = linksFor(c, origin, dohUrl, publicIp, backend, config.data?.ip_register_no_password)
       const text = kind === 'portal' ? l.portal : kind === 'reg' ? l.reg : l.card(c, t('clients.lifetime'))
       void ((await copyText(text)) ? message.success(kind === 'card' ? t('clients.cardCopied') : t('clients.copied')) : message.error(t('shared.copyFailed')))
     },
@@ -597,6 +597,7 @@ export default function Clients() {
             <Space orientation="vertical" style={{ width: '100%' }}>
               <Typography.Text>{t('clients.createdBody')}</Typography.Text>
               <Typography.Text strong>{created.name} · {created.id}</Typography.Text>
+              {!config.data?.ip_register_no_password && (<>
               <Typography.Text type="secondary">{t('clients.fSecret')}</Typography.Text>
               <Space wrap>
                 <Typography.Text code dir="ltr">
@@ -609,6 +610,7 @@ export default function Clients() {
                   {t('clients.copy')}
                 </Button>
               </Space>
+              </>)}
               {created.token ? (
                 <>
                   <Typography.Text type="secondary">{t('clients.slug')}</Typography.Text>

@@ -312,6 +312,14 @@ func (a *Agent) prepare() error {
 	var tlsCfg *tls.Config
 	doh := http.Handler(&dohHandler{gateway: a.gateway})
 	dotPort, dohPort := StandardDoTPort, StandardDoHPort
+	// Round 21: --disable-extra-ports promise. Explicit field,
+	// plus migration inference for installs written before it:
+	// every game port -1 and no tls block was that shape.
+	if a.cfg.TransportsDisabled || (a.cfg.TLS == nil &&
+		a.cfg.GameChatTLSPort < 0 && a.cfg.GameChatXMPPPort < 0 &&
+		a.cfg.RiotRTMPort < 0 && a.cfg.RiotPatcherPort < 0) {
+		dotPort, dohPort = -1, -1
+	}
 	a.loadACMEStateLocked()
 	acmeCfg, acmeNotAfter := a.loadACMETransportCert()
 	if acmeNotAfter > 0 {
@@ -1088,13 +1096,19 @@ func (a *Agent) rebuildRoutingTableLocked() {
 	// just published; route verifies candidates live.
 	table.byIP = map[string][]string{}
 	table.allowAllIDs = []string{}
-	for _, key := range table.order {
+	table.registeredIDs = []string{}
+	table.orderPos = make(map[string]int, len(table.order))
+	for i, key := range table.order {
+		table.orderPos[key] = i
 		st := table.tenants[key].loadState()
 		for ip := range st.clientsByIP {
 			table.byIP[ip] = append(table.byIP[ip], key)
 		}
 		if st.remote.AllowAll {
 			table.allowAllIDs = append(table.allowAllIDs, key)
+		}
+		if len(st.registeredNets) > 0 {
+			table.registeredIDs = append(table.registeredIDs, key)
 		}
 	}
 	a.table.Store(table)
@@ -1744,17 +1758,20 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 		a.mu.Unlock()
 	}
 	if resp.Update != nil {
-		if a.multiPanel() {
-			// One customer's panel must not replace the shared
-			// binary under every other customer's node. Updates on
-			// a multi-panel gateway are operator-managed.
-			log.Printf("[Node] panel %s: ignoring panel-pushed update %s on multi-panel gateway", conn.label(), resp.Update.Version)
-			a.mu.Lock()
-			conn.updateStatus = "ignored: multi-panel gateway updates are operator-managed"
-			a.mu.Unlock()
-		} else {
-			a.maybeStageUpdate(resp.Update)
-		}
+		// Round 21: a multi-panel gateway accepts a panel-pushed
+		// update too. Safety does not come from refusing it (that
+		// stranded shared nodes on old binaries forever, with no
+		// panel able to fix CPU/heartbeat/DoT bugs): stageUpdate
+		// only ever installs a strictly newer OFFICIAL release
+		// asset (pinned URL + SHA-256 + anti-downgrade), the
+		// update gate is single-flight and monotonic across
+		// panels, and the root applier health-checks and rolls
+		// back. Every connection, credential and tenant is
+		// preserved by the binary swap.
+		a.mu.Lock()
+		conn.updateStatus = ""
+		a.mu.Unlock()
+		a.maybeStageUpdate(resp.Update)
 	}
 	if resp.Reinstall != nil {
 		// Panel-requested reinstall for THIS connection. Unlike a

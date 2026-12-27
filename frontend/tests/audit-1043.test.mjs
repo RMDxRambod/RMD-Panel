@@ -236,11 +236,13 @@ test('20. cert polling stops on error; language reverts; misc guards', () => {
 test('21. viewer/operator gating and admin route guard', () => {
   assert.match(panel, /export const useRole/)
   assert.match(panel, /readOnly: role !== 'admin' && role !== 'operator'/)
-  // Round 19: role paths unified with the host panel — guard only
-  // settings/logs/api (operator-closed), rest read-only wrapped.
+  // Role paths match the backend gates: pages that 403 for the
+  // role are route-guarded (viewer: servers/resellers/sales/
+  // themes/api/settings), servers stays read-only for operator.
   assert.match(app, /function AdminRoute\(\{ page \}/)
   assert.match(app, /<Route element=\{<AdminRoute page="settings" \/>\}>/)
-  assert.match(app, /<ReadOnlyPage page="themes">/)
+  assert.match(app, /<AdminRoute page="themes" \/>/)
+  assert.match(app, /<ReadOnlyPage page="servers">/)
   assert.match(clients, /a\.readOnly/)
   assert.match(policies, /disabled=\{readOnly \|\|/)
   // Servers mutate admin-only; operator scope is clients/policies.

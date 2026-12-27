@@ -100,12 +100,12 @@ func overQuotaHandler(t *testing.T) *Handler {
 func drainedLimiterHandler(t *testing.T) *Handler {
 	t.Helper()
 	h, _, _ := newGuardHandler(t)
-	h.limiter = limiterAt(1, newFakeClock())
+	h.limiter.Store(limiterAt(1, newFakeClock()))
 
 	for range minRateLimitBurst {
-		h.limiter.allow(floodSource)
+		h.limiter.Load().allow(floodSource)
 	}
-	if h.limiter.allow(floodSource) {
+	if h.limiter.Load().allow(floodSource) {
 		t.Fatalf("%s still has tokens after %d of them were spent, so this case would be "+
 			"measuring an ordinary answer rather than a refusal", floodSource, minRateLimitBurst)
 	}

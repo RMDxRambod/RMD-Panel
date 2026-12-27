@@ -49,9 +49,9 @@ type Handler struct {
 
 	quota QuotaEnforcer
 
-	// limiter is replaced only during startup, before any listener is accepting,
-	// so the query path reads it without synchronisation.
-	limiter *rateLimiter
+	// limiter is swapped live by config apply (round 21): atomic
+	// pointer, query path loads it without a lock.
+	limiter atomic.Pointer[rateLimiter]
 	limited atomic.Uint64
 
 	// inFlight bounds concurrent queries for THIS handler. Each
@@ -241,16 +241,17 @@ func NewHandler(
 	publicIP string,
 ) *Handler {
 	h := &Handler{
-		access:         access,
-		cache:          c,
-		matcher:        m,
-		upstreams:      u,
-		telemetry:      t,
-		limiter:        newRateLimiter(defaultRateLimitQPS),
+		access:    access,
+		cache:     c,
+		matcher:   m,
+		upstreams: u,
+		telemetry: t,
+
 		upstreamErrLog: logsample.New(128),
 		tcLog:          logsample.New(128),
 		proxyFailLog:   logsample.New(128),
 	}
+	h.limiter.Store(newRateLimiter(defaultRateLimitQPS))
 	h.SetPublicIP(publicIP)
 	if q, ok := access.(QuotaEnforcer); ok {
 		h.quota = q
@@ -277,7 +278,16 @@ func NewHandler(
 // and a CD=0 entry refreshed with checking disabled could be replaced by an
 // answer validation would have rejected.
 func (h *Handler) refreshUpstream(q dns.Question, v cache.Variant) (*dns.Msg, error) {
-	resp, _, _, err := h.upstreams.Exchange(buildRefreshQuery(q, v))
+	query := buildRefreshQuery(q, v)
+	resp, _, _, err := h.upstreams.Exchange(query)
+	if err == nil && resp != nil {
+		// Round 21: background refresh must apply the same
+		// bailiwick/CNAME-truncation filter as the client path,
+		// or prefetch caches the real A record behind a
+		// proxied/blocked CNAME target and later clients bypass
+		// the proxy/block entirely.
+		h.filterBailiwick(resp, query, nil)
+	}
 	return resp, err
 }
 
@@ -300,9 +310,9 @@ func buildRefreshQuery(q dns.Question, v cache.Variant) *dns.Msg {
 }
 
 // SetRateLimit replaces the per-source query limit. A value of zero or less turns
-// limiting off entirely. Call it during startup only.
+// limiting off entirely. Safe to call live (atomic swap).
 func (h *Handler) SetRateLimit(qps int) {
-	h.limiter = newRateLimiter(qps)
+	h.limiter.Store(newRateLimiter(qps))
 }
 
 // RateLimited is the number of queries dropped or refused for exceeding a
@@ -323,10 +333,11 @@ func (h *Handler) AccessDenied() uint64 {
 // misconfiguration to one who left it at the default — so the dashboard is given
 // both numbers.
 func (h *Handler) RateLimitQPS() int {
-	if h.limiter == nil {
+	lim := h.limiter.Load()
+	if lim == nil {
 		return 0
 	}
-	return int(h.limiter.qps)
+	return int(lim.qps)
 }
 
 // SetPublicIP installs the address proxied A answers point at. Only a usable
@@ -603,7 +614,7 @@ func (h *Handler) processQuery(r *dns.Msg, clientIP string, preRateLimited bool,
 	// answer is still a packet aimed at whoever the flood names. Connection-
 	// oriented transports have a peer that completed a handshake, and the DoH
 	// bridge turns a nil response into HTTP 500, so those are refused explicitly.
-	if !preRateLimited && !h.limiter.allow(clientIP, peerIP) {
+	if lim := h.limiter.Load(); !preRateLimited && lim != nil && !lim.allow(clientIP, peerIP) {
 		n := h.limited.Add(1)
 		// One log line per drop would give a flood a query-log write and a
 		// fan-out to every SSE dashboard subscriber for each packet it sends —
@@ -913,7 +924,9 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 			}
 			targetDomain := strings.TrimSuffix(target, ".")
 			var act matcher.Action
-			if activeClient != nil {
+			if h.matcher == nil {
+				act = matcher.ActionDirect
+			} else if activeClient != nil {
 				act, _ = h.matcher.MatchForClientProfile(targetDomain, activeClient.ProfilePlan, activeClient.CustomPolicies)
 			} else {
 				act, _ = h.matcher.Match(targetDomain)

@@ -63,7 +63,7 @@ export const enPages = {
   },
   api: {
     title: 'API gateway', subtitle: 'Automate clients, whitelist sync and dynamic IP updates over REST.',
-    docs: 'REST API v1', docsHelp: 'Interactive Swagger documentation for every endpoint.', openDocs: 'Open Swagger docs',
+    docs: 'REST API v1', docsHelp: 'Interactive Swagger documentation for every endpoint.', openDocs: 'Open Swagger docs', openGuide: 'Open API guide', docsLocalNote: 'The API itself stays on 127.0.0.1: the guide opens through your panel login, but the API is not reachable from outside.', docsOpenFailed: 'The guide could not be opened; refresh the page and try again.',
     exposure: 'Network exposure', bindLocal: '127.0.0.1 (local only)', bindPublic: '0.0.0.0 (public)', exposeLabel: 'Expose the API publicly (0.0.0.0)', exposeHelp: 'Lets external bots and billing systems call the REST API directly.',
     exposeWarn: 'Needs a custom domain with valid HTTPS so the key is never sent in clear text. Keep it local unless you really need remote access.', bindNeedsDomain: 'Public exposure needs an HTTPS domain — set one under Settings → Certificates first.',
     bindConfirmTitle: 'Expose the API to the internet?', bindConfirmBody: 'Anyone who holds the master key can administer this server from anywhere. Make sure HTTPS works and restrict access at the firewall if you can.', bindConfirmOk: 'Expose API', bindPublicOn: 'Public API enabled (0.0.0.0)', bindPublicOff: 'API restricted to localhost',
@@ -146,7 +146,7 @@ export const faPages: typeof enPages = {
   },
   api: {
     title: 'درگاه API', subtitle: 'ساخت مشترک، همگام‌سازی لیست سفید و به‌روزرسانی IP پویا از طریق REST.',
-    docs: 'REST API v1', docsHelp: 'مستندات تعاملی Swagger برای همهٔ endpointها.', openDocs: 'باز کردن مستندات Swagger',
+    docs: 'REST API v1', docsHelp: 'مستندات تعاملی Swagger برای همهٔ endpointها.', openDocs: 'باز کردن مستندات Swagger', openGuide: 'باز کردن راهنمای API', docsLocalNote: 'خود API روی 127.0.0.1 می‌ماند؛ راهنما از داخل پنل و با ورود شما باز می‌شود، ولی API از بیرون در دسترس نیست.', docsOpenFailed: 'راهنما باز نشد؛ صفحه را تازه کنید و دوباره تلاش کنید.',
     exposure: 'دسترسی شبکه‌ای', bindLocal: '127.0.0.1 (فقط محلی)', bindPublic: '0.0.0.0 (عمومی)', exposeLabel: 'عمومی‌کردن API (0.0.0.0)', exposeHelp: 'به ربات‌ها و سامانه‌های صورت‌حساب بیرونی اجازه می‌دهد مستقیم REST API را صدا بزنند.',
     exposeWarn: 'به دامنهٔ سفارشی با HTTPS معتبر نیاز دارد تا کلید هرگز بدون رمزنگاری ارسال نشود. اگر دسترسی راه دور لازم نیست، محلی بماند.', bindNeedsDomain: 'عمومی‌کردن به دامنهٔ HTTPS نیاز دارد — ابتدا در تنظیمات ← گواهی‌ها یکی تنظیم کنید.',
     bindConfirmTitle: 'API در اینترنت باز شود؟', bindConfirmBody: 'هر کسی که کلید اصلی را داشته باشد از هر جا می‌تواند این سرور را مدیریت کند. از کارکرد HTTPS مطمئن شوید و در صورت امکان دسترسی را در فایروال محدود کنید.', bindConfirmOk: 'باز کردن API', bindPublicOn: 'API عمومی فعال شد (0.0.0.0)', bindPublicOff: 'API فقط محلی شد',

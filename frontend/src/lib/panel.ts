@@ -67,25 +67,34 @@ export const useSalesBot = (enabled = true) =>
 export const profileLabel = (_plan: string | undefined, fa: boolean) => (fa ? 'گیمینگ' : 'Gaming')
 export const gamingOnlyPlans = (_plans: string[] | undefined) => ['gaming']
 
-// Role helpers (me.role) — the SAME path matrix as the host panel
-// (panel-host admin_role_forbidden + its sidebar): admin everything;
-// viewer reads every page with forms disabled; operator reads
-// everything except Settings / Live queries / API gateway and
-// mutates only subscribers + policies (+ cache flush). Until
+// Role helpers (me.role) — the matrix the Go backend actually
+// enforces (admins.go roleAllowed/secretReadPath, requireAdminOnly
+// routes, node-master and public-api role gates): admin everything;
+// viewer reads overview/clients/policies/logs/guide only — servers,
+// resellers, sales, themes, API and settings answer 403 for a
+// viewer (node topology, admin-only resources, secret-bearing
+// settings), so their links/pages stay hidden instead of opening
+// dead screens; operator additionally reads servers and mutates
+// only subscribers + policies (+ cache flush), with resellers/
+// sales/themes/API/settings likewise admin-only. Until
 // /api/auth/me loads the role is unknown, so mutation controls
 // stay hidden/disabled rather than flashing enabled.
 export type PanelPage =
   | 'overview' | 'clients' | 'servers' | 'resellers' | 'policies'
   | 'logs' | 'guide' | 'sales' | 'themes' | 'api' | 'settings'
 
-// Pages an operator session cannot open at all (host: 403 on GET).
-const OPERATOR_CLOSED: PanelPage[] = ['settings', 'logs', 'api']
+// Pages a viewer session cannot open at all (backend 403 on GET).
+const VIEWER_CLOSED: PanelPage[] = ['servers', 'resellers', 'sales', 'themes', 'api', 'settings']
+// Pages an operator session cannot open at all (backend 403 on
+// GET, plus logs which stays admin/viewer like the host panel).
+const OPERATOR_CLOSED: PanelPage[] = ['resellers', 'sales', 'themes', 'settings', 'logs', 'api']
 // Pages only an admin may mutate; viewer/operator read them with
 // disabled forms, exactly like the host panel's fieldset wrap.
 const ADMIN_MUTATE: PanelPage[] = ['servers', 'resellers', 'sales', 'themes', 'api', 'settings']
 
 export const roleCanView = (role: string | undefined, page: PanelPage): boolean => {
-  if (role === 'admin' || role === 'viewer') return true
+  if (role === 'admin') return true
+  if (role === 'viewer') return !VIEWER_CLOSED.includes(page)
   if (role === 'operator') return !OPERATOR_CLOSED.includes(page)
   return false
 }

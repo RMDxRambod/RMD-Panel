@@ -1,3 +1,16 @@
+# RMD PANEL v1.0.71
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.71
+
+- **آپدیت نود چندپنلی از داخل پنل ممکن شد**: پیام بن‌بست «operator-managed» حذف شد. نود مشترک آپدیت رسمی و جدیدتر را با چک‌سام و rollback می‌پذیرد و دستور قدیمی‌ترِ پنل دیگر آپدیت جدیدتر را خراب نمی‌کند. نود مشترک قدیمی هم با همان دکمهٔ آپدیت پنل، از راه نصب مجدد با همان توکن به‌روز می‌شود؛ همهٔ پنل‌ها، کاربران، IPها، مصرف و زمان حفظ می‌شوند و دسترسی به سرور نود لازم نیست. بعد از آن صدور گواهی DoT/DoH و hostname اختصاصی از داخل پنل انجام می‌شود.
+- **ثبت IP بدون رمز واقعاً بدون رمز شد**: وقتی مدیر این گزینه را روشن می‌کند، در صفحهٔ اشتراک، همهٔ تم‌ها، پورتال نود و مینی‌اپ هیچ فیلد یا متن رمز ثبت IP دیده نمی‌شود و ثبت IP من و IP دستی بدون رمز کار می‌کند؛ وقتی خاموش است رمز مثل قبل لازم است.
+- **دور بیست‌ویکم ممیزی**: IPهای ثبت‌شدهٔ نود منطقی واقعاً روی نود اعمال می‌شوند، سقف تیکت مینی‌اپ، اعتبارسنجی restore بکاپ فروش، صفحه‌های viewer، دکمه‌های مستندات API در bind محلی، پرداخت درگاه مینی‌اپ هنگام تایم‌اوت، سشن مینی‌اپ هنگام خطای شبکه، وضعیت دامنهٔ مشترک نماینده، viewport تم سفارشی و صفحهٔ بازگشت درگاه، بن‌بست خطای درگاه ربات، IP دستی با ارقام فارسی و IPv6، فرم نمونهٔ ثبت IP، و شش باگ نود/DNS/DoH/DoT اصلاح و تست رگرسیون گرفتند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.71: multi-panel node updates work from inside the panel — the operator-managed dead end is gone, only newer official assets install with checksum and rollback, cross-panel updates are monotonic, and old shared nodes bootstrap through same-token reinstall preserving every panel, user, IP, usage and remaining time, so DoT/DoH certificate issuance then works without node-server access. Register-IP-without-password now truly hides every password field and mention on subscription pages, themes, the node portal and mini-apps while manual/current IP registration works password-free. Round 21 audit fixes cover logical-node registered IPs, mini-app ticket caps, sales backup-restore validation, viewer pages, local-bind API docs, mini-app gateway timeout and session handling, neutral-domain status, theme/gateway-return viewports, bot gateway-error recovery, Persian-digit and IPv6 manual IP, sample IP form, and six node/DNS/DoH/DoT bugs. The node install command is unchanged.
+
 # RMD PANEL v1.0.70
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

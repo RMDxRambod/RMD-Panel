@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -102,6 +103,12 @@ func (p *portalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// ipRegisterNoPassword reads the panel master's opt-in from
+// this tenant's applied snapshot (heartbeat config).
+func (t *tenantRuntime) ipRegisterNoPassword() bool {
+	return t.loadState().remote.IPRegisterNoPassword
+}
+
 func (p *portalHandler) subscriptionView(tenant *tenantRuntime, client *database.Client) map[string]any {
 	used := tenant.clients.TrafficUsed(client)
 	profilePlan := client.ProfilePlan
@@ -113,16 +120,17 @@ func (p *portalHandler) subscriptionView(tenant *tenantRuntime, client *database
 		dnsIP = p.agent.cfg.PublicIP
 	}
 	view := map[string]any{
-		"name":               client.Name,
-		"tenant_id":          tenant.originalID(),
-		"domain":             tenant.status().Domain,
-		"dns_ip":             dnsIP,
-		"profile_plan":       profilePlan,
-		"enabled":            client.Enabled && tenant.accepting(),
-		"allowed_ips":        client.AllowedIPs,
-		"traffic_used_bytes": used,
-		"traffic_limit_gb":   client.TrafficLimitGB,
-		"quota_exceeded":     tenant.clients.QuotaExceeded(client),
+		"name":                    client.Name,
+		"tenant_id":               tenant.originalID(),
+		"domain":                  tenant.status().Domain,
+		"dns_ip":                  dnsIP,
+		"profile_plan":            profilePlan,
+		"enabled":                 client.Enabled && tenant.accepting(),
+		"allowed_ips":             client.AllowedIPs,
+		"traffic_used_bytes":      used,
+		"traffic_limit_gb":        client.TrafficLimitGB,
+		"quota_exceeded":          tenant.clients.QuotaExceeded(client),
+		"ip_register_no_password": tenant.ipRegisterNoPassword(),
 	}
 	if !client.ExpiresAt.IsZero() {
 		view["expires_at"] = client.ExpiresAt.Unix()
@@ -193,6 +201,41 @@ func (p *portalHandler) serveSubscription(w http.ResponseWriter, r *http.Request
 	if ts, ok := view["expires_at"].(int64); ok {
 		expires = time.Unix(ts, 0).Format("2006-01-02")
 	}
+	noPassword := tenant.ipRegisterNoPassword()
+	registerForm := ""
+	if noPassword {
+		// No secret field, label, hint or request text at all.
+		registerForm = `<h2>ثبت آی‌پی</h2>
+<p><label>IP دستی (اختیاری) — فقط وقتی دستگاه بازی IP دیگری دارد<br><input id="manual-ip" dir="ltr" autocomplete="off" inputmode="decimal" placeholder="IP دستی (اختیاری)"></label></p>
+<p><button type="button" id="register-btn">ثبت آی‌پی من</button></p>
+<p id="register-status" role="status"></p>
+<script>
+document.getElementById('register-btn').onclick=function(){
+ var ip=document.getElementById('manual-ip').value.trim();
+ var st=document.getElementById('register-status');
+ fetch(location.pathname.replace('/sub/','/ip/'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ip:ip})})
+ .then(function(r){return r.json().catch(function(){return{}}).then(function(d){st.textContent=r.ok?'آی‌پی با موفقیت ثبت شد.':(d.error||'ثبت آی‌پی انجام نشد.');});})
+ .catch(function(){st.textContent='ثبت آی‌پی انجام نشد؛ اینترنت‌تان را بررسی و دوباره تلاش کنید.';});
+};
+</script>`
+	} else {
+		registerForm = `<h2>ثبت آی‌پی</h2>
+<p><label>رمز ثبت (Registration Secret):<br><input type="password" id="register-secret" dir="ltr" autocomplete="off" placeholder="رمز ثبت خود را اینجا وارد کنید"></label></p>
+<p><label>IP دستی (اختیاری) — فقط وقتی دستگاه بازی IP دیگری دارد<br><input id="manual-ip" dir="ltr" autocomplete="off" inputmode="decimal" placeholder="IP دستی (اختیاری)"></label></p>
+<p><button type="button" id="register-btn">ثبت آی‌پی من</button></p>
+<p id="register-status" role="status"></p>
+<script>
+document.getElementById('register-btn').onclick=function(){
+ var secret=document.getElementById('register-secret').value.trim();
+ var ip=document.getElementById('manual-ip').value.trim();
+ var st=document.getElementById('register-status');
+ if(!secret){st.textContent='رمز ثبت را وارد کنید؛ رمز روی کارت تحویل اشتراک کنار لینک است.';return;}
+ fetch(location.pathname.replace('/sub/','/ip/'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({secret:secret,ip:ip})})
+ .then(function(r){return r.json().catch(function(){return{}}).then(function(d){st.textContent=r.ok?'آی‌پی با موفقیت ثبت شد.':(d.error||'ثبت آی‌پی انجام نشد.');});})
+ .catch(function(){st.textContent='ثبت آی‌پی انجام نشد؛ اینترنت‌تان را بررسی و دوباره تلاش کنید.';});
+};
+</script>`
+	}
 	fmt.Fprintf(w, `<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>اشتراک %s</title><body style="font-family:sans-serif;background:#0b0b10;color:#eee;padding:2rem;line-height:2">
 <h1>%s</h1>
@@ -200,23 +243,28 @@ func (p *portalHandler) serveSubscription(w http.ResponseWriter, r *http.Request
 <p>پلن: %s</p>
 <p>انقضا: %s</p>
 <p>مصرف: %d بایت</p>
-<p>برای ثبت آی‌پی جدید، با رمز ثبت به <code dir="ltr">POST /ip/&lt;token&gt;</code> درخواست بفرستید.</p>
+%s
 </body></html>`,
 		html.EscapeString(client.Name), html.EscapeString(client.Name),
 		html.EscapeString(fmt.Sprint(view["dns_ip"])), html.EscapeString(fmt.Sprint(view["profile_plan"])),
-		expires, view["traffic_used_bytes"])
+		expires, view["traffic_used_bytes"], registerForm)
 }
 
 // serveRegisterIP is the subscriber's one write, mirroring the panel:
-// token in the path, register secret in the JSON body, optional explicit
-// IP (default: the caller's own address). Wrong token and wrong secret
-// are indistinguishable.
+// token in the path, register secret in the JSON body (unless the
+// tenant's panel turned on no-password registration), optional
+// explicit IP (default: the caller's own address). Wrong token and
+// wrong secret are indistinguishable.
 func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, token string) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		w.WriteHeader(http.StatusMethodNotAllowed)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "POST with your registration secret", "reason": "method"})
+		msg := "POST to register your IP"
+		if tenant, _, err := p.agent.tenantForToken(token); err == nil && !tenant.ipRegisterNoPassword() {
+			msg = "POST with your registration secret"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg, "reason": "method"})
 		return
 	}
 	clientIP := portalClientIP(r)
@@ -228,18 +276,20 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 		Secret string `json:"secret"`
 		IP     string `json:"ip"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(10 * time.Second))
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "body must be JSON {secret, ip?}", "reason": "invalid"})
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "body must be JSON", "reason": "invalid"})
 		return
 	}
 	tenant, lookupClient, lookupErr := p.agent.tenantForToken(token)
 	if lookupErr != nil && !errors.Is(lookupErr, database.ErrClientExpired) {
 		p.agent.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRegister)
 		w.WriteHeader(http.StatusUnauthorized)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "Invalid subscription token or registration secret", "reason": "secret"})
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "لینک اشتراک معتبر نیست. / Invalid subscription link.", "reason": "invalid_token"})
 		return
 	}
+	noPassword := tenant.ipRegisterNoPassword()
 	if !tenant.accepting() {
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "This service is disabled. Contact your provider.", "reason": "disabled"})
@@ -259,13 +309,15 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 	// tenants. Explicit addresses stay allowed (gaming device
 	// behind a different NAT, same as the panel) — only a live
 	// binding elsewhere conflicts. The check runs only after the
-	// secret matches the looked-up record, so a wrong secret still
+	// credential is proven (no-password mode, or the secret
+	// matches the looked-up record), so a wrong secret still
 	// gets the indistinguishable auth failure from RegisterIP
 	// (which re-verifies the secret inside its transaction).
 	p.agent.portalRegisterMu.Lock()
 	defer p.agent.portalRegisterMu.Unlock()
-	if lookupClient != nil && lookupClient.RegisterSecret != "" &&
-		subtle.ConstantTimeCompare([]byte(lookupClient.RegisterSecret), []byte(strings.TrimSpace(req.Secret))) == 1 {
+	credentialProven := noPassword || (lookupClient != nil && lookupClient.RegisterSecret != "" &&
+		subtle.ConstantTimeCompare([]byte(lookupClient.RegisterSecret), []byte(strings.TrimSpace(req.Secret))) == 1)
+	if credentialProven {
 		if canonical, nerr := service.NormalizeAllowedIP(bindIP); nerr == nil && canonical != "" {
 			if table := p.agent.table.Load(); table != nil {
 				for _, id := range table.order {
@@ -287,7 +339,14 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 	}
-	client, already, err := tenant.clients.RegisterIP(token, req.Secret, bindIP)
+	var client *database.Client
+	var already bool
+	var err error
+	if noPassword {
+		client, already, err = tenant.clients.RegisterIPWithoutSecret(token, bindIP)
+	} else {
+		client, already, err = tenant.clients.RegisterIP(token, req.Secret, bindIP)
+	}
 	if err != nil {
 		if errors.Is(err, database.ErrClientNotFound) {
 			p.agent.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRegister)
@@ -299,6 +358,9 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 		switch {
 		case errors.Is(err, database.ErrClientNotFound):
 			status, reason, msg = http.StatusUnauthorized, "secret", "Invalid subscription token or registration secret"
+			if noPassword {
+				reason, msg = "invalid_token", "لینک اشتراک معتبر نیست. / Invalid subscription link."
+			}
 		case errors.Is(err, database.ErrClientSuspended):
 			status, reason, msg = http.StatusForbidden, "suspended", "This subscription has been suspended. Contact your provider."
 		case errors.Is(err, database.ErrClientExpired):
@@ -318,12 +380,13 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 	// not at the next config apply (round 12).
 	p.agent.refreshRoutingTable()
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"success":            true,
-		"already_bound":      already,
-		"bound_ip":           bindIP,
-		"detected_ip":        clientIP,
-		"dns_ip":             tenant.currentHandler().PublicIP(),
-		"traffic_used_bytes": tenant.clients.TrafficUsed(client),
-		"traffic_limit_gb":   client.TrafficLimitGB,
+		"success":                 true,
+		"already_bound":           already,
+		"bound_ip":                bindIP,
+		"detected_ip":             clientIP,
+		"dns_ip":                  tenant.currentHandler().PublicIP(),
+		"traffic_used_bytes":      tenant.clients.TrafficUsed(client),
+		"traffic_limit_gb":        client.TrafficLimitGB,
+		"ip_register_no_password": noPassword,
 	})
 }

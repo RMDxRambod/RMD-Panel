@@ -2796,6 +2796,8 @@ EOF_PRESERVED
   \"credential_file\": \"$(json_escape "${cfg_credential}")\""
     [ -n "${allow_nonstandard}" ] && extra_block="${extra_block},
   \"allow_nonstandard_ports\": ${allow_nonstandard}"
+    [ "${DISABLE_EXTRA}" = "1" ] && extra_block="${extra_block},
+  \"transports_disabled\": true"
     if [ "${#upstreams[@]}" -gt 0 ]; then
         extra_block="${extra_block},
   \"upstreams\": ["
@@ -3027,8 +3029,10 @@ write_unit() { # write_unit <path>
 Description=RMD NODE ${INST_NAME} (${MODE}, bind ${BIND_IP}, outbound join, pending approval until enabled)
 After=network.target network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# Round 21: no start-limit death. A transient boot bind failure
+# (IP not up yet, port briefly held) must recover by itself;
+# RestartSec backoff below bounds the crash loop instead.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -3039,7 +3043,7 @@ EnvironmentFile=$(systemd_escape_path "${INST_ETC_REAL}/node.env")
 Environment=WHITEPRIVATEDNS_UPDATE_CHECK=0
 ExecStart=$(systemd_escape_path "${INST_DIR_REAL}/bin/rmd-node") node -config $(systemd_escape_path "${INST_DIR_REAL}/node.json")
 Restart=on-failure
-RestartSec=5s
+RestartSec=10s
 TimeoutStopSec=15s
 SyslogIdentifier=rmd-node-${INST_NAME}
 LogRateLimitIntervalSec=30s

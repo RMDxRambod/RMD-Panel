@@ -1467,6 +1467,20 @@ func (s *ClientService) FindClientByToken(token string) (*database.Client, error
 }
 
 func (s *ClientService) RegisterIP(token, secret, newIP string) (*database.Client, bool, error) {
+	return s.registerIP(token, secret, newIP, true)
+}
+
+// RegisterIPWithoutSecret is RegisterIP for the master opt-in
+// "register IP without password": the subscription token alone
+// authorizes the bind. Every other gate (quota, expiry,
+// suspension, duplicate IP, device cap, normalization) is the
+// same shared path; a legacy record with no secret issued also
+// registers instead of dead-ending on a secret nobody handed out.
+func (s *ClientService) RegisterIPWithoutSecret(token, newIP string) (*database.Client, bool, error) {
+	return s.registerIP(token, "", newIP, false)
+}
+
+func (s *ClientService) registerIP(token, secret, newIP string, requireSecret bool) (*database.Client, bool, error) {
 	// Resolve through the in-memory token index. The database fallback has to
 	// walk every stored record, so an unauthenticated caller submitting bogus
 	// tokens would otherwise pay for a full bucket scan per request.
@@ -1486,7 +1500,7 @@ func (s *ClientService) RegisterIP(token, secret, newIP string) (*database.Clien
 	// the retry with the handed-over secret binds normally. This
 	// reveals nothing to a prober: it needs the valid portal token,
 	// whose page already renders for its holder.
-	if cached.RegisterSecret == "" {
+	if requireSecret && cached.RegisterSecret == "" {
 		if _, err := s.EnsureRegisterSecret(cached.ID); err != nil {
 			return nil, false, err
 		}
@@ -1496,7 +1510,7 @@ func (s *ClientService) RegisterIP(token, secret, newIP string) (*database.Clien
 	// Constant-time secret check, deliberately ahead of the IP normalization:
 	// an attacker probing secrets must not get normalization feedback (a 400
 	// vs 404 distinction) that tells them their token is live.
-	if subtle.ConstantTimeCompare([]byte(cached.RegisterSecret), []byte(strings.TrimSpace(secret))) != 1 {
+	if requireSecret && subtle.ConstantTimeCompare([]byte(cached.RegisterSecret), []byte(strings.TrimSpace(secret))) != 1 {
 		return nil, false, database.ErrClientNotFound
 	}
 
@@ -1531,7 +1545,13 @@ func (s *ClientService) RegisterIP(token, secret, newIP string) (*database.Clien
 		release()
 	}()
 
-	client, alreadyPresent, err := s.db.RegisterIPForClientSecret(cached.ID, strings.TrimSpace(secret), newIP)
+	var client *database.Client
+	var alreadyPresent bool
+	if requireSecret {
+		client, alreadyPresent, err = s.db.RegisterIPForClientSecret(cached.ID, strings.TrimSpace(secret), newIP)
+	} else {
+		client, alreadyPresent, err = s.db.RegisterIPForClient(cached.ID, newIP)
+	}
 	// An expired account is disabled on disk by that call, so the index has to be
 	// updated even though an error came back — otherwise ipMap keeps serving the
 	// account until the next unrelated write. A targeted refresh rather than

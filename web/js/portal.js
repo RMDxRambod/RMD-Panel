@@ -366,7 +366,9 @@
     if (!url || btn.getAttribute('aria-busy') === 'true' || btn.disabled) return;
     var secretEl = document.getElementById('register-secret');
     var secret = secretEl ? secretEl.value.trim() : '';
-    if (!secret) {
+    // No secret field at all = the master opt-in no-password
+    // mode: register with the token alone, never ask for one.
+    if (secretEl && !secret) {
       // Empty field: say where the secret comes from (delivery card /
       // seller), never the ambiguous generic failure.
       registerError(msg('secret-empty'));
@@ -389,10 +391,12 @@
     if (secretEl) secretEl.disabled = true;
     if (manualEl) manualEl.disabled = true;
 
-    // The one write the portal offers: the out-of-band secret is what stands
-    // between a leaked link and the subscription's binding (Mantis C-03).
-    // Without an explicit ip field the server binds the address it sees this
-    // request from — the 1-click flow.
+    // The one write the portal offers. In password mode the
+    // out-of-band secret is what stands between a leaked link
+    // and the subscription's binding (Mantis C-03); in
+    // no-password mode there is no field and no secret is sent.
+    // Without an explicit ip field the server binds the address
+    // it sees this request from — the 1-click flow.
     var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     var abortTimer = ctrl
       ? setTimeout(function () {
@@ -404,7 +408,7 @@
       headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
       credentials: 'same-origin',
       signal: ctrl ? ctrl.signal : undefined,
-      body: JSON.stringify({ secret: secret, ip: manualIP })
+      body: JSON.stringify(secretEl ? { secret: secret, ip: manualIP } : { ip: manualIP })
     })
       .then(function (res) {
         return res.json().catch(function () { return {}; }).then(function (data) {
@@ -433,9 +437,9 @@
             registerError(msg('reason-quota')); showToast(msg('reason-quota'), 'is-bad');
           } else if (reason === 'conflict') {
             registerError(msg('reason-conflict')); showToast(msg('reason-conflict'), 'is-bad');
-          } else if (reason === 'secret_empty') {
+          } else if (reason === 'secret_empty' && secretEl) {
             registerError(msg('reason-secret-empty')); showToast(msg('reason-secret-empty'), 'is-bad');
-          } else if (reason === 'secret_not_issued') {
+          } else if (reason === 'secret_not_issued' && secretEl) {
             registerError(msg('reason-secret-not-issued')); showToast(msg('reason-secret-not-issued'), 'is-bad');
           } else if (reason === 'invalid') {
             // data-msg-reason-invalid currently aliases the generic
@@ -445,7 +449,7 @@
             if (badManual) badManual.focus();
           } else if (reason === 'rate_limited') {
             registerError(STR.rateLimited); showToast(STR.rateLimited, 'is-bad');
-          } else if (reason === 'secret') {
+          } else if (reason === 'secret' && secretEl) {
             registerError(msg('reason-secret') || STR.secretWrong);
             showToast(msg('reason-secret') || STR.secretWrong, 'is-bad');
           } else {

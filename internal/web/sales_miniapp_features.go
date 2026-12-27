@@ -187,13 +187,16 @@ func (rt *salesBotRuntime) resetSubIP(u *salesBotUser, clientID string) string {
 }
 
 // registerSubIP registers the request IP (never a buyer-typed one)
-// after checking the registration secret, like the portal.
+// after checking the registration secret, like the portal. In
+// no-password mode the authenticated mini-app session alone
+// authorizes it and any secret field is ignored.
 func (rt *salesBotRuntime) registerSubIP(u *salesBotUser, clientID, secret, ip, action string) string {
 	_, client := rt.ownSubClient(u, clientID)
 	if client == nil {
 		return "no_sub"
 	}
-	if strings.TrimSpace(secret) == "" {
+	noPassword := rt.ws.ipRegisterNoPassword()
+	if !noPassword && strings.TrimSpace(secret) == "" {
 		return "secret_required"
 	}
 	if net.ParseIP(ip) == nil {
@@ -203,21 +206,28 @@ func (rt *salesBotRuntime) registerSubIP(u *salesBotUser, clientID, secret, ip, 
 		if len(client.AllowedIPs) == 0 {
 			return "ip_not_registered"
 		}
-		// Secret still required for delete.
-		if client.RegisterSecret != secret {
+		// Secret still required for delete (password mode).
+		if !noPassword && client.RegisterSecret != secret {
 			return "secret_invalid"
 		}
 		return rt.resetSubIP(u, clientID)
 	}
 	if action == "replace" {
-		if client.RegisterSecret != secret {
+		if !noPassword && client.RegisterSecret != secret {
 			return "secret_invalid"
 		}
 		if code := rt.resetSubIP(u, clientID); code != "" && code != "ip_not_registered" {
 			return code
 		}
 	}
-	if _, _, err := rt.ws.db.RegisterIPForClientSecret(client.ID, secret, ip); err != nil {
+	var regErr error
+	if noPassword {
+		_, _, regErr = rt.ws.db.RegisterIPForClient(client.ID, ip)
+	} else {
+		_, _, regErr = rt.ws.db.RegisterIPForClientSecret(client.ID, secret, ip)
+	}
+	if regErr != nil {
+		err := regErr
 		switch {
 		case strings.Contains(err.Error(), "duplicate") || strings.Contains(err.Error(), "already bound"):
 			return "ip_conflict"

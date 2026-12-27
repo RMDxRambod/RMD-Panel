@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -879,7 +880,15 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			fail("receipt_required")
 			return
 		}
-		t := rt.createTicket(u, sbTruncateRunes(text, 2000))
+		t, err := rt.createTicketDeptErr(u, sbTruncateRunes(text, 2000), "")
+		if err != nil {
+			if errors.Is(err, errTicketOpenLimit) {
+				fail("ticket_open_limit")
+			} else {
+				fail("plan_unavailable")
+			}
+			return
+		}
 		writeJSON(http.StatusOK, map[string]any{"ok": true, "ticket_id": t.ID, "state": rt.miniAppState(u)})
 	case "ticket_reply":
 		t, ok := rt.state.Tickets[strconv.FormatInt(req.TicketID, 10)]
@@ -888,9 +897,11 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			fail("plan_unavailable")
 			return
 		}
-		t.Messages = append(t.Messages, salesTicketMsg{From: "buyer", Text: sbTruncateRunes(text, 2000), At: rt.now})
+		if err := appendTicketMessage(t, "buyer", sbTruncateRunes(text, 2000), rt.now); err != nil {
+			fail("ticket_message_limit")
+			return
+		}
 		t.Status = "open"
-		t.UpdatedAt = rt.now
 		rt.saveState()
 		ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID, "from": "buyer"})
 		rt.notifyAdminTicket(t)
@@ -1149,7 +1160,9 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		// The owner's own registration secret, next to their link:
 		// the portal asks for it and the mini app is where a buyer
 		// who lost the delivery card looks. Own subs only (this loop
-		// is ownSubscriptions), never another buyer's.
+		// is ownSubscriptions), never another buyer's. In
+		// no-password mode deliveryRegisterSecret returns "" and
+		// no secret reaches the page at all.
 		if secret := rt.deliveryRegisterSecret(client); secret != "" {
 			entry["register_secret"] = secret
 		}
@@ -1282,6 +1295,7 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 	}
 	return map[string]any{
 		"dns_enabled": rt.ws.dnsSellEnabled(), "panel": panel, "servers": rt.miniAppServers(),
+		"ip_register_no_password": rt.ws.ipRegisterNoPassword(),
 		// Own-mode shop with no serving node: paid sale is off
 		// and the page says why (round 18, Go4).
 		"no_node": rt.ws.ownNodeMissing(),

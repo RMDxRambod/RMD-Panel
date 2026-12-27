@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -897,7 +898,15 @@ func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *sale
 			rt.presentHTML(chatID, sbTr(lang, "duplicate_order"), inlineKeyboard(sbMainRow(lang)))
 			return
 		}
-		t := rt.createTicketDept(u, sbTruncateRunes(body, 2000), dept)
+		t, err := rt.createTicketDeptErr(u, sbTruncateRunes(body, 2000), dept)
+		if err != nil {
+			code := "plan_unavailable"
+			if errors.Is(err, errTicketOpenLimit) {
+				code = "ticket_open_limit"
+			}
+			rt.presentHTML(chatID, checkoutErrText(lang, code), inlineKeyboard(sbMainRow(lang)))
+			return
+		}
 		rt.markEffect("ticket")
 		rt.presentHTML(chatID, fmt.Sprintf(shopText(lang,
 			"🎫 تیکت #%d ثبت شد؛ پاسخ همین‌جا می‌آید.", "🎫 Ticket #%d created; the reply arrives here."), t.ID),
@@ -912,9 +921,11 @@ func (rt *salesBotRuntime) shopSessionMessage(chatID int64, lang string, u *sale
 			rt.showTickets(chatID, lang, u)
 			return
 		}
-		t.Messages = append(t.Messages, salesTicketMsg{From: "buyer", Text: sbTruncateRunes(text, 2000), At: rt.now})
+		if err := appendTicketMessage(t, "buyer", sbTruncateRunes(text, 2000), rt.now); err != nil {
+			rt.presentHTML(chatID, checkoutErrText(lang, "ticket_message_limit"), inlineKeyboard(sbMainRow(lang)))
+			return
+		}
 		t.Status = "open"
-		t.UpdatedAt = rt.now
 		rt.saveState()
 		rt.ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID, "from": "buyer"})
 		rt.notifyAdminTicket(t)

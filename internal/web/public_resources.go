@@ -581,15 +581,13 @@ func ticketForIdent(t *salesTicket, ident *pubIdentity) *salesTicket {
 	return &cp
 }
 
-// Public-API ticket caps (round 10): the API had no text or
-// count ceiling at all, so one key could grow the state blob
-// without bound (every save rewrites it whole). Text matches
-// the bot/mini-app 2000-rune cap; counts bound open tickets per
-// buyer and messages per ticket.
+// Public-API ticket caps are the shared ticket caps
+// (sales_shop.go): same 20 open tickets per buyer and 200
+// messages per ticket as the bot and mini-app.
 const (
-	pubTicketTextMaxRunes   = 2000
-	pubTicketOpenPerUserMax = 20
-	pubTicketMessagesMax    = 200
+	pubTicketTextMaxRunes   = ticketTextMaxRunes
+	pubTicketOpenPerUserMax = ticketOpenPerUserMax
+	pubTicketMessagesMax    = ticketMessagesMax
 )
 
 func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
@@ -711,7 +709,11 @@ func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, ident *p
 				pubErr(w, http.StatusTooManyRequests, "rate_limited", "ticket message limit reached")
 				return
 			}
-			t.Messages = append(t.Messages, salesTicketMsg{From: "admin", Text: text, At: time.Now().Unix()})
+			if err := appendTicketMessage(t, "admin", text, time.Now().Unix()); err != nil {
+				ws.salesBotMu.Unlock()
+				pubErr(w, http.StatusTooManyRequests, "rate_limited", "ticket message limit reached")
+				return
+			}
 			t.Status = "answered"
 		} else {
 			t.Status = "closed"

@@ -86,7 +86,7 @@ func (h *DoHHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		if !h.dnsHandler.limiter.allow(clientIP, netutil.PeerIP(r)) {
+		if lim := h.dnsHandler.limiter.Load(); lim != nil && !lim.allow(clientIP, netutil.PeerIP(r)) {
 			http.Error(w, "Too many requests", http.StatusTooManyRequests)
 			return
 		}

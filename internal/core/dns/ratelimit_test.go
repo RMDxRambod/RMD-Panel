@@ -246,7 +246,7 @@ func TestHandlerRateLimitDropsUDPAndRefusesTCP(t *testing.T) {
 	h := NewHandler(&dummyAccess{}, c, m, u, nil, "198.51.100.1")
 
 	clk := newFakeClock()
-	h.limiter = limiterAt(1, clk)
+	h.limiter.Store(limiterAt(1, clk))
 
 	// A non-loopback source, so the exemption does not apply. The name is one the
 	// default Riot preset proxies, so draining the burst is answered from the

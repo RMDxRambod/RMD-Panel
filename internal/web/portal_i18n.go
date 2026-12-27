@@ -231,14 +231,17 @@ type portalText struct {
 
 	// The register card (Phase B): where the subscriber pastes the
 	// out-of-band secret and presses the one write the portal still offers.
-	CardRegister      string
-	LabelSecret       string
-	PlaceholderSecret string
-	BtnRegister       string
-	HintSecret        string
-	MsgRegisterOK     string
-	MsgRegisterFail   string
-	MsgRegisterDenied string
+	CardRegister        string
+	LabelSecret         string
+	PlaceholderSecret   string
+	LabelManualIP       string
+	PlaceholderManualIP string
+	BtnRegister         string
+	HintSecret          string
+	HintNoPassword      string
+	MsgRegisterOK       string
+	MsgRegisterFail     string
+	MsgRegisterDenied   string
 	// One line per machine-readable `reason` the registration API can return.
 	// The portal is bilingual and the API answers in English, so these are what
 	// the subscriber actually reads when a bind is refused: telling someone with
@@ -447,8 +450,11 @@ var portalFa = portalText{
 	CardRegister:         "ثبت یا به‌روزرسانی آی‌پی",
 	LabelSecret:          "رمز ثبت (Registration Secret):",
 	PlaceholderSecret:    "رمز ثبت خود را اینجا وارد کنید",
+	LabelManualIP:        "IP دستی (اختیاری) — فقط وقتی دستگاه بازی IP دیگری دارد",
+	PlaceholderManualIP:  "IP دستی (اختیاری)",
 	BtnRegister:          "ثبت آی‌پی من",
 	HintSecret:           "رمز ثبت روی کارت تحویل اشتراک (کنار لینک) نوشته شده است؛ اگر آن را ندارید از فروشنده بگیرید. با هر بار ری‌استارت مودم، همین صفحه را باز کنید، رمز را وارد کنید و دکمه را بزنید.",
+	HintNoPassword:       "برای ثبت آی‌پی همین دستگاه، دکمهٔ «ثبت آی‌پی من» را بزنید. اگر دستگاه بازی IP دیگری دارد، آن را در فیلد IP دستی وارد کنید. با هر بار ری‌استارت مودم، همین صفحه را باز کنید و دوباره دکمه را بزنید.",
 	MsgRegisterOK:        "آی‌پی جدید با موفقیت ثبت شد!",
 	MsgRegisterFail:      "ثبت آی‌پی انجام نشد؛ اینترنت‌تان را بررسی و دوباره تلاش کنید. اگر باز هم نشد به فروشنده پیام بدهید.",
 	MsgSecretEmpty:       "رمز ثبت را وارد کنید؛ رمز روی کارت تحویل اشتراک کنار لینک است و اگر آن را ندارید از فروشنده بگیرید.",
@@ -646,8 +652,11 @@ var portalEn = portalText{
 	CardRegister:         "Register or update your IP",
 	LabelSecret:          "Registration secret:",
 	PlaceholderSecret:    "Paste your registration secret here",
+	LabelManualIP:        "Manual IP (optional) — only when the gaming device has a different IP",
+	PlaceholderManualIP:  "Manual IP (optional)",
 	BtnRegister:          "Register my IP",
 	HintSecret:           "The registration secret is on your delivery card, next to the link; if you do not have it, ask your seller. After a modem reset, open this page, paste the secret, and press the button.",
+	HintNoPassword:       "Press “Register my IP” to register this device’s IP. If the gaming device has a different IP, enter it in the manual IP field. After a modem reset, open this page again and press the button.",
 	MsgRegisterOK:        "Your new IP address was registered!",
 	MsgRegisterFail:      "Registration did not go through; check your connection and try again. If it still fails, message your seller.",
 	MsgSecretEmpty:       "Enter your registration secret; it is on the delivery card next to the link. If you do not have it, ask your seller for it.",
@@ -664,10 +673,42 @@ var portalEn = portalText{
 // which is the same rule as the negotiation below and keeps a corrupted cookie from
 // rendering a page with no words on it.
 func portalBundle(lang string) portalText {
+	return portalBundleFor(lang, false)
+}
+
+// portalBundleFor is portalBundle with the master opt-in
+// "register IP without password" applied: the guide, help and
+// modem hints stop asking for a registration secret, and the
+// register-card hint (HintNoPassword) is what the template
+// renders instead of HintSecret. The secret label/placeholder
+// fields stay in the bundle for the password mode; the template
+// does not render them at all in no-password mode.
+func portalBundleFor(lang string, noPassword bool) portalText {
+	t := portalFa
 	if lang == portalLangEn {
-		return portalEn
+		t = portalEn
 	}
-	return portalFa
+	if !noPassword {
+		return t
+	}
+	if lang == portalLangEn {
+		t.HintModem = "Your IP changes every time your modem or connection restarts. " +
+			"When that happens, open this page again and press “Register my IP”."
+		t.GuideSteps = append([]string(nil), t.GuideSteps...)
+		t.GuideSteps[0] = "1. Press “Register my IP” on this page first; repeat whenever your internet changes."
+		t.HelpSteps = append([]string(nil), t.HelpSteps...)
+		t.HelpSteps[0] = "Open this page again and register your IP; if your internet or modem changed, the old IP no longer works."
+		t.MsgRegisterDenied = "This subscription link is not valid."
+	} else {
+		t.HintModem = "هر بار که مودم یا اینترنت شما قطع و وصل شود، آی‌پی عوض می‌شود. " +
+			"در آن صورت کافی است همین صفحه را باز کنید و دکمهٔ «ثبت آی‌پی من» را بزنید."
+		t.GuideSteps = append([]string(nil), t.GuideSteps...)
+		t.GuideSteps[0] = "۱. اول دکمهٔ «ثبت آی‌پی من» را در همین صفحه بزن؛ هر وقت اینترنتت عوض شد دوباره ثبتش کن."
+		t.HelpSteps = append([]string(nil), t.HelpSteps...)
+		t.HelpSteps[0] = "همین صفحه را دوباره باز کن و IP را ثبت کن؛ اگر اینترنت یا مودمت عوض شده باشد، IP قبلی دیگر کار نمی‌کند."
+		t.MsgRegisterDenied = "لینک اشتراک معتبر نیست."
+	}
+	return t
 }
 
 // portalStatus is what the handler worked out actually happened, kept as a value rather

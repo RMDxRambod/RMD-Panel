@@ -494,7 +494,14 @@ func centralTransport(tlsCfg *tls.Config) *http.Transport {
 }
 
 func centralHTTPClient(tlsCfg *tls.Config) *http.Client {
-	return &http.Client{Timeout: 20 * time.Second, Transport: centralTransport(tlsCfg)}
+	return &http.Client{Timeout: 20 * time.Second, Transport: centralTransport(tlsCfg),
+		// Round 21: never follow a redirect on the management
+		// channel. Go turns a redirected POST into a bodiless GET;
+		// the resulting 404 read as credential_invalid and closed
+		// every tenant behind a healthy panel. A 3xx is transport.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}}
 }
 
 // setIdentity installs the node key: requests are signed and the node
@@ -509,10 +516,18 @@ func (c *centralClient) setIdentity(id *nodeIdentity) {
 		Certificates: []tls.Certificate{id.certificate},
 	})
 	if c.http == nil {
-		c.http = &http.Client{Timeout: 20 * time.Second, Transport: transport}
+		c.http = &http.Client{Timeout: 20 * time.Second, Transport: transport,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			}}
 	} else if c.http.Transport == nil {
 		clone := *c.http
 		clone.Transport = transport
+		if clone.CheckRedirect == nil {
+			clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+		}
 		c.http = &clone
 	}
 }
@@ -601,6 +616,9 @@ func (c *centralClient) post(ctx context.Context, path, bearer string, payload, 
 		return 0, fmt.Errorf("could not reach central service: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return resp.StatusCode, fmt.Errorf("central service answered HTTP %d redirect to %q; set panel_url to the final panel address (redirects are not followed on the management channel)", resp.StatusCode, resp.Header.Get("Location"))
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return resp.StatusCode, fmt.Errorf("read central response: %w", err)

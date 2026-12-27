@@ -147,6 +147,23 @@ DEFAULT_FAQ_EN = (
     "shown DNS on your device/router.\n"
     "• My IP changed? Open the same link and register again.\n"
     "• Renewal? Use “My subscriptions” in this bot.")
+# Same default FAQ for the master "register IP without password"
+# mode: no registration password is mentioned at all.
+DEFAULT_FAQ_NO_PASSWORD_FA = (
+    "سؤالات متداول:\n"
+    "• چطور وصل شوم؟ بعد از خرید، لینک اشتراک را باز کنید و "
+    "«ثبت IP من» را بزنید؛ سپس DNS اعلام‌شده را روی دستگاه/مودم "
+    "تنظیم کنید.\n"
+    "• IP من عوض شد؟ همان لینک اشتراک را باز کنید و دوباره ثبت IP "
+    "کنید.\n"
+    "• تمدید چطور است؟ از «اشتراک‌های من» در همین ربات.")
+DEFAULT_FAQ_NO_PASSWORD_EN = (
+    "FAQ:\n"
+    "• How do I connect? Open your subscription link, press "
+    "“Register my IP”, then set the shown DNS on your "
+    "device/router.\n"
+    "• My IP changed? Open the same link and register again.\n"
+    "• Renewal? Use “My subscriptions” in this bot.")
 DEFAULT_FAQ_PANEL_FA = (
     "سؤالات متداول پنل:\n"
     "• پنل Pay as you go چطور حساب می‌شود؟ هزینهٔ ثابت پنل و هر "
@@ -3370,7 +3387,7 @@ def rules_text(settings, lang):
     return DEFAULT_RULES_FA if lang == "fa" else DEFAULT_RULES_EN
 
 
-def faq_text(settings, lang, section="dns"):
+def faq_text(settings, lang, section="dns", no_password=False):
     if section == "panel":
         cfg = (settings or {}).get("config") or {}
         custom = str((cfg.get("custom_texts") or {}).get(
@@ -3383,7 +3400,12 @@ def faq_text(settings, lang, section="dns"):
     custom = _clean_legacy_text(settings.get("faq")).strip()
     if custom and custom not in (DEFAULT_FAQ_FA, DEFAULT_FAQ_EN) \
             and custom not in _LEGACY_FAQ_DEFAULTS:
+        # Seller-written FAQ is theirs; only the built-in
+        # default follows the no-password mode.
         return custom
+    if no_password:
+        return (DEFAULT_FAQ_NO_PASSWORD_FA if lang == "fa"
+                else DEFAULT_FAQ_NO_PASSWORD_EN)
     return DEFAULT_FAQ_FA if lang == "fa" else DEFAULT_FAQ_EN
 
 
@@ -3555,7 +3577,7 @@ def welcome_text(settings, lang):
     return "Hello! Welcome to the %s sales bot." % brand
 
 
-def custom_text(settings, key, lang="fa"):
+def custom_text(settings, key, lang="fa", no_password=False):
     cfg = (settings or {}).get("config") or {}
     value = str((cfg.get("custom_texts") or {}).get(key)
                 or "").strip()
@@ -3577,7 +3599,7 @@ def custom_text(settings, key, lang="fa"):
     if key == "rules":
         return rules_text(settings, lang)
     if key == "faq":
-        return faq_text(settings, lang)
+        return faq_text(settings, lang, no_password=no_password)
     if key == "faq_panel":
         return faq_text(settings, lang, "panel")
     if key in ("menu_dns_intro", "menu_panel_intro"):
@@ -4498,8 +4520,12 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
     # transaction must not land it before referral/cashback
     # and the caller's idempotency checkpoint.
     url = subscription_url(app, conn, user, owner, commit=False)
-    password = master.ensure_user_reg_password(
-        app, conn, user, commit=False)
+    # "Register IP without password" on: delivery shows no
+    # registration password and mints none just to render.
+    no_password = master.ip_register_no_password(conn)
+    password = "" if no_password else \
+        master.ensure_user_reg_password(
+            app, conn, user, commit=False)
     node = master.get_logical_node(conn, user["node_id"])
     gateway = master.get_gateway(conn, node["gateway_id"]) \
         if node else None
@@ -4525,10 +4551,13 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
             "",
             "لینک اشتراک:",
             "<code>%s</code>" % esc(url),
-            "رمز ثبت IP: <code>%s</code>" % esc(password),
-            "تعداد IP قابل ثبت: %d" % max(
-                1, int(user["max_clients"] or 1)),
         ]
+        if not no_password:
+            lines.append(
+                "رمز ثبت IP: <code>%s</code>" % esc(password))
+        lines.append(
+            "تعداد IP قابل ثبت: %d" % max(
+                1, int(user["max_clients"] or 1)))
         if dns_addr:
             lines += ["", "Primary DNS: <code>%s</code>"
                       % esc(dns_addr)]
@@ -4536,6 +4565,9 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
             lines += ["Secondary DNS: <code>%s</code>"
                       % esc(dns_secondary)]
         lines += ["",
+                  "لینک اشتراک را باز کنید و «ثبت IP من» را "
+                  "بزنید؛ سپس DNS را روی دستگاه تنظیم کنید."
+                  if no_password else
                   "لینک اشتراک را باز کنید، رمز ثبت IP را وارد کنید "
                   "و «ثبت IP من» را بزنید؛ سپس DNS را روی دستگاه "
                   "تنظیم کنید."]
@@ -4549,11 +4581,14 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
             "",
             "Subscription link:",
             "<code>%s</code>" % esc(url),
-            "IP registration password: <code>%s</code>"
-            % esc(password),
-            "IPs you can register: %d" % max(
-                1, int(user["max_clients"] or 1)),
         ]
+        if not no_password:
+            lines.append(
+                "IP registration password: <code>%s</code>"
+                % esc(password))
+        lines.append(
+            "IPs you can register: %d" % max(
+                1, int(user["max_clients"] or 1)))
         if dns_addr:
             lines += ["", "Primary DNS: <code>%s</code>"
                       % esc(dns_addr)]
@@ -4561,6 +4596,9 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
             lines += ["Secondary DNS: <code>%s</code>"
                       % esc(dns_secondary)]
         lines += ["",
+                  "Open the link and press “Register my IP”, "
+                  "then set the DNS on your device."
+                  if no_password else
                   "Open the link, enter the registration password "
                   "and press “Register my IP”, then set the DNS on "
                   "your device."]
@@ -9636,6 +9674,27 @@ class DnsSalesBot:
                     gateway["owner_reseller_id"] == self.scope):
                 done("panels", "سرور پیدا نشد.")
                 return
+            if master._needs_multipanel_update_bootstrap(gateway):
+                error = master._start_node_reinstall(
+                    conn, gateway, self.app.now(), False,
+                    gateway["owner_reseller_id"] or "", "",
+                    actor="bot-update-bootstrap")
+                if error:
+                    done("panels", master._reinstall_error_text(
+                        error, "fa"))
+                    return
+                conn.execute(
+                    "UPDATE gateways SET update_version='',"
+                    "update_url='',update_sha256='',"
+                    "update_status=? WHERE id=?",
+                    ("shared gateway: updating via same-token "
+                     "reinstall (official latest, all panels "
+                     "preserved)", gateway["id"]))
+                conn.commit()
+                done("panels", "⬆ آپدیت نود مشترک %s از راه نصب "
+                     "مجدد با همان توکن ثبت شد؛ همهٔ پنل‌ها "
+                     "حفظ می‌شوند." % gateway["name"])
+                return
             found = master.fetch_latest_release_update(
                 gateway["arch"] or "")
             if not found:
@@ -12617,7 +12676,11 @@ class DnsSalesBot:
                 "انتخاب کنید." if lang == "fa" else
                 "Could not create the payment link; choose "
                 "another method."),
-                kb([btn(tr(lang, "menu"), "ds:menu")]), message_id)
+                kb([btn("💳 روش‌های پرداخت" if lang == "fa"
+                        else "💳 Payment methods",
+                        "ds:paymethods")],
+                   [btn(tr(lang, "menu"), "ds:menu")]),
+                message_id)
             return
         conn.execute(
             "UPDATE sales_orders SET gateway_ref=?,updated_at=? "
@@ -13250,7 +13313,10 @@ class DnsSalesBot:
             self.send_section_banner(settings, token, chat_id, "faq")
             self.present(
                 token, chat_id,
-                esc(faq_text(settings, lang, _section)[:3500]),
+                esc(faq_text(
+                    settings, lang, _section,
+                    no_password=master.ip_register_no_password(
+                        conn))[:3500]),
                 kb([btn("⬅️ آموزش استفاده"
                         if lang == "fa" else "⬅️ How to use",
                         "ds:education" + _suffix)],
@@ -16260,21 +16326,63 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
                         order = row
                         order_id = row["id"]
                         break
-    page_ok = ("✅ پرداخت موفق بود؛ اشتراک در ربات تحویل شد."
-               )
-    page_undelivered = (
-        "✅ پرداخت موفق بود، ولی "
-        "تحویل در ربات انجام نشد؛ "
-        "پشتیبانی پیگیری می‌کند.")
-    page_fail = "❌ پرداخت تأیید نشد؛ اگر مبلغ کم شده، با "
-    page_fail += "پشتیبانی در تماس باشید."
+    # Return page: buyer's language, mobile viewport, and
+    # channel-neutral delivery wording (the purchase may have
+    # come from the mini app; the callback cannot tell, so the
+    # page never claims delivery happened "in the bot").
+    _page_texts = {
+        "ok": ("✅ پرداخت موفق بود؛ سفارش شما فعال شد.",
+               "✅ Payment successful; your order is active."),
+        "undelivered": (
+            "✅ پرداخت موفق بود، ولی تحویل خودکار انجام نشد؛ "
+            "پشتیبانی پیگیری می‌کند.",
+            "✅ Payment successful, but automatic delivery "
+            "did not finish; support will follow up."),
+        "fail": ("❌ پرداخت تأیید نشد؛ اگر مبلغ کم شده، با "
+                 "پشتیبانی در تماس باشید.",
+                 "❌ Payment was not confirmed; if money was "
+                 "deducted, contact support."),
+        "recorded": (
+            "✅ پرداخت شما ثبت شد؛ سفارش نیازمند پیگیری "
+            "پشتیبانی است و به‌زودی بررسی می‌شود.",
+            "✅ Your payment was recorded; the order needs "
+            "support follow-up and will be checked soon."),
+        "claimed": (
+            "✅ پرداخت موفق بود؛ تحویل سفارش را بررسی کنید.",
+            "✅ Payment successful; please check your order "
+            "delivery."),
+    }
+    page_ok = "ok"
+    page_undelivered = "undelivered"
+    page_fail = "fail"
+
     def respond_page(text, status=200):
-        body = ('<!doctype html><html lang="fa" dir="rtl"><head>'
-                '<meta charset="utf-8"><title>پرداخت</title>'
-                '</head><body style="font-family:sans-serif;'
-                'text-align:center;padding:3rem"><h2>%s</h2>'
-                '<p>می‌توانید این صفحه را ببندید و به ربات '
-                'برگردید.</p></body></html>' % esc(text))
+        lang = "fa"
+        if order is not None:
+            lang = buyer_lang(conn, order["owner"],
+                              order["telegram_user_id"])
+        elif getattr(req, "lang", "fa") == "en":
+            lang = "en"
+        en = lang == "en"
+        if text in _page_texts:
+            text = _page_texts[text][1 if en else 0]
+        body = (
+            '<!doctype html><html lang="%s" dir="%s"><head>'
+            '<meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,'
+            'initial-scale=1">'
+            '<title>%s</title>'
+            '</head><body style="font-family:sans-serif;'
+            'text-align:center;padding:3rem"><h2>%s</h2>'
+            '<p>%s</p></body></html>'
+            % ("en" if en else "fa",
+               "ltr" if en else "rtl",
+               "Payment" if en else "پرداخت",
+               esc(text),
+               "You can close this page and return to the bot "
+               "or mini app." if en else
+               "می‌توانید این صفحه را ببندید و به ربات یا "
+               "مینی‌اپ برگردید."))
         return master.respond(req, status, body)
     if order is None or order["payment_method"] not in (
             "gateway:" + gateway_id,
@@ -16337,9 +16445,7 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
                        esc(candidate or "-")))
         except Exception:
             pass
-        return respond_page(
-            "✅ پرداخت شما ثبت شد؛ سفارش نیازمند پیگیری پشتیبانی "
-            "است و به‌زودی بررسی می‌شود.")
+        return respond_page("recorded")
     try:
         # Verify only the external share: a split order's wallet
         # share was already deducted at creation and never went
@@ -16446,9 +16552,7 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
                         esc(txn or "-")))
         except Exception:
             pass
-        return respond_page(
-            "✅ پرداخت شما ثبت شد؛ سفارش نیازمند پیگیری پشتیبانی "
-            "است و به‌زودی بررسی می‌شود.")
+        return respond_page("recorded")
     if txn:
         # Atomic unique claim before approval: one payment can
         # approve exactly one order, even under concurrent
@@ -16465,9 +16569,7 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
             app, conn, order_id, "gateway:" + gateway_id, lang=lang)
     except ProvisionError:
         conn.rollback()
-        return respond_page(
-            "✅ پرداخت موفق بود ولی تحویل خودکار انجام نشد؛ "
-            "پشتیبانی پیگیری می‌کند.")
+        return respond_page(page_undelivered)
     conn.commit()
     post_trust_purchase(app, conn, order)
     token = (settings or {}).get("token") or ""
@@ -16514,9 +16616,7 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
     if delivery_claimed_elsewhere:
         # A concurrent callback holds the delivery claim; this
         # page cannot honestly say it landed yet.
-        return respond_page(
-            "✅ پرداخت موفق بود؛ "
-            "تحویل را در ربات بررسی کنید.")
+        return respond_page("claimed")
     return respond_page(page_undelivered)
 
 

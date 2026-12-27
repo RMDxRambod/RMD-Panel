@@ -33,12 +33,12 @@ const queryClient = new QueryClient({
   },
 })
 
-// Role paths identical to the host panel: Settings / Live queries /
-// API gateway open for admin+viewer only (operator is bounced to
-// the overview, like the host sidebar hiding them); resellers,
-// themes and the bot web panel are readable by operator/viewer
-// with their forms disabled (ReadOnlyPage), never dead controls
-// that only 403 on submit.
+// Role paths match the backend gates (lib/panel.ts roleCanView):
+// a page whose data endpoints 403 for the session role is bounced
+// to the overview instead of opening a dead screen — servers for
+// viewer, resellers/sales/themes/API/settings for viewer+operator,
+// logs for operator. ReadOnlyPage still disables forms on pages a
+// role may read but not mutate.
 function AdminRoute({ page }: { page: PanelPage }) {
   const { role, roleLoaded } = useRole()
   if (!roleLoaded) return <Card loading />
@@ -86,20 +86,28 @@ function Themed() {
               <Route index element={<Navigate to="/overview" replace />} />
               <Route path="overview" element={<Overview />} />
               <Route path="clients" element={<Clients />} />
-              <Route path="servers" element={<Servers />} />
+              <Route element={<AdminRoute page="servers" />}>
+                <Route path="servers" element={<ReadOnlyPage page="servers"><Servers /></ReadOnlyPage>} />
+              </Route>
               <Route path="policies" element={<Policies />} />
               <Route path="guide" element={<Guide />} />
-              <Route path="resellers" element={<ReadOnlyPage page="resellers"><Resellers /></ReadOnlyPage>} />
-              <Route path="sales" element={<ReadOnlyPage page="sales"><BotWebPanel /></ReadOnlyPage>} />
-              <Route path="themes" element={<ReadOnlyPage page="themes"><Themes /></ReadOnlyPage>} />
+              <Route element={<AdminRoute page="resellers" />}>
+                <Route path="resellers" element={<Resellers />} />
+              </Route>
+              <Route element={<AdminRoute page="sales" />}>
+                <Route path="sales" element={<BotWebPanel />} />
+              </Route>
+              <Route element={<AdminRoute page="themes" />}>
+                <Route path="themes" element={<Themes />} />
+              </Route>
               <Route element={<AdminRoute page="logs" />}>
                 <Route path="logs" element={<Logs />} />
               </Route>
               <Route element={<AdminRoute page="api" />}>
-                <Route path="api" element={<ReadOnlyPage page="api"><ApiGateway /></ReadOnlyPage>} />
+                <Route path="api" element={<ApiGateway />} />
               </Route>
               <Route element={<AdminRoute page="settings" />}>
-                <Route path="settings" element={<ReadOnlyPage page="settings"><Settings /></ReadOnlyPage>} />
+                <Route path="settings" element={<Settings />} />
               </Route>
               <Route path="*" element={<Navigate to="/overview" replace />} />
             </Route>

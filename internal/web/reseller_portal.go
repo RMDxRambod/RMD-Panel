@@ -141,7 +141,7 @@ balance:'موجودی کیف پول',toman:'تومان',model:'مدل پنل',pa
 termEnd:'پایان مدت پنل',usersCount:'کاربران شما',userCap:'سقف کاربر',unlimited:'نامحدود',trafficUsed:'حجم مصرف‌شدهٔ پنل',trafficCap:'سقف حجم پنل',
 daysLeft:'روز مانده',expired:'منقضی شده',loading:'در حال بارگذاری…',loadFail:'بارگذاری انجام نشد؛ به‌روزرسانی را بزنید.',
 createUser:'ساخت کاربر جدید',name:'نام کاربر',days:'مدت (روز)',gb:'حجم (گیگ؛ ۰ یعنی نامحدود)',devices:'تعداد دستگاه',plan:'پلن',gaming:'گیمینگ',node:'سرور',defaultNode:'پیش‌فرض',note:'یادداشت',
-create:'ساخت کاربر',created:'کاربر ساخته شد؛ لینک اشتراک و رمز ثبت را به خریدار بدهید:',search:'جست‌وجوی کاربر',noUsers:'هنوز کاربری ندارید.',noMatch:'کاربری با این جست‌وجو پیدا نشد.',
+create:'ساخت کاربر',created:'کاربر ساخته شد؛ لینک اشتراک و رمز ثبت را به خریدار بدهید:',createdNoPassword:'کاربر ساخته شد؛ لینک اشتراک را به خریدار بدهید:',search:'جست‌وجوی کاربر',noUsers:'هنوز کاربری ندارید.',noMatch:'کاربری با این جست‌وجو پیدا نشد.',
 subLink:'لینک اشتراک',regSecret:'رمز ثبت IP',regIps:'ثبت IP (با کاما جدا کنید؛ خالی یعنی بازنشانی)',ipsList:'IPهای ثبت‌شده',copyLink:'کپی لینک',copySecret:'کپی رمز ثبت',copied:'کپی شد',copyFail:'کپی نشد؛ دستی انتخاب و کپی کنید',
 newSecret:'رمز ثبت تازه',newSecretQ:'رمز ثبت تازه ساخته شود؟ رمز قبلی از کار می‌افتد.',edit:'ویرایش',save:'ذخیره',cancel:'انصراف',del:'حذف',delUserQ:'این کاربر حذف شود؟ لینک اشتراکش از کار می‌افتد و بازگشتی ندارد.',
 renew:'تمدید',renewDays:'تمدید (روز)',enable:'فعال‌سازی',disable:'غیرفعال‌سازی',resetTraffic:'صفرکردن مصرف',resetQ:'مصرف این کاربر صفر شود؟',
@@ -181,7 +181,7 @@ balance:'Wallet balance',toman:'Toman',model:'Panel model',payg:'Pay as you go',
 termEnd:'Panel term ends',usersCount:'Your users',userCap:'User cap',unlimited:'Unlimited',trafficUsed:'Panel traffic used',trafficCap:'Panel traffic cap',
 daysLeft:'days left',expired:'Expired',loading:'Loading…',loadFail:'Loading failed; press Refresh.',
 createUser:'Create a new user',name:'User name',days:'Duration (days)',gb:'Volume (GB; 0 = unlimited)',devices:'Devices',plan:'Plan',gaming:'Gaming',node:'Server',defaultNode:'Default',note:'Note',
-create:'Create user',created:'User created; give the subscription link and registration secret to the buyer:',search:'Search users',noUsers:'No users yet.',noMatch:'No user matches this search.',
+create:'Create user',created:'User created; give the subscription link and registration secret to the buyer:',createdNoPassword:'User created; give the subscription link to the buyer:',search:'Search users',noUsers:'No users yet.',noMatch:'No user matches this search.',
 subLink:'Subscription link',regSecret:'IP registration password',regIps:'Register IP (comma-separated; empty resets)',ipsList:'Registered IPs',copyLink:'Copy link',copySecret:'Copy secret',copied:'Copied',copyFail:'Copy failed; select and copy manually',
 newSecret:'New registration secret',newSecretQ:'Create a new registration secret? The old one stops working.',edit:'Edit',save:'Save',cancel:'Cancel',del:'Delete',delUserQ:'Delete this user? Their subscription link stops working; there is no undo.',
 renew:'Renew',renewDays:'Renew (days)',enable:'Enable',disable:'Disable',resetTraffic:'Reset usage',resetQ:'Reset this user usage to zero?',
@@ -294,9 +294,9 @@ function clientCard(c){var link=subLink(c);var exp=c.expires_at?new Date(c.expir
   '<div class="muted">'+t('subLink')+':</div><code>'+esc(link)+'</code>'+
   '<button type="button" class="ghost" data-act="copy" data-v="'+esc(link)+'">'+t('copyLink')+'</button>'+
   ((c.allowed_ips||[]).length?'<div class="muted">'+t('ipsList')+': <span dir="ltr">'+esc((c.allowed_ips||[]).join(', '))+'</span></div>':'')+
-  '<div class="muted">'+t('regSecret')+':</div><code>'+esc(c.register_secret||'')+'</code>'+
+  (S.ipNoPassword?'':'<div class="muted">'+t('regSecret')+':</div><code>'+esc(c.register_secret||'')+'</code>'+
   '<button type="button" class="ghost" data-act="copy" data-v="'+esc(c.register_secret||'')+'">'+t('copySecret')+'</button>'+
-  '<button type="button" class="ghost" data-act="regen" data-id="'+esc(c.id)+'">'+t('newSecret')+'</button>'+
+  '<button type="button" class="ghost" data-act="regen" data-id="'+esc(c.id)+'">'+t('newSecret')+'</button>')+
   '<div class="row"><span class="shrink"><label for="rn-'+esc(c.id)+'">'+t('renewDays')+'</label><input id="rn-'+esc(c.id)+'" type="number" min="1" value="30" style="width:110px"></span>'+
   '<span class="shrink"><button type="button" class="ghost" data-act="renew" data-id="'+esc(c.id)+'">'+t('renew')+'</button></span>'+
   '<span class="shrink"><button type="button" class="ghost" data-act="toggle" data-id="'+esc(c.id)+'" data-v="'+(c.enabled?'0':'1')+'">'+(c.enabled?t('disable'):t('enable'))+'</button></span>'+
@@ -324,7 +324,7 @@ function usersHtml(){var cs=(S.clients||[]).filter(function(c){return !S.search|
   '<span><label for="c-node">'+t('node')+'</label><select id="c-node">'+nodeOptions('')+'</select></span>'+
   '<span><label for="c-note">'+t('note')+'</label><input id="c-note"></span></div>'+
   '<button type="submit" '+(S.busy?'disabled':'')+'>'+t('create')+'</button></form>'+
-  (S.created?'<h3>'+t('created')+'</h3>'+clientCard(S.created):'')+'</div>'+
+  (S.created?'<h3>'+t(S.ipNoPassword?'createdNoPassword':'created')+'</h3>'+clientCard(S.created):'')+'</div>'+
   '<div class="card"><h2>'+t('users')+' ('+num((S.clients||[]).length)+')</h2>'+
   '<label for="q">'+t('search')+'</label><input id="q" value="'+esc(S.search)+'" data-search="1"></div>'+
   (cs.length?cs.map(clientCard).join(''):'<div class="card muted">'+((S.clients||[]).length?t('noMatch'):t('noUsers'))+'</div>');
@@ -536,7 +536,7 @@ function salesHtml(){var s=S.sales||{};var orders=s.orders||[];
 function loadAll(){if(!S.token){render();return Promise.resolve();}
   return Promise.all([api('me'),api('wallet'),api('clients'),api('nodes'),api('settings'),api('sales')]).then(function(rs){
     if(!rs[0].ok){S.token='';localStorage.removeItem('reseller_token');S.me=null;say(t('badLogin'),true);render();return;}
-    S.me=rs[0].data;S.wallet=rs[1].ok?rs[1].data:null;S.clients=rs[2].ok?(rs[2].data.clients||[]):[];
+    S.me=rs[0].data;S.wallet=rs[1].ok?rs[1].data:null;S.clients=rs[2].ok?(rs[2].data.clients||[]):[];S.ipNoPassword=!!(rs[2].ok&&rs[2].data.ip_register_no_password);
     S.nodes=rs[3].ok?rs[3].data:null;S.settings=rs[4].ok?rs[4].data:null;S.sales=rs[5].ok?rs[5].data:null;
     if(rs.some(function(r){return !r.ok;}))say(t('loadFail'),true);
     render(true);
@@ -573,7 +573,7 @@ document.addEventListener('submit',function(e){var f=e.target;if(!f.getAttribute
     S.token=r.data.token;localStorage.setItem('reseller_token',S.token);say('');return loadAll();}));}
   else if(kind==='create-client'){done(api('clients',{method:'POST',body:JSON.stringify({name:val('c-name'),days:numVal('c-days'),traffic_limit_gb:numVal('c-gb'),
     max_clients:Math.min(5,Math.max(1,numVal('c-dev')||1)),profile_plan:val('c-plan')||'gaming',node_id:val('c-node'),note:val('c-note')})}).then(function(r){
-    if(r.ok){S.created=r.data;say(t('created'));return loadAll();}say(errText(r),true);render(true);}));}
+    if(r.ok){S.created=r.data;say(t(S.ipNoPassword?'createdNoPassword':'created'));return loadAll();}say(errText(r),true);render(true);}));}
   else if(kind==='edit-client'){var body={name:val('e-name'),traffic_limit_gb:numVal('e-gb'),max_clients:Math.min(5,Math.max(1,numVal('e-dev')||1)),
     profile_plan:val('e-plan')||'gaming',node_id:val('e-node'),note:val('e-note'),
     allowed_ips:val('e-ips').split(/[,;\s]+/).filter(Boolean)};var d=numVal('e-days');if(d>0)body.days=d;

@@ -259,6 +259,14 @@ func (ws *WebServer) registerPublicAPI(mux *http.ServeMux) {
 	}
 	mux.HandleFunc("/api/v2/docs", ws.handlePublicDocs)
 	// Dashboard twins for the React API page (admin session).
+	// Docs/openapi twins too: with the default localhost bind the
+	// public docs URLs 403 for a remote admin and a plain new-tab
+	// link cannot carry the localStorage session token, so the
+	// page fetches these with its session instead. Admin-session
+	// only (pubAuth panel=true) — the public bind gate is
+	// unchanged and no API access is granted by reading docs.
+	mux.HandleFunc("/api/public-api/docs", ws.handlePanelPublicDocs)
+	mux.HandleFunc("/api/public-api/openapi.json", ws.handlePanelPublicOpenAPI)
 	for _, res := range []string{"api-keys", "webhooks"} {
 		mux.HandleFunc("/api/public-api/"+res, ws.handlePanelPublicResource)
 		mux.HandleFunc("/api/public-api/"+res+"/", ws.handlePanelPublicResource)

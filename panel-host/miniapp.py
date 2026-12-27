@@ -313,7 +313,8 @@ def ensure_tables(conn):
         "PRIMARY KEY(scope, telegram_user_id, idem_key))")
     cols = {row[1] for row in conn.execute(
         "PRAGMA table_info(miniapp_idempotency)").fetchall()}
-    for column in ("state", "action", "body_hash", "claim_token"):
+    for column in ("state", "action", "body_hash", "claim_token",
+                   "payment_url_enc"):
         if cols and column not in cols:
             # Rows written before reservations existed are
             # completed responses, hence the 'done' default.
@@ -554,7 +555,8 @@ class MiniApp:
     def _idem_row(self, conn, user_id, key):
         return conn.execute(
             "SELECT response_json,created_at,state,action,"
-            "body_hash,claim_token FROM miniapp_idempotency "
+            "body_hash,claim_token,payment_url_enc "
+            "FROM miniapp_idempotency "
             "WHERE scope=? AND telegram_user_id=? AND idem_key=?",
             (self.scope, str(user_id), key)).fetchone()
 
@@ -641,6 +643,39 @@ class MiniApp:
                 "LIMIT ?)" % placeholders,
                 financial + (total - total_cap,))
 
+    def _idem_replay(self, row):
+        """(response, incomplete) for a done/checkpoint row.
+
+        A checkpoint (money committed, final result not yet
+        stored -- e.g. the gateway link is still being minted)
+        is NOT a final success: incomplete=True tells the
+        caller to wait for / recover the real result instead
+        of replaying a success without its payment_url. The
+        minted link itself is stored only encrypted and is
+        returned on replay so a retry gets the SAME link.
+        """
+        try:
+            cached = _idem_stored_response(
+                json.loads(row["response_json"]))
+        except ValueError:
+            raise MiniAppError(
+                "این درخواست قبلاً انجام شده است؛ نتیجه "
+                "را در سفارش‌ها ببینید.", 409)
+        incomplete = False
+        if isinstance(cached, dict):
+            incomplete = bool(cached.pop("_idem_checkpoint", 0))
+            enc = ""
+            try:
+                enc = row["payment_url_enc"] or ""
+            except (KeyError, IndexError):
+                enc = ""
+            if enc and not cached.get("payment_url"):
+                url = master.decrypt_secret(self.app, enc)
+                if url:
+                    cached = dict(cached, payment_url=url)
+                    incomplete = False
+        return cached, incomplete
+
     def _idem_reserve(self, conn, user_id, key, action="",
                       fingerprint=""):
         """Claim an idempotency key atomically before executing.
@@ -667,15 +702,27 @@ class MiniApp:
             self._idem_bind_check(row, action, fingerprint)
             now = self.app.now()
             if row is not None and row["state"] == "done":
-                try:
-                    # Legacy rows may still hold a sensitive
-                    # response; never replay it back out.
-                    return _idem_stored_response(
-                        json.loads(row["response_json"])), None
-                except ValueError:
-                    raise MiniAppError(
-                        "این درخواست قبلاً انجام شده است؛ نتیجه "
-                        "را در سفارش‌ها ببینید.", 409)
+                cached, incomplete = self._idem_replay(row)
+                if not incomplete:
+                    return cached, None
+                # Checkpoint only: the owner committed the
+                # order/money but has not stored the final
+                # result (gateway link minting takes up to the
+                # 20s gateway timeout). Wait for the owner
+                # instead of replaying a link-less success
+                # that strands the order awaiting_payment and
+                # pushes the buyer into a second order. A
+                # stale checkpoint (owner crashed, heartbeat
+                # dead) returns incomplete for recovery.
+                if now - int(row["created_at"]) >= \
+                        IDEM_PENDING_TTL or \
+                        time.monotonic() >= deadline:
+                    if isinstance(cached, dict):
+                        cached = dict(
+                            cached, _idem_incomplete=True)
+                    return cached, None
+                time.sleep(0.05)
+                continue
             if row is not None and row["state"] == "pending" and \
                     now - int(row["created_at"]) < \
                     IDEM_PENDING_TTL:
@@ -693,14 +740,20 @@ class MiniApp:
                 now = self.app.now()
                 if row is not None and row["state"] == "done":
                     try:
-                        cached = _idem_stored_response(
-                            json.loads(row["response_json"]))
-                    except ValueError:
+                        cached, incomplete = \
+                            self._idem_replay(row)
+                    except BaseException:
                         conn.rollback()
-                        raise MiniAppError(
-                            "این درخواست قبلاً انجام شده است؛ "
-                            "نتیجه را در سفارش‌ها ببینید.", 409)
+                        raise
                     conn.rollback()
+                    if incomplete and now - int(
+                            row["created_at"]) < \
+                            IDEM_PENDING_TTL and \
+                            time.monotonic() < deadline:
+                        continue
+                    if incomplete and isinstance(cached, dict):
+                        cached = dict(
+                            cached, _idem_incomplete=True)
                     return cached, None
                 if row is not None and \
                         row["state"] == "pending" and \
@@ -725,7 +778,8 @@ class MiniApp:
                         "UPDATE miniapp_idempotency SET "
                         "response_json='',created_at=?,"
                         "state='pending',action=?,body_hash=?,"
-                        "claim_token=? WHERE scope=? AND "
+                        "claim_token=?,payment_url_enc='' "
+                        "WHERE scope=? AND "
                         "telegram_user_id=? AND idem_key=?",
                         (now, action, fingerprint, claim_token,
                          self.scope, str(user_id), key))
@@ -748,7 +802,8 @@ class MiniApp:
                         "UPDATE miniapp_idempotency SET "
                         "created_at=? WHERE scope=? AND "
                         "telegram_user_id=? AND idem_key=? AND "
-                        "state='pending' AND claim_token=?",
+                        "state IN ('pending','done') AND "
+                        "claim_token=?",
                         (self.app.now(), self.scope, str(user_id),
                          key, claim_token))
                     conn.commit()
@@ -773,13 +828,18 @@ class MiniApp:
         if not ctx:
             return
         user_id, key, claim_token = ctx
+        stored = _idem_stored_response(response)
+        if isinstance(stored, dict):
+            # Marker: money/order committed, final result
+            # (payment_url etc.) not stored yet. A retry must
+            # wait/recover, never replay this as final success.
+            stored = dict(stored, _idem_checkpoint=1)
         cur = conn.execute(
             "UPDATE miniapp_idempotency SET state='done',"
             "response_json=? WHERE scope=? AND "
             "telegram_user_id=? AND idem_key=? AND "
             "claim_token=?",
-            (json.dumps(_idem_stored_response(response),
-                        ensure_ascii=False), self.scope,
+            (json.dumps(stored, ensure_ascii=False), self.scope,
              str(user_id), key, claim_token))
         if cur.rowcount == 0:
             # The claim was taken over (this owner looked
@@ -802,24 +862,45 @@ class MiniApp:
         user_id, key, claim_token = ctx
         conn.execute(
             "UPDATE miniapp_idempotency SET state='pending',"
-            "response_json='' WHERE scope=? AND "
+            "response_json='',payment_url_enc='' "
+            "WHERE scope=? AND "
             "telegram_user_id=? AND idem_key=? AND "
             "claim_token=?",
             (self.scope, str(user_id), key, claim_token))
 
     def _idem_complete(self, conn, user_id, key, response,
                        claim_token=""):
+        url = response.get("payment_url") \
+            if isinstance(response, dict) else ""
         cur = conn.execute(
             "UPDATE miniapp_idempotency SET state='done',"
-            "response_json=? WHERE scope=? AND "
+            "response_json=?,payment_url_enc=? WHERE scope=? AND "
             "telegram_user_id=? AND idem_key=? AND "
             "claim_token=?",
             (json.dumps(_idem_stored_response(response),
-                        ensure_ascii=False), self.scope,
-             str(user_id), key, claim_token))
+                        ensure_ascii=False),
+             master.encrypt_secret(self.app, url) if url else "",
+             self.scope, str(user_id), key, claim_token))
         self._idem_prune(conn, user_id, self.app.now())
         conn.commit()
         return cur.rowcount > 0
+
+    def _idem_store_recovered(self, conn, user_id, key,
+                              response):
+        """Persist a recovered final result over a checkpoint
+        row so the next retry replays it (with the same link,
+        encrypted) instead of recovering again."""
+        url = response.get("payment_url") \
+            if isinstance(response, dict) else ""
+        conn.execute(
+            "UPDATE miniapp_idempotency SET state='done',"
+            "response_json=?,payment_url_enc=? WHERE scope=? "
+            "AND telegram_user_id=? AND idem_key=?",
+            (json.dumps(_idem_stored_response(response),
+                        ensure_ascii=False),
+             master.encrypt_secret(self.app, url) if url else "",
+             self.scope, str(user_id), key))
+        conn.commit()
 
     def _idem_release(self, conn, user_id, key, claim_token=""):
         """Drop our pending claim after a failed action."""
@@ -1254,7 +1335,10 @@ class MiniApp:
             "rules": dns_sales.scrub_buyer_text(
                     dns_sales.rules_text(settings, lang)),
             "faq": dns_sales.scrub_buyer_text(
-                dns_sales.faq_text(settings, lang)),
+                dns_sales.faq_text(
+                    settings, lang,
+                    no_password=master.ip_register_no_password(
+                        conn))),
             "welcome": dns_sales.scrub_buyer_text(
                 dns_sales.welcome_text(settings, lang)),
             "support": dns_sales.scrub_buyer_text(
@@ -1303,7 +1387,10 @@ class MiniApp:
                 if key in ("start", "buy", "wallet", "trust")},
             "start_banner": dns_sales.section_banner(
                 settings, "start"),
-            "texts": {key: dns_sales.custom_text(settings, key, lang)
+            "texts": {key: dns_sales.custom_text(
+                          settings, key, lang,
+                          no_password=master
+                          .ip_register_no_password(conn))
                       for key in dns_sales.TEXT_CATALOG},
             "profile_layout": cfg.get("profile_layout") or {},
             "menu_layout": cfg.get("menu_layout") or {},
@@ -1491,6 +1578,7 @@ class MiniApp:
             order = make(method, None if split else 0)
             self._idem_checkpoint(conn, {
                 "status": "pending",
+                "order_id": order["id"],
                 "order_code": dns_sales.order_code(order["id"]),
                 "message": "سفارش ساخته شد؛ وضعیت پرداخت را در "
                            "سفارش‌ها ببینید.",
@@ -1534,9 +1622,9 @@ class MiniApp:
                 conn.rollback()
                 raise MiniAppError(
                     "وضعیت سفارش عوض شده است؛ صفحه را تازه کنید.")
-            conn.commit()
             split_line = dns_sales.order_split_text(order, lang)
-            return {"status": "pending",
+            response = {"status": "pending",
+                    "order_id": order["id"],
                     "order_code": dns_sales.order_code(order["id"]),
                     "payment_url": url, "note": _plain(note),
                     "wallet_amount":
@@ -1547,6 +1635,31 @@ class MiniApp:
                                "انجام می‌شود." +
                                (("\n" + split_line)
                                 if split_line else "")}
+            # Register the minted link in the per-order claim
+            # (encrypted, short-lived) in the same commit, so
+            # an idempotent retry / continue-payment reuses
+            # THIS link instead of minting a second one. A
+            # live claim from a concurrent recovery wins.
+            try:
+                ensure_tables(conn)
+                conn.execute(
+                    "INSERT INTO miniapp_payment_link_claims"
+                    "(order_id,scope,telegram_user_id,"
+                    "claim_token,state,payment_url_enc,"
+                    "response_json,created_at,expires_at) "
+                    "VALUES(?,?,?,?, 'done',?,?,?,?)",
+                    (order["id"], self.scope, str(user["id"]),
+                     secrets.token_urlsafe(18),
+                     master.encrypt_secret(self.app, url),
+                     json.dumps(_idem_stored_response(response),
+                                ensure_ascii=False),
+                     self.app.now(),
+                     self.app.now()
+                     + CONTINUE_PAYMENT_LINK_TTL))
+            except Exception:
+                pass
+            conn.commit()
+            return response
         raise MiniAppError("روش پرداخت معتبر نیست.")
 
     def _amount_off(self, conn, settings, user, offer, code):
@@ -1612,6 +1725,74 @@ class MiniApp:
         cached, claim_token = self._idem_reserve(
             conn, user["id"], idem, name, fingerprint)
         if cached is not None:
+            incomplete = bool(
+                cached.pop("_idem_incomplete", False)) \
+                if isinstance(cached, dict) else False
+            _base = dns_sales.split_base_method(
+                str(body.get("method") or ""))
+            if isinstance(cached, dict) and \
+                    _base.startswith("gateway:") and \
+                    not cached.get("payment_url") and \
+                    (incomplete or
+                     cached.get("status") == "pending"):
+                # Checkpoint without a link (owner crashed /
+                # timed out mid-mint, or a legacy link-less
+                # checkpoint): recover the link for the SAME
+                # order via continue-payment -- never a second
+                # order, never a second split wallet deduction,
+                # and never a link-less "success".
+                order_id = str(cached.get("order_id") or "")
+                if not order_id:
+                    code = str(cached.get("order_code") or "")
+                    suffix = code[4:] if code.startswith(
+                        "ORD-") else ""
+                    if suffix:
+                        rows = conn.execute(
+                            "SELECT id FROM sales_orders WHERE "
+                            "owner=? AND telegram_user_id=? AND "
+                            "payment_method=? AND "
+                            "upper(substr(id,1,8))=? "
+                            "ORDER BY created_at DESC LIMIT 2",
+                            (self.scope, str(user["id"]),
+                             str(body.get("method") or ""),
+                             suffix.upper())).fetchall()
+                        if len(rows) == 1:
+                            order_id = rows[0]["id"]
+                if order_id:
+                    order = dns_sales.get_order(conn, order_id)
+                    if order is not None and \
+                            order["status"] == "approved":
+                        return {
+                            "status": "approved",
+                            "order_id": order_id,
+                            "order_code":
+                                dns_sales.order_code(order_id),
+                            "message":
+                                "✅ پرداخت و تحویل انجام شد."}
+                    try:
+                        recovered = self._action(
+                            conn, settings, req, user,
+                            "orders/continue-payment",
+                            {"order_id": order_id})
+                    except MiniAppError:
+                        conn.rollback()
+                        raise MiniAppError(
+                            "لینک پرداخت این سفارش ساخته نشد؛ "
+                            "سفارش شما سر جایش است، از بخش "
+                            "سفارش‌ها «ادامه پرداخت» را بزنید.",
+                            409)
+                    merged = dict(cached, **recovered)
+                    for _k in ("wallet_amount",
+                               "external_amount"):
+                        if _k in cached and _k not in recovered:
+                            merged[_k] = cached[_k]
+                    self._idem_store_recovered(
+                        conn, user["id"], idem, merged)
+                    return merged
+                if incomplete:
+                    raise MiniAppError(
+                        "درخواست قبلی هنوز در حال انجام است؛ "
+                        "کمی بعد دوباره تلاش کنید.", 409)
             if name == "orders/continue-payment" and \
                     isinstance(cached, dict) and \
                     not cached.get("payment_url"):
@@ -1632,6 +1813,21 @@ class MiniApp:
                         self.app, row["payment_url_enc"])
                     if url:
                         cached = dict(cached, payment_url=url)
+            if incomplete and isinstance(cached, dict) and \
+                    not cached.get("payment_url") and \
+                    name == "orders/continue-payment":
+                # Owner died after checkpointing continue-
+                # payment: mint/reuse the link for the same
+                # order instead of a link-less success.
+                recovered = self._action(
+                    conn, settings, req, user,
+                    "orders/continue-payment",
+                    {"order_id": str(body.get("order_id")
+                                     or "")})
+                merged = dict(cached, **recovered)
+                self._idem_store_recovered(
+                    conn, user["id"], idem, merged)
+                return merged
             return cached
         stop = threading.Event()
         heartbeat = threading.Thread(
@@ -2178,7 +2374,8 @@ class MiniApp:
                     raise MiniAppError("رمز ثبت IP اشتباه است.", 403)
             if master.user_status_key(sub, self.app.now()) != "active":
                 raise MiniAppError("این اشتراک فعال نیست.")
-            manual_ip = str(body.get("manual_ip") or "").strip()
+            manual_ip = master.normalize_digits(
+                body.get("manual_ip") or "").strip()
             try:
                 addr = ipaddress.ip_address(manual_ip or req.ip)
                 if manual_ip and not addr.is_global:
@@ -2189,7 +2386,8 @@ class MiniApp:
                     "این IP معتبر و عمومی نیست؛ IP ایران خودت را "
                     "درست وارد کن." if manual_ip else
                     "IP شما خوانده نشد.")
-            action = str(body.get("ip_action") or "register")
+            action = master.normalize_digits(
+                body.get("ip_action") or "register")
             # Locked, fresh-row change (shared with the portal):
             # concurrent registrations no longer drop each
             # other's IP or share one IP between accounts.
@@ -2975,9 +3173,9 @@ t.setAttribute("aria-live",err?"assertive":"polite");
 t.className="toast"+(err?" err":"");
 t.style.display="block";clearTimeout(t._h);t._h=setTimeout(()=>t.style.display="none",5200);
 if(tg&&tg.HapticFeedback)tg.HapticFeedback.notificationOccurred(err?"error":"success");}
-async function fetchJson(url,opt){
+async function fetchJson(url,opt,timeoutMs){
  const ctl=("AbortController" in window)?new AbortController():null;
- const timer=ctl?setTimeout(()=>ctl.abort(),15000):null;
+ const timer=ctl?setTimeout(()=>ctl.abort(),timeoutMs||15000):null;
  try{
   const r=await fetch(url,Object.assign({cache:"no-store"},opt,ctl?{signal:ctl.signal}:{}));
   const j=await r.json().catch(()=>({}));
@@ -3009,7 +3207,12 @@ async function api(path,body,retried){
  const opt={method:body===undefined?"GET":"POST",
   headers:{"Authorization":"Bearer "+session,"X-CSRF-Token":csrf}};
  if(body!==undefined){opt.headers["Content-Type"]="application/json";opt.body=JSON.stringify(body);}
- try{return await fetchJson("/miniapp/api/"+path,opt);}
+ /* Mutating calls may wait on gateway link creation (20s
+    server timeout) plus an idempotent retry waiting for the
+    first attempt: aborting at 15s stranded buyers with a
+    checkpoint success and no payment link. */
+ try{return await fetchJson("/miniapp/api/"+path,opt,
+  body===undefined?15000:45000);}
  catch(e){
   // Session expired mid-use. initData is single-use on the
   // server: re-exchanging the SAME payload always fails, so
@@ -3029,9 +3232,9 @@ function showError(msg){
  $("view").innerHTML='<div class="card"><div class="empty">⚠️ '+esc(msg)+
  '<br><br><button onclick="retryAuth()">'+t("retry")+'</button></div></div>';}
 window.retryAuth=()=>{
- if(initAlreadyUsed()){showReopen();return;}
- session="";csrf="";
- store.del("rmd_mini_session_"+SCOPE);store.del("rmd_mini_csrf_"+SCOPE);
+ /* Keep any stored session: auth() itself only clears it on
+    a real 401, and re-exchanging used initData cannot work. */
+ if(!session&&initAlreadyUsed()){showReopen();return;}
  $("view").innerHTML='<div class="card"><div class="empty">'+t("loading")+'</div></div>';
  applyLang();auth().catch(e=>showError(e.message));};
 async function loadStatus(){
@@ -3044,7 +3247,13 @@ async function loadStatus(){
 async function auth(){
  loadStatus();
  if(session){try{await load();return;}
-  catch(e){session="";csrf="";
+  catch(e){
+   /* Only a real 401 means the session is gone. A network
+      error / 5xx / abort must keep the stored session+CSRF:
+      initData is single-use, so clearing here made the
+      re-exchange fail and locked the buyer out. */
+   if(!e||e.status!==401)throw e;
+   session="";csrf="";
    store.del("rmd_mini_session_"+SCOPE);
    store.del("rmd_mini_csrf_"+SCOPE);}}
  await exchangeAuth();
@@ -3269,7 +3478,7 @@ function vSubs(){
  '<a class="btn-link ghost" href="'+esc(s.subscription_url)+'" target="_blank" rel="noopener">'+t("open")+'</a></div>'+
  '<label for="manual-ip-'+s.id+'">'+t("manualIp")+'</label>'+
  '<div class="row"><input id="manual-ip-'+s.id+'" type="text" '+
- 'dir="ltr" inputmode="decimal" autocomplete="off" '+
+ 'dir="ltr" inputmode="text" autocomplete="off" '+
  'placeholder="203.0.113.10" style="flex:1;min-width:140px"></div>'+
  ((data.ip_register_no_password||s.ip_register_no_password)?"":
  '<label for="pw-'+s.id+'">'+t("ipPassword")+'</label>'+

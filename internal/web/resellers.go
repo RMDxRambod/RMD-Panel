@@ -1193,11 +1193,22 @@ func (ws *WebServer) handleAdminResellerClients(w http.ResponseWriter, r *http.R
 }
 
 func (ws *WebServer) resellerClientViews(resellerID string) []service.ClientView {
+	return ws.resellerClientViewsFor(resellerID, false)
+}
+
+// resellerClientViewsFor hides the registration secret from the
+// reseller surface in no-password mode: the reseller hands the
+// buyer only the subscription link then.
+func (ws *WebServer) resellerClientViewsFor(resellerID string, hideSecret bool) []service.ClientView {
 	clients, _ := ws.db.ListClients()
 	views := []service.ClientView{}
 	for i := range clients {
 		if clients[i].OwnerResellerID == resellerID {
-			views = append(views, ws.clients.ViewClient(&clients[i]))
+			view := ws.clients.ViewClient(&clients[i])
+			if hideSecret {
+				view.RegisterSecret = ""
+			}
+			views = append(views, view)
 		}
 	}
 	return views
@@ -1607,9 +1618,13 @@ func (ws *WebServer) handleResellerWallet(w http.ResponseWriter, r *http.Request
 
 func (ws *WebServer) handleResellerClients(w http.ResponseWriter, r *http.Request, reseller *database.Reseller) {
 	now := time.Now().Unix()
+	noPassword := ws.ipRegisterNoPassword()
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		writeJSON(w, http.StatusOK, map[string]any{"clients": ws.resellerClientViews(reseller.ID)})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"clients":                 ws.resellerClientViewsFor(reseller.ID, noPassword),
+			"ip_register_no_password": noPassword,
+		})
 	case http.MethodPost:
 		var in resellerClientInput
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
@@ -1621,7 +1636,11 @@ func (ws *WebServer) handleResellerClients(w http.ResponseWriter, r *http.Reques
 			writeOpError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, ws.clients.ViewClient(client))
+		view := ws.clients.ViewClient(client)
+		if noPassword {
+			view.RegisterSecret = ""
+		}
+		writeJSON(w, http.StatusOK, view)
 	default:
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST")
 	}

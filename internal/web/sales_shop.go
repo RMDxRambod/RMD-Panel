@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -1098,6 +1099,35 @@ func (rt *salesBotRuntime) openTicketCount() int {
 	return n
 }
 
+// Ticket caps, shared by every surface that creates or replies to
+// a ticket (bot, mini-app, panel, Public API): at most 20 open
+// tickets per buyer and 200 messages per ticket. Enforced in the
+// shared create/reply helpers below so no surface can spam the
+// state blob (rewritten whole on every save) or the admin alerts;
+// a refused create/reply saves nothing and notifies nobody.
+const (
+	ticketTextMaxRunes   = 2000
+	ticketOpenPerUserMax = 20
+	ticketMessagesMax    = 200
+)
+
+var (
+	errTicketOpenLimit    = errors.New("too many open tickets for this user")
+	errTicketMessageLimit = errors.New("ticket message limit reached")
+)
+
+// appendTicketMessage appends one message under the per-ticket
+// cap. Callers own status/save/notify, and must skip all three
+// when this refuses.
+func appendTicketMessage(t *salesTicket, from, text string, at int64) error {
+	if len(t.Messages) >= ticketMessagesMax {
+		return errTicketMessageLimit
+	}
+	t.Messages = append(t.Messages, salesTicketMsg{From: from, Text: text, At: at})
+	t.UpdatedAt = at
+	return nil
+}
+
 func (rt *salesBotRuntime) createTicket(u *salesBotUser, text string) *salesTicket {
 	return rt.createTicketDept(u, text, "")
 }
@@ -1111,6 +1141,16 @@ func (rt *salesBotRuntime) createTicketDept(u *salesBotUser, text, department st
 // returns the error and sends no event/notification for a ticket
 // that does not exist in the store.
 func (rt *salesBotRuntime) createTicketDeptErr(u *salesBotUser, text, department string) (*salesTicket, error) {
+	open := 0
+	for _, existing := range rt.state.Tickets {
+		if existing != nil && existing.TelegramUserID == u.ID &&
+			existing.Status != "closed" {
+			open++
+		}
+	}
+	if open >= ticketOpenPerUserMax {
+		return nil, errTicketOpenLimit
+	}
 	rt.state.NextTicketID++
 	t := &salesTicket{
 		ID: rt.state.NextTicketID, TelegramUserID: u.ID, Username: u.Username,
@@ -1362,6 +1402,10 @@ func checkoutErrText(lang, code string) string {
 		return shopText(lang, "پنل شما دستی است و کیف پول ندارد؛ برای ادامهٔ سرویس از بخش پنل آن را تمدید کنید. مبلغی از شما گرفته نشده است.", "Your panel is Manual and has no wallet; renew it from the panel section to continue service. No money was taken.")
 	case code == "panel_disabled":
 		return shopText(lang, "پنل شما غیرفعال است؛ خرید یا شارژ پنل ممکن نیست. برای فعال‌سازی با پشتیبانی همین ربات در تماس باشید؛ مبلغی از شما گرفته نشده است.", "Your panel is disabled; buying or charging it is not possible. Contact this bot's support to re-enable it; no money was taken.")
+	case code == "ticket_open_limit":
+		return shopText(lang, "تعداد تیکت‌های باز شما به سقف رسیده است؛ اول یکی از تیکت‌های قبلی را ببندید یا منتظر پاسخ بمانید.", "You already have the maximum number of open tickets; close an earlier ticket or wait for a reply first.")
+	case code == "ticket_message_limit":
+		return shopText(lang, "این تیکت به سقف پیام رسیده است؛ برای ادامه یک تیکت تازه باز کنید.", "This ticket reached its message limit; open a new ticket to continue.")
 	case code == "no_sub":
 		return sbTr(lang, "no_subs")
 	}

@@ -409,9 +409,22 @@ def valid_domain(value):
         r"[a-z]{2,63}$", value) is not None
 
 
+_DIGIT_TRANSLATION = {
+    ord(ch): str(i)
+    for i, ch in enumerate("۰۱۲۳۴۵۶۷۸۹")}
+_DIGIT_TRANSLATION.update({
+    ord(ch): str(i)
+    for i, ch in enumerate("٠١٢٣٤٥٦٧٨٩")})
+
+
+def normalize_digits(value):
+    """Persian/Arabic digits -> ASCII (typed IPs, amounts)."""
+    return str(value or "").translate(_DIGIT_TRANSLATION)
+
+
 def valid_ip(value):
     try:
-        ipaddress.ip_address(value)
+        ipaddress.ip_address(normalize_digits(value).strip())
         return True
     except Exception:
         return False
@@ -419,7 +432,7 @@ def valid_ip(value):
 
 def normalize_ip(value):
     """Canonical IP text (compressed IPv6) or the stripped input."""
-    value = (value or "").strip()
+    value = normalize_digits(value).strip()
     try:
         return ipaddress.ip_address(value).compressed
     except Exception:
@@ -18193,9 +18206,10 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                 "open on the node, then press issue/renew "
                 "again. On a shared multi-panel gateway use the "
                 "one shared hostname in every panel (or change "
-                "it from the owner panel); an old node build "
-                "that refuses shared transports must be updated "
-                "on the node first." if en else
+                "it from the owner panel); an old shared node "
+                "is updated from this panel with the update "
+                "button (same-token reinstall, no server "
+                "access needed), then press issue/renew." if en else
                 "صدور گواهی بیش از ۱۰ دقیقه پیش درخواست شده و "
                 "نود هنوز تأییدش نکرده است؛ گواهی هنوز صادر "
                 "نشده است. رکورد A به IP همین نود و باز بودن "
@@ -18203,9 +18217,10 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                 "کنید و دوباره صدور/تمدید را بزنید. در درگاه "
                 "مشترک چندپنلی همان یک hostname مشترک را در "
                 "همهٔ پنل‌ها ثبت کنید (یا تغییرش را از پنل "
-                "مالک انجام دهید)؛ اگر نسخهٔ نود قدیمی است و "
-                "transports مشترک را رد می‌کند، اول نود باید "
-                "به‌روز شود.")
+                "مالک انجام دهید)؛ نود مشترک قدیمی با دکمهٔ "
+                "آپدیت همین پنل به‌روز می‌شود (نصب مجدد با "
+                "همان توکن، بدون دسترسی به سرور نود) و بعد "
+                "صدور/تمدید را بزنید.")
         else:
             cert_key = "requested"
             cert_status = ("Certificate issuance was requested; "
@@ -19966,12 +19981,16 @@ def _transports_panel_html(lang, gateway, now, csrf, action_base,
              "hostname را از پنل مالک انجام دهید. برند یا "
              "دامنهٔ هیچ پنلی به مشتری پنل دیگر نشان داده "
              "نمی‌شود.")
-            + ((" This node still runs an old build that "
-                "refuses shared transports; update the node, "
-                "then press issue/renew here." if en else
-                " این نود هنوز نسخهٔ قدیمی دارد و transports "
-                "مشترک را رد می‌کند؛ نود را به‌روز کنید و بعد "
-                "همین‌جا صدور/تمدید را بزنید.")
+            + ((" This shared node still runs an old build; "
+                "press the node update button in this panel "
+                "(same-token reinstall, all panels preserved, "
+                "no server access needed), then press "
+                "issue/renew here." if en else
+                " این نود مشترک هنوز نسخهٔ قدیمی دارد؛ دکمهٔ "
+                "آپدیت نود را در همین پنل بزنید (نصب مجدد با "
+                "همان توکن، همهٔ پنل‌ها حفظ می‌شوند و دسترسی "
+                "به سرور نود لازم نیست) و بعد همین‌جا "
+                "صدور/تمدید را بزنید.")
                if old_dead_end else ""))
     return (
         '<h3>%s</h3><div style="display:flex;gap:14px;'
@@ -20120,6 +20139,23 @@ def _benchmark_panel_html(lang, gateway, now, csrf, action_url):
     return ('<div class="card"><h2>%s</h2>%s%s%s</div>'
             % ("Upstream benchmark" if en else
                "بنچمارک آپ‌استریم", status, table, form))
+
+
+def _needs_multipanel_update_bootstrap(gateway):
+    """Round 21: a shared multi-panel node older than 1.0.71
+    ignores panel-pushed update directives (operator-managed
+    dead end). The update button bootstraps it through the
+    same-token reinstall directive it does accept: official
+    latest installer, every panel connection preserved."""
+    if gateway is None:
+        return False
+    if "operator-managed" in (_row_value(
+            gateway, "update_status") or ""):
+        return True
+    if not _row_value(gateway, "transports_shared"):
+        return False
+    version = _version_tuple(_row_value(gateway, "version"))
+    return len(version) == 3 and version < (1, 0, 71)
 
 
 def _start_node_reinstall(conn, gateway, now, new_token,
@@ -20896,7 +20932,7 @@ def handle_nodes(app, req, conn):
                            "reset_usage_action":
                                "/admin/nodes/users/%s/reset-usage"
                                % user["id"],
-                       }),
+                       }, no_password=ip_register_no_password(conn)),
                        _reg_password_note(
                            app, conn, user, lang,
                            "/admin/nodes/users/%s/regen-reg-password"
@@ -21498,7 +21534,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.70"
+PANEL_VERSION = "1.0.71"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23179,15 +23215,27 @@ def public_server_status_page(app, req, conn, owner_reseller_id="",
     # Per-server rows (and even the server count, via singular/
     # plural or numbering) leak fleet size and which server is
     # down; buyers only need "سرورها: آنلاین/آفلاین".
-    online = gateways_any_serving(
-        conn, rows, now, owner_reseller_id)
-    word = "Servers" if en else "سرورها"
-    state = ("online" if online else "offline") if en else \
-        ("آنلاین" if online else "آفلاین")
-    items = [
-        '<div class="status-row"><span class="dot %s"></span>'
-        '<span>%s</span><strong>%s</strong></div>'
-        % ("on" if online else "off", esc(word), esc(state))]
+    if neutral:
+        # Shared reseller domain: no single seller, so no
+        # online/offline claim at all -- an empty gateway list
+        # used to render a false "سرورها: آفلاین" for every
+        # reseller's buyers. Neutral pointer only, no brand.
+        items = [
+            '<div class="status-row"><span>%s</span></div>'
+            % esc("Open the status link from your own seller "
+                  "to see the server status." if en else
+                  "برای دیدن وضعیت سرورها، از لینک فروشندهٔ "
+                  "خودتان وارد شوید.")]
+    else:
+        online = gateways_any_serving(
+            conn, rows, now, owner_reseller_id)
+        word = "Servers" if en else "سرورها"
+        state = ("online" if online else "offline") if en else \
+            ("آنلاین" if online else "آفلاین")
+        items = [
+            '<div class="status-row"><span class="dot %s"></span>'
+            '<span>%s</span><strong>%s</strong></div>'
+            % ("on" if online else "off", esc(word), esc(state))]
     title = "Server status" if en else "وضعیت سرورها"
     brand = ""
     if owner_reseller_id:
@@ -23371,6 +23419,29 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
                 if en else
                 "این نود غیرفعال است؛ اول آن را فعال کنید، بعد "
                 "آپدیت بخواهید. چیزی تغییر نکرد.")
+        if _needs_multipanel_update_bootstrap(gateway):
+            if gateway["owner_reseller_id"]:
+                return _nodes_error(
+                    req, _reinstall_error_text("not_owner", lang),
+                    status=403)
+            error = _start_node_reinstall(
+                conn, gateway, now, False, "", req.ip,
+                actor="admin-update-bootstrap")
+            if error:
+                return _nodes_error(
+                    req, _reinstall_error_text(error, lang),
+                    status=404 if error == "lost" else 400)
+            conn.execute(
+                "UPDATE gateways SET update_version='',"
+                "update_url='',update_sha256='',"
+                "update_status=? WHERE id=?",
+                ("shared gateway: updating via same-token "
+                 "reinstall (official latest, all panels "
+                 "preserved)", gateway_id))
+            conn.commit()
+            return redirect(
+                req, "/admin/nodes?msg=node_reinstall_requested"
+                "&gateway=%s#gateway-%s" % (gateway_id, gateway_id))
         if (gateway["arch"] or "") not in ("amd64", "arm64"):
             return _nodes_error(
                 req, "This node's architecture is not known yet "
@@ -23398,6 +23469,36 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
         return redirect(req, "/admin/nodes?msg=saved")
     if action == "update-directive":
         version = (req.form.get("update_version") or "").strip()[:64]
+        if version and _needs_multipanel_update_bootstrap(gateway):
+            if gateway["owner_reseller_id"]:
+                return _nodes_error(
+                    req, _reinstall_error_text("not_owner", lang),
+                    status=403)
+            if not gateway["enabled"]:
+                return _nodes_error(
+                    req, "This node is disabled; enable it "
+                    "first, then request the update. Nothing "
+                    "changed." if en else
+                    "این نود غیرفعال است؛ اول آن را فعال کنید، "
+                    "بعد آپدیت بخواهید. چیزی تغییر نکرد.")
+            error = _start_node_reinstall(
+                conn, gateway, now, False, "", req.ip,
+                actor="admin-update-bootstrap")
+            if error:
+                return _nodes_error(
+                    req, _reinstall_error_text(error, lang),
+                    status=404 if error == "lost" else 400)
+            conn.execute(
+                "UPDATE gateways SET update_version='',"
+                "update_url='',update_sha256='',"
+                "update_status=? WHERE id=?",
+                ("shared gateway: updating via same-token "
+                 "reinstall (official latest, all panels "
+                 "preserved)", gateway_id))
+            conn.commit()
+            return redirect(
+                req, "/admin/nodes?msg=node_reinstall_requested"
+                "&gateway=%s#gateway-%s" % (gateway_id, gateway_id))
         url = (req.form.get("update_url") or "").strip()[:500]
         sha = (req.form.get("update_sha256") or "").strip().lower()
         if version or url or sha:
@@ -23707,7 +23808,7 @@ def handle_logical_node_action(app, req, conn, node_id, action):
 
 
 def _user_form_fields(lang, values=None, allowed_plans=None,
-                      max_clients_cap=1000000):
+                      max_clients_cap=1000000, no_password=False):
     en = lang == "en"
     v = values or {}
 
@@ -23765,13 +23866,22 @@ def _user_form_fields(lang, values=None, allowed_plans=None,
             % ("Registered IP (comma-separated)" if en else
                "ثبت IP (با کاما جدا کنید)",
                esc(v.get("registered_ip") or ""),
-               "Set, delete or clear (reset) the client IPs here. "
-               "They stay until you remove them. The buyer can also "
-               "register from the subscription link with the "
-               "registration password." if en else
-               "IP مشتری را همین‌جا ثبت، حذف یا با خالی‌کردن "
-               "بازنشانی کنید؛ تا حذف دستی می‌ماند. مشتری هم از "
-               "لینک اشتراک با رمز ثبت می‌تواند IP خودش را ثبت کند."))
+               ("Set, delete or clear (reset) the client IPs "
+                "here. They stay until you remove them. The buyer "
+                "can also register from the subscription link."
+                if no_password else
+                "Set, delete or clear (reset) the client IPs "
+                "here. They stay until you remove them. The buyer "
+                "can also register from the subscription link "
+                "with the registration password.") if en else
+               ("IP مشتری را همین‌جا ثبت، حذف یا با خالی‌کردن "
+                "بازنشانی کنید؛ تا حذف دستی می‌ماند. مشتری هم از "
+                "لینک اشتراک می‌تواند IP خودش را ثبت کند."
+                if no_password else
+                "IP مشتری را همین‌جا ثبت، حذف یا با خالی‌کردن "
+                "بازنشانی کنید؛ تا حذف دستی می‌ماند. مشتری هم از "
+                "لینک اشتراک با رمز ثبت می‌تواند IP خودش را ثبت "
+                "کند.")))
     # Advanced settings: per-user game download/update routing.
     # Default (and a missing value) is open; only an explicit
     # closed value selects direct.
@@ -27044,7 +27154,8 @@ def handle_admin_users(app, req, conn):
                        user["custom_policies"]
                        if "custom_policies" in user.keys() else ""),
                    "reset_usage_action":
-                       "/admin/nodes/users/%s/reset-usage" % uid}),
+                       "/admin/nodes/users/%s/reset-usage" % uid},
+                   no_password=ip_register_no_password(conn)),
                _reg_password_note(app, conn, user, lang,
                    "/admin/nodes/users/%s/regen-reg-password" % uid,
                    hide_secrets=_is_viewer(req)),
@@ -28473,7 +28584,8 @@ def handle_reseller_users(app, req, conn, reseller):
                        if "custom_policies" in user.keys() else ""),
                    "reset_usage_action":
                        "/reseller/users/%s/reset-usage" % uid},
-                   max_clients_cap=5),
+                   max_clients_cap=5,
+                   no_password=ip_register_no_password(conn)),
                _reg_password_note(app, conn, user, lang,
                    "/reseller/users/%s/regen-reg-password" % uid),
                "Cancel" if en else "لغو", "Save" if en else "ذخیره"),
@@ -30228,7 +30340,8 @@ def _dns_test_html(en, sub_token="", result=None, sample=False):
 
 
 def _sub_guide_html(en, primary="", secondary="", guide=None,
-                    sub_token="", dns_test=None, sample=False):
+                    sub_token="", dns_test=None, sample=False,
+                    no_password=False):
     """Simple step-by-step setup guide for buyers. No ports, no
     technical terms: register IP, copy DNS, enter it, restart, test."""
     guide = guide or {}
@@ -30266,18 +30379,37 @@ def _sub_guide_html(en, primary="", secondary="", guide=None,
                 % (icons[icon], title_en if en else title_fa,
                    text_en if en else text_fa))
 
+    # Master opt-in "register IP without password": the guide
+    # must not mention a registration password at all, matching
+    # the form (which renders no password field in that mode).
+    if no_password:
+        ip_step = step(
+            "ip", "۱. اول IP خودت را ثبت کن",
+            "1. Register your IP first",
+            "با همان اینترنتی که دستگاهت به آن وصل است این صفحه "
+            "را باز کن و دکمهٔ «ثبت IP من» را بزن. اگر سقف IP پر "
+            "بود، اول IP قدیمی را حذف یا جایگزین کن. هر وقت "
+            "اینترنت یا IP‌ات عوض شد، دوباره همین کار را بکن.",
+            "Open this page on the same internet your device "
+            "uses and tap «Register my IP». If your IP limit is "
+            "full, delete or replace the old IP first. Repeat "
+            "whenever your internet or IP changes.")
+    else:
+        ip_step = step(
+            "ip", "۱. اول IP خودت را ثبت کن",
+            "1. Register your IP first",
+            "با همان اینترنتی که دستگاهت به آن وصل است این صفحه "
+            "را باز کن، رمز ثبت IP را که از فروشنده گرفته‌ای وارد "
+            "کن و دکمهٔ «ثبت IP من» را بزن. اگر سقف IP پر بود، "
+            "اول IP قدیمی را حذف یا جایگزین کن. هر وقت اینترنت یا "
+            "IP‌ات عوض شد، دوباره همین کار را بکن.",
+            "Open this page on the same internet your device "
+            "uses, enter the registration password you received "
+            "from the seller, and tap «Register my IP». If your IP "
+            "limit is full, delete or replace the old IP first. "
+            "Repeat whenever your internet or IP changes.")
     steps = "".join([
-        step("ip", "۱. اول IP خودت را ثبت کن", "1. Register your IP first",
-             "با همان اینترنتی که دستگاهت به آن وصل است این صفحه "
-             "را باز کن، رمز ثبت IP را که از فروشنده گرفته‌ای وارد "
-             "کن و دکمهٔ «ثبت IP من» را بزن. اگر سقف IP پر بود، "
-             "اول IP قدیمی را حذف یا جایگزین کن. هر وقت اینترنت یا "
-             "IP‌ات عوض شد، دوباره همین کار را بکن.",
-             "Open this page on the same internet your device "
-             "uses, enter the registration password you received "
-             "from the seller, and tap «Register my IP». If your IP "
-             "limit is full, delete or replace the old IP first. "
-             "Repeat whenever your internet or IP changes."),
+        ip_step,
         step("copy", "۲. DNS را کپی کن", "2. Copy the DNS",
              "DNS اصلی و فرعی بالای همین صفحه را با دکمهٔ کپی "
              "بردار؛ در آموزش هر دستگاه هم نوشته شده‌اند.",
@@ -30441,8 +30573,9 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
                    % ("Support" if en else "پشتیبانی",
                       esc(_support_id),
                       esc(reseller["bot_username"])))
-    guide = _sub_guide_html(en, primary, secondary,
-                            guide=guide_data)
+    guide = _sub_guide_html(
+        en, primary, secondary, guide=guide_data,
+        no_password=ip_register_no_password(conn))
     hero = (
         '<section class="hero" id="status">'
         '<div class="hero-top"><div><div class="username">%s</div>'
@@ -30494,6 +30627,7 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
            register_ip_form_html(req, sub_token or "sample", req.ip,
                                  reg_message, reg_ok, user=user,
                                  accent=accent, bg=style["bg"],
+                                 sample=sample,
                                  no_password=ip_register_no_password(conn))))
     # Active games come from the real policy: the plan rules
     # intersected with this user's custom category subset.
@@ -30880,6 +31014,47 @@ def sanitize_theme_html(raw):
         sorted(set(removed))
 
 
+def ensure_theme_document_head(html_text, title=""):
+    """Final themed portal document: exactly one mobile
+    viewport and one title.
+
+    sanitize_theme_html strips every meta/title (a theme must
+    never smuggle meta refresh or its own title), so the
+    rendered page used to lose its viewport and title. Strip
+    any surviving meta/title again here and inject only our
+    charset + viewport + the neutral/reseller-brand title.
+    """
+    text = html_text or ""
+    text = re.sub(r"<title\b[^>]*>.*?</title\s*>", "", text,
+                  flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<title\b[^>]*/?>", "", text,
+                  flags=re.IGNORECASE)
+    text = re.sub(r"<meta\b[^>]*/?>", "", text,
+                  flags=re.IGNORECASE)
+    head = ('<meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,'
+            'initial-scale=1">'
+            '<title>%s</title>'
+            % esc(str(title or "").strip() or "اشتراک"))
+    match = re.search(r"<head\b[^>]*>", text, re.IGNORECASE)
+    if match:
+        return text[:match.end()] + head + text[match.end():]
+    # No head (fragment / html-only theme): theme CSS belongs
+    # in the head we create, not stranded in the body.
+    styles = re.findall(r"<style\b[^>]*>.*?</style\s*>", text,
+                        flags=re.IGNORECASE | re.DOTALL)
+    if styles:
+        text = re.sub(r"<style\b[^>]*>.*?</style\s*>", "", text,
+                      flags=re.IGNORECASE | re.DOTALL)
+        head += "".join(styles)
+    match = re.search(r"<html\b[^>]*>", text, re.IGNORECASE)
+    if match:
+        return (text[:match.end()] + "<head>" + head + "</head>"
+                + text[match.end():])
+    return ("<!DOCTYPE html><html><head>" + head +
+            "</head><body>" + text + "</body></html>")
+
+
 def convert_imported_subscription_theme(raw):
     """Convert an imported subscription theme to RMD tokens.
 
@@ -31095,11 +31270,16 @@ def _reg_password_note(app, conn, user, lang, action_url="",
                    else "تحویل اشتراک به کاربر",
                    "Hidden for the viewer role." if en
                    else "برای نقش viewer پنهان است."))
-    password = ensure_user_reg_password(app, conn, user)
+    # Master opt-in "register IP without password": the delivery
+    # card shows no registration password, no copy/regen button
+    # and mints nothing just to render.
+    no_password = ip_register_no_password(conn)
+    password = "" if no_password else \
+        ensure_user_reg_password(app, conn, user)
     token = ensure_user_sub_token(app, conn, user)
     sub_url = subscription_url(app, conn, user, token)
     regen = ""
-    if action_url:
+    if action_url and not no_password:
         regen = (
             '<button class="btn ghost small" type="submit" '
             'formaction="%s" formnovalidate>%s</button>'
@@ -31152,15 +31332,33 @@ def _reg_password_note(app, conn, user, lang, action_url="",
                 '</div></div>'
                 % (esc(_label), esc(_value), esc(_value),
                    "Copy" if en else "کپی"))
-    return (
-        '<div class="card delivery-card" style="margin:12px 0;padding:14px">'
-        '<b>%s</b>'
+    password_row = "" if no_password else (
         '<div class="grid2" style="align-items:end;margin-top:8px">'
         '<div><label>%s</label>'
         '<input type="text" readonly dir="ltr" value="%s"></div>'
         '<div style="display:flex;gap:8px;flex-wrap:wrap">'
         '<button class="btn ghost small" type="button" '
         'data-copy="%s">%s</button>%s</div></div>'
+        % ("IP registration password" if en else "رمز ثبت IP",
+           esc(password), esc(password),
+           "Copy password" if en else "کپی رمز", regen))
+    if no_password:
+        note = (
+            "Give the link to the user. They open it and press "
+            "«Register my IP»." if en else
+            "لینک را به کاربر بدهید؛ آن را باز می‌کند و «ثبت IP "
+            "من» را می‌زند.")
+    else:
+        note = (
+            "Give both to the user. They open the link, enter "
+            "this password and press «Register my IP». A new "
+            "password invalidates the old one." if en else
+            "هر دو را به کاربر بدهید؛ لینک را باز می‌کند، این رمز "
+            "را وارد می‌کند و «ثبت IP من» را می‌زند. ساخت رمز "
+            "تازه، رمز قبلی را باطل می‌کند.")
+    return (
+        '<div class="card delivery-card" style="margin:12px 0;padding:14px">'
+        '<b>%s</b>%s'
         '<label style="margin-top:10px">%s</label>'
         '<div class="grid2" style="align-items:end">'
         '<input type="text" readonly dir="ltr" value="%s">'
@@ -31168,26 +31366,24 @@ def _reg_password_note(app, conn, user, lang, action_url="",
         'data-copy="%s">%s</button></div></div>'
         '<p class="muted small">%s</p>%s</div>'
         % ("Subscription delivery" if en else "تحویل اشتراک به کاربر",
-           "IP registration password" if en else "رمز ثبت IP",
-           esc(password), esc(password),
-           "Copy password" if en else "کپی رمز", regen,
+           password_row,
            "Subscription link" if en else "لینک اشتراک",
            esc(sub_url), esc(sub_url),
            "Copy link" if en else "کپی لینک",
-           "Give both to the user. They open the link, enter this "
-           "password and press «Register my IP». A new password "
-           "invalidates the old one." if en else
-           "هر دو را به کاربر بدهید؛ لینک را باز می‌کند، این رمز را "
-           "وارد می‌کند و «ثبت IP من» را می‌زند. ساخت رمز تازه، رمز "
-           "قبلی را باطل می‌کند.", _dns_html))
+           note, _dns_html))
 
 
 def register_ip_form_html(req, token, current_ip, message="",
                           ok=False, user=None, accent="", bg="",
-                          no_password=False):
+                          no_password=False, sample=False):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     accent = normalize_neon_color(accent) or "#22d3ee"
+    # Sample/preview (no real token): the form is display-only.
+    # It used to POST to the fake "sample" token and land on a
+    # raw 404 JSON; now every control is disabled and there is
+    # no real action at all.
+    sample = bool(sample) or not token or token == "sample"
 
     def msg_color(color):
         # Raw status colours measured 2.2-3.8:1 on light themes.
@@ -31319,7 +31515,7 @@ def register_ip_form_html(req, token, current_ip, message="",
            "from the seller." if en else
            "رمز ثبت IP را که از فروشنده گرفته‌ای وارد کن.",
            "Registration password" if en else "رمز ثبت IP"))
-    return (
+    html_out = (
         '<form method="post" action="/sub/%s/register-ip" '
         'style="margin-top:16px;text-align:start">%s'
         '<p style="margin:8px 0"><b>%s</b></p>%s%s'
@@ -31328,7 +31524,7 @@ def register_ip_form_html(req, token, current_ip, message="",
         '<p style="margin:6px 0"><label for="manual-ip">'
         '%s</label></p>'
         '<input type="text" id="manual-ip" name="manual_ip" '
-        'dir="ltr" inputmode="decimal" placeholder="203.0.113.10" '
+        'dir="ltr" inputmode="text" placeholder="203.0.113.10" '
         'style="width:100%%;padding:12px;border-radius:12px;'
         'font-size:16px;border:1px solid currentColor;'
         'background:transparent;color:inherit;'
@@ -31348,6 +31544,21 @@ def register_ip_form_html(req, token, current_ip, message="",
            accent, on_accent_color(accent),
            "Register my IP" if en else "ثبت IP من",
            replace_button))
+    if sample:
+        # Display-only preview: no POST to a fake token, every
+        # register/delete control disabled.
+        html_out = re.sub(
+            r'action="/sub/[^"]*/register-ip"', 'action="#"',
+            html_out)
+        html_out = re.sub(r"<(button|input)\b",
+                          r"<\1 disabled", html_out)
+        html_out = (
+            '<p role="status" style="margin:8px 0">%s</p>'
+            % esc("Sample preview — IP registration is "
+                  "disabled on this page." if en else
+                  "پیش‌نمایش نمونه است؛ ثبت IP در این صفحه "
+                  "انجام نمی‌شود.")) + html_out
+    return html_out
 
 
 def subscription_values(conn, user, reseller, req):
@@ -31524,6 +31735,7 @@ def subscription_page(req, conn, user, reseller, sample=False,
             accent=(normalize_neon_color(reseller["neon_color"])
                     if reseller else None)
             or get_customer_neon_color(conn),
+            sample=sample,
             no_password=ip_register_no_password(conn))
         _dns_pair = values.get("dns_servers", "").split("\n")
         wrapped = ('<div style="max-width:520px;margin:16px auto;'
@@ -31533,7 +31745,8 @@ def subscription_page(req, conn, user, reseller, sample=False,
                        en, _dns_pair[0] if _dns_pair else "",
                        _dns_pair[1] if len(_dns_pair) > 1 else "",
                        guide=values, sub_token=sub_token,
-                       dns_test=dns_test, sample=sample)))
+                       dns_test=dns_test, sample=sample,
+                       no_password=ip_register_no_password(conn))))
         _ff = ("<style>@font-face{font-family:Vazirmatn;"
                "src:url(/assets/vazirmatn-var.woff2) "
                "format('woff2');font-display:swap}"
@@ -31563,6 +31776,9 @@ def subscription_page(req, conn, user, reseller, sample=False,
             body = body[:idx] + wrapped + body[idx:]
         else:
             body = body + wrapped
+        body = ensure_theme_document_head(
+            body, values.get("portal_title")
+            or values.get("brand_name") or "")
         return respond(
             req, status, body.encode("utf-8"),
             extra_headers=[("Content-Security-Policy",
@@ -31788,7 +32004,8 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
             reg_message=(
                 "This subscription is not active." if en else
                 "این اشتراک فعال نیست."))
-    manual_ip = (req.form.get("manual_ip") or "").strip()
+    manual_ip = normalize_digits(
+        req.form.get("manual_ip") or "").strip()
     try:
         addr = ipaddress.ip_address(manual_ip or req.ip)
         if manual_ip and not addr.is_global:
@@ -31806,7 +32023,8 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
     # silently drop an IP: the user deletes one or explicitly
     # replaces the oldest. The change itself runs under the
     # write lock on a fresh row (apply_registered_ip_change).
-    action = (req.form.get("ip_action") or "register").strip()
+    action = normalize_digits(
+        req.form.get("ip_action") or "register").strip()
     if action.startswith("delete:") and \
             req.form.get("confirm_delete") != "1":
         return subscription_page(
@@ -32323,7 +32541,8 @@ def _handle_theme_import(app, req, conn, owner_type, reseller_id,
     conn.commit()
     lang = getattr(req, "lang", "en")
     en = lang == "en"
-    preview = render_theme_tokens(converted, {
+    preview = ensure_theme_document_head(
+        render_theme_tokens(converted, {
         "brand_name": "Brand", "slogan": "Slogan",
         "username": "sample-user", "customer": "Customer",
         "plan": "Gaming", "status": "active", "usage": "5.0 GB",
@@ -32337,7 +32556,7 @@ def _handle_theme_import(app, req, conn, owner_type, reseller_id,
         "private_dns_status": "فعال و آمادهٔ استفاده است.",
         "doh_url": "https://dns.example.com:8443/dns-query",
         "doh_status": "فعال و آمادهٔ استفاده است.",
-        "cert_status": "گواهی معتبر است."})
+        "cert_status": "گواهی معتبر است."}), "Brand")
     body = (
         '<div class="page-head"><h1>%s</h1></div>'
         '<div class="card"><p>%s</p><p class="muted small">%s: %s<br>'
@@ -32506,7 +32725,13 @@ def handle_admin_theme_action(app, req, conn, theme_id, action):
                   "cert_status": "گواهی معتبر است."}
         return respond(
             req, 200,
-            render_theme_tokens(sanitize_theme_html(theme["html"])[0], values).encode("utf-8"),
+            ensure_theme_document_head(
+                render_theme_tokens(
+                    sanitize_theme_html(theme["html"])[0],
+                    values),
+                values.get("portal_title")
+                or values.get("brand_name") or ""
+            ).encode("utf-8"),
             extra_headers=[("Content-Security-Policy",
                             themed_portal_csp(req))])
     if action == "activate":
@@ -32612,7 +32837,13 @@ def handle_reseller_theme_action(app, req, conn, reseller, theme_id,
         values = subscription_values(conn, user, reseller, req)
         return respond(
             req, 200,
-            render_theme_tokens(sanitize_theme_html(theme["html"])[0], values).encode("utf-8"),
+            ensure_theme_document_head(
+                render_theme_tokens(
+                    sanitize_theme_html(theme["html"])[0],
+                    values),
+                values.get("portal_title")
+                or values.get("brand_name") or ""
+            ).encode("utf-8"),
             extra_headers=[("Content-Security-Policy",
                             themed_portal_csp(req))])
     if reseller["sub_locked"] and action in ("activate", "delete"):
@@ -34975,6 +35206,9 @@ def _rest_delivery_fields(app, conn, user, identity=None):
     if identity is not None and not api_scope_ok(
             identity, "clients:write"):
         return fields
+    # "Register IP without password" on: ip_password stays empty
+    # (and is not minted) -- there is no password to deliver.
+    no_password = ip_register_no_password(conn)
     # A legacy user whose secrets were never minted (both columns
     # empty) gets them now instead of an empty delivery; a
     # hash-only secret is never silently rotated here.
@@ -34984,7 +35218,7 @@ def _rest_delivery_fields(app, conn, user, identity=None):
                 and not user["sub_token_enc"]:
             ensure_user_sub_token(app, conn, user)
             user = get_node_user(conn, user["id"]) or user
-        if "reg_password_hash" in user.keys() \
+        if not no_password and "reg_password_hash" in user.keys() \
                 and not user["reg_password_hash"] \
                 and not user["reg_password_enc"]:
             ensure_user_reg_password(app, conn, user)
@@ -34999,11 +35233,14 @@ def _rest_delivery_fields(app, conn, user, identity=None):
     if token:
         fields["subscription_url"] = subscription_url(
             app, conn, user, token)
-    try:
-        password = decrypt_secret(app, user["reg_password_enc"]) \
-            if "reg_password_enc" in user.keys() else None
-    except Exception:
-        password = None
+    password = None
+    if not no_password:
+        try:
+            password = decrypt_secret(
+                app, user["reg_password_enc"]) \
+                if "reg_password_enc" in user.keys() else None
+        except Exception:
+            password = None
     if password:
         fields["ip_password"] = password
     return fields
@@ -35324,7 +35561,8 @@ _OPENAPI_CLIENT_PROPS = {
     "ip_password": {
         "type": "string",
         "description": "IP-registration password; empty for "
-                       "read-only keys"},
+                       "read-only keys and when IP registration "
+                       "without password is on"},
     "created_at": {"type": "integer"},
     "updated_at": {"type": "integer"},
 }
@@ -39036,9 +39274,13 @@ def _dispatch_inner(app, req):
                     values = subscription_values(
                         conn, _sample_user(conn, owner), owner, req)
                     return respond(
-                        req, 200, render_theme_tokens(
-                            sanitize_theme_html(theme["html"])[0],
-                            values).encode("utf-8"),
+                        req, 200, ensure_theme_document_head(
+                            render_theme_tokens(
+                                sanitize_theme_html(
+                                    theme["html"])[0], values),
+                            values.get("portal_title")
+                            or values.get("brand_name")
+                            or "").encode("utf-8"),
                         extra_headers=[(
                             "Content-Security-Policy",
                             themed_portal_csp(req))])

@@ -135,6 +135,9 @@ type InstanceConfig struct {
 	// 53/80/443. Lab/testing only: end-user devices and routers cannot
 	// be pointed at a non-standard DNS port.
 	AllowNonstandardPorts bool `json:"allow_nonstandard_ports,omitempty"`
+	// TransportsDisabled (--disable-extra-ports): DoT/DoH never
+	// bind 853/8443, even after ACME issuance.
+	TransportsDisabled bool `json:"transports_disabled,omitempty"`
 
 	Upstreams []string `json:"upstreams,omitempty"`
 

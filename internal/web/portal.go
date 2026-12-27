@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"math"
 	"net"
@@ -57,6 +58,21 @@ func writePortalRateLimited(w http.ResponseWriter) {
 // DoH, dedicated), not just retire the dedicated socket.
 func (ws *WebServer) portalEnabled() bool {
 	return ws.subSettings == nil || ws.subSettings.IsEnabled()
+}
+
+// ipRegisterNoPassword is the master opt-in "register IP
+// without password" (settings toggle). Every buyer surface —
+// this portal, the node portal (via the heartbeat snapshot),
+// the mini app, bot delivery/guide — reads the same setting
+// through here so turning it on removes the registration
+// secret from all of them at once.
+func (ws *WebServer) ipRegisterNoPassword() bool {
+	if ws == nil || ws.db == nil {
+		return false
+	}
+	var v bool
+	_ = ws.db.GetSetting("ip_register_no_password", &v)
+	return v
 }
 
 // deliveryLinkIdentity resolves a dashboard session presented on the
@@ -183,7 +199,10 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	// delivery links for its own client (the panel copy-card): that
 	// card must carry the secret next to the link, and the session
 	// already proves the seller. A public caller never sees it.
-	if !ownerFetch {
+	noPassword := ws.ipRegisterNoPassword()
+	if !ownerFetch || noPassword {
+		// No-password mode: even the owner copy-card gets no
+		// secret to hand over — there is nothing to enter.
 		view.RegisterSecret = ""
 	}
 	view.Note = ""
@@ -239,9 +258,10 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 		"subscription_link": subscriptionLink,
 		// Empty for public callers; the owner session's copy-card
 		// reads the secret from here (same value as client.register_secret).
-		"register_secret": view.RegisterSecret,
-		"register_link":   registerLink,
-		"doh_url":         dohURL,
+		"register_secret":         view.RegisterSecret,
+		"ip_register_no_password": noPassword,
+		"register_link":           registerLink,
+		"doh_url":                 dohURL,
 	})
 }
 
@@ -364,7 +384,7 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 		Secret string `json:"secret"`
 		IP     string `json:"ip"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		httpx.WriteJSONError(w, http.StatusBadRequest, "the request body could not be read as JSON")
 		return
 	}
@@ -374,17 +394,8 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 	// the exact instruction, never the ambiguous generic failure
 	// ("check the secret and address") that dead-ended buyers who
 	// were never handed a secret.
-	var ipNoPassword bool
-	_ = ws.db.GetSetting("ip_register_no_password", &ipNoPassword)
-	if ipNoPassword && strings.TrimSpace(req.Secret) == "" {
-		// Master opt-in (Hadis): no password asked. Resolve the
-		// client's own secret internally; cap/ownership checks
-		// in RegisterIP still run.
-		if c, err := ws.clients.FindClientByToken(token); err == nil && c != nil {
-			req.Secret = c.RegisterSecret
-		}
-	}
-	if strings.TrimSpace(req.Secret) == "" {
+	ipNoPassword := ws.ipRegisterNoPassword()
+	if !ipNoPassword && strings.TrimSpace(req.Secret) == "" {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]string{
@@ -399,7 +410,17 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 		bindIP = clientIP
 	}
 
-	client, alreadyPresent, err := ws.clients.RegisterIP(token, req.Secret, bindIP)
+	var client *database.Client
+	var alreadyPresent bool
+	var err error
+	if ipNoPassword {
+		// Master opt-in: the token alone authorizes the bind;
+		// any secret field sent is ignored, and a legacy record
+		// with no secret issued registers too.
+		client, alreadyPresent, err = ws.clients.RegisterIPWithoutSecret(token, bindIP)
+	} else {
+		client, alreadyPresent, err = ws.clients.RegisterIP(token, req.Secret, bindIP)
+	}
 	if err != nil {
 		if errors.Is(err, database.ErrClientNotFound) {
 			// Unknown token or wrong secret: the one auth failure.
@@ -427,6 +448,10 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 			// Token unknown OR secret wrong — one answer for both (C-03).
 			status, reason = http.StatusUnauthorized, "secret"
 			msg = "Invalid subscription token or registration secret"
+			if ipNoPassword {
+				reason = "invalid_token"
+				msg = "لینک اشتراک معتبر نیست. / Invalid subscription link."
+			}
 		case errors.Is(err, service.ErrRegisterSecretNotIssued):
 			status, reason = http.StatusConflict, "secret_not_issued"
 			msg = "برای اشتراک شما رمز ثبت صادر نشده بود و همین حالا صادر شد؛ آن را از فروشنده بگیرید و دوباره تلاش کنید. آی‌پی هنوز ثبت نشده است. / No registration secret had been issued for your subscription; one has just been issued. Ask your seller for it and try again. Your IP is not registered yet."
@@ -518,9 +543,15 @@ func (ws *WebServer) handleIPPage(w http.ResponseWriter, r *http.Request) {
 	}
 	dir := portalDir(lang)
 	head, body := "IP registration API", "POST your new address here with your registration secret.<br>Open your <b>/sub/…</b> portal link to manage your IP."
+	if ws.ipRegisterNoPassword() {
+		body = "Open your <b>/sub/…</b> portal link and press “Register my IP” to manage your IP."
+	}
 	if lang == portalLangFa {
 		head = "ثبت آی‌پی"
 		body = "این آدرس API ثبت آی‌پی است و با «رمز ثبت» کار می‌کند.<br>برای مدیریت آی‌پی، لینک پورتال <b>/sub/…</b> خود را باز کنید."
+		if ws.ipRegisterNoPassword() {
+			body = "لینک پورتال <b>/sub/…</b> خود را باز کنید و دکمهٔ «ثبت آی‌پی من» را بزنید."
+		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	page := "<!DOCTYPE html>\n<html lang=\"" + lang + "\" dir=\"" + dir + "\">\n<head>\n" +
@@ -688,6 +719,9 @@ type portalData struct {
 	// the token already in it. The secret itself is typed by the subscriber —
 	// the page never carries it, so the portal link stays read-only material.
 	RegisterAPIPath string
+	// IPRegisterNoPassword: master opt-in — the register card
+	// renders no secret label/field/hint at all.
+	IPRegisterNoPassword bool
 
 	TrafficDisplay   string
 	TrafficRemaining string
@@ -962,7 +996,8 @@ func readableAccentTextOn(hex, bg string) string {
 func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, status portalStatus, clientIP string, client *database.Client, serverDNS string) {
 	lang := negotiatePortalLang(w, r, ws.loadPanelBrand().Language)
 	theme := negotiatePortalTheme(w, r)
-	t := portalBundle(lang)
+	noPassword := ws.ipRegisterNoPassword()
+	t := portalBundleFor(lang, noPassword)
 	// The subtitle names the running build. It used to be a literal in the
 	// template, so every release after v2.0.0-beta still told subscribers they
 	// were on v2.0.0-beta; formatting it here keeps one source of truth.
@@ -997,7 +1032,8 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 		// template.HTML, not template.CSS: a CSS value outside a <style>
 		// element renders as visible escaped text. NeonColor is a
 		// validated #rrggbb, so interpolating it is safe.
-		NeonCSS: portalNeonCSS(ws.panelBrandView().NeonColor),
+		NeonCSS:              portalNeonCSS(ws.panelBrandView().NeonColor),
+		IPRegisterNoPassword: noPassword,
 	}
 	// Primary/Secondary pair: the serving node's addresses, else
 	// a repeat of the primary — never a public resolver, another
@@ -1372,24 +1408,33 @@ const portalPageHTML = `<!DOCTYPE html>
     </div>
 
 
-    <!-- The one write the portal still offers, and what protects it: the
-         out-of-band registration secret. The page itself never carries it — the
-         subscriber pastes what their provider handed them — so the link stays
-         read-only material (Mantis C-03). The button posts to the secret-gated
-         /ip/<token> API, and the toast + the detected-IP value update from its
-         JSON. -->
+    <!-- The one write the portal still offers. In password mode the
+         subscriber pastes what their provider handed them, so the link
+         stays read-only material (Mantis C-03); in the master opt-in
+         no-password mode no such field or text renders at all. The
+         button posts to the /ip/<token> API, and the toast + the
+         detected-IP value update from its JSON. -->
     <div class="card" id="register-card">
       <h2 class="hd-title"><i class="ico ico-refresh" aria-hidden="true"></i>{{.T.CardRegister}}</h2>
+      {{- if not .IPRegisterNoPassword}}
       <label class="label" for="register-secret">{{.T.LabelSecret}}</label>
+      {{- end}}
+      <label class="label" id="manual-ip-label" for="manual-ip">{{.T.LabelManualIP}}</label>
       <div class="reg-row">
+        {{- if not .IPRegisterNoPassword}}
         <input type="password" id="register-secret" class="reg-input" autocomplete="off"
                placeholder="{{.T.PlaceholderSecret}}" dir="ltr" aria-describedby="register-error">
+        {{- end}}
         <input type="text" id="manual-ip" class="reg-input" autocomplete="off" inputmode="decimal"
-               placeholder="IP دستی (اختیاری)" dir="ltr" aria-label="IP دستی">
+               placeholder="{{.T.PlaceholderManualIP}}" dir="ltr" aria-label="{{.T.LabelManualIP}}">
         <button type="button" class="btn btn-primary" id="register-btn" data-reg="{{.RegisterAPIPath}}"><i class="ico ico-refresh" aria-hidden="true"></i>{{.T.BtnRegister}}</button>
       </div>
       <div class="form-error is-gone" id="register-error" role="alert"></div>
+      {{- if .IPRegisterNoPassword}}
+      <div class="hint"><i class="ico ico-info" aria-hidden="true"></i>{{.T.HintNoPassword}}</div>
+      {{- else}}
       <div class="hint"><i class="ico ico-info" aria-hidden="true"></i>{{.T.HintSecret}}</div>
+      {{- end}}
     </div>
 
 
@@ -1750,15 +1795,20 @@ const portalPageHTML = `<!DOCTYPE html>
          data-msg-register-ok="{{.T.MsgRegisterOK}}"
          data-msg-register-fail="{{.T.MsgRegisterFail}}"
          data-msg-register-denied="{{.T.MsgRegisterDenied}}"
+         {{- if not .IPRegisterNoPassword}}
          data-msg-reason-secret="{{.T.MsgRegisterDenied}}"
+         {{- end}}
          data-msg-reason-invalid="{{.T.MsgRegisterFail}}"
          data-msg-reason-suspended="{{.T.MsgRegisterSuspended}}"
          data-msg-reason-expired="{{.T.MsgRegisterExpired}}"
          data-msg-reason-quota="{{.T.MsgRegisterQuota}}"
          data-msg-reason-conflict="{{.T.MsgRegisterConflict}}"
+         {{- if not .IPRegisterNoPassword}}
          data-msg-secret-empty="{{.T.MsgSecretEmpty}}"
          data-msg-reason-secret-empty="{{.T.MsgSecretEmpty}}"
-         data-msg-reason-secret-not-issued="{{.T.MsgSecretNotIssued}}"></div>
+         data-msg-reason-secret-not-issued="{{.T.MsgSecretNotIssued}}"
+         {{- end}}></div>
+
 
     <div class="footer">
       {{.Title}}

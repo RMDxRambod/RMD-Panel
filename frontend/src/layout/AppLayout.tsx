@@ -29,7 +29,7 @@ import { useTranslation } from 'react-i18next'
 import { Outlet, useLocation, useNavigate } from 'react-router'
 import { post, setToken, signOut } from '../api/client'
 import type { DiagReport } from '../api/types'
-import { copyText, errText, useConfig, useMe } from '../lib/panel'
+import { copyText, errText, roleCanView, useConfig, useMe, type PanelPage } from '../lib/panel'
 import { SALES_TREE, salesHref, salesKeyFromSearch } from '../lib/salesTree'
 import i18n from '../i18n'
 import { useMode, type Mode } from '../theme'
@@ -94,10 +94,11 @@ export default function AppLayout() {
     if (section) setOpenKeys((k) => (k.includes(section) ? k : [...k, section]))
   }
 
-  const isAdmin = me?.role === 'admin'
-  // Host-panel role paths: viewer reads Settings/Live queries/API,
-  // operator does not; themes/sales/resellers are readable by both.
-  const canAdminPages = isAdmin || me?.role === 'viewer'
+  // Nav links follow the backend role gates (lib/panel.ts
+  // roleCanView): a page that would 403 for this role gets no
+  // link at all. Until /api/auth/me loads, restricted links stay
+  // hidden rather than flashing in.
+  const canView = (page: PanelPage) => roleCanView(me?.role, page)
   const rawTab = new URLSearchParams(search).get('tab') ?? 'general'
   const settingsTab = SETTINGS_TABS.some((s) => s.tab === rawTab) ? rawTab : (LEGACY_TAB[rawTab] ?? 'general')
   useEffect(() => {
@@ -175,7 +176,7 @@ export default function AppLayout() {
   // Bot web panel. Only physical differences (DNS engine/ports,
   // certificate, update mechanism) may differ between panels.
   const configChildren: MenuProps['items'] = [
-    ...(canAdminPages
+    ...(canView('settings')
       ? [{
           key: 'settings',
           icon: <SettingOutlined />,
@@ -188,37 +189,41 @@ export default function AppLayout() {
         }]
       : []),
     { key: '/policies', icon: <ThunderboltOutlined />, label: t('nav.policies') },
-    ...(canAdminPages ? [{ key: '/logs', icon: <GlobalOutlined />, label: t('nav.logs') }] : []),
+    ...(canView('logs') ? [{ key: '/logs', icon: <GlobalOutlined />, label: t('nav.logs') }] : []),
     { key: '/guide', icon: <SearchOutlined />, label: t('nav.guide') },
-    {
-      key: 'themes',
-      icon: <BgColorsOutlined />,
-      label: t('nav.themes'),
-      children: [
-        { key: '/themes?tab=builtin', icon: <BgColorsOutlined />, label: t('nav.themeTemplates') },
-        { key: '/themes?tab=import', icon: <ImportOutlined />, label: t('nav.themeImport') },
-      ],
-    },
-    ...(canAdminPages
+    ...(canView('themes')
+      ? [{
+          key: 'themes',
+          icon: <BgColorsOutlined />,
+          label: t('nav.themes'),
+          children: [
+            { key: '/themes?tab=builtin', icon: <BgColorsOutlined />, label: t('nav.themeTemplates') },
+            { key: '/themes?tab=import', icon: <ImportOutlined />, label: t('nav.themeImport') },
+          ],
+        }]
+      : []),
+    ...(canView('api')
       ? [{
           key: '/api',
           icon: <ApiOutlined />,
           label: t('nav.api'),
         }]
       : []),
-    {
-      key: 'sales',
-      icon: <ShopOutlined />,
-      label: t('nav.botWebPanel'),
-      children: SALES_TREE.map((g) => ({
-        type: 'group' as const,
-        label: fa ? g.groupFa : g.groupEn,
-        children: g.items.map((it) => ({
-          key: salesHref(it.key),
-          label: fa ? it.fa : it.en,
-        })),
-      })),
-    },
+    ...(canView('sales')
+      ? [{
+          key: 'sales',
+          icon: <ShopOutlined />,
+          label: t('nav.botWebPanel'),
+          children: SALES_TREE.map((g) => ({
+            type: 'group' as const,
+            label: fa ? g.groupFa : g.groupEn,
+            children: g.items.map((it) => ({
+              key: salesHref(it.key),
+              label: fa ? it.fa : it.en,
+            })),
+          })),
+        }]
+      : []),
   ]
 
   const items: MenuProps['items'] = [
@@ -231,9 +236,9 @@ export default function AppLayout() {
       type: 'group',
       label: t('nav.management'),
       children: [
-        { key: '/servers', icon: <CloudServerOutlined />, label: t('nav.servers') },
+        ...(canView('servers') ? [{ key: '/servers', icon: <CloudServerOutlined />, label: t('nav.servers') }] : []),
         { key: '/clients', icon: <TeamOutlined />, label: t('nav.users') },
-        { key: '/resellers', icon: <CrownOutlined />, label: t('nav.resellers') },
+        ...(canView('resellers') ? [{ key: '/resellers', icon: <CrownOutlined />, label: t('nav.resellers') }] : []),
       ],
     },
     ...(configChildren.length
@@ -421,7 +426,7 @@ export default function AppLayout() {
         ),
       },
       { type: 'divider' as const },
-      ...(canAdminPages ? [{ key: 'settings', icon: <SettingOutlined />, label: t('nav.settings') }] : []),
+      ...(canView('settings') ? [{ key: 'settings', icon: <SettingOutlined />, label: t('nav.settings') }] : []),
       {
         key: 'theme',
         label: t('common.theme'),

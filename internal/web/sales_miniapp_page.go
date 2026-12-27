@@ -748,7 +748,7 @@ function render(){
         '<button class="ghost" data-copy-dns="'+esc(sb.dns_primary)+'">'+esc(t("copyPrimary"))+'</button>'+
         '<div class="muted">Secondary DNS</div><code>'+esc(sb.dns_secondary||sb.dns_primary)+"</code>"+
         '<button class="ghost" data-copy-dns="'+esc(sb.dns_secondary||sb.dns_primary)+'">'+esc(t("copySecondary"))+'</button>':"")+
-      (sb.register_secret? '<div class="muted">'+esc(t("secretLabel"))+'</div><code>'+esc(sb.register_secret)+"</code>"+
+      (!S.ip_register_no_password && sb.register_secret? '<div class="muted">'+esc(t("secretLabel"))+'</div><code>'+esc(sb.register_secret)+"</code>"+
         '<button class="ghost" data-copy-secret="'+esc(sb.register_secret)+'">'+esc(t("copySecret"))+'</button>':"")+
       // Lifetime: renewal would cap it — disabled, labelled lifetime.
       ((sb.lifetime || !sb.expires_at)
@@ -758,7 +758,7 @@ function render(){
           '<div class="muted" role="note">'+esc(t("renewOff"))+'</div>'
         : '<button class="ghost" data-renew="'+esc(sb.client_id)+'" data-renew-name="'+esc(sb.name||t("sub"))+'">'+esc(t("renew"))+'</button>')+
       ((sb.registered_ips&&sb.registered_ips.length)? '<div class="muted">'+esc(t("registeredIPs"))+esc(sb.registered_ips.join(", "))+'</div>' : "")+
-      (sb.register_secret? '<button class="ghost" data-register-ip="'+esc(sb.client_id)+'" data-secret="'+esc(sb.register_secret)+'">'+esc(t("registerIP"))+'</button>' : "")+
+      '<button class="ghost" data-register-ip="'+esc(sb.client_id)+'"'+(!S.ip_register_no_password && sb.register_secret? ' data-secret="'+esc(sb.register_secret)+'"' : "")+'>'+esc(t("registerIP"))+'</button>'+
       ((sb.registered_ips&&sb.registered_ips.length)? '<button class="ghost" data-reset-ip="'+esc(sb.client_id)+'">'+esc(t("resetIP"))+'</button>' : "")+
       (!(sb.lifetime||!sb.expires_at) && (sb.auto_renew || sb.auto_renew_price)
         ? '<button class="ghost" data-auto-renew="'+esc(sb.client_id)+'" data-price="'+esc(sb.auto_renew_price||0)+'" data-on="'+(sb.auto_renew?1:0)+'">'+
@@ -783,7 +783,9 @@ function render(){
     if (target && !target.disabled && !target.closest(".hide")) target.focus({preventScroll:true});
   });
   document.querySelectorAll("[data-register-ip]").forEach(el=>el.onclick=async()=>{
-    const r = await api("sub/register-ip", {client_id:el.dataset.registerIp, secret:el.dataset.secret, ip_action:"register"});
+    const payload = {client_id:el.dataset.registerIp, ip_action:"register"};
+    if (!S.ip_register_no_password && el.dataset.secret) payload.secret = el.dataset.secret;
+    const r = await api("sub/register-ip", payload);
     if (r.ok){ S=r.state; render(); msg(t("doneDefault"), true);} else msg(serverMsg(r)||t("error"));
   });
   document.querySelectorAll("[data-reset-ip]").forEach(el=>el.onclick=async()=>{

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -114,6 +115,10 @@ type tenantState struct {
 	// copies; the live index in t.clients stays authoritative
 	// for the handler's own checks.
 	clientsByIP map[string]*database.Client
+	// registeredNets is the compiled node-level registered
+	// IP/CIDR allowlist of this tenant (RemoteTenant.
+	// RegisteredUserIPs), built at publish. Empty = none.
+	registeredNets []*net.IPNet
 }
 
 // upstreamSemBox wraps the shared semaphore channel for
@@ -264,8 +269,10 @@ func routingChanged(prev, next RemoteTenant) bool {
 			Domain    string
 			SNI       []string
 			Upstreams []string
+			RegIPs    []string
 		}{t.AllowedPlans, t.PlanDefinitions, t.Rules, t.CustomBlocked,
-			t.CustomDirect, t.AllowAll, t.Domain, t.SNIDomains, t.Upstreams})
+			t.CustomDirect, t.AllowAll, t.Domain, t.SNIDomains, t.Upstreams,
+			t.RegisteredUserIPs})
 		return string(raw)
 	}
 	return shape(prev) != shape(next)
@@ -279,7 +286,7 @@ func rateLimitFor(cfg *InstanceConfig, remote RemoteTenant) int {
 }
 
 func (t *tenantRuntime) newHandler(m *matcher.Matcher, pool *upstream.UpstreamPool, rateLimitQPS int, prev *dns.Handler) *dns.Handler {
-	h := dns.NewHandler(t.clients, t.cache, m, pool, t.stats, t.cfg.PublicIP)
+	h := dns.NewHandler(tenantAccess{t}, t.cache, m, pool, t.stats, t.cfg.PublicIP)
 	h.SetRateLimit(rateLimitQPS)
 	// Handler replacement (pool/rate-limit/matcher swap) inherits
 	// the global in-flight budget and this tenant's slice of it.
@@ -524,14 +531,15 @@ func (t *tenantRuntime) applyRemote(pool *upstream.UpstreamPool, remote RemoteTe
 		}
 	}
 	t.state.Store(&tenantState{
-		handler:     handler,
-		matcher:     liveMatcher,
-		pool:        wantPool,
-		poolKey:     poolKey,
-		remote:      remote,
-		enabled:     remote.IsEnabled(),
-		warnings:    warnings,
-		clientsByIP: buildClientsByIP(staged.all),
+		handler:        handler,
+		matcher:        liveMatcher,
+		pool:           wantPool,
+		poolKey:        poolKey,
+		remote:         remote,
+		enabled:        remote.IsEnabled(),
+		warnings:       warnings,
+		clientsByIP:    buildClientsByIP(staged.all),
+		registeredNets: compileRegisteredNets(remote.RegisteredUserIPs),
 	})
 	t.publishMu.Unlock()
 	if allowAllFlip {
@@ -979,6 +987,112 @@ func registeredClientInState(st *tenantState, ip string) *database.Client {
 		return nil
 	}
 	return c
+}
+
+// compileRegisteredNets parses the (already normalised) registered
+// IP/CIDR list into networks; a bare IP becomes its host route.
+func compileRegisteredNets(list []string) []*net.IPNet {
+	if len(list) == 0 {
+		return nil
+	}
+	nets := make([]*net.IPNet, 0, len(list))
+	for _, entry := range list {
+		if _, network, err := net.ParseCIDR(entry); err == nil {
+			nets = append(nets, network)
+			continue
+		}
+		ip := net.ParseIP(entry)
+		if ip == nil {
+			continue
+		}
+		bits := 128
+		if ip.To4() != nil {
+			bits = 32
+		}
+		nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+	}
+	return nets
+}
+
+// registeredIPMatches reports whether ip is in this snapshot's
+// node-level registered IP/CIDR list. Pure membership: enabled /
+// expiry / cap are the caller's servable() decision, so a disabled
+// tenant still claims its registered addresses in routing (and
+// refuses them) instead of leaking them to another tenant's
+// allow_all/default.
+func (st *tenantState) registeredIPMatches(ip string) bool {
+	if st == nil || len(st.registeredNets) == 0 {
+		return false
+	}
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return false
+	}
+	for _, network := range st.registeredNets {
+		if network.Contains(parsed) {
+			return true
+		}
+	}
+	return false
+}
+
+// registeredIPClientID prefixes the synthetic account a registered
+// IP is authorized as. The "/" can never appear in a real client
+// id (clientIDPattern), so it cannot collide with a subscriber.
+const registeredIPClientID = "registered-ip/"
+
+// syntheticRegisteredClient is the account a node-level registered
+// IP is served as: this tenant's gaming plan, no quota, no portal
+// credential. It is never stored, counted or reported as a client.
+func (t *tenantRuntime) syntheticRegisteredClient(st *tenantState, ip string) *database.Client {
+	name := st.remote.Name
+	if name == "" {
+		name = t.originalID()
+	}
+	plan := "gaming"
+	if len(st.remote.AllowedPlans) > 0 {
+		plan = st.remote.AllowedPlans[0]
+	}
+	return &database.Client{
+		ID:          registeredIPClientID + t.originalID(),
+		Name:        name,
+		AllowedIPs:  []string{ip},
+		ProfilePlan: plan,
+		Enabled:     true,
+	}
+}
+
+// tenantAccess is the DNS/SNI access table of one tenant: real
+// subscriber accounts first (their quota/profile govern), then the
+// node-level registered IP/CIDR list of THIS tenant. It delegates
+// quota/metering to the client service; synthetic registered-IP
+// traffic is metered only at tenant level (OnTraffic), never
+// against a stored account.
+type tenantAccess struct{ t *tenantRuntime }
+
+func (a tenantAccess) IsIPAllowed(ip string) (*database.Client, bool) {
+	if c, ok := a.t.clients.IsIPAllowed(ip); ok && c != nil {
+		return c, true
+	} else if st := a.t.loadState(); st.enabled &&
+		!(st.remote.ExpiresAt > 0 && time.Now().Unix() >= int64(st.remote.ExpiresAt)) &&
+		!a.t.capExceeded() && st.registeredIPMatches(ip) {
+		return a.t.syntheticRegisteredClient(st, ip), true
+	} else {
+		return c, ok
+	}
+}
+
+func (a tenantAccess) IsAllowAll() bool { return a.t.clients.IsAllowAll() }
+
+func (a tenantAccess) QuotaExceeded(c *database.Client) bool {
+	return a.t.clients.QuotaExceeded(c)
+}
+
+func (a tenantAccess) AddTraffic(clientID string, n uint64) {
+	if strings.HasPrefix(clientID, registeredIPClientID) {
+		return
+	}
+	a.t.clients.AddTraffic(clientID, n)
 }
 
 // Deleted-tenant directory GC (round 8). A tenant removed from

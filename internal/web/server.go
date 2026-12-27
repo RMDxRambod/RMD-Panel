@@ -1775,7 +1775,7 @@ func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"dns_primary":                 dnsPrimary,
 		"dns_secondary":               dnsSecondary,
 		"public_doh_url":              ws.publicDoHURL(),
-		"ip_register_no_password":     func() bool { var v bool; _ = ws.db.GetSetting("ip_register_no_password", &v); return v }(),
+		"ip_register_no_password":     ws.ipRegisterNoPassword(),
 		// Auth state for the settings panel's 2FA prompts: the snapshot type
 		// structurally cannot carry the TOTP secret or the LDAP bind password.
 		"auth": authView,
@@ -2803,12 +2803,10 @@ func (ws *WebServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if ws.sessions != nil {
 			view.SessionIdleMinutes = int(ws.sessions.IdleTimeout() / time.Minute)
 		}
-		var noPassword bool
-		_ = ws.db.GetSetting("ip_register_no_password", &noPassword)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"server":                  view,
 			"tls":                     ws.tlsSettings.Snapshot(),
-			"ip_register_no_password": noPassword,
+			"ip_register_no_password": ws.ipRegisterNoPassword(),
 		})
 	case http.MethodPost:
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
@@ -2893,6 +2891,15 @@ func (ws *WebServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if req.IPRegisterNoPassword != nil {
 			if err := ws.db.SetSetting("ip_register_no_password", *req.IPRegisterNoPassword); err != nil {
 				httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not save settings")
+				return
+			}
+			// The setting rides each tenant in the heartbeat
+			// snapshot; without a version bump the heartbeat
+			// hash cache could keep answering "unchanged" and
+			// the node portal would keep asking for a secret.
+			if err := ws.bumpAllGatewayConfigsErr(time.Now().Unix()); err != nil {
+				log.Printf("[Web] ip_register_no_password saved but gateway bump failed: %v", err)
+				httpx.WriteJSONError(w, http.StatusInternalServerError, "Could not notify node gateways")
 				return
 			}
 		}

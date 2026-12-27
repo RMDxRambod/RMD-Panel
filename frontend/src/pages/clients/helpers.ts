@@ -116,8 +116,8 @@ export function usableDnsIP(v?: string): string {
 
 // Same text as generateClientTelegramMessage in web/src/app/10-clients.js; Persian on purpose,
 // it is pasted into the subscriber's chat.
-export function telegramMessage(clientId: string, profileFa: string, expStr: string, subUrl: string, regApiUrl: string, secret: string, dnsIP: string, dohLink: string, dnsSecondary?: string): string {
-  const dohBlock = dohLink
+export function telegramMessage(clientId: string, profileFa: string, expStr: string, subUrl: string, regApiUrl: string, secret: string, dnsIP: string, dohLink: string, dnsSecondary?: string, ipRegisterNoPassword?: boolean): string {
+  const dohBlock = dohLink && !ipRegisterNoPassword
     ? `
 
 📱 اگر آیپی شما مدام عوض می‌شود (گوشی یا کامپیوتر):
@@ -125,9 +125,33 @@ export function telegramMessage(clientId: string, profileFa: string, expStr: str
 ${dohLink}`
     : ''
   const serverLine = usableDnsIP(dnsIP) || '(آدرس سرور تنظیم نشده است)'
-  // Secondary is the serving node's alternate IP, or a repeat of
-  // the primary — never a public resolver or another node.
   const secondaryLine = usableDnsIP(dnsSecondary) || serverLine
+  if (ipRegisterNoPassword) {
+    // No secret value, label, instruction or secret-bearing
+    // personal DoH link on the buyer card at all.
+    return `🎮 اشتراک DNS گیمینگ شما آماده است
+
+🔹 پروفایل : ${profileFa}
+🔹 کد کاربری : ${clientId}
+🔹 تاریخ انقضای پلن : ${expStr}
+
+📄 لینک پنل اشتراک شما (وضعیت و حجم):
+${subUrl}
+
+📶 دی ان اس اختصاصی شما :
+🔹 Primary : ${serverLine}
+🔹 Secondary : ${secondaryLine}
+
+مراحل ثبت آیپی :
+1️⃣ گوشی موبایل و کنسول بازی را به یک اینترنت مشترک وصل کنید .
+2️⃣ بدون فیلترشکن، لینک پنل اشتراک بالا را باز کنید .
+3️⃣ دکمهٔ «ثبت آیپی من» را بزنید .
+❌ در صورت عدم ثبت آیپی، DNS برای شما متصل نخواهد شد ❌
+
+🔗 آدرس API ثبت آیپی (برای اتوماسیون):
+${regApiUrl}`
+
+  }
   const secretLine = secret ? secret : '(رمز ثبت ندارد — در پنل دوباره بسازید)'
   return `🎮 اشتراک DNS گیمینگ شما آماده است
 
@@ -154,7 +178,6 @@ ${secretLine}
 🔗 آدرس API ثبت آیپی (برای اتوماسیون):
 ${regApiUrl}${dohBlock}`
 }
-
 export interface Links {
   portal: string
   reg: string
@@ -167,6 +190,7 @@ export interface BackendLinks {
   doh?: string
   dnsPrimary?: string
   dnsSecondary?: string
+  ipRegisterNoPassword?: boolean
 }
 
 // origin = subscription_origin from /api/config (falls back to where the panel is open);
@@ -174,7 +198,7 @@ export interface BackendLinks {
 // backend = per-client links from /api/sub/<token> on the OWNER's domain:
 // for a reseller-owned client they must win over the master origin/doh
 // above, or the copied delivery card leaks the master domain.
-export function linksFor(c: ClientRow, origin: string, dohUrl: string, publicIp: string, backend?: BackendLinks): Links {
+export function linksFor(c: ClientRow, origin: string, dohUrl: string, publicIp: string, backend?: BackendLinks, ipRegisterNoPassword?: boolean): Links {
   const base = origin || window.location.origin
   const portal = backend?.portal || `${base}/sub/${c.token}`
   const reg = backend?.reg || `${base}/ip/${c.token}`
@@ -188,6 +212,7 @@ export function linksFor(c: ClientRow, origin: string, dohUrl: string, publicIp:
   // Backend links present: an empty DoH means none for this owner —
   // never fall back to the master doh_url.
   const dohBase = (backend ? backend.doh ?? '' : dohUrl).replace(/\/+$/, '')
-  const doh = dohBase && c.token && c.register_secret ? `${dohBase}/${c.token}/${c.register_secret}` : ''
-  return { portal, reg, card: (cl, lifetime) => telegramMessage(cl.id, 'گیمینگ', expiryText(cl, lifetime), portal, reg, cl.register_secret, dns, doh, backend?.dnsSecondary) }
+  const noPassword = backend?.ipRegisterNoPassword ?? ipRegisterNoPassword ?? false
+  const doh = !noPassword && dohBase && c.token && c.register_secret ? `${dohBase}/${c.token}/${c.register_secret}` : ''
+  return { portal, reg, card: (cl, lifetime) => telegramMessage(cl.id, 'گیمینگ', expiryText(cl, lifetime), portal, reg, noPassword ? '' : cl.register_secret, dns, doh, backend?.dnsSecondary, noPassword) }
 }

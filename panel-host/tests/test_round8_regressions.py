@@ -176,7 +176,9 @@ class StatusNeutralityTest(Round8Base):
         self.assertEqual(resp["status"], 200)
         self.assertNotIn("RMD PANEL", resp["body"])
         self.assertNotIn("آنلاین", resp["body"])
-        self.assertIn("آفلاین", resp["body"])
+        # Round 22: no false offline on the shared domain.
+        self.assertNotIn("آفلاین", resp["body"])
+        self.assertIn("لینک فروشنده", resp["body"])
 
     def test_degraded_or_disabled_node_reads_offline(self):
         conn = self.conn()

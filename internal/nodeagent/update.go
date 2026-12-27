@@ -166,8 +166,12 @@ func updateVersionNewer(candidate, applied string) bool {
 type updateGate struct {
 	mu      sync.Mutex
 	running bool
-	pending *UpdateDirective
-	cancel  context.CancelFunc
+	// runningVersion is the version of the in-flight download;
+	// a lower directive from another panel must not cancel it
+	// (round 21 multi-panel coordination).
+	runningVersion string
+	pending        *UpdateDirective
+	cancel         context.CancelFunc
 }
 
 var updateGates sync.Map // *Agent -> *updateGate
@@ -192,6 +196,22 @@ func (a *Agent) maybeStageUpdate(d *UpdateDirective) {
 	key := updateDirectiveKey(d)
 	gate := updateGateFor(a)
 	gate.mu.Lock()
+	// Round 21: monotonic across panels. A directive older than
+	// the in-flight or pending one (another panel still pushing
+	// last week's release) never cancels or replaces it; equal
+	// version is a deliberate re-issue and may retry.
+	for _, other := range []string{gate.runningVersion, func() string {
+		if gate.pending != nil {
+			return gate.pending.Version
+		}
+		return ""
+	}()} {
+		if other != "" && updateVersionNewer(other, d.Version) {
+			gate.mu.Unlock()
+			log.Printf("[Node] ignoring update %s: newer update %s already in flight", d.Version, other)
+			return
+		}
+	}
 	a.mu.Lock()
 	if a.updateKey == key {
 		a.mu.Unlock()
@@ -230,12 +250,14 @@ func (a *Agent) updateWorker(gate *updateGate) {
 		if d == nil {
 			gate.running = false
 			gate.cancel = nil
+			gate.runningVersion = ""
 			gate.mu.Unlock()
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(),
 			10*time.Minute)
 		gate.cancel = cancel
+		gate.runningVersion = d.Version
 		gate.mu.Unlock()
 
 		status, err := a.stageUpdate(ctx, d)

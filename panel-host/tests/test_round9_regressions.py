@@ -300,7 +300,15 @@ class MiniAppIdempotencyBoundsTest(Round9Base):
         self.assertIsNone(claim2)
         self.assertEqual(replay["message"], "ok")
         self.assertNotIn("delivery", replay)
-        self.assertNotIn("payment_url", replay)
+        # Round 21: the payment link IS replayed to the same buyer
+        # with the same key (a client timeout must not strand the
+        # order without its link), but only from the encrypted
+        # column -- the plaintext URL is nowhere in the stored row.
+        self.assertEqual(replay["payment_url"],
+                         "https://pay.example/x")
+        row = self.rows()[0]
+        self.assertNotIn("pay.example",
+                         row["payment_url_enc"] or "")
         conn.close()
 
     def test_legacy_sensitive_row_not_replayed(self):

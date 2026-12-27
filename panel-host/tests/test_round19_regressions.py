@@ -191,7 +191,7 @@ class Round19Test(unittest.TestCase):
         self.assertTrue(resp[0].startswith("200"), resp[0])
         body = resp[2].decode("utf-8") \
             if isinstance(resp[2], bytes) else resp[2]
-        self.assertIn("تحویل شد", body)
+        self.assertIn("فعال شد", body)  # round22 neutral
         self.assertEqual(calls, [main_oid])
         row = self.order_row(main_oid)
         self.assertEqual(row["status"], "approved")
@@ -370,7 +370,9 @@ class Round19Test(unittest.TestCase):
         body = resp[2].decode("utf-8") \
             if isinstance(resp[2], bytes) else resp[2]
         self.assertIn("پرداخت موفق بود", body)
-        self.assertIn("تحویل در ربات انجام نشد", body)
+        # Round 22: channel-neutral delivery wording.
+        self.assertIn("تحویل خودکار انجام نشد", body)
+        self.assertIn('name="viewport"', body)
         self.assertNotIn("اشتراک در ربات تحویل شد", body)
         row = self.order_row(oid)
         self.assertEqual(row["status"], "approved")

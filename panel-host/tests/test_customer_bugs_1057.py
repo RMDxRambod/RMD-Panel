@@ -67,8 +67,9 @@ class ThemeCssTest(DnsSalesTest):
                ":root{--bg:#000}body{background:var(--bg)}"
                "</style></head><body><h1>{{username}}</h1>"
                "</body></html>")
-        for stored in (doc, html_mod.escape(doc),
-                       html_mod.escape(html_mod.escape(doc))):
+        for i, stored in enumerate(
+                (doc, html_mod.escape(doc),
+                 html_mod.escape(html_mod.escape(doc)))):
             conn = self.conn()
             conn.execute(
                 "INSERT OR REPLACE INTO sub_themes(id,reseller_id,"
@@ -82,8 +83,17 @@ class ThemeCssTest(DnsSalesTest):
             resp = self.client.get("/sub/" + token)
             self.assertEqual(resp["status"], 200)
             assert_portal_css(self, resp["body"])
-            self.assertIn("--bg:#000", resp["body"].split(
-                "</head>", 1)[0])
+            # Round 22: the final portal always has a real
+            # head (viewport/title); a double-escaped legacy
+            # theme's CSS text lands in the body, not the head.
+            if i < 2:
+                self.assertIn("--bg:#000", resp["body"].split(
+                    "</head>", 1)[0])
+            else:
+                self.assertIn("--bg:#000", resp["body"])
+            self.assertEqual(
+                resp["body"].count('name="viewport"'), 1)
+            self.assertEqual(resp["body"].count("<title>"), 1)
 
     def test_zip_css_after_html_and_fragment_relocated(self):
         doc = ("<!DOCTYPE html><html><head></head><body>x"

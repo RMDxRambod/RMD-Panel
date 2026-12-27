@@ -105,13 +105,27 @@ var v2OnlyPaths = map[string]bool{
 }
 
 func (ws *WebServer) handlePublicOpenAPI(w http.ResponseWriter, r *http.Request) {
+	ws.servePublicOpenAPI(w, r, false)
+}
+
+// handlePanelPublicOpenAPI is the dashboard twin: admin session
+// required, no API-bind gate (it is a dashboard route).
+func (ws *WebServer) handlePanelPublicOpenAPI(w http.ResponseWriter, r *http.Request) {
+	ws.servePublicOpenAPI(w, r, true)
+}
+
+func (ws *WebServer) servePublicOpenAPI(w http.ResponseWriter, r *http.Request, panel bool) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, "GET, HEAD")
 		return
 	}
-	// Same bind gate as docs: the endpoint map does not leak past a
-	// localhost-bound API.
-	if ws.settings != nil && ws.settings.GetAPIBind() != "0.0.0.0" {
+	if panel {
+		if _, ok := ws.pubAuth(w, r, true); !ok {
+			return
+		}
+	} else if ws.settings != nil && ws.settings.GetAPIBind() != "0.0.0.0" {
+		// Same bind gate as docs: the endpoint map does not leak
+		// past a localhost-bound API.
 		if _, ok := ws.pubAuth(w, r, false); !ok {
 			return
 		}
@@ -359,11 +373,25 @@ def verify(secret: str, header: str, body: bytes) -&gt; bool:
     return hmac.compare_digest(expected, parts["v1"])</pre>`
 
 func (ws *WebServer) handlePublicDocs(w http.ResponseWriter, r *http.Request) {
+	ws.servePublicDocs(w, r, false)
+}
+
+// handlePanelPublicDocs is the dashboard twin: admin session
+// required, no API-bind gate (it is a dashboard route).
+func (ws *WebServer) handlePanelPublicDocs(w http.ResponseWriter, r *http.Request) {
+	ws.servePublicDocs(w, r, true)
+}
+
+func (ws *WebServer) servePublicDocs(w http.ResponseWriter, r *http.Request, panel bool) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, "GET, HEAD")
 		return
 	}
-	if ws.settings != nil && ws.settings.GetAPIBind() != "0.0.0.0" {
+	if panel {
+		if _, ok := ws.pubAuth(w, r, true); !ok {
+			return
+		}
+	} else if ws.settings != nil && ws.settings.GetAPIBind() != "0.0.0.0" {
 		if _, ok := ws.pubAuth(w, r, false); !ok {
 			return
 		}
@@ -399,6 +427,18 @@ Machine-readable spec: <a href="openapi.json">openapi.json</a> · <a href="?lang
 محدودیت نرخ دقیقه‌ای دارد (هدرهای <code>X-RateLimit-*</code> و خطای 429). عملیات پولی
 <code>Idempotency-Key</code> می‌گیرند تا تکرار درخواست دوباره شارژ نکند.
 مشخصات ماشینی: <a href="openapi.json">openapi.json</a> · <a href="?lang=en">English</a></p>`
+	}
+	if panel {
+		// The panel page opens this guide from an authenticated
+		// fetch (blob tab): relative links would resolve against
+		// the blob and die, and a plain navigation to the twin
+		// carries no session token. Keep them as plain text; the
+		// page's own buttons cover fa/en/openapi.
+		intro = strings.NewReplacer(
+			`<a href="openapi.json">openapi.json</a>`, `<code>openapi.json</code>`,
+			`<a href="?lang=fa">فارسی</a>`, `فارسی`,
+			`<a href="?lang=en">English</a>`, `English`,
+		).Replace(intro)
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprintf(w, `<!DOCTYPE html><html lang="%s" dir="%s"><head><meta charset="utf-8">

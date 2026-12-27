@@ -72,21 +72,23 @@ test('37 light subtitles/secondary text reach 4.5:1 on white', () => {
   assert.ok(theme.includes("colorTextDescription: '#46566e'"))
 })
 
-test('37 role paths match the host panel matrix', () => {
-  // One matrix in lib/panel: operator closed out of settings/logs/api.
-  assert.ok(panel.includes("const OPERATOR_CLOSED: PanelPage[] = ['settings', 'logs', 'api']"))
+test('37 role paths match the backend role gates', () => {
+  // One matrix in lib/panel: viewer closed out of the pages whose
+  // endpoints 403 for viewer; operator additionally keeps servers.
+  assert.ok(panel.includes("const VIEWER_CLOSED: PanelPage[] = ['servers', 'resellers', 'sales', 'themes', 'api', 'settings']"))
+  assert.ok(panel.includes("const OPERATOR_CLOSED: PanelPage[] = ['resellers', 'sales', 'themes', 'settings', 'logs', 'api']"))
   assert.ok(panel.includes('export const roleCanView'))
   assert.ok(panel.includes('export const roleCanMutatePage'))
-  // Nav: settings/logs/api admin+viewer; themes/sales/resellers all roles.
-  assert.ok(layout.includes('const canAdminPages = isAdmin || me?.role === \'viewer\''))
-  assert.ok(layout.includes("...(canAdminPages ? [{ key: '/logs'"))
-  assert.ok(layout.includes("{ key: '/resellers'"))
-  assert.ok(!layout.includes("...(isAdmin ? [{ key: '/resellers'"))
-  // Routes: guard only the operator-closed pages; the rest read-only.
-  assert.ok(app.includes('<AdminRoute page="logs" />'))
-  assert.ok(app.includes('<AdminRoute page="settings" />'))
-  assert.ok(app.includes('<ReadOnlyPage page="themes">'))
-  assert.ok(app.includes('<ReadOnlyPage page="sales">'))
+  // Nav links follow roleCanView per page.
+  for (const page of ['servers', 'resellers', 'sales', 'themes', 'logs', 'api', 'settings']) {
+    assert.ok(layout.includes(`canView('${page}')`), `nav gate ${page}`)
+  }
+  assert.ok(!layout.includes('canAdminPages'))
+  // Routes: guard every role-closed page; servers read-only wrapped.
+  for (const page of ['servers', 'resellers', 'sales', 'themes', 'logs', 'api', 'settings']) {
+    assert.ok(app.includes(`<AdminRoute page="${page}" />`), `route guard ${page}`)
+  }
+  assert.ok(app.includes('<ReadOnlyPage page="servers">'))
   assert.ok(app.includes('<fieldset disabled'))
 })
 

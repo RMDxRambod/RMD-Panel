@@ -98,8 +98,10 @@ test('sidebar unified with host: headings, settings accordion, bot panel last, V
   // Bot web panel is the last sidebar item and a real route, not a redirect.
   assert.ok(layout.indexOf("key: 'themes'") > layout.indexOf("key: 'settings'"))
   assert.ok(layout.indexOf("key: 'sales'") > layout.indexOf("key: 'themes'"))
-  assert.match(app, /path="themes" element=\{<ReadOnlyPage page="themes"><Themes \/><\/ReadOnlyPage>\}/)
-  assert.match(app, /path="sales" element=\{<ReadOnlyPage page="sales"><BotWebPanel \/><\/ReadOnlyPage>\}/)
+  assert.match(app, /<AdminRoute page="themes" \/>/)
+  assert.match(app, /path="themes" element=\{<Themes \/>\}/)
+  assert.match(app, /<AdminRoute page="sales" \/>/)
+  assert.match(app, /path="sales" element=\{<BotWebPanel \/>\}/)
   // Brand mark + Version footer in sider and drawer.
   assert.match(layout, /\/brand\/rmd-panel-mark\.svg/)
   assert.match(layout, /fa \? 'نسخه' : 'Version'/)

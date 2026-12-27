@@ -774,10 +774,12 @@ func (rt *salesBotRuntime) shopAdminInput(chatID int64, lang string, u *salesBot
 			rt.admShowTickets(chatID, lang)
 			return true
 		}
-		t.Messages = append(t.Messages, salesTicketMsg{
-			From: "admin", Text: sbTruncateRunes(strings.TrimSpace(body), 2000), At: rt.now})
+		if err := appendTicketMessage(t, "admin", sbTruncateRunes(strings.TrimSpace(body), 2000), rt.now); err != nil {
+			u.clearSession()
+			rt.admResult(chatID, lang, checkoutErrText(lang, "ticket_message_limit"), "adm:tickets")
+			return true
+		}
 		t.Status = "answered"
-		t.UpdatedAt = rt.now
 		rt.saveState()
 		rt.ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID})
 		u.clearSession()

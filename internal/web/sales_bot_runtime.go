@@ -105,14 +105,15 @@ var salesBotText = map[string]map[string]string{
 		"expiry": "Expiry", "days_left": "%d day(s) left", "used": "Used", "link": "Subscription link",
 		"status_pending": "awaiting payment review", "status_approved": "confirmed", "status_awaiting_payment": "awaiting online payment",
 		"status_rejected": "rejected", "status_provisioning": "being prepared",
-		"sub_ready":       "🎉 <b>Your subscription is ready!</b>",
-		"sub_renewed":     "🎉 <b>Your subscription was renewed!</b>",
-		"trial_ready":     "🎉 <b>Your free trial is ready!</b>",
-		"open_link_hint":  "Open the link, enter the registration secret above inside it, and register your device IP.",
-		"register_secret": "🔑 IP registration secret (enter it inside the link)",
-		"link_title":      "🔗 <b>Link subscription</b>",
-		"link_ask":        "Send your subscription id and token separated by a space (id token). The message will be deleted.",
-		"link_ok":         "✅ Subscription linked to your account.", "link_bad": "That id/token pair was not found.",
+		"sub_ready":                  "🎉 <b>Your subscription is ready!</b>",
+		"sub_renewed":                "🎉 <b>Your subscription was renewed!</b>",
+		"trial_ready":                "🎉 <b>Your free trial is ready!</b>",
+		"open_link_hint":             "Open the link, enter the registration secret above inside it, and register your device IP.",
+		"open_link_hint_no_password": "Open the link and press “Register my IP” inside it to register your device IP.",
+		"register_secret":            "🔑 IP registration secret (enter it inside the link)",
+		"link_title":                 "🔗 <b>Link subscription</b>",
+		"link_ask":                   "Send your subscription id and token separated by a space (id token). The message will be deleted.",
+		"link_ok":                    "✅ Subscription linked to your account.", "link_bad": "That id/token pair was not found.",
 		"trial_title": "🧪 <b>Free trial</b>",
 		"trial_info":  "%s · %d day(s) · %s", "trial_start": "🧪 Start free trial",
 		"reminder":   "⏰ <b>Expiry reminder</b>\nYour %s subscription expires in %d day(s) (%s). Renew now to avoid interruption.",
@@ -120,18 +121,20 @@ var salesBotText = map[string]map[string]string{
 		"trial_disabled": "Trials are currently disabled.",
 		"order_rejected": "❌ <b>Order not confirmed</b>\nIf you already paid, please contact support with your receipt.",
 		"order_code":     "Order code", "per_month": "about %s/month",
-		"validity_start":     "validity starts when the subscription is created/renewed",
-		"resend_receipt":     "🧾 Send a new receipt",
-		"resend_prompt":      "🧾 <b>Send the new receipt</b>\nSend it here as a photo or text and the order will be checked again.",
-		"receipt_resent":     "✅ <b>New receipt received</b>\nYour order is back in the review queue; the result will be announced here.",
-		"resend_limit":       "The new-receipt limit for this order is reached; please contact support.",
-		"resend_unavailable": "This order cannot take a new receipt right now.",
-		"reject_reason":      "Reason",
-		"faq_title":          "❓ <b>Frequently asked questions</b>",
-		"faq_body":           "<b>When does validity start?</b>\nWhen the subscription is created or renewed.\n\n<b>What happens after payment?</b>\nThe receipt is checked and, once confirmed, the subscription link is sent here. Status and order code are under My orders (inside My subscriptions).\n\n<b>My order was rejected. Now what?</b>\nThe reason is in the bot message; use Send a new receipt to have it checked again.\n\n<b>I lost my link.</b>\nGet the same link and registration secret again from My subscriptions.\n\n<b>How does renewal work?</b>\nUse the Renew button on your subscription; a reminder with a renew button also arrives before expiry.",
-		"guide_title":        "📖 <b>Guide & register IP</b>",
-		"guide_steps":        "1) Open your subscription link.\n2) Inside it, enter your registration secret (on the delivery card, next to the link — also under My subscriptions) and tap the register-IP button, on the device/connection you want to use.\n3) Set the DNS addresses shown there (or below your link) on that device.\nIf anything fails, message support.",
-		"dns":                "DNS",
+		"validity_start":          "validity starts when the subscription is created/renewed",
+		"resend_receipt":          "🧾 Send a new receipt",
+		"resend_prompt":           "🧾 <b>Send the new receipt</b>\nSend it here as a photo or text and the order will be checked again.",
+		"receipt_resent":          "✅ <b>New receipt received</b>\nYour order is back in the review queue; the result will be announced here.",
+		"resend_limit":            "The new-receipt limit for this order is reached; please contact support.",
+		"resend_unavailable":      "This order cannot take a new receipt right now.",
+		"reject_reason":           "Reason",
+		"faq_title":               "❓ <b>Frequently asked questions</b>",
+		"faq_body":                "<b>When does validity start?</b>\nWhen the subscription is created or renewed.\n\n<b>What happens after payment?</b>\nThe receipt is checked and, once confirmed, the subscription link is sent here. Status and order code are under My orders (inside My subscriptions).\n\n<b>My order was rejected. Now what?</b>\nThe reason is in the bot message; use Send a new receipt to have it checked again.\n\n<b>I lost my link.</b>\nGet the same link and registration secret again from My subscriptions.\n\n<b>How does renewal work?</b>\nUse the Renew button on your subscription; a reminder with a renew button also arrives before expiry.",
+		"guide_title":             "📖 <b>Guide & register IP</b>",
+		"guide_steps":             "1) Open your subscription link.\n2) Inside it, enter your registration secret (on the delivery card, next to the link — also under My subscriptions) and tap the register-IP button, on the device/connection you want to use.\n3) Set the DNS addresses shown there (or below your link) on that device.\nIf anything fails, message support.",
+		"guide_steps_no_password": "1) Open your subscription link.\n2) Inside it, tap the register-IP button on the device/connection you want to use.\n3) Set the DNS addresses shown there (or below your link) on that device.\nIf anything fails, message support.",
+		"faq_body_no_password":    "<b>When does validity start?</b>\nWhen the subscription is created or renewed.\n\n<b>What happens after payment?</b>\nThe receipt is checked and, once confirmed, the subscription link is sent here. Status and order code are under My orders (inside My subscriptions).\n\n<b>My order was rejected. Now what?</b>\nThe reason is in the bot message; use Send a new receipt to have it checked again.\n\n<b>I lost my link.</b>\nGet the same link again from My subscriptions.\n\n<b>How does renewal work?</b>\nUse the Renew button on your subscription; a reminder with a renew button also arrives before expiry.",
+		"dns":                     "DNS",
 	},
 	"fa": {
 		"accept": "✅ قوانین را می‌پذیرم", "must_accept": "اول قوانین را بخوانید و بپذیرید.",
@@ -181,14 +184,15 @@ var salesBotText = map[string]map[string]string{
 		"expiry": "انقضا", "days_left": "%d روز مانده", "used": "مصرف", "link": "لینک اشتراک",
 		"status_pending": "در انتظار بررسی پرداخت", "status_approved": "تأییدشده", "status_awaiting_payment": "در انتظار پرداخت آنلاین",
 		"status_rejected": "ردشده", "status_provisioning": "در حال آماده‌سازی",
-		"sub_ready":       "🎉 <b>اشتراک شما آماده است!</b>",
-		"sub_renewed":     "🎉 <b>اشتراک شما تمدید شد!</b>",
-		"trial_ready":     "🎉 <b>تست رایگان شما آماده است!</b>",
-		"open_link_hint":  "لینک را باز کنید، رمز ثبت بالا را داخل آن وارد کنید و آی‌پی دستگاه‌تان را ثبت کنید.",
-		"register_secret": "🔑 رمز ثبت آی‌پی (داخل لینک واردش کنید)",
-		"link_title":      "🔗 <b>اتصال اشتراک</b>",
-		"link_ask":        "آیدی و توکن اشتراک را با فاصله بفرستید (id token). پیام حذف می‌شود.",
-		"link_ok":         "✅ اشتراک به حساب شما وصل شد.", "link_bad": "این آیدی/توکن پیدا نشد.",
+		"sub_ready":                  "🎉 <b>اشتراک شما آماده است!</b>",
+		"sub_renewed":                "🎉 <b>اشتراک شما تمدید شد!</b>",
+		"trial_ready":                "🎉 <b>تست رایگان شما آماده است!</b>",
+		"open_link_hint":             "لینک را باز کنید، رمز ثبت بالا را داخل آن وارد کنید و آی‌پی دستگاه‌تان را ثبت کنید.",
+		"open_link_hint_no_password": "لینک را باز کنید و داخل آن دکمهٔ «ثبت آی‌پی من» را بزنید تا آی‌پی دستگاه‌تان ثبت شود.",
+		"register_secret":            "🔑 رمز ثبت آی‌پی (داخل لینک واردش کنید)",
+		"link_title":                 "🔗 <b>اتصال اشتراک</b>",
+		"link_ask":                   "آیدی و توکن اشتراک را با فاصله بفرستید (id token). پیام حذف می‌شود.",
+		"link_ok":                    "✅ اشتراک به حساب شما وصل شد.", "link_bad": "این آیدی/توکن پیدا نشد.",
 		"trial_title": "🧪 <b>تست رایگان</b>",
 		"trial_info":  "%s · %d روز · %s", "trial_start": "🧪 شروع تست رایگان",
 		"reminder":   "⏰ <b>یادآوری انقضا</b>\nاشتراک %s شما تا %d روز دیگر منقضی می‌شود (%s). برای جلوگیری از قطعی، همین حالا تمدید کنید.",
@@ -196,19 +200,33 @@ var salesBotText = map[string]map[string]string{
 		"trial_disabled": "تست در حال حاضر غیرفعال است.",
 		"order_rejected": "❌ <b>سفارش تأیید نشد</b>\nاگر پرداختی انجام داده‌اید، با رسید پرداخت به پشتیبانی پیام بدهید.",
 		"order_code":     "کد سفارش", "per_month": "ماهانه حدود %s",
-		"validity_start":     "اعتبار از زمان ساخت/تمدید اشتراک شروع می‌شود",
-		"resend_receipt":     "🧾 ارسال رسید جدید",
-		"resend_prompt":      "🧾 <b>رسید جدید را بفرستید</b>\nرسید را همین‌جا به‌صورت عکس یا متن ارسال کنید تا سفارش دوباره بررسی شود.",
-		"receipt_resent":     "✅ <b>رسید جدید ثبت شد</b>\nسفارش شما دوباره در صف بررسی است؛ نتیجه همین‌جا اعلام می‌شود.",
-		"resend_limit":       "سقف ارسال رسید جدید برای این سفارش پر شده است؛ از پشتیبانی پیگیری کنید.",
-		"resend_unavailable": "این سفارش در وضعیت ارسال رسید جدید نیست.",
-		"reject_reason":      "دلیل رد",
-		"faq_title":          "❓ <b>سؤالات متداول</b>",
-		"faq_body":           "<b>اعتبار اشتراک از کی شروع می‌شود؟</b>\nاز زمان ساخت یا تمدید اشتراک.\n\n<b>بعد از پرداخت چه می‌شود؟</b>\nرسید بررسی می‌شود و پس از تأیید، لینک اشتراک همین‌جا ارسال می‌شود. وضعیت و کد سفارش در «سفارش‌های من» (داخل اشتراک‌های من) دیده می‌شود.\n\n<b>سفارشم رد شد؛ چه کنم؟</b>\nدلیل رد در پیام ربات نوشته می‌شود؛ با دکمهٔ «ارسال رسید جدید» رسید درست را بفرستید تا دوباره بررسی شود.\n\n<b>لینکم را گم کرده‌ام.</b>\nاز «اشتراک‌های من» دوباره همان لینک و رمز ثبت را بگیرید.\n\n<b>تمدید چطور است؟</b>\nاز دکمهٔ «تمدید» روی اشتراک‌تان؛ قبل از انقضا هم یادآوری با دکمهٔ تمدید می‌آید.",
-		"guide_title":        "📖 <b>آموزش و ثبت IP</b>",
-		"guide_steps":        "۱) لینک اشتراک‌تان را باز کنید.\n۲) داخل لینک، رمز ثبت را وارد کنید (روی کارت تحویل کنار لینک است و در «اشتراک‌های من» هم هست) و روی همان دستگاه/اتصالی که می‌خواهید استفاده کنید، دکمهٔ ثبت IP را بزنید.\n۳) آدرس‌های DNS نمایش‌داده‌شده در لینک را روی دستگاه تنظیم کنید.\nاگر مشکلی بود، به پشتیبانی پیام بدهید.",
-		"dns":                "DNS",
+		"validity_start":          "اعتبار از زمان ساخت/تمدید اشتراک شروع می‌شود",
+		"resend_receipt":          "🧾 ارسال رسید جدید",
+		"resend_prompt":           "🧾 <b>رسید جدید را بفرستید</b>\nرسید را همین‌جا به‌صورت عکس یا متن ارسال کنید تا سفارش دوباره بررسی شود.",
+		"receipt_resent":          "✅ <b>رسید جدید ثبت شد</b>\nسفارش شما دوباره در صف بررسی است؛ نتیجه همین‌جا اعلام می‌شود.",
+		"resend_limit":            "سقف ارسال رسید جدید برای این سفارش پر شده است؛ از پشتیبانی پیگیری کنید.",
+		"resend_unavailable":      "این سفارش در وضعیت ارسال رسید جدید نیست.",
+		"reject_reason":           "دلیل رد",
+		"faq_title":               "❓ <b>سؤالات متداول</b>",
+		"faq_body":                "<b>اعتبار اشتراک از کی شروع می‌شود؟</b>\nاز زمان ساخت یا تمدید اشتراک.\n\n<b>بعد از پرداخت چه می‌شود؟</b>\nرسید بررسی می‌شود و پس از تأیید، لینک اشتراک همین‌جا ارسال می‌شود. وضعیت و کد سفارش در «سفارش‌های من» (داخل اشتراک‌های من) دیده می‌شود.\n\n<b>سفارشم رد شد؛ چه کنم؟</b>\nدلیل رد در پیام ربات نوشته می‌شود؛ با دکمهٔ «ارسال رسید جدید» رسید درست را بفرستید تا دوباره بررسی شود.\n\n<b>لینکم را گم کرده‌ام.</b>\nاز «اشتراک‌های من» دوباره همان لینک و رمز ثبت را بگیرید.\n\n<b>تمدید چطور است؟</b>\nاز دکمهٔ «تمدید» روی اشتراک‌تان؛ قبل از انقضا هم یادآوری با دکمهٔ تمدید می‌آید.",
+		"guide_title":             "📖 <b>آموزش و ثبت IP</b>",
+		"guide_steps":             "۱) لینک اشتراک‌تان را باز کنید.\n۲) داخل لینک، رمز ثبت را وارد کنید (روی کارت تحویل کنار لینک است و در «اشتراک‌های من» هم هست) و روی همان دستگاه/اتصالی که می‌خواهید استفاده کنید، دکمهٔ ثبت IP را بزنید.\n۳) آدرس‌های DNS نمایش‌داده‌شده در لینک را روی دستگاه تنظیم کنید.\nاگر مشکلی بود، به پشتیبانی پیام بدهید.",
+		"guide_steps_no_password": "۱) لینک اشتراک‌تان را باز کنید.\n۲) داخل لینک، روی همان دستگاه/اتصالی که می‌خواهید استفاده کنید، دکمهٔ ثبت IP را بزنید.\n۳) آدرس‌های DNS نمایش‌داده‌شده در لینک را روی دستگاه تنظیم کنید.\nاگر مشکلی بود، به پشتیبانی پیام بدهید.",
+		"faq_body_no_password":    "<b>اعتبار اشتراک از کی شروع می‌شود؟</b>\nاز زمان ساخت یا تمدید اشتراک.\n\n<b>بعد از پرداخت چه می‌شود؟</b>\nرسید بررسی می‌شود و پس از تأیید، لینک اشتراک همین‌جا ارسال می‌شود. وضعیت و کد سفارش در «سفارش‌های من» (داخل اشتراک‌های من) دیده می‌شود.\n\n<b>سفارشم رد شد؛ چه کنم؟</b>\nدلیل رد در پیام ربات نوشته می‌شود؛ با دکمهٔ «ارسال رسید جدید» رسید درست را بفرستید تا دوباره بررسی شود.\n\n<b>لینکم را گم کرده‌ام.</b>\nاز «اشتراک‌های من» دوباره همان لینک را بگیرید.\n\n<b>تمدید چطور است؟</b>\nاز دکمهٔ «تمدید» روی اشتراک‌تان؛ قبل از انقضا هم یادآوری با دکمهٔ تمدید می‌آید.",
+		"dns":                     "DNS",
 	},
+}
+
+// sbTrNoPassword picks the no-password variant of a buyer text
+// when the master opt-in is on (guide/FAQ/delivery hint), so no
+// registration-secret instruction reaches the buyer.
+func (rt *salesBotRuntime) sbTrNoPassword(lang, key string) string {
+	if rt.ws.ipRegisterNoPassword() {
+		if v := sbTr(lang, key+"_no_password"); v != "" {
+			return v
+		}
+	}
+	return sbTr(lang, key)
 }
 
 func sbTr(lang, key string) string {
@@ -2624,7 +2642,7 @@ func sbOrderStatusIcon(status string) string {
 
 func (rt *salesBotRuntime) showFAQ(chatID int64, lang string) {
 	rt.markEffect("faq")
-	body := sbTr(lang, "faq_title") + "\n\n" + sbTr(lang, "faq_body")
+	body := sbTr(lang, "faq_title") + "\n\n" + rt.sbTrNoPassword(lang, "faq_body")
 	// Round 19: the operator's own FAQ text (portal bot_faq ->
 	// scoped shop Texts["faq"]) rides under the built-in body;
 	// it used to be stored and never shown.
@@ -3271,7 +3289,7 @@ func (rt *salesBotRuntime) handleCallback(cb *tgCallback) {
 		rt.decideOrder(chatID, cb, data)
 	case data == "guide":
 		rt.answerCallback(cb.ID, "")
-		rt.presentHTML(chatID, sbTr(lang, "guide_title")+"\n"+sbTr(lang, "guide_steps"),
+		rt.presentHTML(chatID, sbTr(lang, "guide_title")+"\n"+rt.sbTrNoPassword(lang, "guide_steps"),
 			inlineKeyboard(
 				[]map[string]any{kbButton(sbTr(lang, "menu_subs"), "menu:subs"),
 					kbButton(sbTr(lang, "menu_support"), "menu:support")},
@@ -4178,7 +4196,9 @@ func (rt *salesBotRuntime) dnsLines(lang string, dnsClient *database.Client) []s
 // legacy record. "" only when there is no client or the issue
 // failed (the card then omits the line rather than showing blank).
 func (rt *salesBotRuntime) deliveryRegisterSecret(client *database.Client) string {
-	if client == nil {
+	if client == nil || rt.ws.ipRegisterNoPassword() {
+		// No-password mode: no secret is shown, copied or
+		// issued for delivery/mini-app surfaces.
 		return ""
 	}
 	if client.RegisterSecret != "" {
@@ -4239,7 +4259,7 @@ func (rt *salesBotRuntime) deliveryText(lang, titleKey, profile string, months, 
 		lines = append(lines, "", "🌐 DNS")
 		lines = append(lines, dns...)
 	}
-	lines = append(lines, "", sbTr(lang, "open_link_hint"))
+	lines = append(lines, "", rt.sbTrNoPassword(lang, "open_link_hint"))
 	return strings.Join(lines, "\n"), link
 }
 

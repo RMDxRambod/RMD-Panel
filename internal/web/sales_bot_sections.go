@@ -281,16 +281,22 @@ func (rt *salesBotRuntime) showSectionEducation(chatID int64, lang, section stri
 		rt.presentHTML(chatID, body, inlineKeyboard(sbMainRow(lang)))
 		return
 	}
+	step2FA := "۲) داخل لینک، رمز ثبت آی‌پی را وارد کنید و روی همان دستگاه و اینترنتی که می‌خواهید بازی کنید، دکمهٔ «ثبت آی‌پی» را بزنید.\n"
+	step2EN := "2) Inside the link, enter your IP-registration secret and tap Register IP on the same device and connection you play on.\n"
+	if rt.ws.ipRegisterNoPassword() {
+		step2FA = "۲) داخل لینک، روی همان دستگاه و اینترنتی که می‌خواهید بازی کنید، دکمهٔ «ثبت آی‌پی» را بزنید.\n"
+		step2EN = "2) Inside the link, tap Register IP on the same device and connection you play on.\n"
+	}
 	body := shopText(lang,
 		"📚 <b>آموزش استفاده از اشتراک DNS</b>\n\n"+
 			"۱) لینک اشتراک‌تان را باز کنید؛ روی کارت تحویل و در «اشتراک‌های من» هست.\n"+
-			"۲) داخل لینک، رمز ثبت آی‌پی را وارد کنید و روی همان دستگاه و اینترنتی که می‌خواهید بازی کنید، دکمهٔ «ثبت آی‌پی» را بزنید.\n"+
+			step2FA+
 			"۳) آدرس‌های DNS نمایش‌داده‌شده در لینک (Primary و Secondary) را روی کنسول، موبایل یا کامپیوترتان تنظیم کنید؛ راهنمای هر دستگاه داخل همان لینک آمده است.\n"+
 			"۴) اگر اینترنت یا آی‌پی‌تان عوض شد، دوباره وارد لینک شوید و آی‌پی جدید را ثبت کنید.\n\n"+
 			"اگر جایی گیر کردید، از بخش پشتیبانی همین ربات پیام بدهید.",
 		"📚 <b>How to use your DNS subscription</b>\n\n"+
 			"1) Open your subscription link; it is on the delivery card and under My subscriptions.\n"+
-			"2) Inside the link, enter your IP-registration secret and tap Register IP on the same device and connection you play on.\n"+
+			step2EN+
 			"3) Set the DNS addresses shown in the link (Primary and Secondary) on your console, mobile or PC; per-device steps are inside the link.\n"+
 			"4) If your connection or IP changes, open the link again and register the new IP.\n\n"+
 			"If you get stuck, message support in this bot.")
@@ -332,7 +338,7 @@ func (rt *salesBotRuntime) showSectionFAQ(chatID int64, lang, section string) {
 		rt.presentHTML(chatID, body, inlineKeyboard(sbMainRow(lang)))
 		return
 	}
-	body := sbTr(lang, "faq_title") + "\n\n" + sbTr(lang, "faq_body")
+	body := sbTr(lang, "faq_title") + "\n\n" + rt.sbTrNoPassword(lang, "faq_body")
 	if faq := strings.TrimSpace(rt.shop().Texts["faq"]); faq != "" {
 		body += "\n\n" + sbEsc(faq)
 	}

@@ -706,6 +706,7 @@ func (ws *WebServer) gatewayConfigErrBoundary(g *database.Gateway, now int64) (m
 	tenants := []map[string]any{}
 	allUsers := []map[string]any{}
 	planDefs := map[string][]string{}
+	ipNoPassword := ws.ipRegisterNoPassword()
 	rules := ws.loadRulesConfig()
 	// Preset category toggles ride in every tenant (round 4):
 	// without them an external node never saw a toggle change —
@@ -871,6 +872,7 @@ func (ws *WebServer) gatewayConfigErrBoundary(g *database.Gateway, now int64) (m
 				"enabled": node.Enabled, "effective_enabled": enabled && node.Enabled,
 				"plan": "gaming", "sni_domains": sni,
 				"registered_user_ips": regIPs, "users": users,
+				"ip_register_no_password": ipNoPassword,
 			})
 			domain := ""
 			if len(sni) > 0 {
@@ -882,6 +884,14 @@ func (ws *WebServer) gatewayConfigErrBoundary(g *database.Gateway, now int64) (m
 				"allowed_plans": []string{"gaming"}, "plan_definitions": planDefs,
 				"allow_all": false, "rules": presetRules, "custom_blocked": customBlocked,
 				"custom_direct": customDirect, "clients": tenantClients,
+				// Node-level registered IPs/CIDRs ride the tenant
+				// itself (not only nodes[]): the node authorizes
+				// matching sources for THIS tenant only.
+				"registered_user_ips": regIPs,
+				// Master opt-in rides the tenant so the node
+				// portal registers by token alone and shows
+				// no secret field/text (per panel/tenant).
+				"ip_register_no_password": ipNoPassword,
 			})
 		}
 	}
@@ -905,7 +915,8 @@ func (ws *WebServer) gatewayConfigErrBoundary(g *database.Gateway, now int64) (m
 			"plan_definitions_synced": approved,
 		},
 		"nodes": nodes, "tenants": tenants, "plans": plans,
-		"plan_definitions": planDefs, "users": allUsers,
+		"ip_register_no_password": ipNoPassword,
+		"plan_definitions":        planDefs, "users": allUsers,
 		"transports": map[string]any{
 			"doh_enabled": boolOrDefault(g.DoHEnabled, true),
 			"dot_enabled": boolOrDefault(g.DoTEnabled, true),
@@ -2817,6 +2828,20 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		if !g.Enabled {
 			return nil, fmt.Errorf("این نود غیرفعال است؛ اول آن را فعال کنید، بعد آپدیت بخواهید. چیزی تغییر نکرد")
 		}
+		if needsMultiPanelUpdateBootstrap(g) {
+			// Round 21 bootstrap: this shared node's binary
+			// ignores panel-pushed updates. The reinstall
+			// directive (same token) is the path it accepts;
+			// it installs the official latest binary and
+			// preserves every panel connection. No server
+			// access and no operator text needed.
+			g.UpdateVersion, g.UpdateURL, g.UpdateSHA256 = "", "", ""
+			g.UpdateStatus = "shared gateway: updating via same-token reinstall (official latest, all panels preserved)"
+			if err := ws.requestGatewayReinstall(g, false, now); err != nil {
+				return nil, err
+			}
+			break
+		}
 		if g.Arch != "amd64" && g.Arch != "arm64" {
 			return nil, fmt.Errorf("معماری این نود هنوز مشخص نیست؛ منتظر اتصال نود بمانید یا از فرم دستی استفاده کنید")
 		}
@@ -2830,6 +2855,14 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		url, _ := in["update_url"].(string)
 		sha, _ := in["update_sha256"].(string)
 		sha = strings.ToLower(strings.TrimSpace(sha))
+		if version != "" && needsMultiPanelUpdateBootstrap(g) {
+			g.UpdateVersion, g.UpdateURL, g.UpdateSHA256 = "", "", ""
+			g.UpdateStatus = "shared gateway: updating via same-token reinstall (official latest, all panels preserved)"
+			if err := ws.requestGatewayReinstall(g, false, now); err != nil {
+				return nil, err
+			}
+			break
+		}
 		if version != "" || url != "" || sha != "" {
 			if !g.Enabled {
 				return nil, fmt.Errorf("این نود غیرفعال است؛ اول آن را فعال کنید، بعد آپدیت بخواهید. چیزی تغییر نکرد")

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,15 @@ type routingTable struct {
 	// unknown-address path does not scan every tenant either.
 	// nil = not built (scan fallback); empty = built, none.
 	allowAllIDs []string
+	// registeredIDs precomputes tenants carrying a node-level
+	// registered IP/CIDR list: a CIDR match cannot be indexed by
+	// exact address, so route() examines these tenants (each
+	// verified against its current snapshot) in addition to the
+	// byIP candidates. nil with a built byIP = none.
+	registeredIDs []string
+	// orderPos is each key's index in order, for merging the
+	// byIP and registeredIDs candidate lists deterministically.
+	orderPos map[string]int
 }
 
 // globalRateLimiter is a token bucket bounding aggregate
@@ -166,6 +176,12 @@ const (
 //     direct names at all.
 //   - Registered only under disabled tenants: refused as disabled; it
 //     never falls through to another tenant's allow_all/default.
+//   - A node-level registered IP/CIDR (logical-node list) routes to
+//     its tenant only when NO tenant holds a real subscriber
+//     account for the address: existing subscriber routing is
+//     untouched, and a broad CIDR can neither steal nor ambiguously
+//     block another tenant's subscriber. Several registered-IP
+//     tenants disambiguate exactly like shared subscriber addresses.
 //   - Registered nowhere: the configured default tenant, else a single
 //     enabled allow_all tenant, else refused. Several allow_all tenants
 //     with no default is ambiguous by construction and refuses.
@@ -176,6 +192,29 @@ const (
 // never stalls routing for the others. The returned state
 // is the exact snapshot the decision was made from; callers
 // serve through its handler/matcher.
+// mergeCandidateIDs unions two candidate lists (both in table
+// order) preserving that order, without duplicates.
+func mergeCandidateIDs(a, b []string, pos map[string]int) []string {
+	if len(b) == 0 {
+		return a
+	}
+	if len(a) == 0 {
+		return b
+	}
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, id := range append(append([]string{}, a...), b...) {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if pos != nil {
+		sort.Slice(out, func(i, j int) bool { return pos[out[i]] < pos[out[j]] })
+	}
+	return out
+}
+
 func (rt *routingTable) route(ip, domain string) (*tenantRuntime, *tenantState, routeOutcome) {
 	if rt == nil {
 		return nil, nil, routeUnknown
@@ -186,12 +225,14 @@ func (rt *routingTable) route(ip, domain string) (*tenantRuntime, *tenantState, 
 		client *database.Client
 	}
 	var enabled, disabled []candidate
+	var regEnabled, regDisabled []candidate
 	// IP index first (round 12): only tenants that may own
 	// this address are examined, each verified against its
-	// current snapshot. Unknown addresses touch no tenant.
+	// current snapshot. Unknown addresses touch no tenant
+	// beyond the (usually empty) registered-IP list.
 	candidateIDs := rt.order
 	if rt.byIP != nil {
-		candidateIDs = rt.byIP[ip]
+		candidateIDs = mergeCandidateIDs(rt.byIP[ip], rt.registeredIDs, rt.orderPos)
 	}
 	for _, id := range candidateIDs {
 		t := rt.tenants[id]
@@ -199,15 +240,28 @@ func (rt *routingTable) route(ip, domain string) (*tenantRuntime, *tenantState, 
 			continue
 		}
 		st := t.loadState()
-		c := registeredClientInState(st, ip)
-		if c == nil {
+		if c := registeredClientInState(st, ip); c != nil {
+			if t.servableState(st) {
+				enabled = append(enabled, candidate{t, st, c})
+			} else {
+				disabled = append(disabled, candidate{t, st, c})
+			}
 			continue
 		}
-		if t.servableState(st) {
-			enabled = append(enabled, candidate{t, st, c})
-		} else {
-			disabled = append(disabled, candidate{t, st, c})
+		if st.registeredIPMatches(ip) {
+			c := t.syntheticRegisteredClient(st, ip)
+			if t.servableState(st) {
+				regEnabled = append(regEnabled, candidate{t, st, c})
+			} else {
+				regDisabled = append(regDisabled, candidate{t, st, c})
+			}
 		}
+	}
+	// Subscriber tier wins whole: registered-IP candidates are
+	// considered only when no tenant holds the address as a
+	// subscriber (enabled or disabled).
+	if len(enabled) == 0 && len(disabled) == 0 {
+		enabled, disabled = regEnabled, regDisabled
 	}
 	switch {
 	case len(enabled) == 1:
@@ -428,6 +482,9 @@ func (h *dohHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		raw = decoded
 	case http.MethodPost:
+		// Round 21: bound the body read; a drip-fed body held a
+		// slot of the 512-connection HTTPS cap forever.
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(10 * time.Second))
 		body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
 		if err != nil {
 			http.Error(w, "Failed to read request body", http.StatusBadRequest)
@@ -483,7 +540,7 @@ func (a *Agent) Route(clientIP, hostname string, isTLS bool, listenPort int) (*p
 	routeMatcher := state.matcher
 	return &proxy.Route{
 		TenantID: tenant.id,
-		Access:   tenant.clients,
+		Access:   tenantAccess{tenant},
 		ClientDomainAllowed: func(c *database.Client, host string) bool {
 			action, _ := routeMatcher.MatchForClientProfile(host, c.ProfilePlan, c.CustomPolicies)
 			return action == matcher.ActionProxy

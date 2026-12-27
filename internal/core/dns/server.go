@@ -161,13 +161,16 @@ func NewServer(
 	if dohPort == 0 {
 		dohPort = 8443
 	}
+	// Round 21: a negative port disables that listener outright
+	// (--disable-extra-ports); it must never bind 853/8443.
+	dotWanted, dohWanted := dotPort > 0, dohPort > 0
 	if bindHost == "" {
 		bindHost = "0.0.0.0"
 	}
 
 	return &Server{
-		dohWanted: true,
-		dotWanted: true,
+		dohWanted: dohWanted,
+		dotWanted: dotWanted,
 		handler:   h,
 		tlsConfig: tlsCfg,
 		webMux:    webMux,

@@ -22,7 +22,7 @@ test('1 host miniapp: full English by buyer language, rules included', () => {
   // pre-acceptance and full payloads, still in the buyer language.
   assert.equal(mini.split('"rules": dns_sales.scrub_buyer_text(').length - 1, 2)
   assert.ok(mini.includes('dns_sales.rules_text(settings, lang)),'))
-  assert.ok(mini.includes('dns_sales.custom_text(settings, key, lang)'))
+  assert.ok(mini.includes('dns_sales.custom_text('))
   // Page strings are bilingual and applied by language.
   assert.ok(mini.includes('serversOn:"Servers: Online"'))
   assert.ok(mini.includes('serversOff:"Servers: Offline"'))

@@ -515,6 +515,101 @@ func validateShopImages(in salesShopConfig) error {
 	return nil
 }
 
+// normalizeCouponForSave is the one coupon rule set, shared by
+// coupon_save and backup_restore: code shape, kind, value range,
+// non-negative counters/limits, and for gift codes (money) a
+// total-use cap of at least 1 with per_user_limit forced to 1.
+// It normalises in place; an error means reject, store nothing.
+func normalizeCouponForSave(in *salesCoupon) error {
+	in.Code = normalizeCouponCode(in.Code)
+	if !couponCodeOK(in.Code) {
+		return fmt.Errorf("code must be 3-32 chars A-Z 0-9 - _")
+	}
+	if in.Kind != "percent" && in.Kind != "fixed" && in.Kind != "gift" {
+		return fmt.Errorf("unknown coupon kind")
+	}
+	if in.Value <= 0 || (in.Kind == "percent" && in.Value > 100) {
+		return fmt.Errorf("invalid coupon value")
+	}
+	if in.MaxUses < 0 || in.PerUserLimit < 0 || in.UsedCount < 0 ||
+		in.MinAmount < 0 || in.ExpiresAt < 0 || in.CreatedAt < 0 {
+		return fmt.Errorf("invalid coupon limits")
+	}
+	for _, n := range in.UsedBy {
+		if n < 0 {
+			return fmt.Errorf("invalid coupon limits")
+		}
+	}
+	if in.Kind == "gift" {
+		// A gift code is money: never mint/restore an unlimited
+		// one. Same rule as the bot admin flow.
+		if in.MaxUses < 1 {
+			in.MaxUses = 1
+		}
+		in.PerUserLimit = 1
+	}
+	return nil
+}
+
+// validateShopConfigForSave is the shop-config rule set shared by
+// save_shop and backup_restore: percent ranges, image bounds and
+// extra_admins (positive Telegram ids, de-duplicated, capped so a
+// restored list cannot grow the alert fan-out without bound).
+// Caller preserves server-owned fields and calls ensure() first,
+// exactly like save_shop always did.
+func validateShopConfigForSave(in *salesShopConfig) error {
+	if in.ReferralPercent < 0 || in.ReferralPercent > 100 ||
+		in.CampaignPercent < 0 || in.CampaignPercent > 100 ||
+		in.FirstBuyPercent < 0 || in.FirstBuyPercent > 100 ||
+		in.CardCashbackPercent < 0 || in.CardCashbackPercent > 100 {
+		return fmt.Errorf("percent out of range")
+	}
+	if len(in.ExtraAdmins) > 1000 {
+		return fmt.Errorf("too many extra admins (max 1000)")
+	}
+	seen := map[int64]bool{}
+	admins := in.ExtraAdmins[:0]
+	for _, id := range in.ExtraAdmins {
+		if id <= 0 {
+			return fmt.Errorf("extra admin id must be positive")
+		}
+		if !seen[id] {
+			seen[id] = true
+			admins = append(admins, id)
+		}
+	}
+	in.ExtraAdmins = admins
+	return validateShopImages(*in)
+}
+
+// validateJoinChannelsForSave canonicalises join channels and
+// live-tests new/changed ones (bot must resolve + be admin),
+// shared by save_shop and backup_restore. Unchanged channels are
+// not re-tested, so an unrelated save/restore is never blocked by
+// a Telegram outage.
+func validateJoinChannelsForSave(rt *salesBotRuntime, existing []salesJoinChannel, in *salesShopConfig) error {
+	existingJoin := map[string]bool{}
+	for _, ch := range existing {
+		if canonical, err := normalizeJoinChat(ch.Chat); err == nil {
+			existingJoin[strings.ToLower(canonical)] = true
+		}
+	}
+	for i := range in.JoinChannels {
+		canonical, err := normalizeJoinChat(in.JoinChannels[i].Chat)
+		if err != nil {
+			return fmt.Errorf("کانال اجباری «%s» معتبر نیست: %s — شناسه عددی کانال (مثل -1001234567890) یا یوزرنیم (@name) وارد کنید و ربات را ادمین کانال کنید.", in.JoinChannels[i].Chat, err.Error())
+		}
+		in.JoinChannels[i].Chat = canonical
+		if existingJoin[strings.ToLower(canonical)] {
+			continue
+		}
+		if ok, detail := rt.testJoinChannel(in.JoinChannels[i]); !ok {
+			return fmt.Errorf("کانال اجباری «%s» ذخیره نشد: %s", canonical, detail)
+		}
+	}
+	return nil
+}
+
 // salesPanelDo runs one panel action. Caller holds salesBotMu.
 func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (any, error) {
 	bot, err := ws.loadSalesBotErr()
@@ -547,39 +642,13 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		in.LastCapAlertAt = shop.LastCapAlertAt
 		in.BulkRuns = shop.BulkRuns
 		in.ensure()
-		if in.ReferralPercent < 0 || in.ReferralPercent > 100 ||
-			in.CampaignPercent < 0 || in.CampaignPercent > 100 ||
-			in.FirstBuyPercent < 0 || in.FirstBuyPercent > 100 ||
-			in.CardCashbackPercent < 0 || in.CardCashbackPercent > 100 {
-			return nil, fmt.Errorf("percent out of range")
-		}
-		if err := validateShopImages(in); err != nil {
+		if err := validateShopConfigForSave(&in); err != nil {
 			return nil, err
 		}
 		// Join channels are validated and canonicalised at save
-		// time, not discovered by a locked-out buyer: a new or
-		// changed channel must resolve and the bot must be its
-		// admin, otherwise the save is refused with the reason.
-		// Unchanged channels are not re-tested, so an unrelated
-		// shop edit is never blocked by a Telegram outage.
-		existingJoin := map[string]bool{}
-		for _, ch := range shop.JoinChannels {
-			if canonical, err := normalizeJoinChat(ch.Chat); err == nil {
-				existingJoin[strings.ToLower(canonical)] = true
-			}
-		}
-		for i := range in.JoinChannels {
-			canonical, err := normalizeJoinChat(in.JoinChannels[i].Chat)
-			if err != nil {
-				return nil, fmt.Errorf("کانال اجباری «%s» معتبر نیست: %s — شناسه عددی کانال (مثل -1001234567890) یا یوزرنیم (@name) وارد کنید و ربات را ادمین کانال کنید.", in.JoinChannels[i].Chat, err.Error())
-			}
-			in.JoinChannels[i].Chat = canonical
-			if existingJoin[strings.ToLower(canonical)] {
-				continue
-			}
-			if ok, detail := rt.testJoinChannel(in.JoinChannels[i]); !ok {
-				return nil, fmt.Errorf("کانال اجباری «%s» ذخیره نشد: %s", canonical, detail)
-			}
+		// time, not discovered by a locked-out buyer.
+		if err := validateJoinChannelsForSave(rt, shop.JoinChannels, &in); err != nil {
+			return nil, err
 		}
 		st.Shop = in
 		if err := save(); err != nil {
@@ -671,24 +740,8 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if err := decodeInto(req.Data, &in); err != nil {
 			return nil, err
 		}
-		in.Code = normalizeCouponCode(in.Code)
-		if !couponCodeOK(in.Code) {
-			return nil, fmt.Errorf("code must be 3-32 chars A-Z 0-9 - _")
-		}
-		if in.Kind != "percent" && in.Kind != "fixed" && in.Kind != "gift" {
-			return nil, fmt.Errorf("unknown coupon kind")
-		}
-		if in.Value <= 0 || (in.Kind == "percent" && in.Value > 100) {
-			return nil, fmt.Errorf("invalid coupon value")
-		}
-		if in.Kind == "gift" {
-			// A gift code is money (round 9): the web panel must not
-			// mint an unlimited one. Same rule as the bot admin flow:
-			// at least one total use cap and one redemption per user.
-			if in.MaxUses < 1 {
-				in.MaxUses = 1
-			}
-			in.PerUserLimit = 1
+		if err := normalizeCouponForSave(&in); err != nil {
+			return nil, err
 		}
 		if old, ok := st.Coupons[in.Code]; ok {
 			in.UsedCount, in.UsedBy, in.CreatedAt = old.UsedCount, old.UsedBy, old.CreatedAt
@@ -1027,9 +1080,10 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if t.Status == "closed" {
 			return nil, panelErr(http.StatusConflict, "ticket is closed")
 		}
-		t.Messages = append(t.Messages, salesTicketMsg{From: "admin", Text: strings.TrimSpace(in.Text), At: rt.now})
+		if err := appendTicketMessage(t, "admin", strings.TrimSpace(in.Text), rt.now); err != nil {
+			return nil, panelErr(http.StatusTooManyRequests, "ticket message limit reached")
+		}
 		t.Status = "answered"
-		t.UpdatedAt = rt.now
 		if err := save(); err != nil {
 			return nil, err
 		}
@@ -1275,40 +1329,38 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if !in.Confirm || in.Format != "RMD-SALES-BACKUP-1" {
 			return nil, fmt.Errorf("not an RMD sales backup or not confirmed")
 		}
-		if in.Shop != nil {
-			if err := validateShopImages(*in.Shop); err != nil {
-				return nil, err
-			}
-		}
-		if in.Plans != nil {
-			allowed, _ := ws.allowedPlans()
-			plans, err := service.ValidateSalesPlans(in.Plans, allowed)
-			if err != nil {
-				return nil, err
-			}
-			bot.Plans = plans
-			bot.PlansUpdatedAt = rt.now
-			if err := ws.saveSalesBot(bot); err != nil {
-				return nil, err
-			}
-		}
 		if in.Plans == nil && in.Shop == nil && in.Coupons == nil {
 			return nil, fmt.Errorf("backup contains nothing to restore")
 		}
-		restoredCoupons := 0
+		// Validate/normalise EVERYTHING under the same rules as
+		// the individual saves (plans, save_shop, coupon_save)
+		// before mutating anything: a bad coupon or shop config
+		// must not leave a half-restored backup behind.
+		var plans []service.SalesPlan
+		if in.Plans != nil {
+			allowed, _ := ws.allowedPlans()
+			validated, err := service.ValidateSalesPlans(in.Plans, allowed)
+			if err != nil {
+				return nil, err
+			}
+			plans = validated
+		}
+		var nextCoupons map[string]*salesCoupon
 		if in.Coupons != nil {
-			next := map[string]*salesCoupon{}
+			nextCoupons = map[string]*salesCoupon{}
 			for _, c := range in.Coupons {
-				if c != nil && couponCodeOK(normalizeCouponCode(c.Code)) {
-					c.Code = normalizeCouponCode(c.Code)
-					next[c.Code] = c
-					restoredCoupons++
+				if c == nil {
+					return nil, fmt.Errorf("invalid coupon in backup")
 				}
+				cp := *c
+				if err := normalizeCouponForSave(&cp); err != nil {
+					return nil, fmt.Errorf("invalid coupon %q in backup: %w", c.Code, err)
+				}
+				if _, dup := nextCoupons[cp.Code]; dup {
+					return nil, fmt.Errorf("duplicate coupon %q in backup", cp.Code)
+				}
+				nextCoupons[cp.Code] = &cp
 			}
-			if len(in.Coupons) > 0 && restoredCoupons == 0 {
-				return nil, fmt.Errorf("no valid coupons in backup")
-			}
-			st.Coupons = next
 		}
 		if in.Shop != nil {
 			in.Shop.Gateways = shop.Gateways
@@ -1317,6 +1369,27 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			in.Shop.LastCapAlertAt = shop.LastCapAlertAt
 			in.Shop.BulkRuns = shop.BulkRuns
 			in.Shop.ensure()
+			if err := validateShopConfigForSave(in.Shop); err != nil {
+				return nil, err
+			}
+			if err := validateJoinChannelsForSave(rt, shop.JoinChannels, in.Shop); err != nil {
+				return nil, err
+			}
+		}
+		// All valid: apply.
+		if plans != nil {
+			bot.Plans = plans
+			bot.PlansUpdatedAt = rt.now
+			if err := ws.saveSalesBot(bot); err != nil {
+				return nil, err
+			}
+		}
+		restoredCoupons := 0
+		if nextCoupons != nil {
+			st.Coupons = nextCoupons
+			restoredCoupons = len(nextCoupons)
+		}
+		if in.Shop != nil {
 			st.Shop = *in.Shop
 		}
 		if err := save(); err != nil {

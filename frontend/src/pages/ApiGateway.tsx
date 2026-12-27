@@ -3,7 +3,7 @@ import { Alert, App, Button, Card, Input, InputNumber, Modal, Select, Space, Swi
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ADMIN_BASE, friendlyApiError, post, request } from '../api/client'
+import { ADMIN_BASE, api, friendlyApiError, getToken, post, request } from '../api/client'
 import type { PanelConfig } from '../api/types'
 import CopyButton from '../components/CopyButton'
 import { LoadError } from '../components/ui'
@@ -71,7 +71,7 @@ echo curl_exec($ch);`,
 }
 
 export default function ApiGateway() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const { message, modal } = App.useApp()
   const qc = useQueryClient()
   const { data: cfg, error, refetch } = useConfig()
@@ -113,6 +113,35 @@ export default function ApiGateway() {
   const code = snippets(base, origin, 'YOUR_API_KEY')
   const realCode = code
 
+  // Local bind (the default): the public docs URLs 403 for a
+  // remote admin and a plain new-tab link cannot carry the
+  // localStorage session token, so fetch the guide/spec through
+  // the authenticated panel twins and open the result as a blob.
+  // The token rides the Authorization header only, never the URL,
+  // and the API bind itself is untouched.
+  const openPanelDoc = async (path: string) => {
+    const win = window.open('', '_blank')
+    try {
+      const res = await fetch(api(path), {
+        headers: { Authorization: `Bearer ${getToken()}` },
+      })
+      if (!res.ok) throw new Error(String(res.status))
+      const blob = await res.blob()
+      const url = URL.createObjectURL(blob)
+      if (win) {
+        win.opener = null
+        win.location.href = url
+      } else {
+        window.location.href = url
+      }
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    } catch {
+      win?.close()
+      void message.error(t('api.docsOpenFailed'))
+    }
+  }
+  const docsLang = i18n.language === 'fa' ? 'fa' : 'en'
+
   const onToggle = (want: boolean) => {
     if (!want) return bind.mutate('127.0.0.1')
     if (!hasDomain) return void message.error(t('api.bindNeedsDomain'))
@@ -136,21 +165,48 @@ export default function ApiGateway() {
       </div>
 
       <div className="card-columns">
-      <Card loading={!cfg} title={t('api.docs')} extra={<Button type="primary" icon={<BookOutlined />} href={`${ADMIN_BASE}/api/v1/docs`} target="_blank" rel="noopener noreferrer">{t('api.openDocs')}</Button>}>
+      <Card
+        loading={!cfg}
+        title={t('api.docs')}
+        extra={isPublic
+          ? <Button type="primary" icon={<BookOutlined />} href={`${ADMIN_BASE}/api/v1/docs`} target="_blank" rel="noopener noreferrer">{t('api.openDocs')}</Button>
+          : <Button type="primary" icon={<BookOutlined />} onClick={() => void openPanelDoc(`/api/public-api/docs?lang=${docsLang}`)}>{t('api.openGuide')}</Button>}
+      >
         <Typography.Text type="secondary">{t('api.docsHelp')}</Typography.Text>
+        {!isPublic && (
+          <div style={{ marginTop: 4 }}>
+            <Typography.Text type="secondary">{t('api.docsLocalNote')}</Typography.Text>
+          </div>
+        )}
         <div style={{ marginTop: 8 }}>
           <code dir="ltr" style={{ wordBreak: 'break-all' }}>{base}</code>
         </div>
         <Space wrap style={{ marginTop: 10 }}>
-          <Button href={`${ADMIN_BASE}/api/v2/docs?lang=fa`} target="_blank" rel="noopener noreferrer">
-            راهنمای فارسی API
-          </Button>
-          <Button href={`${ADMIN_BASE}/api/v2/docs?lang=en`} target="_blank" rel="noopener noreferrer">
-            English API guide
-          </Button>
-          <Button href={`${ADMIN_BASE}/api/v1/openapi.json`} target="_blank" rel="noopener noreferrer">
-            openapi.json
-          </Button>
+          {isPublic ? (
+            <>
+              <Button href={`${ADMIN_BASE}/api/v2/docs?lang=fa`} target="_blank" rel="noopener noreferrer">
+                راهنمای فارسی API
+              </Button>
+              <Button href={`${ADMIN_BASE}/api/v2/docs?lang=en`} target="_blank" rel="noopener noreferrer">
+                English API guide
+              </Button>
+              <Button href={`${ADMIN_BASE}/api/v1/openapi.json`} target="_blank" rel="noopener noreferrer">
+                openapi.json
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button onClick={() => void openPanelDoc('/api/public-api/docs?lang=fa')}>
+                راهنمای فارسی API
+              </Button>
+              <Button onClick={() => void openPanelDoc('/api/public-api/docs?lang=en')}>
+                English API guide
+              </Button>
+              <Button onClick={() => void openPanelDoc('/api/public-api/openapi.json')}>
+                openapi.json
+              </Button>
+            </>
+          )}
         </Space>
       </Card>
 

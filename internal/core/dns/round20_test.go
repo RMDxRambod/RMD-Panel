@@ -81,7 +81,7 @@ func TestRound20PreRateLimitedAndCanonicalBucket(t *testing.T) {
 	h := NewHandler(&dummyAccess{}, c, matcher.NewMatcher(),
 		upstream.NewUpstreamPool([]string{"1.1.1.1:53"}, 2*time.Second, true, ""),
 		nil, "198.51.100.1")
-	h.limiter = limiterAt(1, newFakeClock())
+	h.limiter.Store(limiterAt(1, newFakeClock()))
 	const ip = "203.0.113.40"
 	req := new(dns.Msg)
 	req.SetQuestion("playvalorant.com.", dns.TypeA)
