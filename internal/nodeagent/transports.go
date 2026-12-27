@@ -285,6 +285,14 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 		}
 		conn.transportsErr = strings.Join(errs, "; ")
 		a.transportsErr = conn.transportsErr
+		// Round 24: persist the union desired state and ask the
+		// root helper to open TCP 853/8443 (the daemon itself is
+		// unprivileged). Only on an actual enable transition is
+		// not enough — a reboot/firewall reset needs the request
+		// re-issued, and the helper side is idempotent.
+		if !a.cfg.TransportsDisabled {
+			a.persistTransportsDesired(dohOn, dotOn)
+		}
 	}
 	domain := strings.ToLower(strings.TrimSpace(t.ACMEDomain))
 	if domain == "" {
@@ -771,6 +779,20 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 		rep.ProbeCheckedAt, rep.ProbeError = probe.CheckedAt, probe.Error
 		if probe.Error != "" && rep.Error == "" {
 			rep.Error = probe.Error
+		}
+	}
+	if a.cfg != nil {
+		fw := a.cfg.loadFirewallStatus()
+		rep.FirewallOK = fw.OK
+		rep.FirewallError = fw.Error
+		if fw.OK && fw.CheckedAt > a.firewallSeenAt {
+			a.firewallSeenAt = fw.CheckedAt
+			if a.dnsServer != nil {
+				a.dnsServer.KickTransportProbe()
+			}
+		}
+		if fw.Error != "" && rep.Error == "" {
+			rep.Error = fw.Error
 		}
 	}
 	// Ready only with a valid, unexpired certificate: an expired

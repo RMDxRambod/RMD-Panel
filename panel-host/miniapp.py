@@ -1945,6 +1945,7 @@ class MiniApp:
                     wallet_amount=w,
                     discount_code=code, discount_off=off))
         if name == "wallet/charge":
+            self._join_gate(conn, settings, user)
             cfg = settings.get("config") or {}
             if not dns_sales.feature_on(settings, "wallet"):
                 raise MiniAppError("کیف پول فعلاً غیرفعال است.")

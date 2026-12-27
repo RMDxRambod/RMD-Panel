@@ -185,7 +185,11 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 			!(resellerOwned && mustHostname(override) == ws.rawResellerSubDomain(client)) {
 			out.DoHURL = override
 		} else if out.DoHReady {
-			out.DoHURL = dohURLForHost(host, 8443)
+			dohPort := g.DoHPort
+			if dohPort < 1 || dohPort > 65535 {
+				dohPort = 8443
+			}
+			out.DoHURL = dohURLForHost(host, dohPort)
 		}
 		return out
 	}

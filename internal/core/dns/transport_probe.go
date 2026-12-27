@@ -234,6 +234,10 @@ func (s *Server) stopTransportProbeLoop() {
 	}
 }
 
+// KickTransportProbe re-checks soon after an external change
+// (round 24: the root helper just opened the firewall).
+func (s *Server) KickTransportProbe() { s.kickTransportProbe() }
+
 // kickTransportProbe re-checks soon after a listener/certificate
 // change instead of waiting for the minute tick.
 func (s *Server) kickTransportProbe() {

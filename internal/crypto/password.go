@@ -115,6 +115,12 @@ func hashPasswordWith(plaintext string, iterations int, salt []byte) (string, er
 		pbkdf2Scheme, iterations, enc.EncodeToString(salt), enc.EncodeToString(key)), nil
 }
 
+// DummyPasswordVerifier is a well-formed verifier at the
+// production cost that matches no password. Login paths verify
+// against it for unknown/disabled names so the KDF always runs
+// and timing does not enumerate users (round 24).
+const DummyPasswordVerifier = "pbkdf2-sha256$600000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
 // IsPasswordHash reports whether stored is an encoded hash produced by
 // HashPassword rather than a legacy plaintext password. It is the migration
 // signal: anything that is not a hash still needs converting.

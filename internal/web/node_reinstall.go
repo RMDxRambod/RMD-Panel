@@ -321,6 +321,15 @@ func applyReinstallReport(g *database.Gateway, rep *nodeReinstallReport, now int
 // connection and tenant preserved, installer rollback.
 const multiPanelUpdateBootstrapVersion = "1.0.71"
 
+// firewallBootstrapVersion is the first node release whose
+// installer/root helper opens TCP 853/8443 itself (round 24).
+// A staged binary swap is applied by the OLD binary, so an
+// older node can only gain the firewall-opening installer and
+// helper through the same-token reinstall directive; the panel
+// update button therefore bootstraps every older external node
+// that way (identity, token, users and time preserved).
+const firewallBootstrapVersion = "1.0.74"
+
 func nodeVersionOlderThan(version, floor string) bool {
 	parse := func(v string) ([3]int, bool) {
 		var out [3]int
@@ -360,6 +369,9 @@ func needsMultiPanelUpdateBootstrap(g *database.Gateway) bool {
 		return false
 	}
 	if strings.Contains(g.UpdateStatus, "operator-managed") {
+		return true
+	}
+	if nodeVersionOlderThan(g.Version, firewallBootstrapVersion) {
 		return true
 	}
 	return g.TransportShared &&

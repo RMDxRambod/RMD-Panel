@@ -30,14 +30,17 @@ var updateUnitPattern = regexp.MustCompile(`^rmd-node-[A-Za-z0-9][A-Za-z0-9._-]{
 type updateRunner func(ctx context.Context, name string, args ...string) error
 
 type stagedUpdateApplier struct {
-	cfg        *InstanceConfig
-	unit       string
-	binaryPath string
-	shaRecord  string
-	run        updateRunner
-	healthWait time.Duration
-	sleep      func(time.Duration)
-	now        func() time.Time
+	// ensureFirewall (round 24) opens TCP 853/8443 after a
+	// healthy update and on helper boot; nil in unit tests.
+	ensureFirewall func(ctx context.Context, cfg *InstanceConfig) error
+	cfg            *InstanceConfig
+	unit           string
+	binaryPath     string
+	shaRecord      string
+	run            updateRunner
+	healthWait     time.Duration
+	sleep          func(time.Duration)
+	now            func() time.Time
 }
 
 func defaultUpdateRunner(ctx context.Context, name string, args ...string) error {
@@ -94,11 +97,22 @@ func ApplyStagedUpdate(cfg *InstanceConfig, unit string) error {
 		}
 	}
 	a := &stagedUpdateApplier{
-		cfg: cfg, unit: unit, binaryPath: exe, shaRecord: shaRecord,
+		ensureFirewall: EnsureTransportFirewall,
+		cfg:            cfg, unit: unit, binaryPath: exe, shaRecord: shaRecord,
 		run: defaultUpdateRunner, healthWait: 45 * time.Second,
 		sleep: time.Sleep, now: time.Now,
 	}
 	return a.apply(context.Background())
+}
+
+// openTransportFirewall is best-effort at the update layer: a
+// firewall failure never rolls back a healthy binary, but it is
+// persisted by EnsureTransportFirewall and reported to the
+// panel, and the public probe keeps ready honest.
+func (a *stagedUpdateApplier) openTransportFirewall(ctx context.Context) {
+	if a.ensureFirewall != nil {
+		_ = a.ensureFirewall(ctx, a.cfg)
+	}
 }
 
 func (a *stagedUpdateApplier) apply(ctx context.Context) error {
@@ -134,7 +148,11 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 	metaRaw, err := readStateFileBounded(a.cfg.stagedUpdateMeta(), 64<<10)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil // path unit fired with nothing staged
+			// Helper boot / firewall request: no update staged,
+			// but the exact DoT/DoH ports still get ensured so a
+			// reboot or firewall reset self-heals.
+			a.openTransportFirewall(ctx)
+			return nil
 		}
 		// Oversized/non-regular/unreadable meta can never become
 		// valid by retrying; park it instead of looping.
@@ -299,6 +317,7 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 		}
 		_ = os.Remove(staged)
 		_ = os.Remove(a.cfg.stagedUpdateMeta())
+		a.openTransportFirewall(ctx)
 		return nil
 	}
 	prev := a.binaryPath + ".prev"
@@ -341,6 +360,7 @@ func (a *stagedUpdateApplier) apply(ctx context.Context) error {
 		}
 		_ = os.Remove(staged)
 		_ = os.Remove(a.cfg.stagedUpdateMeta())
+		a.openTransportFirewall(ctx)
 		return nil
 	} else {
 		healthErr := err

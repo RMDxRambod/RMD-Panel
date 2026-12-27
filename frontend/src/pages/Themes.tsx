@@ -272,7 +272,7 @@ export default function Themes() {
             )}
           </Space>
         </Card>
-        <Card title={L('Imported themes', 'تم‌های واردشده')} loading={themes.isLoading}>
+        <Card title={L('Imported themes', 'تم‌های واردشده')} loading={themes.isLoading} extra={themes.data?.active_id ? <Button size="small" loading={act.isPending} disabled={act.isPending} onClick={() => act.mutate({ action: 'activate', id: '' })}>{L('Back to panel default', 'برگشت به پیش‌فرض پنل')}</Button> : undefined}>
           {themes.error && !themes.data ? (
             <LoadError error={themes.error} onRetry={() => void themes.refetch()} />
           ) : (themes.data?.imported ?? []).length === 0 ? (

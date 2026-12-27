@@ -144,6 +144,8 @@ interface GatewayRow extends NodeReinstallFields, NodeBenchmarkFields {
   dot_running?: boolean
   transports_available?: boolean
   transports_error?: string
+  firewall_ok?: boolean
+  firewall_error?: string
   cert_not_after?: number
   acme_domain?: string
   acme_email?: string
@@ -974,6 +976,7 @@ export function Servers() {
                       {g.cert_not_after ? <Typography.Text type="secondary">{L(f, 'انقضای گواهی', 'Cert expiry')}: {fmtDate(f, new Date(g.cert_not_after * 1000))}</Typography.Text> : null}
                     </Space>
                     {g.transports_error && <Alert type="error" showIcon message={g.transports_error} />}
+                    {g.firewall_error && g.firewall_error !== g.transports_error && <Alert type="error" showIcon message={g.firewall_error} />}
                     <Typography.Text type="secondary">
                       {L(f, 'تغییر DoH/DoT در heartbeat بعدی نود اعمال می‌شود (حداکثر حدود ۳۰ ثانیه وقتی نود آنلاین است). گواهی با ACME روی خود نود صادر می‌شود؛ دامنه باید به IP همان نود اشاره کند. نام میزبان Private DNS فقط با گواهی معتبر و listener فعال تبلیغ می‌شود و مشترک با «تست اتصال DNS» صفحهٔ اشتراک بررسی می‌کند.',
                         'DoH/DoT changes apply on the node\'s next heartbeat (~30s when online). The certificate is issued by ACME on the node itself; the domain must point at that node. The Private DNS hostname is advertised only with a valid certificate and a running listener; subscribers verify with the DNS connection test on their subscription page.')}

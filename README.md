@@ -197,7 +197,7 @@ flowchart TB
 ### Nodes
 - One-time, short-lived join code + admin approval; outbound-only management.
 - Read-only **preflight** for OS, arch, IPs and ports 53/80/443 — conflicts stop the install *before* any change.
-- Safe next to other panels / Sanaei/3x-ui: no stopping other services, no firewall flush, no Docker prune, no global sysctl changes.
+- Safe next to other panels / Sanaei/3x-ui: no stopping other services, no firewall flush (with DoH/DoT on, only inbound TCP 853/8443 rules are added idempotently), no Docker prune, no global sysctl changes.
 - Multiple nodes on one gateway IP, or a dedicated IP per node. Every customer has their own panel, join code, key/credential and data; the gateway only shares ports 53/80/443.
 - Per-instance user, folders, config, logs and systemd unit; resource limits; rollback of its own files only.
 - Heartbeat, health (CPU/RAM/disk), usage reporting, versioned config sync, credential rotation/revocation.

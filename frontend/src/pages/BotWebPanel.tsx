@@ -1156,6 +1156,7 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
   const { p, setPayg, saveAll } = usePayg(ctx)
   const setP = (patch: any) => setPayg({ ...p, ...patch })
   const active = (d.resellers ?? []).filter((r: any) => r.enabled).length
+  const totalPanels = (d.resellers ?? []).length
   const cap = Number(p.panel_sales_cap ?? 0)
   const trialDays = Number(ctx.shop.panel_trial_days ?? 1) || 1
   const trialUsers = Number(ctx.shop.panel_trial_max_users ?? 5) || 5
@@ -1319,7 +1320,7 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
         <Descriptions size="small" column={{ xs: 1, sm: 3 }}>
           <Descriptions.Item label={L('Active panels', 'پنل‌های فعال')}>{active}</Descriptions.Item>
           <Descriptions.Item label={L('Sales cap', 'سقف فروش')}>{cap || L('Unlimited', 'نامحدود')}</Descriptions.Item>
-          <Descriptions.Item label={L('Free slots', 'جای خالی')}>{cap ? Math.max(0, cap - active) : '∞'}</Descriptions.Item>
+          <Descriptions.Item label={L('Free slots', 'جای خالی')}>{cap ? Math.max(0, cap - totalPanels) : '∞'}</Descriptions.Item>
           <Descriptions.Item label={L('Panel products on sale', 'محصول‌های پنل در فروش')}>
             {enabledProducts.length
               ? enabledProducts.map((x) => productLabel(x)).join('، ')

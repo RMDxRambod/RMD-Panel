@@ -504,8 +504,8 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success":              true,
 		"already_bound":        alreadyPresent,
-		"bound_ip":             bindIP,
-		"detected_ip":          clientIP,
+		"bound_ip":             normalizeIPString(bindIP),
+		"detected_ip":          normalizeIPString(clientIP),
 		"server_dns":           dnsPrimary,
 		"server_dns_secondary": dnsSecondary,
 		"dns_pair_status":      dnsPairStatus(dnsPrimary, dnsSecondary),
@@ -514,6 +514,16 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 		"traffic_limit_gb":     view.TrafficLimitGB,
 		"quota_exceeded":       view.QuotaExceeded,
 	})
+}
+
+// normalizeIPString renders an IP in canonical form so the
+// portal's "this device is registered" comparison matches the
+// stored form (round 24: expanded IPv6 never matched).
+func normalizeIPString(v string) string {
+	if ip := net.ParseIP(strings.TrimSpace(v)); ip != nil {
+		return ip.String()
+	}
+	return v
 }
 
 // handleIPPage explains the API to a subscriber (or an old bookmark) that

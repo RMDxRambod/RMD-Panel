@@ -43,7 +43,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	sub := "run"
 	if len(args) > 0 {
 		switch strings.ToLower(args[0]) {
-		case "run", "check", "status", "usage", "apply-staged-update", "apply-reinstall-request", "rotate-credential", "help", "-h", "--help":
+		case "run", "check", "status", "usage", "apply-staged-update", "apply-reinstall-request", "rotate-credential", "ensure-firewall", "help", "-h", "--help":
 			sub = strings.ToLower(args[0])
 			args = args[1:]
 		}
@@ -56,6 +56,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  whiteprivatedns node usage  -config <node.json> [-tenant <name>]    per-node usage (today/month/total), no subscriber data")
 		fmt.Fprintln(stdout, "  whiteprivatedns node apply-staged-update -config <node.json> -unit <rmd-node-x.service>   apply a staged update (systemd oneshot)")
 		fmt.Fprintln(stdout, "  whiteprivatedns node apply-reinstall-request -config <node.json> -unit <rmd-node-x.service>   run a panel-requested reinstall (root helper oneshot)")
+		fmt.Fprintln(stdout, "  whiteprivatedns node ensure-firewall -config <node.json>   open inbound TCP 853/8443 for DoT/DoH in the host firewall (root; installer/update helper)")
 		fmt.Fprintln(stdout, "  whiteprivatedns node rotate-credential -config <node.json> [-panel <name>]   reinstall --new-token: fresh credential per approved panel connection (or only -panel), same identity (service must be stopped; restart it after)")
 		fmt.Fprintln(stdout, "Management is outbound only (join + heartbeat); inbound is DNS 53, HTTP 80, HTTPS/SNI 443 on bind_ip.")
 		return 0
@@ -116,6 +117,13 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		fmt.Fprintln(stdout, "panel reinstall request applied or none pending")
+		return 0
+	case "ensure-firewall":
+		if err := EnsureTransportFirewall(context.Background(), cfg); err != nil {
+			fmt.Fprintln(stderr, "node ensure-firewall:", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "DoT/DoH firewall ports ensured")
 		return 0
 	case "rotate-credential":
 		return RotateCredentialsCLI(cfg, stdout, stderr, *panelFlag)

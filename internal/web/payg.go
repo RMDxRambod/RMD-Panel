@@ -1442,7 +1442,19 @@ func (ws *WebServer) activeUserSegmentsPre(resellerID string, from, to int64, pr
 			}
 		} else {
 			if !client.Enabled {
-				return
+				// Round 24: the expiry sweep disables an expired
+				// user before the next billing tick; dropping the
+				// segment here lost the per-user fee up to expiry.
+				// A disabled-but-expired user keeps the segment
+				// capped at expiry; a disabled live user (toggle
+				// settles first) still accrues nothing.
+				if client.ExpiresAt.IsZero() ||
+					client.ExpiresAt.Unix() > to {
+					return
+				}
+				if segEnd == 0 || client.ExpiresAt.Unix() < segEnd {
+					segEnd = client.ExpiresAt.Unix()
+				}
 			}
 			// Round 11 (host parity): no per-user fee while the
 			// user's node/gateway is disabled or the gateway is not

@@ -66,11 +66,22 @@ type themesState struct {
 const themesSettingKey = "sub_themes"
 
 func (ws *WebServer) loadThemes() themesState {
-	var st themesState
-	if ws.db != nil {
-		_ = ws.db.GetSetting(themesSettingKey, &st)
-	}
+	st, _ := ws.loadThemesErr()
 	return st
+}
+
+// loadThemesErr surfaces a corrupt record (round 24): swallowing
+// it read as "no themes" and the first save wiped the imported
+// themes forever with no error anywhere.
+func (ws *WebServer) loadThemesErr() (themesState, error) {
+	var st themesState
+	if ws.db == nil {
+		return st, nil
+	}
+	if err := ws.db.GetSetting(themesSettingKey, &st); err != nil {
+		return themesState{}, fmt.Errorf("stored themes record is unreadable: %w", err)
+	}
+	return st, nil
 }
 
 // saveThemes persists the themes record. A nil DB or a failed
@@ -217,6 +228,9 @@ func extractImportedCSS(name, content string) (string, string, error) {
 	content = dangerTagRe.ReplaceAllString(content, "")
 	content = eventAttrRe.ReplaceAllString(content, "")
 	content = SanitizeThemeCSS(content)
+	if strings.TrimSpace(content) == "" {
+		return "", "", fmt.Errorf("theme CSS is empty after sanitization")
+	}
 	if len(content) > maxThemeCSSBytes {
 		return "", "", fmt.Errorf("theme CSS exceeds %d KiB", maxThemeCSSBytes/1024)
 	}
@@ -257,7 +271,22 @@ func (ws *WebServer) resellerThemeCSS(reseller *database.Reseller) string {
 		return SanitizeThemeCSS(css)
 	}
 	if bg := normalizeNeon(reseller.SubBgColor); bg != "" {
-		return ":root{--bg:" + bg + ";--sunken:color-mix(in srgb," + bg + " 92%,white);--sunken-hover:color-mix(in srgb," + bg + " 86%,white);--wash-to:" + bg + "}"
+		// Ink follows the background luminance (round 24): a
+		// light background kept the dark theme's light text.
+		ink, dim := "#eef4ff", "#9db2cc"
+		if onAccentFor(bg) == "#041016" {
+			ink, dim = "#14213a", "#4f617c"
+		}
+		return ":root{--bg:" + bg + ";--ink:" + ink + ";--ink-dim:" + dim +
+			";--sunken:color-mix(in srgb," + bg + " 92%,white);--sunken-hover:color-mix(in srgb," + bg + " 86%,white);--wash-to:" + bg + "}"
+	}
+	// Round 24: the saved light/dark mode actually applies.
+	if reseller.SubThemeMode == "light" {
+		for _, t := range builtinThemes {
+			if t.ID == "liquid-glass-light" {
+				return themeCSSFor(t.Style)
+			}
+		}
 	}
 	return ""
 }
@@ -266,7 +295,11 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		st := ws.loadThemes()
+		st, err := ws.loadThemesErr()
+		if err != nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		assignments := []map[string]any{}
 		if ws.db != nil {
 			if list, err := ws.db.ListResellers(); err == nil {
@@ -294,9 +327,29 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 			return
 		}
-		st := ws.loadThemes()
+		st, err := ws.loadThemesErr()
+		if err != nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		switch req.Action {
 		case "activate":
+			// id "" resets to the panel default theme (round 24:
+			// an activated built-in had no way back).
+			if req.ID == "" {
+				prevCSS := ws.themeCSSByID(st.ActiveID)
+				if err := ws.applyThemeCSS(""); err != nil {
+					httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				st.ActiveID = ""
+				if err := ws.saveThemes(st); err != nil {
+					_ = ws.applyThemeCSS(prevCSS)
+					httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				break
+			}
 			css := ""
 			for _, t := range builtinThemes {
 				if t.ID == req.ID {

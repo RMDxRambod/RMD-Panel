@@ -1,3 +1,15 @@
+# RMD PANEL v1.0.74
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.74
+
+- **پورت‌های DoT/DoH با آپدیت یا نصب مجدد خودکار باز می‌شوند**: وقتی DoH/DoT فعال است، نصاب نود، آپدیت پنل‌محور و نصب مجدد با همان توکن یا توکن جدید فقط ورودی TCP 853 و 8443 را در فایروال خود سرور (ufw، firewalld، iptables یا nftables) امن و idempotent باز می‌کنند؛ هیچ flush، حذف قانون، تغییر سیاست پیش‌فرض، دست‌زدن به سرویس دیگر یا بازکردن پورت اضافه انجام نمی‌شود. نود قدیمی‌تر از 1.0.74 با همان دکمهٔ آپدیت پنل خودکار از نصب مجدد همان‌توکن به این نسخه می‌رسد. اگر ابزار فایروال یا دسترسی نبود، یا فایروال ابری ارائه‌دهنده پورت را بسته باشد، خطای روشن در پنل دیده می‌شود و آماده‌بودن فقط با probe عمومی موفق اعلام می‌شود.
+- **دور بیست‌وچهارم ممیزی**: موجودی NaN پورتال نماینده، حالت روشن و خوانایی تم نماینده، برگشت تم به پیش‌فرض، رکورد خراب تم‌ها، تم خالی بعد از سانیتایز، هزینهٔ PAYG کاربر منقضی، پورت غیراستاندارد DoH در هر دو پنل، تایمینگ لاگین، نرمال‌سازی IP ثبت‌شده، تمدید پلن حذف‌شده، جای خالی ظرفیت فروش پنل، TTL سکرت قبلی وبهوک ربات نماینده، تمدید اشتراک مادام‌العمر و حجم، سقف کیف پول پنل در تأیید سفارش، گیت عضویت شارژ کیف پول مینی‌اپ و اعتبارسنجی عددی کلید API اصلاح شدند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.74: with DoH/DoT enabled, the node installer, panel-driven update and same/new-token reinstall now open exactly inbound TCP 853 and 8443 in the server firewall (ufw, firewalld, iptables or nftables), idempotently, with no flush, rule deletion, policy change, other-service or extra-port change. Nodes older than 1.0.74 bootstrap through the same panel update button via same-token reinstall. Missing tools/access or a provider cloud firewall surface an honest panel error, and ready still requires a successful public probe. Round 24 audit fixes cover reseller portal balance, light theme mode/readability, theme reset/corrupt/empty records, expired-user PAYG fees, non-standard DoH ports in both panels, login timing, bound-IP normalization, removed-plan renewal, panel sales free slots, reseller webhook secret TTL, lifetime/traffic renewal, panel wallet cap on order approval, mini-app wallet join gate and API-key numeric validation. The node install command is unchanged.
+
 # RMD PANEL v1.0.73
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

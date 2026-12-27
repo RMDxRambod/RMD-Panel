@@ -97,6 +97,13 @@ type Agent struct {
 	// tenant status + file write outside it, serialised by
 	// statusMu with a sequence so a slow older snapshot can
 	// never overwrite a newer one.
+	// Round 24: last firewall-status timestamp seen, so a fresh
+	// root-helper firewall fix kicks an immediate public probe.
+	firewallSeenAt   int64
+	firewallReqAt    time.Time
+	transportsKnown  bool
+	transportsDoH    bool
+	transportsDoT    bool
 	statusMu         sync.Mutex
 	statusSeq        uint64
 	statusWrittenSeq uint64

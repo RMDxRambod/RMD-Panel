@@ -4215,10 +4215,24 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
         if str(user["telegram_user_id"] or "") != \
                 str(telegram_user_id):
             raise ProvisionError("این اشتراک متعلق به خریدار دیگری است.")
-        base = max(now, int(user["expires_at"] or 0))
-        expires = master.add_duration(base, months, days)
+        # Round 24: a lifetime subscription (expires_at NULL)
+        # stays lifetime on renewal, and the renewed traffic
+        # stacks on the remaining volume instead of resetting
+        # the cap under already-consumed usage (which left the
+        # paid renewal disabled).
+        if user["expires_at"] is None:
+            expires = None
+        else:
+            base = max(now, int(user["expires_at"] or 0))
+            expires = master.add_duration(base, months, days)
+        _usage = int(user["usage_bytes"] or 0)
+        _old_cap = int(user["traffic_cap_bytes"] or 0)
+        if cap <= 0 or _old_cap <= 0:
+            new_cap = 0
+        else:
+            new_cap = _usage + max(0, _old_cap - _usage) + cap
         values = {"node_id": user["node_id"], "plan": plan,
-                  "traffic_cap_bytes": cap,
+                  "traffic_cap_bytes": new_cap,
                   "max_clients": max_clients or
                   int(user["max_clients"] or 1),
                   "expires_at": expires}
@@ -5591,9 +5605,12 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
             "provisioned_reseller_id=?,decided_by=?,decided_at=?,"
             "updated_at=? WHERE id=? AND status='pending'",
             (reseller["id"], decided_by, now, now, order_id))
-        wallet, _credited = master.credit_reseller_wallet(
-            conn, reseller["id"], int(order["price"] or 0),
-            kind="charge", order_id=order_id, now=now)
+        try:
+            wallet, _credited = master.credit_reseller_wallet(
+                conn, reseller["id"], int(order["price"] or 0),
+                kind="charge", order_id=order_id, now=now)
+        except ValueError as exc:
+            raise ProvisionError(str(exc))
         text = (("✅ کیف پول پنل شما شارژ شد.\nمبلغ: %s\n"
                  "موجودی کیف پول پنل: %s تومان"
                  % (fmt_price(order["price"], lang),
@@ -5632,9 +5649,12 @@ def _approve_claimed(app, conn, order, offer, owner, decided_by,
         # price bought term+caps — no wallet credit.
         if offer_billing_mode(offer) != "manual" and \
                 int(order["price"] or 0) > 0:
-            master.credit_reseller_wallet(
-                conn, reseller["id"], int(order["price"]),
-                kind="charge", order_id=order_id, now=now)
+            try:
+                master.credit_reseller_wallet(
+                    conn, reseller["id"], int(order["price"]),
+                    kind="charge", order_id=order_id, now=now)
+            except ValueError as exc:
+                raise ProvisionError(str(exc))
         text = reseller_delivery_text(app, conn, reseller, username,
                                       password, lang)
     else:
@@ -8087,7 +8107,8 @@ class DnsSalesBot:
                 ("📋 جزئیات %s" if lang == "fa"
                  else "📋 Details %s") % user["username"],
                 "ds:sub:" + user["id"])])
-            if kind_allowed(conn, self.scope, "dns"):
+            if kind_allowed(conn, self.scope, "dns") and \
+                    user["expires_at"]:
                 rows.append([btn(
                     "%s %s" % (tr(lang, "renew"), user["username"]),
                     "ds:renew:u:" + user["id"])])
@@ -8239,9 +8260,10 @@ class DnsSalesBot:
                           if lang == "fa" else
                           "🔗 Get subscription link",
                           "url": url}])
+        if user["expires_at"]:
+            rows.append([btn(tr(lang, "renew"),
+                             "ds:renew:u:" + user["id"])])
         rows += [
-            [btn(tr(lang, "renew"),
-                 "ds:renew:u:" + user["id"])],
             [btn("📨 ارسال دوباره تحویل" if lang == "fa"
                  else "📨 Resend delivery",
                  "ds:redeliver:" + user["id"])],
@@ -14642,7 +14664,10 @@ def sync_reseller_webhook(app, conn, reseller, transport=None,
             "UPDATE resellers SET bot_webhook_status=?,"
             "bot_webhook_error=?,bot_webhook_checked_at=?,"
             "bot_webhook_secret_hash='',"
-            "bot_webhook_secret_hash_prev='' WHERE id=?",
+            "bot_webhook_secret_hash_prev='',"
+            "bot_webhook_secret_hash_prev_expires_at=NULL,"
+            "bot_webhook_secret_hash_prev_expiry_hash='' "
+            "WHERE id=?",
             (status, error, now, reseller["id"]))
         return {"ok": status == "disabled", "status": status,
                 "error": error, "username": ""}
@@ -14683,10 +14708,16 @@ def sync_reseller_webhook(app, conn, reseller, transport=None,
                 "Telegram webhook URL could not be verified.")
         conn.execute(
             "UPDATE resellers SET bot_webhook_secret_hash_prev="
+            "bot_webhook_secret_hash,"
+            "bot_webhook_secret_hash_prev_expires_at="
+            "CASE WHEN bot_webhook_secret_hash<>'' THEN ? "
+            "ELSE NULL END,"
+            "bot_webhook_secret_hash_prev_expiry_hash="
             "bot_webhook_secret_hash,bot_webhook_secret_hash=?,"
             "bot_username=CASE WHEN ?<>'' THEN '@'||? ELSE "
             "bot_username END WHERE id=?",
-            (rotated_hash, username, username, reseller["id"]))
+            (now + master.PREV_WEBHOOK_SECRET_TTL_SECONDS,
+             rotated_hash, username, username, reseller["id"]))
         conn.execute(
             "UPDATE resellers SET bot_webhook_status='connected',"
             "bot_webhook_error=?,bot_webhook_checked_at=? WHERE id=?",
@@ -14701,10 +14732,17 @@ def sync_reseller_webhook(app, conn, reseller, transport=None,
             conn.execute(
                 "UPDATE resellers SET "
                 "bot_webhook_secret_hash_prev="
+                "bot_webhook_secret_hash,"
+                "bot_webhook_secret_hash_prev_expires_at="
+                "CASE WHEN bot_webhook_secret_hash<>'' THEN ? "
+                "ELSE NULL END,"
+                "bot_webhook_secret_hash_prev_expiry_hash="
                 "bot_webhook_secret_hash,bot_webhook_secret_hash=?,"
                 "bot_username=CASE WHEN ?<>'' THEN '@'||? ELSE "
                 "bot_username END WHERE id=?",
-                (rotated_hash, username, username, reseller["id"]))
+                (now + master.PREV_WEBHOOK_SECRET_TTL_SECONDS,
+                 rotated_hash, username, username,
+                 reseller["id"]))
         conn.execute(
             "UPDATE resellers SET bot_webhook_status='error',"
             "bot_webhook_error=?,bot_webhook_checked_at=? WHERE id=?",

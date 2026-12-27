@@ -2887,6 +2887,11 @@ def _migrate_db_inner(conn):
             ("dot_probe_ok", "INTEGER NOT NULL DEFAULT 0"),
             ("probe_checked_at", "INTEGER NOT NULL DEFAULT 0"),
             ("probe_error", "TEXT NOT NULL DEFAULT ''"),
+            # Round 24: root installer/update helper opens TCP
+            # 853/8443; its outcome is reported honestly.
+            ("firewall_ok", "INTEGER NOT NULL DEFAULT 0"),
+            ("firewall_error", "TEXT NOT NULL DEFAULT ''"),
+            ("doh_port", "INTEGER NOT NULL DEFAULT 0"),
             ("acme_requested_at", "INTEGER"),
             ("cert_not_after", "INTEGER"),
             ("acme_domain", "TEXT NOT NULL DEFAULT ''"),
@@ -14623,9 +14628,12 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         derived_primary = (gw["domain"] or gw["server_ip"]
                            or gw["last_reported_ip"] or "")
         _acme = normalize_domain(_gateway_field(gw, "acme_domain"))
-        derived_doh = ("https://%s:8443/dns-query" % _acme
+        _doh_port = int(_gateway_raw_field(gw, "doh_port") or 0)
+        if not 1 <= _doh_port <= 65535:
+            _doh_port = 8443
+        derived_doh = ("https://%s:%d/dns-query" % (_acme, _doh_port)
                        if _acme and valid_domain(_acme) else
-                       "https://…:8443/dns-query")
+                       "https://…:%d/dns-query" % _doh_port)
         derived_ip = ("" if gw["domain"] else
                       gw["server_ip"] or gw["last_reported_ip"]
                       or "")
@@ -18369,6 +18377,10 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         _gateway_raw_field(gateway, "doh_probe_ok"))
     probe_error = str(_gateway_raw_field(
         gateway, "probe_error") or "")
+    firewall_error = str(_gateway_raw_field(
+        gateway, "firewall_error") or "")
+    if firewall_error and firewall_error not in probe_error:
+        probe_error = (probe_error + " " + firewall_error).strip()
     dot_ready = bool(cert_valid and dot_enabled and dot_running
                      and serving and not suppressed
                      and probe_fresh and dot_probe_ok)
@@ -18438,7 +18450,10 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         else:
             doh_override = True
     if not doh_url and doh_ready:
-        doh_url = "https://%s:8443/dns-query" % acme_domain
+        _doh_port = int(_gateway_raw_field(gateway, "doh_port") or 0)
+        if not 1 <= _doh_port <= 65535:
+            _doh_port = 8443
+        doh_url = "https://%s:%d/dns-query" % (acme_domain, _doh_port)
     if doh_override and not doh_ready:
         doh_status = (("A manual DoH address is set, but DoH is "
                        "not ready yet. ") if en else
@@ -20262,9 +20277,15 @@ def _needs_multipanel_update_bootstrap(gateway):
     if "operator-managed" in (_row_value(
             gateway, "update_status") or ""):
         return True
+    version = _version_tuple(_row_value(gateway, "version"))
+    # Round 24: a staged swap is applied by the OLD binary, so
+    # a node older than 1.0.74 can only gain the
+    # firewall-opening installer/helper via same-token
+    # reinstall. The update button bootstraps it automatically.
+    if len(version) == 3 and version < (1, 0, 74):
+        return True
     if not _row_value(gateway, "transports_shared"):
         return False
-    version = _version_tuple(_row_value(gateway, "version"))
     return len(version) == 3 and version < (1, 0, 71)
 
 
@@ -21647,7 +21668,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.73"
+PANEL_VERSION = "1.0.74"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23533,12 +23554,12 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
                 "این نود غیرفعال است؛ اول آن را فعال کنید، بعد "
                 "آپدیت بخواهید. چیزی تغییر نکرد.")
         if _needs_multipanel_update_bootstrap(gateway):
-            if gateway["owner_reseller_id"]:
-                return _nodes_error(
-                    req, _reinstall_error_text("not_owner", lang),
-                    status=403)
+            # Round 24: admin update of a reseller-owned node
+            # bootstraps with the owner's id (same token, all
+            # preserved) instead of dead-ending not_owner.
             error = _start_node_reinstall(
-                conn, gateway, now, False, "", req.ip,
+                conn, gateway, now, False,
+                gateway["owner_reseller_id"] or "", req.ip,
                 actor="admin-update-bootstrap")
             if error:
                 return _nodes_error(
@@ -23583,10 +23604,6 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
     if action == "update-directive":
         version = (req.form.get("update_version") or "").strip()[:64]
         if version and _needs_multipanel_update_bootstrap(gateway):
-            if gateway["owner_reseller_id"]:
-                return _nodes_error(
-                    req, _reinstall_error_text("not_owner", lang),
-                    status=403)
             if not gateway["enabled"]:
                 return _nodes_error(
                     req, "This node is disabled; enable it "
@@ -23595,7 +23612,8 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
                     "این نود غیرفعال است؛ اول آن را فعال کنید، "
                     "بعد آپدیت بخواهید. چیزی تغییر نکرد.")
             error = _start_node_reinstall(
-                conn, gateway, now, False, "", req.ip,
+                conn, gateway, now, False,
+                gateway["owner_reseller_id"] or "", req.ip,
                 actor="admin-update-bootstrap")
             if error:
                 return _nodes_error(
@@ -33346,6 +33364,11 @@ def parse_node_fields(req):
     fields["secondary_public_ip"] = (
         _sec if _is_ip(_sec)
         and _sec != fields["server_ip"] else "")
+    _ports = data.get("ports")
+    _doh_port = _ports.get("doh") if isinstance(_ports, dict) else None
+    fields["doh_port"] = (_doh_port if isinstance(_doh_port, int)
+                          and not isinstance(_doh_port, bool)
+                          and 1 <= _doh_port <= 65535 else 0)
     fields["version"] = fields["version"][:64]
     fields["arch"] = fields["arch"] \
         if fields["arch"] in ("amd64", "arm64") else ""
@@ -33724,6 +33747,10 @@ def parse_node_fields(req):
         probe_error = transports.get("probe_error", "")
         if not isinstance(probe_error, str) or len(probe_error) > 1024:
             return None
+        firewall_error = transports.get("firewall_error", "")
+        if not isinstance(firewall_error, str) or \
+                len(firewall_error) > 1024:
+            return None
         probe_checked = _node_int_field(transports, "probe_checked_at")
         if probe_checked == "invalid":
             return None
@@ -33750,6 +33777,8 @@ def parse_node_fields(req):
             "dot_probe_ok": bool(transports.get("dot_probe_ok")),
             "probe_checked_at": probe_checked or 0,
             "probe_error": probe_error.strip()[:1024],
+            "firewall_ok": bool(transports.get("firewall_ok")),
+            "firewall_error": firewall_error.strip()[:1024],
         }
     del fields["_agent_usage"]
     users_usage = []
@@ -33928,7 +33957,8 @@ def _record_gateway_report(conn, gateway, fields, now):
         conn.execute(
             "UPDATE gateways SET doh_running=0,dot_running=0,"
             "transports_available=0,doh_probe_ok=0,dot_probe_ok=0,"
-            "probe_checked_at=0,probe_error='',cert_not_after=NULL,"
+            "probe_checked_at=0,probe_error='',firewall_ok=0,"
+            "firewall_error='',cert_not_after=NULL,"
             "acme_status='' WHERE id=?", (gateway["id"],))
     if fields.get("transports"):
         t = fields["transports"]
@@ -33937,7 +33967,8 @@ def _record_gateway_report(conn, gateway, fields, now):
             "transports_available=?,transports_error=?,"
             "transports_hostname=?,transports_shared=?,"
             "doh_probe_ok=?,dot_probe_ok=?,probe_checked_at=?,"
-            "probe_error=?,"
+            "probe_error=?,firewall_ok=?,firewall_error=?,"
+            "doh_port=CASE WHEN ?>0 THEN ? ELSE doh_port END,"
             "cert_not_after=COALESCE(?,cert_not_after),"
             "acme_status=CASE WHEN ?<>'' THEN ? ELSE acme_status END "
             "WHERE id=?",
@@ -33950,6 +33981,9 @@ def _record_gateway_report(conn, gateway, fields, now):
              1 if t.get("dot_probe_ok") else 0,
              now if t.get("probe_checked_at") else 0,
              t.get("probe_error", ""),
+             1 if t.get("firewall_ok") else 0,
+             t.get("firewall_error", ""),
+             fields.get("doh_port") or 0, fields.get("doh_port") or 0,
              t["cert_not_after"], t["acme_status"], t["acme_status"],
              gateway["id"]))
     if fields["health_status"] and \
@@ -37050,20 +37084,21 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 data.get("scopes"))
             if error:
                 return _rest_fail(req, 400, "bad_request", error)
-            try:
-                _rate = data.get("rate_limit_per_minute")
-                if _rate is None:
-                    _rate = data.get("rate_per_min")
-                rate = int(_rate) if _rate is not None else None
-                expires = int(data["expires_at"]) \
-                    if data.get("expires_at") else None
-            except (TypeError, ValueError):
-                return _rest_fail(req, 400, "bad_request",
-                                  "numeric fields must be numbers")
-            if rate is not None and not 0 <= rate <= 100000:
+            _rate = data.get("rate_limit_per_minute")
+            if _rate is None:
+                _rate = data.get("rate_per_min")
+            rate = _rest_bounded_int(_rate, 0, 100000) \
+                if _rate is not None else None
+            if _rate is not None and rate is None:
                 return _rest_fail(req, 400, "bad_request",
                                   "rate_limit_per_minute out of "
                                   "range")
+            expires = _rest_bounded_int(
+                data.get("expires_at"), 1, REST_MAX_EXPIRES_AT) \
+                if data.get("expires_at") else None
+            if data.get("expires_at") and expires is None:
+                return _rest_fail(req, 400, "bad_request",
+                                  "expires_at must be a number")
             if expires is not None and expires <= now:
                 return _rest_fail(req, 400, "bad_request",
                                   "expires_at must be in the "
@@ -37132,17 +37167,12 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 updates["scopes"] = json.dumps(scopes)
             if "rate_limit_per_minute" in data \
                     or "rate_per_min" in data:
-                try:
-                    rate = int(data.get("rate_limit_per_minute")
-                               if data.get(
-                                   "rate_limit_per_minute")
-                               is not None
-                               else data["rate_per_min"])
-                except (TypeError, ValueError):
-                    return _rest_fail(req, 400, "bad_request",
-                                      "rate_limit_per_minute must "
-                                      "be a number")
-                if not 0 <= rate <= 100000:
+                rate = _rest_bounded_int(
+                    data.get("rate_limit_per_minute")
+                    if data.get("rate_limit_per_minute")
+                    is not None else data["rate_per_min"],
+                    0, 100000)
+                if rate is None:
                     return _rest_fail(req, 400, "bad_request",
                                       "rate_limit_per_minute out "
                                       "of range")
@@ -37156,11 +37186,12 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 if enabled:
                     updates["revoked_at"] = None
             if "expires_at" in data:
-                try:
-                    updates["expires_at"] = \
-                        int(data["expires_at"]) \
-                        if data.get("expires_at") else None
-                except (TypeError, ValueError):
+                updates["expires_at"] = _rest_bounded_int(
+                    data.get("expires_at"), 1,
+                    REST_MAX_EXPIRES_AT) \
+                    if data.get("expires_at") else None
+                if data.get("expires_at") and \
+                        updates["expires_at"] is None:
                     return _rest_fail(req, 400, "bad_request",
                                       "expires_at must be a number")
             _eff_expires = updates.get(

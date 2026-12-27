@@ -338,6 +338,9 @@ type Gateway struct {
 	DoTProbeOK        bool   `json:"dot_probe_ok,omitempty"`
 	ProbeCheckedAt    int64  `json:"probe_checked_at,omitempty"`
 	ProbeError        string `json:"probe_error,omitempty"`
+	FirewallOK        bool   `json:"firewall_ok,omitempty"`
+	FirewallError     string `json:"firewall_error,omitempty"`
+	DoHPort           int    `json:"doh_port,omitempty"`
 	// RecentQueriesJSON is the node's last heartbeat query-log batch
 	// (admin-only display; never sent to resellers or buyers).
 	RecentQueriesJSON string `json:"recent_queries_json,omitempty"`

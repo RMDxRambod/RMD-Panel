@@ -163,7 +163,7 @@ reinstall:'نصب مجدد نود',reinstallKeep:'نصب مجدد با توکن 
 reinstallQ:'نصب مجدد از پنل درخواست شود؟ در اتصال بعدی نود اجرا می‌شود و تا گزارش خود نود، وضعیت «در انتظار» می‌ماند.',
 reinstallCmdKeep:'دستور نصب مجدد با توکن قبلی (روی خود سرور نود)',reinstallCmdNew:'دستور نصب مجدد با توکن جدید (روی خود سرور نود)',reinstallState:'وضعیت نصب مجدد',
 health:'سلامت',cpu:'پردازنده',mem:'حافظه',disk:'دیسک',uptime:'آپتایم',hours:'ساعت',lastError:'آخرین خطا',
-logicalNodes:'نودهای منطقی این سرور',addLogical:'نود منطقی جدید',tenant:'شناسه (اختیاری؛ حروف کوچک انگلیسی و عدد)',sni:'دامنه‌های سرویس (هر خط یکی)',regIps:'آی‌پی‌های ثبت‌شده (هر خط یکی)',delNodeQ:'این نود منطقی حذف شود؟ کاربرانش هم حذف می‌شوند.',
+logicalNodes:'نودهای منطقی این سرور',addLogical:'نود منطقی جدید',tenant:'شناسه (اختیاری؛ حروف کوچک انگلیسی و عدد)',sni:'دامنه‌های سرویس (هر خط یکی)',nodeRegIps:'آی‌پی‌های ثبت‌شده (هر خط یکی)',delNodeQ:'این نود منطقی حذف شود؟ کاربرانش هم حذف می‌شوند.',
 doh:'DoH',dot:'DoT',running:'در حال اجرا',stopped:'متوقف',acme:'صدور/تمدید گواهی روی نود',acmeDomain:'دامنهٔ گواهی',acmeEmail:'ایمیل (اختیاری)',acmeNote:'درخواست گواهی ثبت شد؛ صدور در اتصال بعدی نود انجام می‌شود و ممکن است ناموفق باشد — نتیجه را در وضعیت گواهی ببینید.',certExpiry:'انقضای گواهی',certStatus:'وضعیت گواهی',
 editGw:'ویرایش سرور',noGateways:'هنوز سرور نودی نساخته‌اید؛ با فرم بالا یکی بسازید و با کد اتصال وصلش کنید.',
 brand:'برند و اشتراک',brandName:'نام برند',neon:'رنگ اصلی',slogan:'شعار صفحهٔ اشتراک',subDomain:'دامنهٔ اشتراک شما',checkDomain:'چک دامنه',domainOk:'قالب دامنه درست است',domainBad:'قالب دامنه درست نیست؛ نمونه: sub.example.com',
@@ -203,7 +203,7 @@ reinstall:'Reinstall node',reinstallKeep:'Reinstall with current token',reinstal
 reinstallQ:'Request a panel reinstall? It runs on the node next connection and stays pending until the node itself reports.',
 reinstallCmdKeep:'Reinstall command with current token (on the node server itself)',reinstallCmdNew:'Reinstall command with new token (on the node server itself)',reinstallState:'Reinstall status',
 health:'Health',cpu:'CPU',mem:'Memory',disk:'Disk',uptime:'Uptime',hours:'hours',lastError:'Last error',
-logicalNodes:'Logical nodes on this server',addLogical:'New logical node',tenant:'ID (optional; lowercase letters and digits)',sni:'Service domains (one per line)',regIps:'Registered IPs (one per line)',delNodeQ:'Delete this logical node? Its users are deleted too.',
+logicalNodes:'Logical nodes on this server',addLogical:'New logical node',tenant:'ID (optional; lowercase letters and digits)',sni:'Service domains (one per line)',nodeRegIps:'Registered IPs (one per line)',delNodeQ:'Delete this logical node? Its users are deleted too.',
 doh:'DoH',dot:'DoT',running:'Running',stopped:'Stopped',acme:'Issue/renew certificate on node',acmeDomain:'Certificate domain',acmeEmail:'Email (optional)',acmeNote:'Certificate request recorded; issuance runs on the node next connection and may still fail — see the outcome in the certificate status.',certExpiry:'Certificate expiry',certStatus:'Certificate status',
 editGw:'Edit server',noGateways:'No node server yet; create one above and connect it with the join code.',
 brand:'Brand & subscription',brandName:'Brand name',neon:'Accent colour',slogan:'Subscription page slogan',subDomain:'Your subscription domain',checkDomain:'Check domain',domainOk:'Domain format is valid',domainBad:'Domain format is not valid; example: sub.example.com',
@@ -220,7 +220,7 @@ var INSTALL_CMD='curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/lat
 var S={lang:localStorage.getItem('reseller_lang')==='en'?'en':'fa',token:localStorage.getItem('reseller_token')||'',tab:'dash',me:null,wallet:null,clients:null,nodes:null,settings:null,sales:null,err:'',msg:'',created:null,join:null,editClient:'',editGw:'',editLogical:'',search:'',busy:false};
 function t(k){return (L[S.lang]&&L[S.lang][k])||L.fa[k]||k;}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
-function num(n){return Number(n||0).toLocaleString(S.lang==='fa'?'fa-IR':'en-US');}
+function num(n){return Number(String(n==null?0:n).replace(/,/g,'')).toLocaleString(S.lang==='fa'?'fa-IR':'en-US');}
 function bytes(b){b=Number(b||0);if(b<1024)return num(b)+' B';var u=['KB','MB','GB','TB'];var i=-1;do{b/=1024;i++;}while(b>=1024&&i<3);return num(Math.round(b*100)/100)+' '+u[i];}
 function dateStr(v){if(!v)return '—';var d=typeof v==='number'?new Date(v*1000):new Date(v);if(isNaN(d))return '—';return d.toLocaleString(S.lang==='fa'?'fa-IR':'en-US');}
 function daysLeft(v){if(!v)return null;var ms=(typeof v==='number'?v*1000:new Date(v).getTime())-Date.now();return Math.ceil(ms/86400000);}
@@ -371,14 +371,14 @@ function logicalHtml(g){var ns=g.nodes||[];var h='<h3>'+t('logicalNodes')+' ('+n
   h+=ns.map(function(n){var e='<div class="card"><b>'+esc(n.name||'')+'</b> <span class="tag '+(n.enabled?'on':'off')+'">'+(n.enabled?t('enabledTag'):t('disabledTag'))+'</span>'+
     '<span class="muted" dir="ltr">'+esc(n.tenant_id||'')+'</span><div class="muted">'+t('plan')+': '+t('gaming')+' · '+t('usage')+': '+bytes(n.usage_bytes)+' · '+num(n.last_client_count||0)+' '+t('usersCount')+
     ((n.sni_domains||[]).length?'<br>'+t('sni')+': <span dir="ltr">'+esc(n.sni_domains.join(', '))+'</span>':'')+
-    ((n.registered_user_ips||[]).length?'<br>'+t('regIps')+': <span dir="ltr">'+esc(n.registered_user_ips.join(', '))+'</span>':'')+'</div>'+
+    ((n.registered_user_ips||[]).length?'<br>'+t('nodeRegIps')+': <span dir="ltr">'+esc(n.registered_user_ips.join(', '))+'</span>':'')+'</div>'+
     '<button type="button" class="ghost" data-act="edit-logical" data-id="'+esc(n.id)+'">'+t('edit')+'</button>'+
     '<button type="button" class="ghost danger" data-act="del-logical" data-id="'+esc(n.id)+'">'+t('del')+'</button>';
     if(S.editLogical===n.id){e+='<form data-form="edit-logical" data-id="'+esc(n.id)+'"><div class="row">'+
       '<span><label for="ln-name">'+t('name')+'</label><input id="ln-name" value="'+esc(n.name||'')+'" required></span>'+
       '<span><label for="ln-enabled">'+t('status')+'</label><select id="ln-enabled"><option value="1"'+(n.enabled?' selected':'')+'>'+t('enabledTag')+'</option><option value="0"'+(!n.enabled?' selected':'')+'>'+t('disabledTag')+'</option></select></span></div>'+
       '<label for="ln-sni">'+t('sni')+'</label><textarea id="ln-sni" dir="ltr">'+esc((n.sni_domains||[]).join('\n'))+'</textarea>'+
-      '<label for="ln-ips">'+t('regIps')+'</label><textarea id="ln-ips" dir="ltr">'+esc((n.registered_user_ips||[]).join('\n'))+'</textarea>'+
+      '<label for="ln-ips">'+t('nodeRegIps')+'</label><textarea id="ln-ips" dir="ltr">'+esc((n.registered_user_ips||[]).join('\n'))+'</textarea>'+
       '<button type="submit">'+t('save')+'</button> <button type="button" class="ghost" data-act="edit-logical" data-id="">'+t('cancel')+'</button></form>';}
     return e+'</div>';}).join('');
   h+='<form data-form="create-logical" data-id="'+esc(g.id)+'"><h3>'+t('addLogical')+'</h3><div class="row">'+

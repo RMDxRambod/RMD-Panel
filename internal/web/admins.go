@@ -138,7 +138,7 @@ func (ws *WebServer) verifyPanelAdmin(username, password string) (panelAdmin, bo
 			found = &copy
 		}
 	}
-	verifier := ""
+	verifier := crypto.DummyPasswordVerifier
 	if found != nil {
 		verifier = found.PasswordHash
 	}

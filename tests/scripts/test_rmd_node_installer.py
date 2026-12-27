@@ -62,7 +62,11 @@ FORBIDDEN = [
 ]
 # Commands the installer must never run on a shared server.
 FORBIDDEN_COMMANDS = [
-    "iptables", "nft ", "nftables", "ufw ", "firewall-cmd",
+    # Round 24: the binary (not the script) may add exactly the
+    # inbound TCP 853/8443 rules via ufw/firewalld/iptables/
+    # nftables; destructive firewall ops stay forbidden.
+    "iptables -F", "iptables --flush", "nft flush",
+    "ufw --force reset", "firewall-cmd --reload",
     "sysctl", "docker prune", "docker rm", "docker stop",
     "killall", "pkill", "resolved.conf", "resolv.conf",
 ]

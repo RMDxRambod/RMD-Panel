@@ -3119,11 +3119,12 @@ EOF
 # خودش را با root جعلی نصب نمی‌کند؛ نصب مجدد واقعی را همین helper با
 # نصاب رسمی اجرا می‌کند. نصاب دستی لازم نیست.
 write_update_units() {
-    local data_dir_real meta_real reinstall_req_real reinstall_proc_real
+    local data_dir_real meta_real reinstall_req_real reinstall_proc_real firewall_req_real
     data_dir_real="$(instance_data_dir_real)"
     meta_real="${data_dir_real}/update-staged.json"
     reinstall_req_real="${data_dir_real}/reinstall-request.json"
     reinstall_proc_real="${data_dir_real}/reinstall-request.json.processing"
+    firewall_req_real="${data_dir_real}/firewall-request.json"
     if [ -L "${INST_ETC}" ] || { [ -e "${INST_ETC}" ] && [ ! -d "${INST_ETC}" ]; }; then
         die "پوشهٔ etc نمونه symlink یا فایل است و استفاده نمی‌شود؛ چیزی تغییر نکرد."
     fi
@@ -3183,6 +3184,7 @@ UNIT=__UNIT__
 META=__META__
 REINSTALL_REQ=__REINSTALL_REQ__
 REINSTALL_PROC=__REINSTALL_PROC__
+FIREWALL_REQ=__FIREWALL_REQ__
 BIN="${DIR}/bin/rmd-node"
 RECORD="${ETC}/binary.sha256"
 # secure_lock_open <fd> <path> [root|any]: open the lock file
@@ -3239,7 +3241,7 @@ flock -w 240 9 || exit 1
 # Panel reinstall wins over a staged update when both wait: the
 # reinstall installs the latest binary anyway, and its applier
 # queues the update unit afterwards for anything still staged.
-MODE=update
+MODE=firewall
 # Round 17: ANY request/processing entry (symlink, FIFO, corrupt
 # file) goes to the Go applier, which parks it as .bad with an
 # honest result when it can. The old regular-file-only gate left
@@ -3248,9 +3250,13 @@ MODE=update
 if [ -e "${REINSTALL_REQ}" ] || [ -L "${REINSTALL_REQ}" ] \
     || [ -e "${REINSTALL_PROC}" ] || [ -L "${REINSTALL_PROC}" ]; then
     MODE=reinstall
-elif [ ! -f "${META}" ]; then
-    exit 0
+elif [ -f "${META}" ]; then
+    MODE=update
 fi
+# Round 24: with nothing staged (helper boot, or the daemon's
+# firewall-request.json after DoH/DoT was enabled in a panel)
+# MODE stays firewall: the verified binary opens exactly the
+# inbound TCP 853/8443 rules and removes the request.
 # Round 13: root executes a copy of BIN only when the whole
 # path is proven root-owned (instance root, bin/, file; no
 # symlinks). The daemon user owns data/ but must never be
@@ -3294,6 +3300,14 @@ if [ "${got}" != "${want}" ] && [ "${got}" != "${pending}" ]; then
 fi
 mv -f "${tmp}" "${ETC}/.apply-bin"
 trap - EXIT
+if [ "${MODE}" = "firewall" ]; then
+    rm -f "${FIREWALL_REQ}" 2>/dev/null || true
+    exec env RMD_NODE_LOCK_HELD=1 \
+        RMD_NODE_BINARY_PATH="${BIN}" \
+        RMD_NODE_BINARY_SHA_RECORD="${RECORD}" \
+        "${ETC}/.apply-bin" node ensure-firewall \
+        -config "${DIR}/node.json"
+fi
 if [ "${MODE}" = "reinstall" ]; then
     exec env RMD_NODE_LOCK_HELD=1 \
         RMD_NODE_BINARY_PATH="${BIN}" \
@@ -3320,6 +3334,7 @@ HELPER
     replace_placeholders "${helper_tmp}" \
         "__REINSTALL_REQ__" "$(printf '%q' "${reinstall_req_real}")" \
         "__REINSTALL_PROC__" "$(printf '%q' "${reinstall_proc_real}")" \
+        "__FIREWALL_REQ__" "$(printf '%q' "${firewall_req_real}")" \
         "__META__" "$(printf '%q' "${meta_real}")" \
         "__DIR__" "$(printf '%q' "${INST_DIR_REAL}")" \
         "__ETC__" "$(printf '%q' "${INST_ETC_REAL}")" \
@@ -3368,7 +3383,7 @@ TimeoutStartSec=2400s
 TimeoutStopSec=660s
 SyslogIdentifier=rmd-node-${INST_NAME}-update
 ProtectSystem=strict
-ReadWritePaths=$(systemd_escape_path "${INST_DIR_REAL}") $(systemd_escape_path "${INST_ETC_REAL}") /run/lock /etc/systemd/system -/usr/local/bin -/etc/passwd -/etc/group -/etc/shadow -/etc/gshadow
+ReadWritePaths=$(systemd_escape_path "${INST_DIR_REAL}") $(systemd_escape_path "${INST_ETC_REAL}") /run/lock /etc/systemd/system -/usr/local/bin -/etc/passwd -/etc/group -/etc/shadow -/etc/gshadow -/etc/ufw -/etc/firewalld -/run/dbus -/run/xtables.lock
 ProtectHome=true
 PrivateTmp=true
 
@@ -3396,6 +3411,8 @@ PathChanged=$(systemd_escape_path "${meta_real}")
 PathExists=$(systemd_escape_path "${reinstall_req_real}")
 PathChanged=$(systemd_escape_path "${reinstall_req_real}")
 PathExists=$(systemd_escape_path "${reinstall_proc_real}")
+PathExists=$(systemd_escape_path "${firewall_req_real}")
+PathChanged=$(systemd_escape_path "${firewall_req_real}")
 Unit=${INST_UPDATE_UNIT}
 
 [Install]
@@ -5361,6 +5378,21 @@ EOF_REINSTALL_DISK
     fsync_path "${unit_tmp}"
     mv -f "${unit_tmp}" "${INST_UNIT_FILE}"
     write_update_units
+    # Round 24: open exactly inbound TCP 853/8443 for DoT/DoH in
+    # the host firewall (ufw/firewalld/iptables/nftables,
+    # idempotent, no flush/policy/other-port change). Failure
+    # never rolls back a healthy install: the outcome is
+    # persisted and reported to the panel, and the public probe
+    # keeps ready honest.
+    if [ "${DISABLE_EXTRA}" = "1" ]; then
+        info "DoT/DoH خاموش است؛ فایروال دست نخورد."
+    elif [ "${FAKE_ROOT}" = "1" ]; then
+        info "fake-root: بازکردن فایروال برای TCP 853/8443 در تست اجرا نمی‌شود."
+    elif "${INST_DIR}/bin/rmd-node" node ensure-firewall -config "${INST_CONFIG}"; then
+        ok "فایروال برای DoT/DoH باز شد: ورودی TCP 853 و 8443 (فقط همین دو پورت)."
+    else
+        warn "بازکردن فایروال برای TCP 853/8443 ناموفق بود؛ نود نصب شد ولی DoT/DoH تا بازشدن این دو پورت در فایروال سرور/ارائه‌دهنده از بیرون وصل نمی‌شود. علت دقیق در پنل (نودها ← عملیات) دیده می‌شود."
+    fi
     local should_start=0
     if node_joined || [ "${have_code}" = "1" ] || join_code_stored; then
         should_start=1
@@ -5642,9 +5674,9 @@ EOF_REINSTALL_DISK
     if [ "${DISABLE_EXTRA}" = "1" ]; then
         info "  پورت‌های اضافه خاموش‌اند؛ بعد از تأیید فقط 53/80/443 گرفته می‌شود."
     elif [ "${CERT_READY}" = "1" ]; then
-        info "  پورت‌های اضافهٔ همین IP بعد از تأیید: 853 (DoT)، 8443 (DoH)، 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ نصاب فایروال را دست نمی‌زند و این‌ها را فقط bind می‌کند. برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
+        info "  پورت‌های اضافهٔ همین IP بعد از تأیید: 853 (DoT)، 8443 (DoH)، 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ نصاب فقط ورودی TCP 853 و 8443 را در فایروال باز می‌کند و بقیه را فقط bind می‌کند. برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
     else
-        info "  DoT/DoH خاموش است؛ پورت‌های بازی همین IP بعد از تأیید: 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ نصاب فایروال را دست نمی‌زند. برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
+        info "  DoT/DoH خاموش است؛ پورت‌های بازی همین IP بعد از تأیید: 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
     fi
     info "  پوشه: ${INST_DIR_REAL} | سرویس: ${INST_UNIT} | کاربر: ${INST_USER}"
     info "  سقف منابع: حافظه ${MEMORY_MAX}، CPU ${CPU_QUOTA}"
@@ -5674,7 +5706,7 @@ EOF_REINSTALL_DISK
             print_join_state "${JOIN_STATE}" "${NAME}"
         fi
     fi
-    info "  در فایروال خودتان فقط روی IP ${BIND_IP} پورت‌های 53 (UDP/TCP) و 80 و 443 را باز کنید؛ نصب‌کننده فایروال را دست نزد و پورت مدیریتی ورودی وجود ندارد."
+    info "  نصب‌کننده فقط ورودی TCP 853 و 8443 را برای DoT/DoH در فایروال باز کرد (بدون flush و بدون تغییر سیاست و پورت اضافه)؛ پورت‌های 53 (UDP/TCP) و 80 و 443 روی IP ${BIND_IP} و فایروال ارائه‌دهنده با خودتان است و پورت مدیریتی ورودی وجود ندارد."
     info "  وضعیت: bash install-rmd-node.sh status --name ${NAME} | مصرف: bash install-rmd-node.sh usage (لیست شماره‌دار) | لاگ: bash install-rmd-node.sh logs --name ${NAME}"
     info "  سرویس‌های دیگر این سرور دست‌نخورده ماندند."
 }

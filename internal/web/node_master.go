@@ -1042,6 +1042,8 @@ type nodeReport struct {
 		DoTProbeOK     bool   `json:"dot_probe_ok"`
 		ProbeCheckedAt int64  `json:"probe_checked_at"`
 		ProbeError     string `json:"probe_error"`
+		FirewallOK     bool   `json:"firewall_ok"`
+		FirewallError  string `json:"firewall_error"`
 	} `json:"transports"`
 }
 
@@ -1375,6 +1377,11 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	g.DoTProbeOK = rep.Transports.DoTProbeOK
 	g.ProbeCheckedAt = rep.Transports.ProbeCheckedAt
 	g.ProbeError = capNodeString(rep.Transports.ProbeError, nodeReportErrorCap)
+	g.FirewallOK = rep.Transports.FirewallOK
+	g.FirewallError = capNodeString(rep.Transports.FirewallError, nodeReportErrorCap)
+	if p := rep.Ports["doh"]; p >= 1 && p <= 65535 {
+		g.DoHPort = p
+	}
 	g.TransportsAvail = rep.Transports.Available
 	g.TransportsError = rep.Transports.Error
 	if rep.Transports.CertExpiry > 0 {

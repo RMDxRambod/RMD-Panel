@@ -1574,7 +1574,7 @@ func (ws *WebServer) handleResellerLogin(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	reseller, err := ws.db.GetResellerByUsername(strings.TrimSpace(in.Username))
-	verifier := ""
+	verifier := crypto.DummyPasswordVerifier
 	if err == nil {
 		verifier = reseller.PasswordHash
 	}
@@ -1853,6 +1853,22 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			}
 			if err := checkDaysCap(in.ExtendDays); err != nil {
 				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			// Round 24: renewal under a now-disallowed plan is
+			// refused, same as the edit path's grandfather rule.
+			plan := client.ProfilePlan
+			if plan == "" {
+				plan = "gaming"
+			}
+			planOK := false
+			for _, p := range ws.resellerAllowedPlans(reseller) {
+				if p == plan {
+					planOK = true
+				}
+			}
+			if !planOK {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "این پلن برای شما مجاز نیست؛ تمدید با پلن حذف‌شده ممکن نیست")
 				return
 			}
 			if err := ws.settleResellerBilling(reseller.ID, now); err != nil {

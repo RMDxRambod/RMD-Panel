@@ -183,6 +183,11 @@ type TransportReport struct {
 	DoTProbeOK     bool   `json:"dot_probe_ok"`
 	ProbeCheckedAt int64  `json:"probe_checked_at,omitempty"`
 	ProbeError     string `json:"probe_error,omitempty"`
+	// Round 24 firewall: the root installer/update helper opens
+	// TCP 853/8443; its persisted outcome rides heartbeat so the
+	// panel shows the exact failure instead of a false ready.
+	FirewallOK    bool   `json:"firewall_ok"`
+	FirewallError string `json:"firewall_error,omitempty"`
 }
 
 type HealthReport struct {
