@@ -366,7 +366,7 @@ class ConnectionGuideTest(Round13Base):
             ).fetchone()
             req = types.SimpleNamespace(lang="en", ip="198.51.100.7")
             values = master.subscription_values(
-                conn, user, None, req)
+                conn, user, None, req, now=NOW)
             self.assertEqual(values["dns_servers"],
                              "203.0.113.5\n203.0.113.6")
             self.assertEqual(values["dns_pair_status"], "pair")
