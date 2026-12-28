@@ -2342,14 +2342,37 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 				reseller.SubThemeID = in.SubThemeID
 			}
 		}
+		// Round 30 reauth: a token rotation/clear kills the old
+		// bot's credentials in the SAME save that stores the new
+		// token — the webhook secret rotates here, before any
+		// Telegram call, so the old bot's updates stop
+		// authenticating immediately even when reconcile then
+		// fails (no HTTPS origin, getMe/setWebhook refused). The
+		// old code kept the stored secret until a successful
+		// reconnect, so a failed rotation left the OLD bot fully
+		// authenticated against the new token's scope, and a clear
+		// never deleted the old webhook at Telegram at all (the
+		// token was already gone when reconcile looked). Mini-app
+		// sessions die with the token too: they are bound to its
+		// hash (sales_miniapp.go).
+		oldBotToken := reseller.BotToken
+		oldBotEnabled := reseller.BotEnabled
 		tokenChanged := false
 		if in.ClearBotToken {
 			reseller.BotToken, reseller.BotUsername = "", ""
 			reseller.BotEnabled = false
-			tokenChanged = true
+			tokenChanged = oldBotToken != ""
 		} else if strings.TrimSpace(in.BotToken) != "" {
-			reseller.BotToken = strings.TrimSpace(in.BotToken)
-			tokenChanged = true
+			if strings.TrimSpace(in.BotToken) != oldBotToken {
+				reseller.BotToken = strings.TrimSpace(in.BotToken)
+				reseller.BotUsername = ""
+				tokenChanged = true
+			}
+		}
+		if tokenChanged {
+			reseller.BotWebhookSecret = sbRandomHex(16)
+			reseller.BotWebhookConnected = false
+			reseller.BotWebhookURL = ""
 		}
 		if in.BotEnabled != nil {
 			reseller.BotEnabled = *in.BotEnabled && reseller.BotToken != ""
@@ -2451,7 +2474,21 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 				return
 			}
 		}
-		if tokenChanged || reseller.BotEnabled {
+		if tokenChanged && oldBotToken != "" {
+			// The replaced/cleared bot must stop receiving
+			// updates at Telegram too, not just fail the secret
+			// check here. Best effort: the rotated secret above
+			// already refuses anything it still sends.
+			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+			_ = ws.telegramCall(ctx, oldBotToken, "deleteWebhook",
+				map[string]any{"drop_pending_updates": false}, nil)
+			cancel()
+		}
+		// Reconcile on rotation/clear, on enable (connect/repair),
+		// and on disable — the old condition skipped the disable
+		// save entirely, so turning the bot off left its webhook
+		// registered at Telegram and its secret live.
+		if tokenChanged || reseller.BotEnabled || oldBotEnabled {
 			ws.reconcileResellerBot(r.Context(), reseller)
 		}
 		fresh, err := ws.db.GetReseller(reseller.ID)

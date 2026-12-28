@@ -4,9 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
+
+	"golang.org/x/net/html"
 
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/httpx"
@@ -188,15 +189,26 @@ func (ws *WebServer) applyThemeCSS(css string) error {
 	})
 }
 
-var (
-	styleBlockRe = regexp.MustCompile(`(?is)<style[^>]*>(.*?)</style>`)
-	dangerTagRe  = regexp.MustCompile(`(?is)<(script|iframe|object|embed|form|link|meta|base)[^>]*>.*?</(script|iframe|object|embed|form|link|meta|base)>|<(script|iframe|object|embed|form|link|meta|base)[^>]*/?>`)
-	eventAttrRe  = regexp.MustCompile(`(?i)\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)`)
-)
+// maxImportedThemes bounds the imported-theme list (host-panel
+// parity: MAX_THEMES_PER_OWNER). Each theme is already capped
+// at maxThemeCSSBytes; without a count cap the list — stored
+// as one settings record and returned whole on every themes
+// read — grew without bound.
+const maxImportedThemes = 50
 
-// extractImportedCSS accepts raw CSS, an RMD-THEME-1 JSON export, or
-// an HTML file (only its <style> blocks survive; scripts, embeds,
-// forms, handlers and external resources are stripped).
+// extractImportedCSS accepts raw CSS, an RMD-THEME-1 JSON
+// export (this panel's "css" shape or the host panel's "html"
+// shape), or an HTML file.
+//
+// Round 30: the HTML side is parsed with a real HTML parser
+// (golang.org/x/net/html), not regexes. Only genuine <style>
+// elements contribute CSS — a "<style>" inside a comment, a
+// script string, a textarea/title, or foreign (svg/math) or
+// template content is text the browser would never apply, and
+// the old styleBlockRe happily extracted and applied it.
+// Scripts, embeds, forms and handlers never survive because
+// nothing but style-element text is read, and that text still
+// goes through the token-based SanitizeThemeCSS.
 func extractImportedCSS(name, content string) (string, string, error) {
 	content = strings.TrimSpace(content)
 	if content == "" {
@@ -207,26 +219,30 @@ func extractImportedCSS(name, content string) (string, string, error) {
 			Format string `json:"format"`
 			Name   string `json:"name"`
 			CSS    string `json:"css"`
+			HTML   string `json:"html"`
 		}
-		if err := json.Unmarshal([]byte(content), &exp); err == nil && exp.CSS != "" {
+		if err := json.Unmarshal([]byte(content), &exp); err == nil &&
+			(exp.CSS != "" || exp.HTML != "") {
 			if exp.Name != "" {
 				name = exp.Name
 			}
 			content = exp.CSS
+			if content == "" {
+				content = exp.HTML
+			}
+			content = strings.TrimSpace(content)
 		}
 	}
-	if strings.Contains(strings.ToLower(content), "<style") || strings.Contains(strings.ToLower(content), "<html") {
-		var parts []string
-		for _, m := range styleBlockRe.FindAllStringSubmatch(content, -1) {
-			parts = append(parts, m[1])
+	if looksLikeThemeHTML(content) {
+		parts, err := themeStyleElements(content)
+		if err != nil {
+			return "", "", err
 		}
 		if len(parts) == 0 {
 			return "", "", fmt.Errorf("no <style> found in the HTML theme")
 		}
 		content = strings.Join(parts, "\n")
 	}
-	content = dangerTagRe.ReplaceAllString(content, "")
-	content = eventAttrRe.ReplaceAllString(content, "")
 	content = SanitizeThemeCSS(content)
 	if strings.TrimSpace(content) == "" {
 		return "", "", fmt.Errorf("theme CSS is empty after sanitization")
@@ -234,10 +250,64 @@ func extractImportedCSS(name, content string) (string, string, error) {
 	if len(content) > maxThemeCSSBytes {
 		return "", "", fmt.Errorf("theme CSS exceeds %d KiB", maxThemeCSSBytes/1024)
 	}
-	if strings.TrimSpace(name) == "" {
+	name = strings.TrimSpace(name)
+	if runes := []rune(name); len(runes) > 80 {
+		name = string(runes[:80])
+	}
+	if name == "" {
 		name = "Imported theme"
 	}
 	return name, content, nil
+}
+
+// looksLikeThemeHTML reports whether the import is an HTML
+// document/fragment rather than raw CSS. Raw CSS may start
+// with a CDO comment opener ("<!--"), which is not markup.
+func looksLikeThemeHTML(content string) bool {
+	if !strings.HasPrefix(content, "<") ||
+		strings.HasPrefix(content, "<!--") {
+		// CSS with an embedded style tag later in the text is
+		// still an HTML file someone pasted whole.
+		lower := strings.ToLower(content)
+		return strings.Contains(lower, "<style") ||
+			strings.Contains(lower, "<html")
+	}
+	return true
+}
+
+// themeStyleElements returns the text of every real <style>
+// element in document order. Style elements inside template,
+// svg or math subtrees are skipped: their content is inert or
+// foreign in a browser and must not become portal CSS.
+func themeStyleElements(content string) ([]string, error) {
+	doc, err := html.Parse(strings.NewReader(content))
+	if err != nil {
+		return nil, fmt.Errorf("theme HTML could not be parsed: %w", err)
+	}
+	var parts []string
+	var walk func(n *html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			switch n.Data {
+			case "template", "svg", "math":
+				return
+			case "style":
+				var text strings.Builder
+				for c := n.FirstChild; c != nil; c = c.NextSibling {
+					if c.Type == html.TextNode {
+						text.WriteString(c.Data)
+					}
+				}
+				parts = append(parts, text.String())
+				return
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return parts, nil
 }
 
 // themeExists reports whether id is a built-in or imported theme.
@@ -379,6 +449,11 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case "import":
+			if len(st.Imported) >= maxImportedThemes {
+				httpx.WriteJSONError(w, http.StatusBadRequest,
+					fmt.Sprintf("theme limit reached (%d); delete an old theme first", maxImportedThemes))
+				return
+			}
 			name, css, err := extractImportedCSS(req.Name, req.Content)
 			if err != nil {
 				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())

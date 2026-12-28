@@ -188,24 +188,25 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	serverDNS = primary
 	view := ws.clients.ViewClient(client)
 
-	// The view embeds the whole stored record, and two of its fields are not
-	// display data. register_secret is the WRITE credential: this endpoint is
-	// unauthenticated and reached by anyone holding the portal link, so serving
-	// the secret here would collapse the out-of-band separation the whole Phase B
-	// design rests on (Mantis C-03) — a leaked link alone would again be enough
-	// to move the binding. The note is the operator's private comment about the
-	// customer, never shown on the portal either.
+	// The nested client object is the explicit whitelist DTO
+	// (portal_dto.go), never the stored record: this endpoint is
+	// unauthenticated and reached by anyone holding the portal link,
+	// so credentials (token, register_secret — the WRITE credential
+	// whose leak would collapse the out-of-band separation the whole
+	// Phase B design rests on, Mantis C-03), the operator's note,
+	// tenant/node internals and the bound-IP list must not ride out.
 	// The ONE exception is the authenticated owner session fetching
 	// delivery links for its own client (the panel copy-card): that
 	// card must carry the secret next to the link, and the session
 	// already proves the seller. A public caller never sees it.
+	// No-password mode: even the owner copy-card gets no secret to
+	// hand over — there is nothing to enter.
 	noPassword := ws.ipRegisterNoPassword()
-	if !ownerFetch || noPassword {
-		// No-password mode: even the owner copy-card gets no
-		// secret to hand over — there is nothing to enter.
-		view.RegisterSecret = ""
+	includeSecret := ownerFetch && !noPassword
+	registerSecret := ""
+	if includeSecret {
+		registerSecret = view.RegisterSecret
 	}
-	view.Note = ""
 
 	// Per-client delivery links on the OWNER's domain: a
 	// reseller-owned client's card copied from the master panel
@@ -229,7 +230,7 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success":              true,
-		"client":               &view,
+		"client":               portalClientDTOFrom(view, includeSecret),
 		"detected_ip":          clientIP,
 		"server_dns":           serverDNS,
 		"server_dns_secondary": dnsSecondary,
@@ -261,7 +262,7 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 		"subscription_link": subscriptionLink,
 		// Empty for public callers; the owner session's copy-card
 		// reads the secret from here (same value as client.register_secret).
-		"register_secret":         view.RegisterSecret,
+		"register_secret":         registerSecret,
 		"ip_register_no_password": noPassword,
 		"register_link":           registerLink,
 		"doh_url":                 dohURL,
@@ -499,10 +500,9 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 	}
 	dnsPrimary, dnsSecondary := ws.dnsPairForClient(client, ws.serverDNSForDisplay(r))
 	view := ws.clients.ViewClient(client)
-	// Same redaction as the read API: the operator's private note
-	// (and the write secret) never ride back to the subscriber.
-	view.RegisterSecret = ""
-	view.Note = ""
+	// Same whitelist DTO as the read API (portal_dto.go): the
+	// operator's private note, the write secret and every other
+	// internal field never ride back to the subscriber.
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success":              true,
 		"already_bound":        alreadyPresent,
@@ -511,7 +511,7 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 		"server_dns":           dnsPrimary,
 		"server_dns_secondary": dnsSecondary,
 		"dns_pair_status":      dnsPairStatus(dnsPrimary, dnsSecondary),
-		"client":               &view,
+		"client":               portalClientDTOFrom(view, false),
 		"traffic_used_bytes":   view.TrafficUsedBytes,
 		"traffic_limit_gb":     view.TrafficLimitGB,
 		"quota_exceeded":       view.QuotaExceeded,

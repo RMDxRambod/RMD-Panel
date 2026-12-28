@@ -2610,17 +2610,35 @@ def bulk_extend_dns(conn, scope, days, now=None):
         "JOIN nodes n ON n.id=u.node_id WHERE "
         "COALESCE(u.reseller_id,'')=?", (owner,)).fetchall()
     master.settle_reseller_billing(conn, owner, now)
+    # Same panel-term cap as the reseller-panel extend: a
+    # bulk extend in a reseller scope must not push users
+    # past the panel term (main scope has no term).
+    cap = None
+    if owner:
+        cap = master.reseller_client_expiry_cap(
+            conn, master.get_reseller(conn, owner))
+        if cap is not None and cap <= now:
+            raise ProvisionError(
+                "مدت پنل تمام شده است؛ اول پنل را تمدید کنید.")
     extended = []
     for row in rows:
-        # Lifetime (expires_at NULL/0) stays lifetime: basing
-        # the extension on max(now, 0) silently capped a
-        # never-expiring subscription at now + days.
         if not row["expires_at"]:
-            continue
-        base = max(now, int(row["expires_at"]))
+            # Lifetime (expires_at NULL/0) stays lifetime:
+            # basing the extension on max(now, 0) silently
+            # capped a never-expiring subscription at
+            # now + days. Under a panel term it is capped at
+            # the term end, like the reseller-panel extend.
+            if cap is None:
+                continue
+            new_expiry = cap
+        else:
+            base = max(now, int(row["expires_at"]))
+            new_expiry = base + days * 86400
+            if cap is not None:
+                new_expiry = min(new_expiry, cap)
         conn.execute(
             "UPDATE node_users SET expires_at=?,updated_at=? "
-            "WHERE id=?", (base + days * 86400, now, row["id"]))
+            "WHERE id=?", (new_expiry, now, row["id"]))
         extended.append(row)
     for gateway_id in {row["gateway_id"] for row in extended}:
         master.bump_gateway_config(conn, gateway_id, now)
@@ -3184,10 +3202,18 @@ def panel_sales_cap_reached(conn):
 
 def _existing_panel_for_buyer(conn, telegram_user_id="",
                               renew_reseller_id=""):
-    """The buyer's existing panel (renewal target), or None."""
+    """The buyer's existing panel (renewal target), or None.
+
+    A renew_reseller_id naming somebody else's panel is not
+    this buyer's panel: it must not bypass the sales cap or
+    count as their renewal target (create_order rejects such
+    an order outright)."""
     if renew_reseller_id:
         row = master.get_reseller(conn, renew_reseller_id)
-        if row is not None:
+        if row is not None and (
+                telegram_user_id in (None, "") or str(
+                    row["telegram_user_id"] or "") ==
+                str(telegram_user_id)):
             return row
     if telegram_user_id not in (None, ""):
         return conn.execute(
@@ -5140,6 +5166,18 @@ def create_order(conn, owner, offer, telegram_user_id,
         if stock and offer_sold_count(conn, offer["id"]) >= stock:
             raise ProvisionError("ظرفیت این پلن تمام شده است.")
         if offer["kind"] == "reseller":
+            if renew_reseller_id:
+                # Ownership is checked at order creation, not
+                # only at delivery: a renewal order naming
+                # somebody else's panel (or a missing one) must
+                # never be created, paid for, and only then
+                # refused by provision_reseller.
+                _target = master.get_reseller(
+                    conn, renew_reseller_id)
+                if _target is None or str(
+                        _target["telegram_user_id"] or "") != \
+                        str(telegram_user_id):
+                    raise ProvisionError("حساب پنل پیدا نشد.")
             if panel_sales_cap_blocks(
                     conn, telegram_user_id, renew_reseller_id):
                 raise ProvisionError(

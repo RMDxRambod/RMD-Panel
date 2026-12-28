@@ -43,6 +43,23 @@ const miniAppSessionTTL = time.Hour
 type miniAppSession struct {
 	UserID    int64 `json:"user_id"`
 	ExpiresAt int64 `json:"expires_at"`
+	// BotTokenHash binds the session to the bot token that
+	// authenticated its initData (round 30): rotating or clearing
+	// the bot token revokes every session minted under the old
+	// token at once — the buyer reopens the mini app from the new
+	// bot and re-authenticates with fresh initData. Only the hash
+	// is stored, never the token. Sessions written before this
+	// field existed carry "" and are refused the same way (they
+	// cannot prove which token minted them), so an upgrade forces
+	// one reopen within the session's 1h life.
+	BotTokenHash string `json:"bot_token_hash,omitempty"`
+}
+
+// miniAppBotTokenHash is the session-binding fingerprint of a bot
+// token. Domain-separated from the session/initData hashes so a
+// stored value can never be replayed as one of those.
+func miniAppBotTokenHash(botToken string) string {
+	return miniAppHash("bot-token:" + botToken)
 }
 
 type miniAppIdemRecord struct {
@@ -487,7 +504,15 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 	var tgUser *miniAppUser
 	issuedSession := ""
 	if sessionShape {
-		if sess, ok := rt.state.MiniAppSessions[miniAppHash(req.SessionToken)]; ok && sess.ExpiresAt > now.Unix() {
+		// The session is honoured only under the SAME bot token
+		// that minted it (round 30): after a token rotation the
+		// old session falls through to the initData exchange
+		// below, which verifies against the NEW token — old-bot
+		// initData fails there, new-bot initData re-authenticates
+		// and mints a fresh session.
+		if sess, ok := rt.state.MiniAppSessions[miniAppHash(req.SessionToken)]; ok &&
+			sess.ExpiresAt > now.Unix() &&
+			sess.BotTokenHash == miniAppBotTokenHash(bot.Token) {
 			tgUser = &miniAppUser{ID: sess.UserID}
 		}
 	}
@@ -523,7 +548,11 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for k, sess := range rt.state.MiniAppSessions {
-			if sess.ExpiresAt <= now.Unix() {
+			// Expired, or minted under a rotated-away bot token
+			// (round 30): both are dead, prune them here so the
+			// stored set only ever holds live sessions.
+			if sess.ExpiresAt <= now.Unix() ||
+				sess.BotTokenHash != miniAppBotTokenHash(bot.Token) {
 				delete(rt.state.MiniAppSessions, k)
 			}
 		}
@@ -531,6 +560,7 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		issuedSession = sbRandomHex(24)
 		rt.state.MiniAppSessions[miniAppHash(issuedSession)] = miniAppSession{
 			UserID: user.ID, ExpiresAt: now.Unix() + int64(miniAppSessionTTL/time.Second),
+			BotTokenHash: miniAppBotTokenHash(bot.Token),
 		}
 		tgUser = user
 	}
@@ -1022,8 +1052,8 @@ func (rt *salesBotRuntime) miniAppOrderResult(
 	}
 	if note != "" {
 		// Plain text for the page (the bot keeps the <code> card).
-		payload["note"] = html.UnescapeString(strings.NewReplacer(
-			"<code>", "", "</code>", "").Replace(note))
+		payload["note"] = sbScrubBuyerText(html.UnescapeString(strings.NewReplacer(
+			"<code>", "", "</code>", "").Replace(note)))
 	}
 	writeJSON(http.StatusOK, payload)
 }
@@ -1110,7 +1140,7 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		// buy loops on price_changed forever.
 		quote, _ := rt.quotePlan(u.ID, p.Price, "")
 		plans = append(plans, map[string]any{
-			"id": p.ID, "label": sbPlanLabel(p, lang), "days": p.Days, "duration_months": p.Months,
+			"id": p.ID, "label": sbScrubBuyerText(sbPlanLabel(p, lang)), "days": p.Days, "duration_months": p.Months,
 			"traffic_gb": p.TrafficGB, "price": quote.Due,
 			"list_price": p.Price, "discount": quote.Discount,
 			"extra_percent": quote.ExtraPercent,
@@ -1147,7 +1177,7 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 			status = "quota_exceeded"
 		}
 		entry := map[string]any{
-			"client_id": sub.PanelClientID, "profile": sub.Profile, "name": client.Name,
+			"client_id": sub.PanelClientID, "profile": sub.Profile, "name": sbScrubBuyerText(client.Name),
 			"expires_at": expiresAt, "enabled": client.Enabled,
 			"status": status, "lifetime": expiresAt == 0,
 			"quota_exceeded": quotaExceeded,
@@ -1208,7 +1238,7 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		}
 		msgs := []map[string]any{}
 		for _, m := range t.Messages {
-			msgs = append(msgs, map[string]any{"from": m.From, "text": m.Text, "at": m.At})
+			msgs = append(msgs, map[string]any{"from": m.From, "text": sbScrubBuyerText(m.Text), "at": m.At})
 		}
 		tickets = append(tickets, map[string]any{
 			"id": t.ID, "status": t.Status, "messages": msgs, "updated_at": t.UpdatedAt,
@@ -1220,11 +1250,11 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 	gateways := []map[string]any{}
 	for _, def := range rt.enabledGateways() {
 		gateways = append(gateways, map[string]any{
-			"id": def.ID, "label": rt.gatewayConfig(def.ID).buyerLabel(def, lang),
+			"id": def.ID, "label": sbScrubBuyerText(rt.gatewayConfig(def.ID).buyerLabel(def, lang)),
 		})
 	}
 	invited, earned := rt.referralStats(u.ID)
-	brand := strings.TrimSpace(rt.cfg.BrandName)
+	brand := sbScrubBuyerText(strings.TrimSpace(rt.cfg.BrandName))
 	// Panel section (master bot only; reseller scope and
 	// sell_mode=dns report enabled=false and the page hides it).
 	panel := map[string]any{"enabled": rt.ws.panelSellEnabled()}
@@ -1245,7 +1275,7 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		products := []map[string]any{}
 		for _, product := range rt.ws.enabledPanelProducts() {
 			products = append(products, map[string]any{
-				"id": product.ID, "name": product.Name,
+				"id": product.ID, "name": sbScrubBuyerText(product.Name),
 				"billing_mode":   product.BillingMode,
 				"duration_days":  product.DurationDays,
 				"max_users":      product.MaxUsers,
@@ -1304,15 +1334,15 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		"accent": rt.shop().AccentColor, "logo": rt.shop().PanelLogoData,
 		"trust": map[string]any{"enabled": rt.shop().TrustEnabled && shopBool(rt.shop().TrustShowButton, true) &&
 			strings.HasPrefix(strings.TrimSpace(rt.shop().TrustLink), "https://"),
-			"title": rt.shop().TrustTitle, "link": strings.TrimSpace(rt.shop().TrustLink)},
+			"title": sbScrubBuyerText(rt.shop().TrustTitle), "link": strings.TrimSpace(rt.shop().TrustLink)},
 		"rules_accepted": rt.rulesAccepted(u),
-		"rules_fa":       rt.rulesFA(), "rules_en": rt.rulesEN(),
+		"rules_fa":       sbScrubBuyerText(rt.rulesFA()), "rules_en": sbScrubBuyerText(rt.rulesEN()),
 		"wallet_enabled": rt.walletEnabled(),
 		"balance":        u.WalletBalance,
 		"plans":          plans, "subs": subs, "orders": orders,
 		"txns": txns, "tickets": tickets, "online": gateways,
 		"card_number": strings.TrimSpace(rt.cfg.CardNumber),
-		"card_holder": strings.TrimSpace(rt.cfg.CardHolder),
+		"card_holder": sbScrubBuyerText(strings.TrimSpace(rt.cfg.CardHolder)),
 		"referral": map[string]any{
 			"link": rt.referralLink(u), "percent": rt.shop().ReferralPercent,
 			"invited": invited, "earned": earned,

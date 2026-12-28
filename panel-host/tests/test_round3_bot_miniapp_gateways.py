@@ -432,6 +432,12 @@ class Round3Test(unittest.TestCase):
             now=self.clock[0])
         conn.commit()
         rid = self.make_reseller()
+        # The renewal target must belong to the buyer (111);
+        # order creation now checks ownership up front.
+        conn.execute(
+            "UPDATE resellers SET telegram_user_id='111' "
+            "WHERE id=?", (rid,))
+        conn.commit()
         panel_offer_id = self.add_offer(
             "main", kind="reseller", price=100000)
         order = dns_sales.create_order(

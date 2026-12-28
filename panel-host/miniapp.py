@@ -41,6 +41,38 @@ import app as master
 import dns_sales
 
 MAIN = dns_sales.MAIN
+
+
+def _scrub(text):
+    """Buyer-copy scrub for every seller/buyer text the mini
+    app renders (brand, offer/order/ticket/education/texts):
+    the bot send path already scrubs, bootstrap must too.
+    Identifiers, URLs, card numbers and credentials are
+    never passed through here."""
+    return dns_sales.scrub_buyer_text(text)
+
+
+def _scrub_trust(trust):
+    if not isinstance(trust, dict) or not trust:
+        return trust
+    trust = dict(trust)
+    if isinstance(trust.get("title"), str):
+        trust["title"] = _scrub(trust["title"])
+    return trust
+
+
+def _scrub_education(items):
+    cleaned = []
+    for item in items or []:
+        if isinstance(item, dict):
+            item = dict(item)
+            for key in ("title", "body"):
+                if isinstance(item.get(key), str):
+                    item[key] = _scrub(item[key])
+        cleaned.append(item)
+    return cleaned
+
+
 SESSION_TTL = 1800
 SESSION_ABSOLUTE_TTL = 12 * 3600
 INITDATA_MAX_AGE = 3600
@@ -1123,11 +1155,11 @@ class MiniApp:
             "products": [{
                 "id": o["id"],
                 "billing_mode": dns_sales.offer_billing_mode(o),
-                "title": dns_sales.offer_title(
-                    o, getattr(self, "lang", "fa")),
-                "summary": dns_sales.offer_summary(
+                "title": _scrub(dns_sales.offer_title(
+                    o, getattr(self, "lang", "fa"))),
+                "summary": _scrub(dns_sales.offer_summary(
                     o, getattr(self, "lang", "fa"),
-                    price=dns_sales.offer_price(conn, o)),
+                    price=dns_sales.offer_price(conn, o))),
                 "price": dns_sales.offer_price(conn, o),
                 "max_users": dns_sales._offer_max_users(o),
                 "traffic_cap_bytes": int(
@@ -1163,9 +1195,9 @@ class MiniApp:
             cfg0 = settings.get("config") or {}
             return {
                 "lang": lang,
-                "brand": settings.get("brand") or (
+                "brand": _scrub(settings.get("brand") or (
                     "Subscription shop" if lang == "en"
-                    else "فروشگاه اشتراک"),
+                    else "فروشگاه اشتراک")),
                 "features": {name: dns_sales.feature_on(
                     settings, name) for name in (
                         "rules", "trial", "referral", "wallet",
@@ -1212,10 +1244,12 @@ class MiniApp:
                     continue
                 offers.append({
                     "id": offer["id"],
-                    "title": dns_sales.offer_title(offer, lang),
-                    "summary": dns_sales.offer_summary(
+                    "title": _scrub(
+                        dns_sales.offer_title(offer, lang)),
+                    "summary": _scrub(dns_sales.offer_summary(
                         offer, lang,
-                        price=dns_sales.offer_price(conn, offer)),
+                        price=dns_sales.offer_price(
+                            conn, offer))),
                     "price": dns_sales.offer_price(conn, offer),
                     "months": int(offer["duration_months"] or 0),
                     "days": int(offer["duration_days"] or 0),
@@ -1231,8 +1265,10 @@ class MiniApp:
                         offer["traffic_cap_bytes"], lang),
                     "max_clients": max(1, min(5, int(
                         offer["max_clients"] or 1))),
-                    "category": dns_sales.offer_category(offer, lang)
-                    or ("Gaming" if lang == "en" else "گیمینگ"),
+                    "category": _scrub(
+                        dns_sales.offer_category(offer, lang)
+                        or ("Gaming" if lang == "en"
+                            else "گیمینگ")),
                 })
         subs = [self._sub_json(conn, u, lang)
                 for u in self.bot.my_subs(conn, user["id"])]
@@ -1243,9 +1279,9 @@ class MiniApp:
                 (self.scope,)).fetchall()}
         orders = [{
             "code": dns_sales.order_code(o["id"]), "id": o["id"],
-            "title": _offer_titles.get(o["offer_id"]) or (
+            "title": _scrub(_offer_titles.get(o["offer_id"]) or (
                 o["offer_title"] if lang == "fa" else "Order")
-            or o["kind"],
+                or o["kind"]),
             "price": int(o["price"] or 0), "status": o["status"],
             "payment_method": o["payment_method"],
             "wallet_amount": dns_sales.order_wallet_amount(o),
@@ -1278,14 +1314,16 @@ class MiniApp:
             "telegram_user_id=? ORDER BY created_at DESC LIMIT 10",
             (self.scope, str(user["id"]))).fetchall()]
         tickets = [{
-            "text": (t["text"] or "")[:300], "status": t["status"],
+            "text": _scrub((t["text"] or "")[:300]),
+            "status": t["status"],
             "status_text": dns_sales.ticket_status_text(
                 t["status"], lang),
-            "reply": ((t["reply_text"] or "")[:3000]
-                      if "reply_text" in t.keys() else ""),
-            "department": dns_sales.department_label(
+            "reply": _scrub((t["reply_text"] or "")[:3000]
+                            if "reply_text" in t.keys()
+                            else ""),
+            "department": _scrub(dns_sales.department_label(
                 (t["department"] if "department" in t.keys()
-                 else "") or "", lang),
+                 else "") or "", lang)),
             "created_text": dns_sales.fmt_jalali_ts(
                 t["created_at"], lang),
             "answered_text": dns_sales.fmt_jalali_ts(
@@ -1305,12 +1343,15 @@ class MiniApp:
             "AND kind='referral'",
             (self.scope, str(user["id"]))).fetchone()["s"]
         bot_username = (settings.get("bot_username") or "").lstrip("@")
-        methods = [{"id": m, "label": label} for m, label in
-                   dns_sales.payment_methods(settings, "dns", lang)]
-        charge_methods = [{"id": m, "label": label} for m, label in
+        methods = [{"id": m, "label": _scrub(label)}
+                   for m, label in dns_sales.payment_methods(
+                       settings, "dns", lang)]
+        charge_methods = [{"id": m, "label": _scrub(label)}
+                          for m, label in
                           dns_sales.payment_methods(
                               settings, "wallet", lang)]
-        panel_methods = [{"id": m, "label": label} for m, label in
+        panel_methods = [{"id": m, "label": _scrub(label)}
+                         for m, label in
                          dns_sales.payment_methods(
                              settings, "panel_wallet", lang)] \
             if self.scope == MAIN else []
@@ -1327,17 +1368,21 @@ class MiniApp:
             "telegram_user_id=?", (self.scope, str(user["id"]))).fetchone()
         data = {
             "lang": lang,
-            "brand": settings.get("brand") or
-            ("RMD PANEL" if self.scope == MAIN
-             else ("Subscription shop" if lang == "en"
-                   else "فروشگاه اشتراک")),
+            "brand": _scrub(settings.get("brand") or
+                            ("RMD PANEL" if self.scope == MAIN
+                             else ("Subscription shop"
+                                   if lang == "en"
+                                   else "فروشگاه اشتراک"))),
             "features": {name: dns_sales.feature_on(settings, name)
                          for name in ("rules", "trial", "referral",
                                       "wallet", "tickets", "miniapp",
                                       "support")},
-            "education": self.bot.education_items(settings, lang),
-            "ticket_departments": list(
-                cfg.get("ticket_departments") or ["فروش"]),
+            "education": _scrub_education(
+                self.bot.education_items(settings, lang)),
+            "ticket_departments": [_scrub(dept) for dept in
+                                   list(cfg.get(
+                                       "ticket_departments")
+                                       or ["فروش"])],
             "cashback": {
                 "card_percent": int(
                     cfg.get("card_cashback_percent") or 0)},
@@ -1384,7 +1429,8 @@ class MiniApp:
             "card": {
                 "number": dns_sales.grouped_card(
                     settings.get("card_number")),
-                "holder": settings.get("card_holder") or "",
+                "holder": _scrub(
+                    settings.get("card_holder") or ""),
             } if card_visible else None,
             "card_blocked_after_first": card_blocked,
             "trial_days": int(settings.get("trial_days") or 0)
@@ -1409,14 +1455,14 @@ class MiniApp:
                 if key in ("start", "buy", "wallet", "trust")},
             "start_banner": dns_sales.section_banner(
                 settings, "start"),
-            "texts": {key: dns_sales.custom_text(
+            "texts": {key: _scrub(dns_sales.custom_text(
                           settings, key, lang,
                           no_password=master
-                          .ip_register_no_password(conn))
+                          .ip_register_no_password(conn)))
                       for key in dns_sales.TEXT_CATALOG},
             "profile_layout": cfg.get("profile_layout") or {},
             "menu_layout": cfg.get("menu_layout") or {},
-            "trust_channel": (
+            "trust_channel": _scrub_trust(
                 cfg.get("trust_channel") or {}
                 if (cfg.get("trust_channel") or {}).get("enabled")
                 and (cfg.get("trust_channel") or {}).get(
@@ -2050,7 +2096,13 @@ class MiniApp:
                 "ticket_departments") or ["فروش"])
             department = str(body.get("department") or "").strip()
             if department not in departments:
-                department = departments[0]
+                # Bootstrap shows scrubbed department names;
+                # accept the scrubbed form of a configured
+                # department and store the configured value.
+                department = next(
+                    (dept for dept in departments
+                     if _scrub(dept) == department),
+                    departments[0])
             try:
                 ticket_id, created = \
                     dns_sales.create_support_ticket(

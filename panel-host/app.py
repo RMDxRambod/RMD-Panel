@@ -17,6 +17,7 @@ import io
 import hashlib
 import hmac
 import html
+import html.parser
 import ipaddress
 import json
 import logging
@@ -2916,6 +2917,16 @@ def _migrate_db_inner(conn):
             ("doh_override_checked_at",
              "INTEGER NOT NULL DEFAULT 0"),
             ("doh_override_url", "TEXT NOT NULL DEFAULT ''"),
+            # Round 30: cross-worker single-flight claim for the
+            # panel-side external probe. cPanel runs several
+            # Passenger workers, each with its own in-process
+            # in-flight set, so the claim lives in the DB: one
+            # atomic UPDATE takes a lease (token + until) and
+            # only the lease holder probes / writes the verdict.
+            ("external_probe_claim_token",
+             "TEXT NOT NULL DEFAULT ''"),
+            ("external_probe_claim_until",
+             "INTEGER NOT NULL DEFAULT 0"),
             ("probe_reported_at", "INTEGER NOT NULL DEFAULT 0"),
             ("firewall_ok", "INTEGER NOT NULL DEFAULT 0"),
             ("firewall_error", "TEXT NOT NULL DEFAULT ''"),
@@ -5813,7 +5824,11 @@ BACKUP_SECRET_COLUMNS = {
                      "totp_pending_secret_enc"),
     "gateways": ("credential_hash", "provisional_credential_hash",
                  "provisional_credential_enc",
-                 "pending_credential_enc", "prev_credential_hash"),
+                 "pending_credential_enc", "prev_credential_hash",
+                 # Round 30: live probe-claim lease token; the
+                 # plain export must not carry a token another
+                 # panel could replay to write a verdict.
+                 "external_probe_claim_token"),
     "node_users": ("sub_token_hash", "sub_token_enc",
                    "reg_password_hash", "reg_password_enc"),
     "resellers": ("password_hash", "bot_token_enc",
@@ -6175,6 +6190,22 @@ def restore_central_backup(app, conn, data, trusted_secrets=False):
                     raise ValueError(
                         "backup value in %s.max_users is out of "
                         "range" % table)
+                # A negative traffic cap reads as unlimited
+                # everywhere it binds (manual panel, user,
+                # offer): corrupt, never a value the panel
+                # writes, so reject before anything restores.
+                if key == "traffic_cap_bytes" and \
+                        value is not None and not (
+                            (isinstance(value, int) and
+                             not isinstance(value, bool) or
+                             isinstance(value, float) and
+                             value.is_integer() or
+                             isinstance(value, str) and
+                             re.fullmatch(r"\d+", value.strip()))
+                            and int(value) >= 0):
+                    raise ValueError(
+                        "backup value in %s.traffic_cap_bytes "
+                        "is out of range" % table)
             pk_columns = table_pk[table]
             if pk_columns:
                 pk = tuple(_canon(table, col, item.get(col))
@@ -7530,12 +7561,27 @@ def _portable_upsert(conn, table, row, pk_columns):
     conn.execute(sql, [values[k] for k in keys])
 
 
-def _portable_int(value, field):
+# Portable-import bounds (server parity, backup.go): a
+# hand-edited archive must not import a negative traffic cap
+# (which reads as unlimited), an unbounded user cap, a
+# negative balance/usage, or absurd magnitudes no panel
+# writes. 0 keeps its meaning (unlimited/none) where the
+# field uses it.
+_PORTABLE_MAX_BYTES = 10 ** 18
+_PORTABLE_MAX_MICRO = 10 ** 18
+_PORTABLE_MAX_TS = 253402300799  # 9999-12-31
+
+
+def _portable_int(value, field, minimum=None, maximum=None):
     if value is None:
         return 0
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(
             "backup field %s is not an integer" % field)
+    if (minimum is not None and value < minimum) or \
+            (maximum is not None and value > maximum):
+        raise ValueError(
+            "backup field %s is out of range" % field)
     return value
 
 
@@ -7658,9 +7704,12 @@ def restore_portable_payload(app, conn, payload):
                 "reseller")
         limit = client.get("traffic_limit_gb") or 0
         if isinstance(limit, bool) or \
-                not isinstance(limit, (int, float)) or limit < 0:
+                not isinstance(limit, (int, float)) or \
+                limit != limit or limit < 0 or \
+                limit > 10 ** 9:
             raise ValueError(
-                "backup subscriber has a negative quota")
+                "backup subscriber has a negative or "
+                "out-of-range quota")
         if client.get("traffic_reset_cycle") not in (
                 None, "", "daily", "weekly", "monthly"):
             raise ValueError(
@@ -7678,6 +7727,17 @@ def restore_portable_payload(app, conn, payload):
         if owner and owner not in known_resellers:
             raise ValueError(
                 "backup gateway references an unknown reseller")
+        # guide_doh_url is handed to buyers: empty (derive
+        # from the node) or a valid https DoH URL only, the
+        # same rule the settings save enforces -- never a
+        # public resolver, private host or userinfo URL
+        # smuggled in through an archive.
+        _doh = gateway.get("guide_doh_url")
+        if _doh not in (None, "") and (
+                not isinstance(_doh, str) or
+                _valid_doh_override_url(_doh) is None):
+            raise ValueError(
+                "backup gateway has an invalid guide_doh_url")
     internal_gateways = {
         g["id"] for g in sections["gateways"]
         if g.get("is_internal")}
@@ -7695,12 +7755,38 @@ def restore_portable_payload(app, conn, payload):
                 None, "", "legacy", "trial", "payg", "manual"):
             raise ValueError(
                 "backup wallet has an invalid billing_mode")
+        _seen = wallet.get("manual_traffic_seen")
+        if _seen is not None:
+            if not isinstance(_seen, dict):
+                raise ValueError(
+                    "backup wallet has invalid "
+                    "manual_traffic_seen")
+            for _baseline in _seen.values():
+                _portable_int(_baseline, "manual_traffic_seen",
+                              0, _PORTABLE_MAX_BYTES)
     for name in ("reseller_wallet_tx", "reseller_user_billing"):
         for item in sections[name]:
             if item.get("reseller_id") not in known_resellers:
                 raise ValueError(
                     "backup %s record references an unknown "
                     "reseller" % name)
+    for tx in sections["reseller_wallet_tx"]:
+        _start = _portable_int(tx.get("period_start"),
+                               "period_start", 0, _PORTABLE_MAX_TS)
+        _end = _portable_int(tx.get("period_end"),
+                             "period_end", 0, _PORTABLE_MAX_TS)
+        if _start and _end and _end < _start:
+            raise ValueError(
+                "backup wallet transaction has an invalid "
+                "period")
+    for billing in sections["reseller_user_billing"]:
+        _start = _portable_int(billing.get("started_at"),
+                               "started_at", 0, _PORTABLE_MAX_TS)
+        _end = _portable_int(billing.get("ended_at"),
+                             "ended_at", 0, _PORTABLE_MAX_TS)
+        if _end and _end < _start:
+            raise ValueError(
+                "backup billing record has an invalid period")
     for code in sections["join_codes"]:
         if code.get("gateway_id") not in known_gateways:
             raise ValueError(
@@ -7778,16 +7864,16 @@ def restore_portable_payload(app, conn, payload):
                                         "neon_color"),
             "enabled": 1 if r.get("enabled") else 0,
             "max_users": _portable_int(r.get("max_users"),
-                                       "max_users"),
+                                       "max_users", 0, 1000000),
             "user_cap_enforced":
                 1 if r.get("user_cap_enforced") else 0,
             "traffic_cap_bytes": _portable_int(
-                r.get("traffic_cap_bytes"), "traffic_cap_bytes"),
+                r.get("traffic_cap_bytes"), "traffic_cap_bytes", 0, _PORTABLE_MAX_BYTES),
             "expires_at": _portable_int(r.get("expires_at"),
-                                        "expires_at") or None,
+                                        "expires_at", 0, _PORTABLE_MAX_TS) or None,
             "panel_offer_expires_at": _portable_int(
                 r.get("panel_offer_expires_at"),
-                "panel_offer_expires_at") or None,
+                "panel_offer_expires_at", 0, _PORTABLE_MAX_TS) or None,
             "panel_offer_order_id": _portable_str(
                 r.get("panel_offer_order_id"),
                 "panel_offer_order_id"),
@@ -7819,13 +7905,13 @@ def restore_portable_payload(app, conn, payload):
                 r.get("bot_admin_telegram_id"),
                 "bot_admin_telegram_id"),
             "bot_trial_days": _portable_int(
-                r.get("bot_trial_days"), "bot_trial_days"),
+                r.get("bot_trial_days"), "bot_trial_days", 0, 36500),
             "bot_gateways_enc": encrypt_secret(
                 app, r["bot_gateways_json"])
                 if r.get("bot_gateways_json") else "",
             "bot_referral_percent": _portable_int(
                 r.get("bot_referral_percent"),
-                "bot_referral_percent"),
+                "bot_referral_percent", 0, 100),
             "bot_banner": _portable_str(r.get("bot_banner"),
                                         "bot_banner"),
             "bot_pause_dns": 1 if r.get("bot_pause_dns") else 0,
@@ -7841,9 +7927,9 @@ def restore_portable_payload(app, conn, payload):
             "assigned_theme_id": _portable_str(
                 r.get("sub_theme_id"), "sub_theme_id"),
             "created_at": _portable_int(r.get("created_at"),
-                                        "created_at") or now,
+                                        "created_at", 0, _PORTABLE_MAX_TS) or now,
             "updated_at": _portable_int(r.get("updated_at"),
-                                        "updated_at") or now,
+                                        "updated_at", 0, _PORTABLE_MAX_TS) or now,
         }, ("id",))
         conn.execute(
             "DELETE FROM reseller_nodes WHERE reseller_id=?",
@@ -7861,45 +7947,45 @@ def restore_portable_payload(app, conn, payload):
             "reseller_id": w["reseller_id"],
             "billing_mode": w.get("billing_mode") or "legacy",
             "balance_micro": _portable_int(
-                w.get("balance_micro"), "balance_micro"),
+                w.get("balance_micro"), "balance_micro", 0, _PORTABLE_MAX_MICRO),
             "trial_ends_at": _portable_int(
-                w.get("trial_ends_at"), "trial_ends_at") or None,
+                w.get("trial_ends_at"), "trial_ends_at", 0, _PORTABLE_MAX_TS) or None,
             "last_billed_at": _portable_int(
-                w.get("last_billed_at"), "last_billed_at"),
+                w.get("last_billed_at"), "last_billed_at", 0, _PORTABLE_MAX_TS),
             "billing_remainder": _portable_int(
-                w.get("billing_remainder"), "billing_remainder"),
+                w.get("billing_remainder"), "billing_remainder", -1000000000000, 1000000000000),
             "suspended": 1 if w.get("suspended") else 0,
             "manual_traffic_used_bytes": _portable_int(
                 w.get("manual_traffic_used_bytes"),
-                "manual_traffic_used_bytes"),
+                "manual_traffic_used_bytes", 0, _PORTABLE_MAX_BYTES),
             "manual_traffic_seen": json.dumps(
                 seen if isinstance(seen, dict) else {}),
             "manual_order_id": _portable_str(
                 w.get("manual_order_id"), "manual_order_id"),
             "created_at": _portable_int(w.get("created_at"),
-                                        "created_at") or now,
+                                        "created_at", 0, _PORTABLE_MAX_TS) or now,
             "updated_at": _portable_int(w.get("updated_at"),
-                                        "updated_at") or now,
+                                        "updated_at", 0, _PORTABLE_MAX_TS) or now,
         }, ("reseller_id",))
     counts["reseller_wallets"] = len(sections["reseller_wallets"])
     for tx in sections["reseller_wallet_tx"]:
         _portable_upsert(conn, "reseller_wallet_tx", {
             "id": tx["id"], "reseller_id": tx["reseller_id"],
             "amount_micro": _portable_int(
-                tx.get("amount_micro"), "amount_micro"),
+                tx.get("amount_micro"), "amount_micro", -_PORTABLE_MAX_MICRO, _PORTABLE_MAX_MICRO),
             "balance_after_micro": _portable_int(
                 tx.get("balance_after_micro"),
-                "balance_after_micro"),
+                "balance_after_micro", 0, _PORTABLE_MAX_MICRO),
             "kind": _portable_str(tx.get("kind"), "kind"),
             "order_id": _portable_str(tx.get("order_id"),
                                       "order_id"),
             "period_start": _portable_int(
-                tx.get("period_start"), "period_start") or None,
+                tx.get("period_start"), "period_start", 0, _PORTABLE_MAX_TS) or None,
             "period_end": _portable_int(
-                tx.get("period_end"), "period_end") or None,
+                tx.get("period_end"), "period_end", 0, _PORTABLE_MAX_TS) or None,
             "detail": _portable_str(tx.get("detail"), "detail"),
             "created_at": _portable_int(tx.get("created_at"),
-                                        "created_at") or now,
+                                        "created_at", 0, _PORTABLE_MAX_TS) or now,
         }, ("id",))
     counts["reseller_wallet_tx"] = len(
         sections["reseller_wallet_tx"])
@@ -7912,9 +7998,9 @@ def restore_portable_payload(app, conn, payload):
             "user_id": b["user_id"],
             "reseller_id": b["reseller_id"],
             "started_at": _portable_int(b.get("started_at"),
-                                        "started_at"),
+                                        "started_at", 0, _PORTABLE_MAX_TS),
             "ended_at": _portable_int(b.get("ended_at"),
-                                      "ended_at") or None,
+                                      "ended_at", 0, _PORTABLE_MAX_TS) or None,
         }, ("user_id",))
     counts["reseller_user_billing"] = len(
         sections["reseller_user_billing"])
@@ -7950,16 +8036,16 @@ def restore_portable_payload(app, conn, payload):
                 g.get("last_reported_secondary_ip"),
                 "last_reported_secondary_ip"),
             "last_client_count": _portable_int(
-                g.get("last_client_count"), "last_client_count"),
+                g.get("last_client_count"), "last_client_count", 0, 1000000000),
             "usage_bytes": _portable_int(g.get("usage_bytes"),
-                                         "usage_bytes"),
+                                         "usage_bytes", 0, _PORTABLE_MAX_BYTES),
             "last_reported_status": _portable_str(
                 g.get("last_reported_status"),
                 "last_reported_status"),
             "config_version": _portable_int(
-                g.get("config_version"), "config_version"),
+                g.get("config_version"), "config_version", 0, 1000000000000),
             "cache_flush_seq": _portable_int(
-                g.get("cache_flush_seq"), "cache_flush_seq"),
+                g.get("cache_flush_seq"), "cache_flush_seq", 0, 1000000000000),
             "approval_status": _portable_str(
                 g.get("approval_status"), "approval_status")
                 or "awaiting_join",
@@ -7973,12 +8059,12 @@ def restore_portable_payload(app, conn, payload):
                 app, g["pending_credential"])
                 if g.get("pending_credential") else "",
             "join_requested_at": _portable_int(
-                g.get("join_requested_at"), "join_requested_at")
+                g.get("join_requested_at"), "join_requested_at", 0, _PORTABLE_MAX_TS)
                 or None,
             "approved_at": _portable_int(g.get("approved_at"),
-                                         "approved_at") or None,
+                                         "approved_at", 0, _PORTABLE_MAX_TS) or None,
             "rejected_at": _portable_int(g.get("rejected_at"),
-                                         "rejected_at") or None,
+                                         "rejected_at", 0, _PORTABLE_MAX_TS) or None,
             "last_health_status": _portable_str(
                 g.get("last_health_status"), "last_health_status"),
             "last_health_message": _portable_str(
@@ -7987,18 +8073,18 @@ def restore_portable_payload(app, conn, payload):
             "last_error": _portable_str(g.get("last_error"),
                                         "last_error"),
             "last_error_at": _portable_int(
-                g.get("last_error_at"), "last_error_at") or None,
+                g.get("last_error_at"), "last_error_at", 0, _PORTABLE_MAX_TS) or None,
             "prev_credential_hash": _portable_str(
                 g.get("prev_credential_hash"),
                 "prev_credential_hash"),
             "credential_rotated_at": _portable_int(
                 g.get("credential_rotated_at"),
-                "credential_rotated_at") or None,
+                "credential_rotated_at", 0, _PORTABLE_MAX_TS) or None,
             "provisional_expires_at": _portable_int(
                 g.get("provisional_expires_at"),
-                "provisional_expires_at") or None,
+                "provisional_expires_at", 0, _PORTABLE_MAX_TS) or None,
             "prev_expires_at": _portable_int(
-                g.get("prev_expires_at"), "prev_expires_at")
+                g.get("prev_expires_at"), "prev_expires_at", 0, _PORTABLE_MAX_TS)
                 or None,
             "update_version": _portable_str(
                 g.get("update_version"), "update_version"),
@@ -8007,34 +8093,34 @@ def restore_portable_payload(app, conn, payload):
             "update_status": _portable_str(
                 g.get("update_status"), "update_status"),
             "update_issued_at": _portable_int(
-                g.get("update_issued_at"), "update_issued_at"),
+                g.get("update_issued_at"), "update_issued_at", 0, _PORTABLE_MAX_TS),
             "reinstall_id": _portable_str(g.get("reinstall_id"),
                                           "reinstall_id"),
             "reinstall_new_token":
                 1 if g.get("reinstall_new_token") else 0,
             "reinstall_requested_at": _portable_int(
                 g.get("reinstall_requested_at"),
-                "reinstall_requested_at") or None,
+                "reinstall_requested_at", 0, _PORTABLE_MAX_TS) or None,
             "reinstall_expires_at": _portable_int(
                 g.get("reinstall_expires_at"),
-                "reinstall_expires_at") or None,
+                "reinstall_expires_at", 0, _PORTABLE_MAX_TS) or None,
             "reinstall_state": _portable_str(
                 g.get("reinstall_state"), "reinstall_state"),
             "reinstall_message": _portable_str(
                 g.get("reinstall_message"), "reinstall_message"),
             "reinstall_status_updated_at": _portable_int(
                 g.get("reinstall_updated_at"),
-                "reinstall_updated_at") or None,
+                "reinstall_updated_at", 0, _PORTABLE_MAX_TS) or None,
             "uptime_seconds": _portable_int(
-                g.get("uptime_seconds"), "uptime_seconds")
+                g.get("uptime_seconds"), "uptime_seconds", 0, 1000000000000)
                 or None,
             "last_applied_config_version": _portable_int(
                 g.get("last_applied_config_version"),
-                "last_applied_config_version") or None,
+                "last_applied_config_version", 0, 1000000000000) or None,
             "joined_at": _portable_int(g.get("joined_at"),
-                                       "joined_at") or None,
+                                       "joined_at", 0, _PORTABLE_MAX_TS) or None,
             "last_heartbeat_at": _portable_int(
-                g.get("last_heartbeat_at"), "last_heartbeat_at")
+                g.get("last_heartbeat_at"), "last_heartbeat_at", 0, _PORTABLE_MAX_TS)
                 or None,
             "default_node_done":
                 1 if g.get("default_node_done") else 0,
@@ -8049,9 +8135,9 @@ def restore_portable_payload(app, conn, payload):
                 if _clean_guide_value(g.get("guide_public_ip"))
                 in _gateway_proven_ips(g) else ""),
             "created_at": _portable_int(g.get("created_at"),
-                                        "created_at") or now,
+                                        "created_at", 0, _PORTABLE_MAX_TS) or now,
             "updated_at": _portable_int(g.get("updated_at"),
-                                        "updated_at") or now,
+                                        "updated_at", 0, _PORTABLE_MAX_TS) or now,
         }, ("id",))
         imported_gateways += 1
     counts["gateways"] = imported_gateways
@@ -8074,13 +8160,13 @@ def restore_portable_payload(app, conn, payload):
             "registered_user_ips": json.dumps(
                 n.get("registered_user_ips") or []),
             "last_client_count": _portable_int(
-                n.get("last_client_count"), "last_client_count"),
+                n.get("last_client_count"), "last_client_count", 0, 1000000000),
             "usage_bytes": _portable_int(n.get("usage_bytes"),
-                                         "usage_bytes"),
+                                         "usage_bytes", 0, _PORTABLE_MAX_BYTES),
             "created_at": _portable_int(n.get("created_at"),
-                                        "created_at") or now,
+                                        "created_at", 0, _PORTABLE_MAX_TS) or now,
             "updated_at": _portable_int(n.get("updated_at"),
-                                        "updated_at") or now,
+                                        "updated_at", 0, _PORTABLE_MAX_TS) or now,
         }, ("id",))
         imported_nodes += 1
     counts["logical_nodes"] = imported_nodes
@@ -8092,13 +8178,13 @@ def restore_portable_payload(app, conn, payload):
             "code_hash": _portable_str(code.get("code_hash"),
                                        "code_hash"),
             "expires_at": _portable_int(code.get("expires_at"),
-                                        "expires_at"),
+                                        "expires_at", 0, _PORTABLE_MAX_TS),
             "used_at": _portable_int(code.get("used_at"),
-                                     "used_at") or None,
+                                     "used_at", 0, _PORTABLE_MAX_TS) or None,
             "revoked_at": _portable_int(code.get("revoked_at"),
-                                        "revoked_at") or None,
+                                        "revoked_at", 0, _PORTABLE_MAX_TS) or None,
             "created_at": _portable_int(code.get("created_at"),
-                                        "created_at") or now,
+                                        "created_at", 0, _PORTABLE_MAX_TS) or now,
         }, ("id",))
     counts["join_codes"] = len(sections["join_codes"])
     # ---- policies -> gaming plan rules + custom domains ----
@@ -8163,7 +8249,7 @@ def restore_portable_payload(app, conn, payload):
                 float(client.get("traffic_limit_gb") or 0)
                 * (1 << 30))),
             "max_clients": _portable_int(
-                client.get("max_clients"), "max_clients"),
+                client.get("max_clients"), "max_clients", 0, 1000000),
             "expires_at": _parse_rfc3339(
                 client.get("expires_at")) or None,
             "enabled": 1 if client.get("enabled") else 0,
@@ -8180,7 +8266,7 @@ def restore_portable_payload(app, conn, payload):
                 if register else "",
             "usage_bytes": _portable_int(
                 client.get("traffic_used_bytes"),
-                "traffic_used_bytes"),
+                "traffic_used_bytes", 0, _PORTABLE_MAX_BYTES),
             "note": _portable_str(client.get("note"), "note"),
             "traffic_reset_cycle": client.get(
                 "traffic_reset_cycle") or "",
@@ -21843,7 +21929,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.79"
+PANEL_VERSION = "1.0.80"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -24929,6 +25015,25 @@ def get_reseller_wallet(conn, reseller_id):
             (reseller_id,)).fetchone()
     except sqlite3.Error:
         return None
+
+
+def reseller_client_expiry_cap(conn, reseller):
+    """Latest expiry a reseller's user may carry, or None.
+
+    A user never outlives the panel term: the legacy/manual
+    expiry and the purchased-product end (either model) cap
+    create/edit/extend -- and every other renewal path (API
+    client renew, bulk extend) must apply the same cap
+    instead of pushing expiry past the term."""
+    if reseller is None:
+        return None
+    wallet = get_reseller_wallet(conn, reseller["id"])
+    mode = wallet["billing_mode"] if wallet else "legacy"
+    ends = [int(v) for v in (
+        reseller["expires_at"] if mode in ("legacy", "manual")
+        else None,
+        _row_value(reseller, "panel_offer_expires_at")) if v]
+    return min(ends) if ends else None
 
 
 
@@ -31360,33 +31465,7 @@ def _unescape_theme_html(text):
         restore_style, text, flags=re.IGNORECASE | re.DOTALL)
 
 
-def _relocate_theme_styles(html_text):
-    """Move every <style> block into <head> (order preserved).
-
-    ZIP imports append the bundled CSS after the document, and
-    fragment themes carry their style in <body>; both must end up
-    as real head styles, never as stray markup after </html>."""
-    head = re.search(r"<head\b[^>]*>(.*?)</head\s*>", html_text,
-                     re.IGNORECASE | re.DOTALL)
-    if not head:
-        return html_text
-    styles = []
-
-    def collect(match):
-        if head.start(1) <= match.start() < head.end(1):
-            return match.group(0)
-        styles.append(match.group(0))
-        return ""
-
-    cleaned = re.sub(r"<style\b[^>]*>.*?</style\s*>", collect,
-                     html_text, flags=re.IGNORECASE | re.DOTALL)
-    if not styles:
-        return html_text
-    idx = cleaned.lower().rfind("</head>")
-    return cleaned[:idx] + "".join(styles) + cleaned[idx:]
-
-
-def _theme_url_kind(value):
+def _theme_url_kind(value, navigation=False):
     """'dangerous' / 'external' / '' for a theme URL value.
 
     Browsers entity-decode attribute values, strip leading
@@ -31398,33 +31477,42 @@ def _theme_url_kind(value):
     treated as hostile too); healthy values are never
     rewritten, so relative/fragment/mailto links and ``&amp;``
     in a query string survive verbatim.
+
+    Round 30: scheme handling is an allowlist, not a denylist.
+    Only http/https (external: rewritten to ``#``), a safe
+    ``data:`` payload and -- for navigation attributes only --
+    mailto/tel/sms survive; every other scheme (file:, blob:,
+    view-source:, feed:, ...) is dangerous. A ``data:`` link a
+    buyer can click is dangerous unless it is a plain raster
+    image: ``data:image/svg+xml`` and ``data:text/html``
+    documents run script when navigated to, even though the
+    same SVG is inert inside an ``<img>``.
     """
     decoded = html.unescape(value or "")
     compact = re.sub(r"[\x00-\x20\x7f]+", "", decoded)
     low = compact.lower()
-    if low.startswith(("javascript:", "vbscript:",
-                       "data:text/html")):
+    scheme = re.match(r"^([a-z][a-z0-9+.-]*):", low)
+    if scheme:
+        name = scheme.group(1)
+        if name in ("http", "https"):
+            return "external"
+        if name == "data":
+            if low.startswith(("data:text/html",
+                               "data:application/xhtml+xml",
+                               "data:text/xml",
+                               "data:application/xml")):
+                return "dangerous"
+            if navigation and not re.match(
+                    r"data:image/(png|jpe?g|gif|webp|avif)[;,]",
+                    low):
+                return "dangerous"
+            return ""
+        if navigation and name in ("mailto", "tel", "sms"):
+            return ""
         return "dangerous"
-    if re.match(r"https?:", low) or \
-            compact.replace("\\", "/").startswith("//"):
+    if compact.replace("\\", "/").startswith("//"):
         return "external"
     return ""
-
-
-def _css_ident_pattern(word):
-    """Regex for a CSS identifier, escape-aware.
-
-    ``@\\69mport``, ``u\\72l(...)`` and ``\\75rl(...)`` are the
-    same tokens as ``@import`` / ``url(...)`` to a browser, so
-    every letter may also arrive as a hex escape (with the
-    optional whitespace terminator) or a simple ``\\x`` escape.
-    """
-    parts = []
-    for ch in word:
-        parts.append(
-            r"(?:%s|\\(?:0*%x(?:\s|(?![0-9a-fA-F]))|%s))"
-            % (re.escape(ch), ord(ch), re.escape(ch)))
-    return "".join(parts)
 
 
 def _css_unescape(text):
@@ -31437,260 +31525,762 @@ def _css_unescape(text):
                   repl, text or "")
 
 
-def _clean_theme_css(css, inline=False):
-    """Remove @import and external/dangerous url() from CSS.
+# ------------------------------------------------------------------
+# Round 30: parser-based theme sanitising.
+#
+# The old sanitiser was a stack of regexes over the raw markup.
+# Regexes cannot see what the browser's tokenizer sees: an
+# attribute written immediately after a quoted value with no
+# separating space (``<img src="x"onerror="alert(1)">``,
+# ``<a title="x"href="javascript:...">``) is a real attribute to
+# a browser but matched none of the ``[\s/]name=`` patterns, so
+# event handlers, javascript: URLs, external resources and
+# inline styles all walked straight through. The HTML side now
+# runs on html.parser (a real tokenizer: quoted/unquoted/
+# entity-encoded attributes, raw-text script/style/textarea/
+# title, comments and doctypes are tokenised the way a browser
+# tokenises them) and re-emits only allowlisted tags/attributes
+# with re-escaped values; the CSS side runs on the small CSS
+# tokenizer below (strings, comments, escapes, url() and
+# function tokens are single tokens, so ``@import`` inside a
+# content string is text and ``u\72l(...)`` is still a url).
+# Healthy themes round-trip byte-for-byte in the common case:
+# attribute order, quoting, entities and CSS text are preserved
+# unless a construct is actually removed.
+# ------------------------------------------------------------------
 
-    Identifiers match escape-aware and url arguments are
-    CSS-unescaped (plus entity-decoded for inline ``style=``,
-    where the browser decodes entities before CSS parsing)
-    before the external check, so ``url(\\68ttps://…)`` and
-    ``@\\69mport "…"`` cannot smuggle a third-party request.
-    Relative, data: and fragment URLs and every other
-    declaration are kept verbatim.
+_CSS_WS = " \t\r\n\f"
+_CSS_IDENT_START = "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_CSS_IDENT_CHAR = _CSS_IDENT_START + "0123456789-"
+
+
+def _css_escape_len(css, i):
+    """Length of the CSS escape at css[i] == '\\\\', or 0."""
+    if i + 1 >= len(css):
+        return 0
+    nxt = css[i + 1]
+    if nxt in "\r\n\f":
+        return 0  # backslash-newline is not an escape in an ident
+    if nxt in "0123456789abcdefABCDEF":
+        j = i + 1
+        while j < len(css) and j < i + 7 and \
+                css[j] in "0123456789abcdefABCDEF":
+            j += 1
+        if j < len(css) and css[j] in _CSS_WS:
+            j += 1
+            if css[j - 1] == "\r" and j < len(css) and \
+                    css[j] == "\n":
+                j += 1
+        return j - i
+    return 2
+
+
+def _css_ident_end(css, i):
+    """End index of the CSS identifier starting at i, or i."""
+    j = i
+    if j < len(css) and css[j] == "-":
+        j += 1
+    # A lone '-' is a delim, not an ident; '--' starts a custom
+    # property name.
+    if j < len(css) and css[j] == "-":
+        j += 1
+    elif j < len(css) and (css[j] in _CSS_IDENT_START or
+                           ord(css[j]) >= 0x80):
+        j += 1
+    elif j < len(css) and css[j] == "\\" and \
+            _css_escape_len(css, j):
+        j += _css_escape_len(css, j)
+    else:
+        return i
+    while j < len(css):
+        ch = css[j]
+        if ch in _CSS_IDENT_CHAR or ord(ch) >= 0x80:
+            j += 1
+        elif ch == "\\" and _css_escape_len(css, j):
+            j += _css_escape_len(css, j)
+        else:
+            break
+    return j
+
+
+def _css_string_end(css, i):
+    """End index (past the quote) of the string at css[i]."""
+    quote = css[i]
+    j = i + 1
+    while j < len(css):
+        ch = css[j]
+        if ch == quote:
+            return j + 1
+        if ch in "\r\n\f":
+            return j  # bad string: ends before the newline
+        if ch == "\\" and j + 1 < len(css):
+            j += 2
+            continue
+        j += 1
+    return j
+
+
+def _css_tokens(css):
+    """Tokenise CSS into (kind, raw, value) triples.
+
+    Kinds: ws, comment, cdo, cdc, string (value = decoded
+    contents), ident / atkeyword / function (value = decoded
+    name; a function raw includes the opening paren), url
+    (raw = the whole url(...), value = decoded target), hash,
+    number, delim (one character). Raw slices concatenated
+    reproduce the input exactly.
     """
-    def url_kind(raw):
-        value = _css_unescape(raw or "")
-        if inline:
-            value = html.unescape(value)
-        value = re.sub(r"/\*.*?\*/", "", value, flags=re.DOTALL)
-        return _theme_url_kind(value.strip(" \t\r\n\f\"'"))
+    tokens = []
+    i, n = 0, len(css)
+    while i < n:
+        ch = css[i]
+        if ch in _CSS_WS:
+            j = i
+            while j < n and css[j] in _CSS_WS:
+                j += 1
+            tokens.append(("ws", css[i:j], ""))
+            i = j
+        elif css.startswith("/*", i):
+            end = css.find("*/", i + 2)
+            j = n if end < 0 else end + 2
+            tokens.append(("comment", css[i:j], ""))
+            i = j
+        elif css.startswith("<!--", i):
+            tokens.append(("cdo", "<!--", ""))
+            i += 4
+        elif css.startswith("-->", i):
+            tokens.append(("cdc", "-->", ""))
+            i += 3
+        elif ch in "\"'":
+            j = _css_string_end(css, i)
+            raw = css[i:j]
+            inner = raw[1:-1] if len(raw) >= 2 and \
+                raw[-1] == ch else raw[1:]
+            tokens.append(("string", raw, _css_unescape(inner)))
+            i = j
+        elif ch == "@" and _css_ident_end(css, i + 1) > i + 1:
+            j = _css_ident_end(css, i + 1)
+            tokens.append(("atkeyword", css[i:j],
+                           _css_unescape(css[i + 1:j])))
+            i = j
+        elif ch == "#" and _css_ident_end(css, i + 1) > i + 1:
+            j = _css_ident_end(css, i + 1)
+            tokens.append(("hash", css[i:j], ""))
+            i = j
+        elif ch.isdigit() or (ch == "." and i + 1 < n and
+                              css[i + 1].isdigit()) or \
+                (ch in "+-" and i + 1 < n and
+                 (css[i + 1].isdigit() or
+                  (css[i + 1] == "." and i + 2 < n and
+                   css[i + 2].isdigit()))):
+            j = i
+            while j < n and (css[j].isalnum() or
+                             css[j] in ".%_-" or
+                             ord(css[j]) >= 0x80):
+                j += 1
+            tokens.append(("number", css[i:j], ""))
+            i = j
+        elif _css_ident_end(css, i) > i:
+            j = _css_ident_end(css, i)
+            name = _css_unescape(css[i:j])
+            if j < n and css[j] == "(":
+                if name.lower() == "url":
+                    # One url token, quoted or not, exactly as
+                    # the CSS tokenizer produces it.
+                    k = j + 1
+                    while k < n and (css[k] in _CSS_WS or
+                                     css.startswith("/*", k)):
+                        if css.startswith("/*", k):
+                            end = css.find("*/", k + 2)
+                            k = n if end < 0 else end + 2
+                        else:
+                            k += 1
+                    if k < n and css[k] in "\"'":
+                        send = _css_string_end(css, k)
+                        raw_str = css[k:send]
+                        inner = raw_str[1:-1] if \
+                            len(raw_str) >= 2 and \
+                            raw_str[-1] == css[k] else raw_str[1:]
+                        value = _css_unescape(inner)
+                        k = send
+                        while k < n and css[k] != ")":
+                            k += 1
+                        k = min(n, k + 1)
+                    else:
+                        start = k
+                        while k < n and css[k] != ")":
+                            if css[k] == "\\" and k + 1 < n:
+                                k += 2
+                            else:
+                                k += 1
+                        value = _css_unescape(
+                            css[start:k].strip(_CSS_WS))
+                        k = min(n, k + 1)
+                    tokens.append(("url", css[i:k], value))
+                    i = k
+                else:
+                    tokens.append(("function", css[i:j + 1], name))
+                    i = j + 1
+            else:
+                tokens.append(("ident", css[i:j], name))
+                i = j
+        else:
+            tokens.append(("delim", ch, ""))
+            i += 1
+    return tokens
 
-    # @import, with or without the trailing semicolon, and
-    # with a string or url() target plus media queries.
-    css = re.sub(
-        r"@(?:\s|/\*.*?\*/)*" + _css_ident_pattern("import") +
-        r"(?![-\w\\])(?:\s|/\*.*?\*/)*(?:"
-        + _css_ident_pattern("url") + r"\s*\([^)]*\)"
-        r"|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')?"
-        r"[^;{}]*(?:;|(?=\})|\Z)",
-        "", css, flags=re.IGNORECASE | re.DOTALL)
 
-    def clean_image_set(match):
-        inner = match.group(1)
-        candidates = [dq or sq for dq, sq in re.findall(
-            r"\"((?:\\.|[^\"\\])*)\"|'((?:\\.|[^'\\])*)'", inner)]
-        candidates += re.findall(
-            _css_ident_pattern("url") + r"\s*\(\s*([^)]*?)\s*\)",
-            inner, flags=re.IGNORECASE)
-        if any(url_kind(c) for c in candidates):
-            return "none"
-        return match.group(0)
+def _css_skip_balanced(tokens, i):
+    """Index past the ')' matching a function token before i.
 
-    css = re.sub(
-        r"(?<![-\w\\])(?:-webkit-)?"
-        + _css_ident_pattern("image-set")
-        + r"\s*\(((?:[^()]|\([^()]*\))*)\)",
-        clean_image_set, css, flags=re.IGNORECASE)
+    ``i`` points just after the function token (whose raw ends
+    with '('), so depth starts at 1. An unterminated function
+    consumes the rest, as it does in a browser.
+    """
+    depth = 1
+    while i < len(tokens) and depth:
+        raw = tokens[i][1]
+        if tokens[i][0] == "function" or raw in "([{":
+            depth += 1
+        elif raw in ")]}":
+            depth -= 1
+        i += 1
+    return i
 
-    def clean_url(match):
-        raw = match.group(1) or match.group(2) or \
-            match.group(3) or ""
-        return "none" if url_kind(raw) else match.group(0)
 
-    css = re.sub(
-        r"(?<![-\w\\])" + _css_ident_pattern("url")
-        + r"\s*\(\s*(?:\"((?:\\.|[^\"\\])*)\""
-        r"|'((?:\\.|[^'\\])*)'|((?:\\.|[^()\\])*?))\s*\)",
-        clean_url, css, flags=re.IGNORECASE)
-    css = re.sub(
-        r"(?<![-\w\\])" + _css_ident_pattern("expression")
-        + r"\s*\([^)]*\)", "", css, flags=re.IGNORECASE)
-    css = re.sub(
-        r"(?<![-\w\\])(?:"
-        + _css_ident_pattern("behavior") + "|"
-        + _css_ident_pattern("-moz-binding")
-        + r")\s*:[^;}]*(?:;|(?=\}))",
-        "", css, flags=re.IGNORECASE)
-    return css
+def _clean_theme_css(css, inline=False):
+    """Remove @import and external/dangerous CSS references.
+
+    Token-based (round 30): @import at-rules, url() targets,
+    image-set()/image()/cross-fade() candidates, expression()
+    and behavior/-moz-binding declarations are recognised as
+    tokens -- escapes decoded, strings and comments never
+    mistaken for code -- while every other declaration,
+    relative/data:/fragment URL and layout rule is kept
+    verbatim. A stray ``<`` outside a string/comment is
+    emitted as the CSS escape ``\\3c `` so cleaned CSS can
+    never break out of the <style> element it lands in.
+    """
+    tokens = _css_tokens(css or "")
+    out = []
+    i = 0
+    prev_sig = ""  # previous significant raw token
+    while i < len(tokens):
+        kind, raw, value = tokens[i]
+        low = value.lower()
+        if kind == "atkeyword" and low == "import":
+            # Drop the whole at-rule: prelude up to ';', a
+            # balanced {} block, or the enclosing '}' (kept).
+            i += 1
+            depth = 0
+            while i < len(tokens):
+                k2, r2, _v2 = tokens[i]
+                if depth == 0 and r2 == ";":
+                    i += 1
+                    break
+                if depth == 0 and r2 == "}":
+                    break
+                if k2 == "function" or r2 in "([{":
+                    depth += 1
+                elif r2 in ")]}":
+                    depth -= 1
+                    i += 1
+                    if depth == 0 and r2 == "}":
+                        break
+                    continue
+                i += 1
+            continue
+        if kind == "function" and low == "expression":
+            i = _css_skip_balanced(tokens, i + 1)
+            continue
+        if kind == "ident" and low == "expression":
+            # "expression (…)" with a space is not a CSS
+            # function token, but legacy IE accepted it.
+            j = i + 1
+            while j < len(tokens) and tokens[j][0] in (
+                    "ws", "comment"):
+                j += 1
+            if j < len(tokens) and tokens[j][1] == "(":
+                i = _css_skip_balanced(tokens, j + 1)
+                continue
+        if kind == "function" and low in (
+                "image-set", "-webkit-image-set", "image",
+                "cross-fade", "-webkit-cross-fade"):
+            end = _css_skip_balanced(tokens, i + 1)
+            hostile = any(
+                (k2 == "string" or k2 == "url") and
+                _theme_url_kind(v2)
+                for k2, _r2, v2 in tokens[i + 1:end])
+            if hostile:
+                out.append("none")
+                prev_sig = "none"
+            else:
+                out.extend(r2 for _k2, r2, _v2
+                           in tokens[i:end])
+                prev_sig = ")"
+            i = end
+            continue
+        if kind == "url":
+            if _theme_url_kind(value):
+                out.append("none")
+                prev_sig = "none"
+            else:
+                out.append(raw)
+                prev_sig = raw
+            i += 1
+            continue
+        if kind == "ident" and low in (
+                "behavior", "-moz-binding", "-o-link",
+                "-o-link-source") and prev_sig in ("{", ";"):
+            # A declaration (previous token opens a block or
+            # ends a declaration); a selector class/element
+            # with the same name has a different predecessor.
+            j = i + 1
+            while j < len(tokens) and tokens[j][0] in (
+                    "ws", "comment"):
+                j += 1
+            if j < len(tokens) and tokens[j][1] == ":":
+                i = j + 1
+                depth = 0
+                while i < len(tokens):
+                    k2, r2, _v2 = tokens[i]
+                    if depth == 0 and r2 == ";":
+                        i += 1
+                        break
+                    if depth == 0 and r2 == "}":
+                        break
+                    if k2 == "function" or r2 in "([{":
+                        depth += 1
+                    elif r2 in ")]}":
+                        depth -= 1
+                    i += 1
+                prev_sig = ";"
+                continue
+        if kind == "delim" and raw == "<":
+            out.append("\\3c ")
+            prev_sig = raw
+            i += 1
+            continue
+        out.append(raw)
+        if kind not in ("ws", "comment"):
+            prev_sig = raw
+        i += 1
+    return "".join(out)
+
+
+# Tags whose whole subtree is dropped: active/embedding
+# content, foreign content (svg/math -- the classic mXSS
+# surface), forms, and document-metadata a theme must never
+# smuggle (meta refresh, base, its own title).
+_THEME_DROP_TAGS = frozenset((
+    "script", "iframe", "object", "embed", "form", "noscript",
+    "template", "svg", "math", "base", "link", "meta", "title",
+    "applet", "frame", "frameset", "param"))
+# Drop tags that are void: no subtree follows them.
+_THEME_DROP_VOID = frozenset((
+    "embed", "base", "link", "meta", "frame", "param"))
+# Raw-text drop tags: even written <script/> a browser reads
+# raw text up to the matching end tag, so the subtree drop
+# must too.
+_THEME_DROP_RAW = frozenset(("script", "iframe", "noscript",
+                             "title"))
+_THEME_VOID_TAGS = frozenset((
+    "area", "br", "col", "hr", "img", "input", "source",
+    "track", "wbr"))
+_THEME_URL_ATTRS = frozenset((
+    "href", "src", "action", "formaction", "xlink:href",
+    "poster", "background", "cite", "longdesc", "usemap",
+    "manifest", "profile", "icon", "dynsrc", "lowsrc"))
+_THEME_NAV_ATTRS = frozenset((
+    "href", "action", "formaction", "cite", "longdesc",
+    "xlink:href"))
+_THEME_TAG_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+_THEME_ATTR_RE = re.compile(r"^[a-z_][a-z0-9_.:-]*$")
+
+
+def _theme_attr_escape(value):
+    return (value.replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _theme_srcset_kind(value):
+    """'dangerous' / 'external' / '' for a srcset value.
+
+    Candidates are parsed per the srcset grammar so a data:
+    URI's comma is not mistaken for a candidate separator.
+    """
+    decoded = html.unescape(value or "")
+    pos, size = 0, len(decoded)
+    kind = ""
+    while pos < size:
+        while pos < size and decoded[pos] in " \t\r\n\f,":
+            pos += 1
+        if pos >= size:
+            break
+        start = pos
+        while pos < size and decoded[pos] not in " \t\r\n\f":
+            pos += 1
+        url = decoded[start:pos]
+        found = _theme_url_kind(url.rstrip(","))
+        if found == "dangerous":
+            return "dangerous"
+        kind = kind or found
+        if url.endswith(","):
+            continue
+        while pos < size and decoded[pos] != ",":
+            pos += 1
+    return kind
+
+
+class _ThemeSanitizer(html.parser.HTMLParser):
+    """Re-emit a theme document with only inert markup.
+
+    html.parser tokenises the way a browser does for the
+    constructs that matter here (attribute forms, raw-text
+    elements, entity references), including the no-space
+    attribute form the old regexes missed. Allowed tags are
+    re-emitted with cleaned, re-escaped attributes (first
+    duplicate wins, as in a browser); dropped subtrees,
+    comments, processing instructions and bogus declarations
+    never reach the output. <style> contents go through the
+    CSS tokenizer; style blocks found after </head> (ZIP CSS
+    appended after the document) are relocated into <head>,
+    order preserved.
+    """
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.parts = []
+        self.removed = set()
+        self.drop_stack = []
+        self.style_buf = None
+        self.style_attrs = ""
+        self.head_close_at = None
+        self.pending_styles = []
+
+    # -- helpers ------------------------------------------------
+    def _emit_style(self):
+        css = _clean_theme_css("".join(self.style_buf or []))
+        if css != "".join(self.style_buf or []):
+            self.removed.add("external-resource")
+        block = "<style%s>%s</style>" % (self.style_attrs, css)
+        self.style_buf = None
+        self.style_attrs = ""
+        if self.head_close_at is not None:
+            self.pending_styles.append(block)
+        else:
+            self.parts.append(block)
+
+    def _clean_attrs(self, tag, attrs):
+        seen = set()
+        out = []
+        for name, value in attrs:
+            name = (name or "").lower()
+            if name in seen or not _THEME_ATTR_RE.match(name):
+                continue
+            seen.add(name)
+            if name.startswith("on") and len(name) > 2:
+                self.removed.add("event-handlers")
+                continue
+            if name == "nonce":
+                continue
+            if value is None:
+                out.append(" " + name)
+                continue
+            if name == "style":
+                compact = re.sub(r"[\x00-\x20\x7f]+", "",
+                                 value).lower()
+                if "javascript:" in compact or \
+                        "vbscript:" in compact:
+                    self.removed.add("dangerous-urls")
+                    continue
+                cleaned = _clean_theme_css(value, inline=True)
+                if cleaned != value:
+                    self.removed.add("external-resource")
+                value = cleaned
+            elif name in ("srcset", "imagesrcset"):
+                kind = _theme_srcset_kind(value)
+                if kind:
+                    self.removed.add(
+                        "dangerous-urls" if kind == "dangerous"
+                        else "external-resource")
+                    continue
+            elif name == "ping":
+                kinds = [_theme_url_kind(part, navigation=True)
+                         for part in value.split()]
+                if "dangerous" in kinds:
+                    self.removed.add("dangerous-urls")
+                    continue
+                if "external" in kinds:
+                    self.removed.add("external-resource")
+                    value = "#"
+            elif name in _THEME_URL_ATTRS:
+                kind = _theme_url_kind(
+                    value,
+                    navigation=name in _THEME_NAV_ATTRS)
+                if kind == "dangerous":
+                    self.removed.add("dangerous-urls")
+                    continue
+                if kind == "external":
+                    self.removed.add("external-resource")
+                    value = "#"
+            out.append(' %s="%s"' % (
+                name, _theme_attr_escape(value)))
+        return "".join(out)
+
+    # -- parser events ------------------------------------------
+    def handle_starttag(self, tag, attrs):
+        self._start(tag, attrs, self_closing=False)
+
+    def handle_startendtag(self, tag, attrs):
+        self._start(tag, attrs, self_closing=True)
+
+    def _start(self, tag, attrs, self_closing):
+        tag = tag.lower()
+        if self.drop_stack:
+            if not self_closing and \
+                    tag not in _THEME_VOID_TAGS and \
+                    tag not in _THEME_DROP_VOID:
+                self.drop_stack.append(tag)
+            return
+        if tag in _THEME_DROP_TAGS:
+            self.removed.add(tag)
+            if tag in _THEME_DROP_VOID:
+                return
+            if not self_closing or tag in _THEME_DROP_RAW:
+                self.drop_stack.append(tag)
+            return
+        if not _THEME_TAG_RE.match(tag):
+            return
+        if tag == "style":
+            # <style/> is a raw-text start tag to a browser,
+            # never an empty element.
+            self.style_buf = []
+            self.style_attrs = self._clean_attrs(tag, attrs)
+            return
+        self.parts.append("<%s%s>" % (
+            tag, self._clean_attrs(tag, attrs)))
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if self.drop_stack:
+            if tag in self.drop_stack:
+                while self.drop_stack:
+                    if self.drop_stack.pop() == tag:
+                        break
+            return
+        if self.style_buf is not None:
+            if tag == "style":
+                self._emit_style()
+            return
+        if tag in _THEME_DROP_TAGS or \
+                not _THEME_TAG_RE.match(tag):
+            return
+        if tag == "head" and self.head_close_at is None:
+            self.head_close_at = len(self.parts)
+        self.parts.append("</%s>" % tag)
+
+    def handle_data(self, data):
+        if self.drop_stack:
+            return
+        if self.style_buf is not None:
+            self.style_buf.append(data)
+            return
+        cleaned, count = re.subn(r"\{%.*?%\}", "", data,
+                                 flags=re.DOTALL)
+        if count:
+            self.removed.add("jinja-tags")
+        self.parts.append(cleaned)
+
+    def handle_entityref(self, name):
+        if not self.drop_stack and self.style_buf is None:
+            self.parts.append("&%s;" % name)
+
+    def handle_charref(self, name):
+        if not self.drop_stack and self.style_buf is None:
+            self.parts.append("&#%s;" % name)
+
+    def handle_decl(self, decl):
+        if self.drop_stack or self.style_buf is not None:
+            return
+        if decl.strip().lower().startswith("doctype"):
+            self.parts.append("<!DOCTYPE html>")
+
+    def handle_comment(self, data):
+        pass  # comments never reach the buyer page
+
+    def handle_pi(self, data):
+        pass
+
+    def unknown_decl(self, data):
+        pass
+
+    def result(self):
+        if self.style_buf is not None:
+            self._emit_style()
+        if self.pending_styles and \
+                self.head_close_at is not None:
+            self.parts[self.head_close_at:self.head_close_at] = \
+                self.pending_styles
+            self.pending_styles = []
+        return "".join(self.parts).strip()
 
 
 def sanitize_theme_html(raw):
     """Strip scripts/embeds/forms/handlers/external resources.
 
     Returns (clean_html, removed_report_list). CSS is kept after
-    removing imports and external url() references.
+    removing imports and external url() references. Parser-based
+    since round 30 (see _ThemeSanitizer); the result is safe to
+    re-sanitise (idempotent), which the render path relies on
+    for legacy stored rows.
     """
-    removed = []
-    html_text = _unescape_theme_html(raw or "")
-    for tag in ("script", "iframe", "object", "embed", "form",
-                "noscript", "template", "svg", "math", "base",
-                "link", "meta", "title"):
-        pattern = re.compile(
-            r"<%s\b[^>]*>.*?</%s\s*>" % (tag, tag),
-            re.IGNORECASE | re.DOTALL)
-        html_text, count = pattern.subn("", html_text)
-        if count:
-            removed.append(tag)
-        pattern = re.compile(r"<%s\b[^>]*/?>" % tag, re.IGNORECASE)
-        html_text, count = pattern.subn("", html_text)
-        if count and tag not in removed:
-            removed.append(tag)
-    # Jinja control tags ({% for/if %}) cannot run here; drop them and
-    # keep the inner markup once.
-    html_text, count = re.subn(r"\{%.*?%\}", "", html_text,
-                               flags=re.DOTALL)
-    if count:
-        removed.append("jinja-tags")
-
-    def clean_style(match):
-        css = _clean_theme_css(match.group(1))
-        if css != match.group(1):
-            removed.append("external-resource")
-        return "<style>%s</style>" % css
-
-    html_text = re.sub(r"<style\b[^>]*>(.*?)</style\s*>", clean_style,
-                       html_text, flags=re.IGNORECASE | re.DOTALL)
-    # Event handlers (quoted or unquoted, space or slash
-    # separated: <a/onclick=…> still parses as a handler).
-    html_text, count = re.subn(
-        r"[\s/]on\w+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)", "",
-        html_text, flags=re.IGNORECASE)
-    if count:
-        removed.append("event-handlers")
-
-    def attr_value(match):
-        for group in ("dq", "sq", "uq"):
-            if match.group(group) is not None:
-                return match.group(group)
-        return ""
-
-    # Dangerous/external URL attributes, quoted or unquoted.
-    # The value is entity-decoded and scheme-normalised for
-    # the check only (see _theme_url_kind); a healthy value
-    # keeps its exact original spelling.
-    def clean_url_attr(match):
-        value = attr_value(match)
-        if match.group("name").lower() == "ping":
-            kinds = [_theme_url_kind(part) for part in
-                     html.unescape(value).split()]
-            kind = "dangerous" if "dangerous" in kinds else \
-                "external" if "external" in kinds else ""
-        else:
-            kind = _theme_url_kind(value)
-        if kind == "dangerous":
-            removed.append("dangerous-urls")
-            return ""
-        if kind == "external":
-            removed.append("external-resource")
-            return '%s%s="#"' % (match.group("sep"),
-                                 match.group("name"))
-        return match.group(0)
-
-    html_text = re.sub(
-        r"(?P<sep>[\s/])(?P<name>href|src|action|formaction|"
-        r"xlink:href|poster|background|cite|longdesc|ping)"
-        r"\s*=\s*(?:\"(?P<dq>[^\"]*)\"|'(?P<sq>[^']*)'|"
-        r"(?P<uq>[^\s\"'<>]+))",
-        clean_url_attr, html_text, flags=re.IGNORECASE)
-
-    # srcset: one external/dangerous candidate drops the whole
-    # attribute (the plain src fallback stays). Candidates are
-    # parsed per the srcset grammar so a data: URI's comma is
-    # not mistaken for a candidate separator.
-    def srcset_kind(value):
-        decoded = html.unescape(value or "")
-        pos, size = 0, len(decoded)
-        kind = ""
-        while pos < size:
-            while pos < size and decoded[pos] in " \t\r\n\f,":
-                pos += 1
-            if pos >= size:
-                break
-            start = pos
-            while pos < size and decoded[pos] not in " \t\r\n\f":
-                pos += 1
-            url = decoded[start:pos]
-            found = _theme_url_kind(url.rstrip(","))
-            if found == "dangerous":
-                return "dangerous"
-            kind = kind or found
-            if url.endswith(","):
-                continue
-            while pos < size and decoded[pos] != ",":
-                pos += 1
-        return kind
-
-    def clean_srcset(match):
-        kind = srcset_kind(attr_value(match))
-        if not kind:
-            return match.group(0)
-        removed.append("dangerous-urls" if kind == "dangerous"
-                       else "external-resource")
-        return ""
-
-    html_text = re.sub(
-        r"[\s/](?P<name>srcset|imagesrcset)"
-        r"\s*=\s*(?:\"(?P<dq>[^\"]*)\"|'(?P<sq>[^']*)'|"
-        r"(?P<uq>[^\s\"'<>]+))",
-        clean_srcset, html_text, flags=re.IGNORECASE)
-
-    # Inline style: same CSS cleaning as <style> blocks, so an
-    # external url()/@import escape cannot hide in style="…"
-    # while the rest of the declaration block survives.
-    def clean_style_attr(match):
-        value = attr_value(match)
-        compact = re.sub(
-            r"[\x00-\x20\x7f]+", "",
-            html.unescape(value)).lower()
-        if "javascript:" in compact or "vbscript:" in compact:
-            removed.append("dangerous-urls")
-            return ""
-        cleaned = _clean_theme_css(value, inline=True)
-        if cleaned == value:
-            return match.group(0)
-        removed.append("external-resource")
-        return '%s%s="%s"' % (
-            match.group("sep"), match.group("name"),
-            cleaned.replace('"', "&quot;"))
-
-    html_text = re.sub(
-        r"(?P<sep>[\s/])(?P<name>style)"
-        r"\s*=\s*(?:\"(?P<dq>[^\"]*)\"|'(?P<sq>[^']*)'|"
-        r"(?P<uq>[^\s\"'<>]+))",
-        clean_style_attr, html_text, flags=re.IGNORECASE)
-    return _relocate_theme_styles(html_text.strip()), \
-        sorted(set(removed))
+    parser = _ThemeSanitizer()
+    parser.feed(_unescape_theme_html(raw or ""))
+    parser.close()
+    return parser.result(), sorted(parser.removed)
 
 
-def ensure_theme_document_head(html_text, title=""):
+class _ThemeHeadFixer(html.parser.HTMLParser):
     """Final themed portal document: exactly one mobile
     viewport and one title.
 
     sanitize_theme_html strips every meta/title (a theme must
     never smuggle meta refresh or its own title), so the
-    rendered page used to lose its viewport and title. Strip
-    any surviving meta/title again here and inject only our
-    charset + viewport + the neutral/reseller-brand title.
+    rendered page used to lose its viewport and title. This
+    parser pass (round 30, replacing the old regexes) strips
+    any surviving meta/title again and injects only our
+    charset + viewport + the neutral/reseller-brand title,
+    preserving every other tag -- including the panel's own
+    injected IP-registration form and guide -- verbatim. A
+    fragment theme gets a real document head, with its style
+    blocks moved into it.
     """
-    text = html_text or ""
-    text = re.sub(r"<title\b[^>]*>.*?</title\s*>", "", text,
-                  flags=re.IGNORECASE | re.DOTALL)
-    text = re.sub(r"<title\b[^>]*/?>", "", text,
-                  flags=re.IGNORECASE)
-    text = re.sub(r"<meta\b[^>]*/?>", "", text,
-                  flags=re.IGNORECASE)
-    head = ('<meta charset="utf-8">'
+
+    def __init__(self, title):
+        super().__init__(convert_charrefs=False)
+        self.head_markup = (
+            '<meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,'
             'initial-scale=1">'
             '<title>%s</title>'
             % esc(str(title or "").strip() or "اشتراک"))
-    match = re.search(r"<head\b[^>]*>", text, re.IGNORECASE)
-    if match:
-        return text[:match.end()] + head + text[match.end():]
-    # No head (fragment / html-only theme): theme CSS belongs
-    # in the head we create, not stranded in the body.
-    styles = re.findall(r"<style\b[^>]*>.*?</style\s*>", text,
-                        flags=re.IGNORECASE | re.DOTALL)
-    if styles:
-        text = re.sub(r"<style\b[^>]*>.*?</style\s*>", "", text,
-                      flags=re.IGNORECASE | re.DOTALL)
-        head += "".join(styles)
-    match = re.search(r"<html\b[^>]*>", text, re.IGNORECASE)
-    if match:
-        return (text[:match.end()] + "<head>" + head + "</head>"
-                + text[match.end():])
-    return ("<!DOCTYPE html><html><head>" + head +
-            "</head><body>" + text + "</body></html>")
+        self.parts = []
+        self.drop_stack = []
+        self.head_at = None
+        self.html_at = None
+        self.style_at = []  # part indexes of style blocks
+
+    def _start(self, tag, self_closing):
+        tag = tag.lower()
+        if self.drop_stack:
+            if not self_closing and \
+                    tag not in _THEME_VOID_TAGS and \
+                    tag not in _THEME_DROP_VOID:
+                self.drop_stack.append(tag)
+            return
+        if tag == "meta":
+            return
+        if tag == "title":
+            self.drop_stack.append(tag)
+            return
+        raw = self.get_starttag_text() or ("<%s>" % tag)
+        if tag == "head" and self.head_at is None:
+            self.parts.append(raw)
+            self.head_at = len(self.parts)
+            return
+        if tag == "html" and self.html_at is None:
+            self.parts.append(raw)
+            self.html_at = len(self.parts)
+            return
+        if tag == "style":
+            self.style_at.append(len(self.parts))
+        self.parts.append(raw)
+
+    def handle_starttag(self, tag, attrs):
+        self._start(tag, self_closing=False)
+
+    def handle_startendtag(self, tag, attrs):
+        self._start(tag, self_closing=True)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if self.drop_stack:
+            if tag in self.drop_stack:
+                while self.drop_stack:
+                    if self.drop_stack.pop() == tag:
+                        break
+            return
+        if tag in ("meta", "title"):
+            return
+        self.parts.append("</%s>" % tag)
+
+    def handle_data(self, data):
+        if not self.drop_stack:
+            self.parts.append(data)
+
+    def handle_entityref(self, name):
+        if not self.drop_stack:
+            self.parts.append("&%s;" % name)
+
+    def handle_charref(self, name):
+        if not self.drop_stack:
+            self.parts.append("&#%s;" % name)
+
+    def handle_decl(self, decl):
+        if not self.drop_stack and \
+                decl.strip().lower().startswith("doctype"):
+            self.parts.append("<!DOCTYPE html>")
+
+    def handle_comment(self, data):
+        pass
+
+    def handle_pi(self, data):
+        pass
+
+    def unknown_decl(self, data):
+        pass
+
+    def result(self):
+        if self.head_at is not None:
+            self.parts.insert(self.head_at, self.head_markup)
+            return "".join(self.parts)
+        # No head: theme CSS belongs in the head we create,
+        # not stranded in the body. Style blocks were captured
+        # as consecutive parts (start tag, data, end tag).
+        styles = []
+        drop = set()
+        for idx in self.style_at:
+            j = idx
+            while j < len(self.parts):
+                drop.add(j)
+                done = self.parts[j].lower().startswith(
+                    "</style")
+                j += 1
+                if done:
+                    break
+            styles.append("".join(self.parts[idx:j]))
+        parts = [p for n, p in enumerate(self.parts)
+                 if n not in drop]
+        head = "<head>" + self.head_markup + \
+            "".join(styles) + "</head>"
+        if self.html_at is not None:
+            # html_at indexes the pre-filter parts; recompute
+            # against the filtered list by locating the tag.
+            for n, part in enumerate(parts):
+                if part.lower().startswith("<html"):
+                    parts.insert(n + 1, head)
+                    return "".join(parts)
+        return ("<!DOCTYPE html><html>" + head + "<body>" +
+                "".join(parts) + "</body></html>")
+
+
+def ensure_theme_document_head(html_text, title=""):
+    parser = _ThemeHeadFixer(title)
+    parser.feed(html_text or "")
+    parser.close()
+    return parser.result()
+
 
 
 def convert_imported_subscription_theme(raw):
@@ -31723,7 +32313,11 @@ def convert_imported_subscription_theme(raw):
                      "\"utf-8\"><meta name=\"viewport\" content="
                      "\"width=device-width,initial-scale=1\"></head>"
                      "<body>%s</body></html>" % converted)
-    return _relocate_theme_styles(converted), {"removed": removed,
+        # Re-sanitise the wrapped fragment: the parser pass
+        # relocates fragment <style> blocks into the new
+        # <head> (round 30; replaces the old regex relocate).
+        converted, _again = sanitize_theme_html(converted)
+    return converted, {"removed": removed,
                        "mapped": sorted(set(mapped)),
                        "unknown_variables": sorted(set(unknown))}
 
@@ -33081,6 +33675,11 @@ def _theme_html_from_import(app, req):
             if css_parts:
                 html_text += "<style>%s</style>" % "\n".join(css_parts)
             return html_text, None
+        # Round 30: a plain .html upload had only the 2 MB
+        # transport cap, double the 1 MB theme cap every other
+        # path (paste, ZIP entry, GitHub) enforces.
+        if len(raw) > 1024 * 1024:
+            return None, "Theme HTML is larger than 1 MB."
         return raw.decode("utf-8", "replace"), None
     github_url = (req.form.get("theme_github_url") or "").strip()
     if github_url:
@@ -33089,7 +33688,9 @@ def _theme_html_from_import(app, req):
         except Exception as exc:
             return None, "GitHub import failed: %s" % exc
         if isinstance(data, str):
-            return data, None
+            data = data.encode("utf-8", "replace")
+        if len(data) > 1024 * 1024:
+            return None, "Theme HTML is larger than 1 MB."
         return data.decode("utf-8", "replace"), None
     return None, "Paste HTML, choose a ZIP/HTML file, or give a " \
                  "GitHub link."
@@ -33185,12 +33786,36 @@ def _handle_theme_import(app, req, conn, owner_type, reseller_id,
     converted, report = convert_imported_subscription_theme(html_text)
     theme_id = str(uuid.uuid4())
     name = (req.form.get("theme_name") or "").strip()[:80] or "theme"
-    conn.execute(
-        "INSERT INTO sub_themes(id,owner_type,reseller_id,name,html,"
-        "created_at) VALUES(?,?,?,?,?,?)",
-        (theme_id, owner_type, reseller_id, name, converted,
-         app.now()))
-    conn.commit()
+    # Round 30: the per-owner cap is re-checked under the write
+    # lock. The count at the top is only a fast path -- two
+    # concurrent imports (two tabs, a double submit) both read
+    # 49, both fetched/converted, and both inserted, landing at
+    # 51. Fetch/convert stay outside the lock; only the recount
+    # and insert are serialised.
+    own_txn = not conn.in_transaction
+    if own_txn:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        count = conn.execute(
+            "SELECT COUNT(*) AS c FROM sub_themes "
+            "WHERE owner_type=? AND reseller_id=?",
+            (owner_type, reseller_id)).fetchone()["c"]
+        if count >= MAX_THEMES_PER_OWNER:
+            if own_txn:
+                conn.rollback()
+            return render_error(
+                "Theme limit reached (%d); delete an old theme "
+                "first." % MAX_THEMES_PER_OWNER)
+        conn.execute(
+            "INSERT INTO sub_themes(id,owner_type,reseller_id,"
+            "name,html,created_at) VALUES(?,?,?,?,?,?)",
+            (theme_id, owner_type, reseller_id, name, converted,
+             app.now()))
+        conn.commit()
+    except Exception:
+        if own_txn:
+            conn.rollback()
+        raise
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     preview = ensure_theme_document_head(
@@ -34072,9 +34697,31 @@ def _node_rate_limited(app, req, conn, kind):
         >= API_MAX_FAILURES
 
 
+# Round 30: hard bounds for one external-probe leg. The leg
+# deadline is ABSOLUTE (see the watchdog in
+# _external_transport_probe): a socket timeout alone is only an
+# inactivity timeout, so a peer trickling one byte just inside
+# every timeout window -- handshake, HTTP headers, DoT/DoH body
+# -- used to hold the probe worker far past the 8s leg budget.
+# Resolve is bounded the same way (getaddrinfo has no timeout
+# of its own) and the number of resolved addresses examined /
+# dialled is capped, so a hostile or broken DNS answer cannot
+# make the panel validate or dial an unbounded list. Module
+# level so regression tests can shrink the budgets.
+_EXTERNAL_PROBE_LEG_SECONDS = 8.0
+_EXTERNAL_PROBE_RESOLVE_SECONDS = 4.0
+_EXTERNAL_PROBE_MAX_ADDRESSES = 8
+_EXTERNAL_PROBE_MAX_RESOLVE_RESULTS = 256
+_EXTERNAL_PROBE_MAX_DOH_BODY = 65536
+# Caps abandoned hung-resolver threads per process: a resolve
+# that outlives its budget keeps its slot until getaddrinfo
+# finally returns, so hung resolvers cannot pile up unbounded.
+_EXTERNAL_PROBE_RESOLVE_SLOTS = threading.BoundedSemaphore(4)
+
+
 def _external_transport_probe(host, doh_port, dot_port=853,
                               override_url=""):
-    """Panel-side DoT/DoH probe (rounds 25-29).
+    """Panel-side DoT/DoH probe (rounds 25-30).
 
     Returns dict(dot_ok, doh_ok, dot_error, doh_error,
     dot_inconclusive, doh_inconclusive, dot_network,
@@ -34105,7 +34752,16 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     non-public addresses are definite failures. Each leg
     (DoT, control DoT, DoH, control DoH, override) has its
     own 8s budget (round 29); the internal deadline itself
-    never creates an inconclusive verdict.
+    never creates an inconclusive verdict. Round 30: that
+    budget is absolute -- resolve runs on a bounded thread
+    (getaddrinfo has no timeout), the address list examined
+    and dialled is capped, and a watchdog shuts the socket
+    down at the deadline so a trickling peer (handshake,
+    headers or body, one byte per inactivity window) cannot
+    hold the worker past the leg budget. A resolve that
+    outlives its budget is a deadline failure (network-class
+    for hysteresis, never inconclusive), like any other leg
+    deadline.
 
     ``dot_network``/``doh_network`` flag a transport-level
     failure (timeout/refused/reset/EOF/deadline) for the
@@ -34115,6 +34771,7 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     is probed with its own host/port/path in the same call.
     """
     import base64 as _b64
+    import contextlib as _contextlib
     import errno as _errno
     import http.client as _http
     import ipaddress as _ipaddr
@@ -34144,35 +34801,131 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             raise OSError("external probe deadline exceeded")
         return min(4.0, left)
 
-    def _resolve(name):
-        infos = _socket.getaddrinfo(name, None,
-                                    proto=_socket.IPPROTO_TCP)
-        ips = []
-        for info in infos:
-            ip = info[4][0]
-            addr = _ipaddr.ip_address(ip)
-            if (addr.is_loopback or addr.is_private
-                    or addr.is_link_local or addr.is_multicast
-                    or addr.is_unspecified or addr.is_reserved
-                    or any(addr.version == net.version
-                           and addr in net
-                           for net in _blocked_nets)):
-                raise OSError(
-                    "refusing non-public probe address %s" % ip)
-            if ip not in ips:
-                ips.append(ip)
-        if not ips:
-            raise OSError("no addresses for %s" % name)
-        return ips[:8]
+    def _resolve(name, deadline):
+        """Vetted public IPs for ``name``, bounded (round 30).
 
-    def _read_full(sock, size):
+        getaddrinfo has no timeout: a slow/hostile authoritative
+        server (or a wedged system resolver) used to block the
+        probe worker indefinitely, long past the leg budget --
+        the deadline was only checked after resolve returned.
+        Resolve on a daemon thread joined for at most
+        _EXTERNAL_PROBE_RESOLVE_SECONDS of the leg budget; the
+        semaphore caps abandoned hung resolvers per process.
+        The result list is capped too: more than
+        _EXTERNAL_PROBE_MAX_RESOLVE_RESULTS entries is a
+        definite failure (never dialled), every examined entry
+        is vetted public, and at most
+        _EXTERNAL_PROBE_MAX_ADDRESSES unique addresses are
+        returned for dialling.
+        """
+        budget = min(_EXTERNAL_PROBE_RESOLVE_SECONDS,
+                     deadline - time.monotonic())
+        if budget <= 0:
+            raise OSError("external probe deadline exceeded")
+        if not _EXTERNAL_PROBE_RESOLVE_SLOTS.acquire(
+                blocking=False):
+            # Too many hung resolvers already: fail as a leg
+            # deadline instead of piling up another thread.
+            raise OSError("external probe deadline exceeded")
+        result = {}
+
+        def _lookup():
+            try:
+                infos = _socket.getaddrinfo(
+                    name, None, proto=_socket.IPPROTO_TCP)
+                if len(infos) > \
+                        _EXTERNAL_PROBE_MAX_RESOLVE_RESULTS:
+                    raise OSError(
+                        "too many addresses for %s (%d)"
+                        % (name, len(infos)))
+                ips = []
+                seen = set()
+                for info in infos:
+                    ip = info[4][0]
+                    addr = _ipaddr.ip_address(ip)
+                    if (addr.is_loopback or addr.is_private
+                            or addr.is_link_local
+                            or addr.is_multicast
+                            or addr.is_unspecified
+                            or addr.is_reserved
+                            or any(addr.version == net.version
+                                   and addr in net
+                                   for net in _blocked_nets)):
+                        raise OSError(
+                            "refusing non-public probe "
+                            "address %s" % ip)
+                    if ip not in seen:
+                        seen.add(ip)
+                        if len(ips) < \
+                                _EXTERNAL_PROBE_MAX_ADDRESSES:
+                            ips.append(ip)
+                if not ips:
+                    raise OSError("no addresses for %s" % name)
+                result["ips"] = ips
+            except BaseException as exc:  # re-raised below
+                result["error"] = exc
+            finally:
+                _EXTERNAL_PROBE_RESOLVE_SLOTS.release()
+
+        worker = threading.Thread(target=_lookup, daemon=True)
+        worker.start()
+        worker.join(budget)
+        if worker.is_alive():
+            raise OSError("external probe deadline exceeded")
+        if "error" in result:
+            raise result["error"]
+        return result["ips"]
+
+    def _read_full(sock, size, deadline):
+        """Read exactly ``size`` bytes (or EOF), deadline-bound.
+
+        The per-recv timeout is recomputed from the leg
+        deadline before every recv (round 30): it used to be
+        set once, so each trickled byte bought a fresh
+        inactivity window and a 64KiB DoT answer at one byte
+        per window held the worker for hours. The watchdog
+        below is the hard backstop for the same trickle
+        inside library calls (TLS handshake, HTTP parsing).
+        """
         body = b""
         while len(body) < size:
+            sock.settimeout(_timeout(deadline))
             chunk = sock.recv(size - len(body))
             if not chunk:
                 break
             body += chunk
         return body
+
+    @_contextlib.contextmanager
+    def _deadline_watchdog(raw, deadline):
+        """Shut ``raw`` down when the leg deadline expires.
+
+        Blocking library calls -- wrap_socket's handshake,
+        http.client's header/body reads -- only honour the
+        socket's inactivity timeout, so a peer trickling just
+        inside that window stretches them without bound.
+        shutdown() from the timer thread wakes the blocked
+        recv/send at the absolute deadline; the caller turns
+        the resulting EOF/error into the leg-deadline verdict
+        via ``state["fired"]``.
+        """
+        state = {"fired": False}
+
+        def _expire():
+            state["fired"] = True
+            try:
+                raw.shutdown(_socket.SHUT_RDWR)
+            except Exception:
+                pass
+
+        timer = threading.Timer(
+            max(0.0, deadline - time.monotonic()), _expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            yield state
+        finally:
+            timer.cancel()
 
     def _is_deadline(exc):
         return isinstance(exc, OSError) \
@@ -34236,80 +34989,143 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         return best
 
     def _probe_dot(name, port):
-        # Round 29: this leg's own 8s budget.
-        deadline = time.monotonic() + 8
+        # Round 29: this leg's own budget. Round 30: the
+        # budget is absolute -- resolve, handshake and the
+        # answer read all share it and none can trickle past.
+        deadline = time.monotonic() + _EXTERNAL_PROBE_LEG_SECONDS
         try:
-            ips = _resolve(name)
+            ips = _resolve(name, deadline)
         except Exception as exc:
             return exc
         errors = []
         for ip in ips:
+            if time.monotonic() >= deadline:
+                errors.append(OSError(
+                    "external probe deadline exceeded"))
+                break
+            watchdog = {"fired": False}
             try:
                 ctx = _ssl.create_default_context()
                 ctx.set_alpn_protocols(["dot"])
                 with _socket.create_connection(
                         (ip, port),
                         timeout=_timeout(deadline)) as raw:
-                    with ctx.wrap_socket(
-                            raw, server_hostname=name) as tls:
-                        tls.settimeout(_timeout(deadline))
-                        tls.sendall(
-                            _struct.pack("!H", len(query)) + query)
-                        head = _read_full(tls, 2)
-                        if len(head) != 2:
-                            raise OSError("short DoT answer")
-                        size = _struct.unpack("!H", head)[0]
-                        body = _read_full(tls, size)
-                        if len(body) != size:
-                            raise OSError("short DoT answer")
-                        if size < 12 or body[0:2] != query[0:2]:
-                            raise OSError("invalid DoT answer")
+                    with _deadline_watchdog(
+                            raw, deadline) as watchdog:
+                        with ctx.wrap_socket(
+                                raw,
+                                server_hostname=name) as tls:
+                            tls.settimeout(_timeout(deadline))
+                            tls.sendall(
+                                _struct.pack("!H", len(query))
+                                + query)
+                            head = _read_full(tls, 2, deadline)
+                            if len(head) != 2:
+                                raise OSError("short DoT answer")
+                            size = _struct.unpack("!H", head)[0]
+                            # size is a 16-bit length: the
+                            # answer volume is inherently
+                            # capped at 65535 bytes, and the
+                            # deadline caps its trickle time.
+                            body = _read_full(tls, size, deadline)
+                            if len(body) != size:
+                                raise OSError("short DoT answer")
+                            if size < 12 \
+                                    or body[0:2] != query[0:2]:
+                                raise OSError(
+                                    "invalid DoT answer")
+                            if watchdog["fired"]:
+                                raise OSError(
+                                    "external probe deadline "
+                                    "exceeded")
                 return None
             except Exception as exc:  # try next vetted address
+                if watchdog["fired"] and not _is_deadline(exc):
+                    # The watchdog cut a trickling handshake /
+                    # answer at the deadline: that is the leg
+                    # deadline, not a short/EOF answer verdict.
+                    exc = OSError(
+                        "external probe deadline exceeded")
                 errors.append(exc)
         return _pick_error(errors)
 
     def _probe_doh(name, port, path="/dns-query"):
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + _EXTERNAL_PROBE_LEG_SECONDS
         try:
-            ips = _resolve(name)
+            ips = _resolve(name, deadline)
         except Exception as exc:
             return exc
         errors = []
         for ip in ips:
+            if time.monotonic() >= deadline:
+                errors.append(OSError(
+                    "external probe deadline exceeded"))
+                break
+            watchdog = {"fired": False}
+            raw = None
+            conn = None
             try:
                 ctx = _ssl.create_default_context()
                 raw = _socket.create_connection(
                     (ip, port), timeout=_timeout(deadline))
-                tls = ctx.wrap_socket(raw, server_hostname=name)
-                conn = _http.HTTPConnection(
-                    name, port, timeout=_timeout(deadline))
-                conn.sock = tls
-                dns_param = _b64.urlsafe_b64encode(
-                    query).decode().rstrip("=")
-                if "dns=" in path:
-                    full_path = path
-                elif "?" in path:
-                    full_path = path + "&dns=" + dns_param
-                else:
-                    full_path = path + "?dns=" + dns_param
-                host_header = name if port == 443 else \
-                    "%s:%d" % (name, port)
-                conn.request("GET", full_path, headers={
-                    "Accept": "application/dns-message",
-                    "Host": host_header})
-                resp = conn.getresponse()
-                body = resp.read(65536)
-                conn.close()
-                if resp.status == 401:
-                    return None  # token gate proves transport
-                if resp.status != 200 or len(body) < 12 \
-                        or body[0:2] != query[0:2]:
-                    raise OSError(
-                        "invalid DoH answer HTTP %d" % resp.status)
+                with _deadline_watchdog(raw, deadline) as watchdog:
+                    tls = ctx.wrap_socket(
+                        raw, server_hostname=name)
+                    _settimeout = getattr(
+                        tls, "settimeout", None)
+                    if callable(_settimeout):
+                        _settimeout(_timeout(deadline))
+                    conn = _http.HTTPConnection(
+                        name, port, timeout=_timeout(deadline))
+                    conn.sock = tls
+                    dns_param = _b64.urlsafe_b64encode(
+                        query).decode().rstrip("=")
+                    if "dns=" in path:
+                        full_path = path
+                    elif "?" in path:
+                        full_path = path + "&dns=" + dns_param
+                    else:
+                        full_path = path + "?dns=" + dns_param
+                    host_header = name if port == 443 else \
+                        "%s:%d" % (name, port)
+                    conn.request("GET", full_path, headers={
+                        "Accept": "application/dns-message",
+                        "Host": host_header})
+                    # http.client caps header count/line size;
+                    # the watchdog caps header/body trickle
+                    # time, and the read below caps body volume.
+                    resp = conn.getresponse()
+                    body = resp.read(_EXTERNAL_PROBE_MAX_DOH_BODY)
+                    if watchdog["fired"]:
+                        raise OSError(
+                            "external probe deadline exceeded")
+                    if resp.status == 401:
+                        return None  # token gate proves transport
+                    if resp.status != 200 or len(body) < 12 \
+                            or body[0:2] != query[0:2]:
+                        raise OSError(
+                            "invalid DoH answer HTTP %d"
+                            % resp.status)
                 return None
             except Exception as exc:
+                if watchdog["fired"] and not _is_deadline(exc):
+                    exc = OSError(
+                        "external probe deadline exceeded")
                 errors.append(exc)
+            finally:
+                # Round 30: close on every path -- a failed /
+                # trickling attempt used to leak the socket
+                # until GC.
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                elif raw is not None:
+                    try:
+                        raw.close()
+                    except Exception:
+                        pass
         return _pick_error(errors)
 
     def _control_inconclusive(control_exc):
@@ -34401,6 +35217,93 @@ def _external_transport_probe(host, doh_port, dot_port=853,
 _EXTERNAL_PROBE_IN_FLIGHT = set()
 _EXTERNAL_PROBE_LOCK = threading.Lock()
 _EXTERNAL_PROBE_SEM = threading.BoundedSemaphore(4)
+# Round 30: cross-worker single-flight. The in-flight set and
+# semaphore above are per-process, but cPanel/Passenger runs
+# several workers against one SQLite DB: two workers taking
+# heartbeats for the same gateway could both pass the 60s due
+# gate on stale rows, probe concurrently, and race their
+# verdict writes (hysteresis streaks included). The DB claim
+# below is the real single-flight: one atomic UPDATE takes a
+# lease on the gateway row before any network probe, only the
+# lease holder probes and writes the verdict (token-guarded),
+# and a crashed holder's lease simply expires.
+# Lease length: worst case probe is 5 legs x 8s = 40s plus a
+# verdict write that may wait out the 10s SQLite busy timeout;
+# 75s covers that with margin, and the semaphore wait happens
+# BEFORE claiming so queueing never eats the lease.
+_EXTERNAL_PROBE_CLAIM_LEASE_SECONDS = 75
+# How long a probe thread may queue for a semaphore slot
+# before giving up (the next heartbeat re-kicks it; checked_at
+# was not advanced). Bounded so threads cannot pile up behind
+# four slow probes without limit.
+_EXTERNAL_PROBE_SEM_WAIT_SECONDS = 45
+
+
+def _claim_external_probe(db_path, gid, snapshot, started_at):
+    """Atomically claim the external probe for one gateway.
+
+    Returns the claim token, or None when another worker holds
+    a live lease or the probe is no longer due. The due gate
+    is re-checked in the same UPDATE against the DB row
+    (round 30): a worker whose heartbeat row predates another
+    worker's verdict must not re-probe the moment that worker
+    releases its lease -- its transports leg is due only while
+    external_probe_checked_at is still older than its own
+    decision time minus the 60s gate, and its override leg
+    only while the stored override verdict is equally old or
+    names a different URL. Every leg the snapshot will probe
+    must still be due (AND, not OR): a mixed snapshot whose
+    transports leg another worker just probed must not sneak
+    a duplicate transports probe in through a due override
+    leg -- the next heartbeat re-decides with fresh rows and
+    probes only what is still due. A hostname/port change
+    zeroes checked_at in the heartbeat write, so a
+    legitimately re-due probe still claims.
+    """
+    due = []
+    due_params = []
+    if snapshot.get("transports_due"):
+        due.append(
+            "COALESCE(external_probe_checked_at,0)<=?")
+        due_params.append(int(started_at) - 60)
+    if snapshot.get("override_url"):
+        due.append(
+            "(COALESCE(doh_override_checked_at,0)<=? "
+            "OR COALESCE(doh_override_url,'')<>?)")
+        due_params.extend(
+            [int(started_at) - 60, snapshot["override_url"]])
+    if not due:
+        return None
+    token = secrets.token_hex(16)
+    now = int(time.time())
+    conn = sqlite3.connect(db_path, timeout=10)
+    try:
+        cur = conn.execute(
+            "UPDATE gateways SET external_probe_claim_token=?,"
+            "external_probe_claim_until=? WHERE id=? "
+            "AND COALESCE(external_probe_claim_until,0)<=? "
+            "AND (" + " AND ".join(due) + ")",
+            [token, now + _EXTERNAL_PROBE_CLAIM_LEASE_SECONDS,
+             gid, now] + due_params)
+        conn.commit()
+        return token if cur.rowcount == 1 else None
+    finally:
+        conn.close()
+
+
+def _release_external_probe_claim(db_path, gid, token):
+    """Release a claim lease, only if ``token`` still holds it."""
+    if not token:
+        return
+    conn = sqlite3.connect(db_path, timeout=10)
+    try:
+        conn.execute(
+            "UPDATE gateways SET external_probe_claim_token='',"
+            "external_probe_claim_until=0 WHERE id=? "
+            "AND external_probe_claim_token=?", (gid, token))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _maybe_external_transport_probe(app, gateway, fields, now):
@@ -34516,49 +35419,101 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
     started_at = int(now)
 
     def _run():
+        claim_token = None
         try:
+            # Round 30: semaphore first (bounded wait), then
+            # the DB claim, then the network probe. Queueing
+            # for a slot must not eat the claim lease, and no
+            # worker may probe without holding the claim --
+            # the in-process in-flight set above cannot see
+            # the other cPanel workers. A :memory:/missing DB
+            # has no other workers and keeps the old
+            # in-process-only behaviour (and writes no
+            # verdict, as before).
+            if not _EXTERNAL_PROBE_SEM.acquire(
+                    timeout=_EXTERNAL_PROBE_SEM_WAIT_SECONDS):
+                logger.warning(
+                    "external transport probe for gateway %s "
+                    "gave up waiting for a probe slot", gid)
+                return
             try:
-                with _EXTERNAL_PROBE_SEM:
+                if db_path and db_path != ":memory:":
+                    try:
+                        claim_token = _claim_external_probe(
+                            db_path, gid, snapshot, started_at)
+                    except Exception:
+                        # Fail closed: an unclaimed probe is
+                        # exactly the cross-worker race the
+                        # claim exists to prevent. The next
+                        # heartbeat retries (checked_at was
+                        # not advanced).
+                        logger.exception(
+                            "external transport probe claim "
+                            "failed for gateway %s", gid)
+                        return
+                    if claim_token is None:
+                        # Another worker holds the lease, or
+                        # its verdict already landed and this
+                        # heartbeat's due decision is stale.
+                        return
+                try:
                     result = _external_transport_probe(
                         host, probe_doh_port, probe_dot_port,
                         override_url=probe_override_url)
-            except Exception as exc:
-                # Round 28: never crash silently -- record the
-                # failure and advance checked_at like any
-                # other verdict. Round 29: an internal crash
-                # is a network-class failure for hysteresis
-                # (never inconclusive, never an instant drop
-                # of a positive verdict).
-                logger.warning(
-                    "external transport probe failed for "
-                    "gateway %s (%s): %s", gid, host, exc)
-                result = {
-                    "dot_ok": False, "doh_ok": False,
-                    "dot_error": ("external DoT %s:%d: %s"
-                                  % (host, probe_dot_port, exc)
-                                  if probe_dot_port else ""),
-                    "doh_error": ("external DoH %s:%d: %s"
-                                  % (host, probe_doh_port, exc)
-                                  if probe_doh_port else ""),
-                    "dot_inconclusive": False,
-                    "doh_inconclusive": False,
-                    "dot_network": bool(probe_dot_port),
-                    "doh_network": bool(probe_doh_port),
-                    "dot_skipped": not probe_dot_port,
-                    "doh_skipped": not probe_doh_port,
-                    "override_ok": False,
-                    "override_error": str(exc),
-                    "override_network": True,
-                    "override_skipped": not probe_override_url}
-            if db_path and db_path != ":memory:":
-                conn = sqlite3.connect(db_path, timeout=10)
-                conn.row_factory = sqlite3.Row
-                try:
-                    _write_external_probe_verdict(
-                        conn, gid, snapshot, result, started_at)
-                    conn.commit()
-                finally:
-                    conn.close()
+                except Exception as exc:
+                    # Round 28: never crash silently -- record
+                    # the failure and advance checked_at like
+                    # any other verdict. Round 29: an internal
+                    # crash is a network-class failure for
+                    # hysteresis (never inconclusive, never an
+                    # instant drop of a positive verdict).
+                    logger.warning(
+                        "external transport probe failed for "
+                        "gateway %s (%s): %s", gid, host, exc)
+                    result = {
+                        "dot_ok": False, "doh_ok": False,
+                        "dot_error": (
+                            "external DoT %s:%d: %s"
+                            % (host, probe_dot_port, exc)
+                            if probe_dot_port else ""),
+                        "doh_error": (
+                            "external DoH %s:%d: %s"
+                            % (host, probe_doh_port, exc)
+                            if probe_doh_port else ""),
+                        "dot_inconclusive": False,
+                        "doh_inconclusive": False,
+                        "dot_network": bool(probe_dot_port),
+                        "doh_network": bool(probe_doh_port),
+                        "dot_skipped": not probe_dot_port,
+                        "doh_skipped": not probe_doh_port,
+                        "override_ok": False,
+                        "override_error": str(exc),
+                        "override_network": True,
+                        "override_skipped":
+                            not probe_override_url}
+                if db_path and db_path != ":memory:":
+                    conn = sqlite3.connect(db_path, timeout=10)
+                    conn.row_factory = sqlite3.Row
+                    try:
+                        _write_external_probe_verdict(
+                            conn, gid, snapshot, result,
+                            started_at, claim_token=claim_token)
+                        conn.commit()
+                    finally:
+                        conn.close()
+            finally:
+                if claim_token:
+                    try:
+                        _release_external_probe_claim(
+                            db_path, gid, claim_token)
+                    except Exception:
+                        # The lease expires on its own; a
+                        # failed release only delays the next
+                        # probe until then.
+                        logger.exception(
+                            "external transport probe claim "
+                            "release failed for gateway %s", gid)
+                _EXTERNAL_PROBE_SEM.release()
         except Exception:
             logger.exception(
                 "external transport probe verdict write failed "
@@ -34571,8 +35526,18 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
 
 
 def _write_external_probe_verdict(conn, gid, snapshot, result,
-                                  started_at):
+                                  started_at, claim_token=None):
     """Write one external-probe result, hysteresis included.
+
+    Round 30: with ``claim_token`` the write is guarded on
+    still holding the DB claim lease, so a probe that overran
+    its lease (another worker has since claimed, probed and
+    written) cannot overwrite that verdict or its hysteresis
+    streaks; the same UPDATE clears the lease, so verdict and
+    release commit atomically. The read-modify-write runs
+    under BEGIN IMMEDIATE when the caller has no transaction
+    open, so the previous verdict/streak read cannot race a
+    concurrent writer between SELECT and UPDATE.
 
     Round 29 hysteresis, per transport: success or
     inconclusive resets the fail streak to 0. A definite
@@ -34584,9 +35549,14 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
     HTTP/resolve) drops it immediately. A skipped transport
     (port 0 / disabled) keeps its stored verdict untouched.
     """
+    own_txn = not conn.in_transaction
+    if own_txn:
+        conn.execute("BEGIN IMMEDIATE")
     row = conn.execute(
         "SELECT * FROM gateways WHERE id=?", (gid,)).fetchone()
     if row is None:
+        if own_txn:
+            conn.rollback()
         return
 
     def _prev(key):
@@ -34632,6 +35602,9 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
     guards = ["id=?", "enabled=?", "approval_status=?"]
     params = [gid, snapshot["enabled"],
               snapshot["approval_status"]]
+    if claim_token:
+        guards.append("external_probe_claim_token=?")
+        params.append(claim_token)
     if snapshot.get("acme_domain") is not None:
         guards.append("COALESCE(acme_domain,'')=?")
         params.append(snapshot["acme_domain"])
@@ -34687,7 +35660,17 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
             1 if result.get("override_ok") else 0,
             snapshot["override_url"], int(time.time()),
             snapshot["override_url"], snapshot["override_url"]])
+    if claim_token:
+        # Release the lease in the same UPDATE (and therefore
+        # the same commit) as the verdict. If a snapshot guard
+        # above fails, this UPDATE matches nothing and the
+        # caller's token-guarded release clears the lease.
+        sets.extend([
+            "external_probe_claim_token=''",
+            "external_probe_claim_until=0"])
     if not sets:
+        if own_txn:
+            conn.rollback()
         return
     conn.execute(
         "UPDATE gateways SET " + ",".join(sets)
@@ -37796,7 +38779,21 @@ def _rest_required_scope(method, rest):
         return "webhooks:write"
     if rest.startswith("clients"):
         return "clients:write"
-    if "/wallet" in rest or rest.startswith("wallet"):
+    # Reseller wallet charges are wallet operations, not
+    # reseller CRUD -- but only the exact wallet-operation
+    # routes (server parity: resellers/{id}/wallet, here with
+    # its charge/adjust actions and the wallet/wallets
+    # aliases). A substring match let a wallet:write key reach
+    # reseller/order/ticket/node CRUD through ids or segments
+    # merely containing "wallet" (PUT resellers/wallet-1,
+    # POST orders/wallet/approve, resellers/{id}/walletx,
+    # .../wallet/extra).
+    if re.fullmatch(
+            r"resellers/[A-Za-z0-9-]+/wallet"
+            r"(?:/(?:charge|adjust))?", rest) or re.fullmatch(
+            r"wallet/[A-Za-z0-9-]+(?:/(?:charge|adjust))?",
+            rest) or re.fullmatch(
+            r"wallets/[A-Za-z0-9-]+/[0-9]+/adjust", rest):
         return "wallet:write"
     if rest.startswith("resellers"):
         return "resellers:write"
@@ -38237,6 +39234,22 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             if user["expires_at"]:
                 expires = add_duration(
                     max(now, int(user["expires_at"])), months, days)
+            if user["reseller_id"]:
+                # Same panel-term cap as the reseller-panel
+                # extend: an API renew must not push a
+                # reseller's user past the panel term (a
+                # lifetime user is capped at the term end).
+                _cap = reseller_client_expiry_cap(
+                    conn, get_reseller(conn, user["reseller_id"]))
+                if _cap is not None:
+                    if _cap <= now:
+                        conn.rollback()
+                        return _rest_fail(
+                            req, 400, "bad_request",
+                            "panel term has ended; renew the "
+                            "panel first")
+                    expires = _cap if expires is None else \
+                        min(expires, _cap)
             # Renew extends expiry only: it must not lift an
             # operator suspension (enabled=0) as a side effect.
             # Re-enabling is the explicit toggle action.
