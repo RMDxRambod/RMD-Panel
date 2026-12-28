@@ -39,13 +39,25 @@ func (db *DB) RegisterClientIP(token string, newIP string) (*Client, bool, error
 	if err != nil {
 		return nil, false, err
 	}
-	return db.registerIPTx(client.ID, "", false, newIP)
+	registered, already, _, err := db.registerIPTx(client.ID, "", false, newIP)
+	return registered, already, err
 }
 
 // RegisterIPForClient performs the same registration for a caller that has
 // already resolved the account — the service layer keeps an in-memory token
 // index — so no bucket scan is needed.
 func (db *DB) RegisterIPForClient(id string, newIP string) (*Client, bool, error) {
+	client, already, _, err := db.registerIPTx(id, "", false, newIP)
+	return client, already, err
+}
+
+// RegisterIPForClientResult is RegisterIPForClient plus the addresses
+// the new bind displaced: when the device cap is full, registering a
+// different IP replaces the oldest entry instead of dead-ending the
+// buyer (there is no buyer-side delete-IP path any more), and the
+// caller needs to say so plainly. replaced is empty when the address
+// was simply added under the cap or was already registered.
+func (db *DB) RegisterIPForClientResult(id string, newIP string) (*Client, bool, []string, error) {
 	return db.registerIPTx(id, "", false, newIP)
 }
 
@@ -56,6 +68,13 @@ func (db *DB) RegisterIPForClient(id string, newIP string) (*Client, bool, error
 // A mismatch answers ErrClientNotFound, indistinguishable from an
 // unknown account (the portal's anti-oracle rule).
 func (db *DB) RegisterIPForClientSecret(id string, secret string, newIP string) (*Client, bool, error) {
+	client, already, _, err := db.registerIPTx(id, secret, true, newIP)
+	return client, already, err
+}
+
+// RegisterIPForClientSecretResult is RegisterIPForClientSecret plus
+// the displaced addresses, like RegisterIPForClientResult.
+func (db *DB) RegisterIPForClientSecretResult(id string, secret string, newIP string) (*Client, bool, []string, error) {
 	return db.registerIPTx(id, secret, true, newIP)
 }
 
@@ -87,10 +106,11 @@ func (db *DB) ownerActiveTx(tx *bolt.Tx, resellerID string, now int64) (bool, bo
 	return true, ResellerServiceActive(&r, w, now)
 }
 
-func (db *DB) registerIPTx(id string, secret string, checkSecret bool, newIP string) (*Client, bool, error) {
+func (db *DB) registerIPTx(id string, secret string, checkSecret bool, newIP string) (*Client, bool, []string, error) {
 	now := time.Now()
 	var result *Client
 	var alreadyPresent bool
+	var replaced []string
 	var resultErr error
 	err := db.bolt.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketClients)
@@ -240,6 +260,7 @@ func (db *DB) registerIPTx(id string, secret string, checkSecret bool, newIP str
 		// cap — when the cap was lowered below the registered
 		// count, the old code kept the whole excess (already-
 		// present kept everything; a new IP replaced just one).
+		oldIPs := append([]string(nil), client.AllowedIPs...)
 		capIPs := effectiveMaxClients(client.MaxClients)
 		switch {
 		case alreadyPresent:
@@ -253,6 +274,11 @@ func (db *DB) registerIPTx(id string, secret string, checkSecret bool, newIP str
 			}
 			client.AllowedIPs = append(append([]string(nil), keep...), newIP)
 		}
+		for _, old := range oldIPs {
+			if !slices.Contains(client.AllowedIPs, old) && !slices.Contains(replaced, old) {
+				replaced = append(replaced, old)
+			}
+		}
 		client.LastSeen = now
 		if err := write(); err != nil {
 			return err
@@ -261,9 +287,12 @@ func (db *DB) registerIPTx(id string, secret string, checkSecret bool, newIP str
 		return nil
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
-	return result, alreadyPresent, resultErr
+	if resultErr != nil {
+		replaced = nil
+	}
+	return result, alreadyPresent, replaced, resultErr
 }
 
 // effectiveMaxClients resolves a stored MaxClients to the cap

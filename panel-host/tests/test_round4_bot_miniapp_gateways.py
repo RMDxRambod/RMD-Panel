@@ -275,9 +275,12 @@ class Round4Test(unittest.TestCase):
         self.assertIn("saveDraft", page)  # tab switch keeps form
         self.assertIn("payCtx.receiptText", page)  # method switch
         self.assertIn("quoteDiscount", page)
-        self.assertIn("confirmDeleteIp", page)
-        self.assertIn("confirmReplaceIp", page)
-        self.assertIn("confirmResetIp", page)
+        # No buyer delete/replace/reset IP controls at all;
+        # registering auto-replaces the oldest at the cap.
+        self.assertNotIn("confirmDeleteIp", page)
+        self.assertNotIn("confirmReplaceIp", page)
+        self.assertNotIn("confirmResetIp", page)
+        self.assertIn("ipReplaceNote", page)
 
     # 9) _sales_error keeps tab/sub --------------------------------
     def test_sales_error_keeps_tab_sub(self):
@@ -319,8 +322,8 @@ class Round4Test(unittest.TestCase):
         self.assertIsNone(panel2["panel"])
         conn.close()
 
-    # 12) registered IP delete/replace ------------------------------
-    def test_registered_ip_delete_replace(self):
+    # 12) registered IP auto-replace, no buyer delete ---------
+    def test_registered_ip_auto_replace_no_delete(self):
         headers = self.mini_session()
         conn = self.conn()
         order = dns_sales.create_order(
@@ -340,20 +343,23 @@ class Round4Test(unittest.TestCase):
              master.node_secret_hash("pw123"), user["id"]))
         conn.commit()
         conn.close()
+        # Delete is not a buyer path anymore.
         resp = self.mini_post(headers, "sub/register-ip", {
             "sub_id": user["id"], "password": "pw123",
             "ip_action": "delete:10.0.0.1",
             "idempotency_key": "round4-ip-del"})
-        self.assertEqual(resp["status"], 200, resp["body"])
-        self.assertEqual(
-            json.loads(resp["body"])["registered_ips"],
-            ["10.0.0.2"])
-        # Replay of the same key does not 404 on the gone IP.
+        self.assertEqual(resp["status"], 400, resp["body"])
+        self.assertIn("حذف نمی‌شود", resp["body"])
+        # Registering a new IP at the full cap replaces oldest.
         resp = self.mini_post(headers, "sub/register-ip", {
             "sub_id": user["id"], "password": "pw123",
-            "ip_action": "delete:10.0.0.1",
-            "idempotency_key": "round4-ip-del"})
+            "manual_ip": "8.8.4.4",
+            "idempotency_key": "round4-ip-reg"})
         self.assertEqual(resp["status"], 200, resp["body"])
+        body = json.loads(resp["body"])
+        self.assertEqual(body["registered_ips"],
+                         ["10.0.0.2", "8.8.4.4"])
+        self.assertIn("جایگزین قدیمی‌ترین IP شد", body["message"])
 
     # 13) Persian transactions / ProvisionError ---------------------
     def test_persian_labels_and_errors(self):

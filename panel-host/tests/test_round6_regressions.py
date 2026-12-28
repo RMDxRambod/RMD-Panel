@@ -178,7 +178,7 @@ class Round6UnitTest(unittest.TestCase):
         self.assertIn("openModal", master.PAGE_JS)
         self.assertIn("aria-expanded", master.PAGE_JS)
 
-    def test_register_ip_form_separate_delete(self):
+    def test_register_ip_form_no_delete_section(self):
         class Req:
             lang = "fa"
             ip = "203.0.113.9"
@@ -186,13 +186,13 @@ class Round6UnitTest(unittest.TestCase):
                 "max_clients": 2}
         html = master.register_ip_form_html(
             Req(), "tok", "203.0.113.9", user=user)
-        self.assertIn('name="confirm_delete"', html)
+        # No buyer delete section at all; one register form.
+        self.assertNotIn('name="confirm_delete"', html)
+        self.assertNotIn('value="delete:', html)
+        self.assertEqual(html.count("<form"), 1)
         self.assertIn('for="reg-password"', html)
         self.assertIn("font-size:16px", html)
-        # Delete form is not inside the register form.
-        register_at = html.rindex('value="register"')
-        delete_at = html.index('value="delete:')
-        self.assertLess(delete_at, register_at)
+        self.assertIn('value="register"', html)
 
 
 class Round6BotTest(unittest.TestCase):

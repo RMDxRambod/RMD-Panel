@@ -744,18 +744,19 @@ class MiniUiSourceTest(unittest.TestCase):
         self.assertIn("a{color:var(--accent-text", src)
         self.assertNotIn("color:var(--accent,", src)
 
-    def test_lifetime_and_reset_and_aria(self):
+    def test_lifetime_and_no_ip_delete_aria(self):
         src = source("miniapp.py")
         subs = src[src.index("function vSubs"):]
         subs = subs[:subs.index("function vWallet")]
         self.assertIn("s.expires_at?", subs)
         self.assertIn("aria-label", subs)
-        self.assertIn('t("deleteIpAria",{ip:ip})', subs)
-        self.assertIn("disabled", subs)
-        self.assertIn('t("noRegisteredIp")', src)
+        # No buyer delete/reset IP control; auto-replace note.
+        self.assertNotIn("deleteIpAria", subs)
+        self.assertNotIn("confirmResetIp", src)
+        self.assertIn('t("ipReplaceNote")', subs)
         # Server guards too.
         self.assertIn("اشتراک مادام‌العمر تمدید خودکار ندارد", src)
-        self.assertIn("IP ثبت‌شده‌ای برای پاک‌کردن نیست", src)
+        self.assertIn("از اینجا IP حذف نمی‌شود", src)
 
     def test_offer_editor_focus_reduced_motion(self):
         src = source("app.py")

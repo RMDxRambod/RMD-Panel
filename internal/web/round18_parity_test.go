@@ -146,7 +146,9 @@ func TestRound18MiniAppTrialResendContinueIPAutoRenew(t *testing.T) {
 	if client == nil {
 		t.Fatal("trial client missing")
 	}
-	// IP register (request IP = 192.0.2.1 from httptest) + reset.
+	// IP register (request IP = 192.0.2.1 from httptest). There is
+	// no buyer reset/delete-IP action any more: the legacy action is
+	// refused plainly and the registered IP stays.
 	r = h.miniAPI(t, map[string]any{"action": "sub/register-ip", "init_data": init,
 		"client_id": sub.PanelClientID, "secret": "wrong", "ip_action": "register"})
 	if r["ok"] == true {
@@ -159,8 +161,16 @@ func TestRound18MiniAppTrialResendContinueIPAutoRenew(t *testing.T) {
 	}
 	r = h.miniAPI(t, map[string]any{"action": "sub/reset-ip", "init_data": init,
 		"client_id": sub.PanelClientID})
-	if r["ok"] != true {
-		t.Fatalf("reset-ip = %v", r)
+	if r["ok"] == true || r["error"] != "ip_action_unsupported" {
+		t.Fatalf("legacy reset-ip must be refused: %v", r)
+	}
+	r = h.miniAPI(t, map[string]any{"action": "sub/register-ip", "init_data": init,
+		"client_id": sub.PanelClientID, "secret": client.RegisterSecret, "ip_action": "delete"})
+	if r["ok"] == true || r["error"] != "ip_action_unsupported" {
+		t.Fatalf("legacy ip_action=delete must be refused: %v", r)
+	}
+	if stored, err := h.ws.db.GetClient(client.ID); err != nil || len(stored.AllowedIPs) != 1 {
+		t.Fatalf("registered IP must survive refused delete: %+v err=%v", stored, err)
 	}
 	// Resend receipt on a rejected card order.
 	h.seed(func(st *salesBotState) {

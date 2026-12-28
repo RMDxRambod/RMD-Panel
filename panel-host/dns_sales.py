@@ -137,15 +137,18 @@ DEFAULT_FAQ_FA = (
     "• چطور وصل شوم؟ بعد از خرید، لینک اشتراک را باز کنید، رمز "
     "ثبت IP را وارد کنید و «ثبت IP من» را بزنید؛ سپس DNS اعلام‌شده "
     "را روی دستگاه/مودم تنظیم کنید.\n"
-    "• IP من عوض شد؟ همان لینک اشتراک را باز کنید و دوباره ثبت IP "
-    "کنید.\n"
+    "• IP من عوض شد؟ همان لینک اشتراک را باز کنید و دوباره «ثبت "
+    "IP من» را بزنید؛ IP تازه خودکار جایگزین قدیمی‌ترین IP "
+    "می‌شود و نیازی به حذف نیست.\n"
     "• تمدید چطور است؟ از «اشتراک‌های من» در همین ربات.")
 DEFAULT_FAQ_EN = (
     "FAQ:\n"
     "• How do I connect? Open your subscription link, enter the IP "
     "registration password, press “Register my IP”, then set the "
     "shown DNS on your device/router.\n"
-    "• My IP changed? Open the same link and register again.\n"
+    "• My IP changed? Open the same link and press “Register my "
+    "IP” again; the new IP automatically replaces the oldest "
+    "one, no need to delete anything.\n"
     "• Renewal? Use “My subscriptions” in this bot.")
 # Same default FAQ for the master "register IP without password"
 # mode: no registration password is mentioned at all.
@@ -154,15 +157,18 @@ DEFAULT_FAQ_NO_PASSWORD_FA = (
     "• چطور وصل شوم؟ بعد از خرید، لینک اشتراک را باز کنید و "
     "«ثبت IP من» را بزنید؛ سپس DNS اعلام‌شده را روی دستگاه/مودم "
     "تنظیم کنید.\n"
-    "• IP من عوض شد؟ همان لینک اشتراک را باز کنید و دوباره ثبت IP "
-    "کنید.\n"
+    "• IP من عوض شد؟ همان لینک اشتراک را باز کنید و دوباره «ثبت "
+    "IP من» را بزنید؛ IP تازه خودکار جایگزین قدیمی‌ترین IP "
+    "می‌شود و نیازی به حذف نیست.\n"
     "• تمدید چطور است؟ از «اشتراک‌های من» در همین ربات.")
 DEFAULT_FAQ_NO_PASSWORD_EN = (
     "FAQ:\n"
     "• How do I connect? Open your subscription link, press "
     "“Register my IP”, then set the shown DNS on your "
     "device/router.\n"
-    "• My IP changed? Open the same link and register again.\n"
+    "• My IP changed? Open the same link and press “Register my "
+    "IP” again; the new IP automatically replaces the oldest "
+    "one, no need to delete anything.\n"
     "• Renewal? Use “My subscriptions” in this bot.")
 DEFAULT_FAQ_PANEL_FA = (
     "سؤالات متداول پنل:\n"
@@ -190,6 +196,32 @@ DEFAULT_FAQ_PANEL_EN = (
     "credentials.\n"
     "• Lost the panel password? Reset it from “My panels”.")
 _LEGACY_FAQ_DEFAULTS = frozenset((
+    "سؤالات متداول:\n"
+    "• چطور وصل شوم؟ بعد از خرید، لینک اشتراک را باز کنید، رمز "
+    "ثبت IP را وارد کنید و «ثبت IP من» را بزنید؛ سپس DNS اعلام‌شده "
+    "را روی دستگاه/مودم تنظیم کنید.\n"
+    "• IP من عوض شد؟ همان لینک اشتراک را باز کنید و دوباره ثبت IP "
+    "کنید.\n"
+    "• تمدید چطور است؟ از «اشتراک‌های من» در همین ربات.",
+    "FAQ:\n"
+    "• How do I connect? Open your subscription link, enter the IP "
+    "registration password, press “Register my IP”, then set the "
+    "shown DNS on your device/router.\n"
+    "• My IP changed? Open the same link and register again.\n"
+    "• Renewal? Use “My subscriptions” in this bot.",
+    "سؤالات متداول:\n"
+    "• چطور وصل شوم؟ بعد از خرید، لینک اشتراک را باز کنید و "
+    "«ثبت IP من» را بزنید؛ سپس DNS اعلام‌شده را روی دستگاه/مودم "
+    "تنظیم کنید.\n"
+    "• IP من عوض شد؟ همان لینک اشتراک را باز کنید و دوباره ثبت IP "
+    "کنید.\n"
+    "• تمدید چطور است؟ از «اشتراک‌های من» در همین ربات.",
+    "FAQ:\n"
+    "• How do I connect? Open your subscription link, press "
+    "“Register my IP”, then set the shown DNS on your "
+    "device/router.\n"
+    "• My IP changed? Open the same link and register again.\n"
+    "• Renewal? Use “My subscriptions” in this bot.",
     "سؤالات متداول:\n"
     "• چطور وصل شوم؟ بعد از خرید، لینک اشتراک را باز کنید، رمز "
     "ثبت IP را وارد کنید و «ثبت IP من» را بزنید؛ سپس DNS اعلام‌شده "
@@ -4616,11 +4648,15 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
             lines += [master.single_dns_note(lang == "en")]
         lines += ["",
                   "لینک اشتراک را باز کنید و «ثبت IP من» را "
-                  "بزنید؛ سپس DNS را روی دستگاه تنظیم کنید."
+                  "بزنید؛ سپس DNS را روی دستگاه تنظیم کنید. "
+                  "اگر IP‌تان عوض شد، دوباره همان دکمه را بزنید؛ "
+                  "IP تازه خودکار جایگزین قدیمی‌ترین IP می‌شود."
                   if no_password else
                   "لینک اشتراک را باز کنید، رمز ثبت IP را وارد کنید "
                   "و «ثبت IP من» را بزنید؛ سپس DNS را روی دستگاه "
-                  "تنظیم کنید."]
+                  "تنظیم کنید. اگر IP‌تان عوض شد، دوباره همان "
+                  "دکمه را بزنید؛ IP تازه خودکار جایگزین "
+                  "قدیمی‌ترین IP می‌شود."]
     else:
         lines = [
             "✅ Your DNS subscription is active.",
@@ -4649,11 +4685,15 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
             lines += [master.single_dns_note(lang == "en")]
         lines += ["",
                   "Open the link and press “Register my IP”, "
-                  "then set the DNS on your device."
+                  "then set the DNS on your device. If your IP "
+                  "changes, press the same button again; the new "
+                  "IP automatically replaces the oldest one."
                   if no_password else
                   "Open the link, enter the registration password "
                   "and press “Register my IP”, then set the DNS on "
-                  "your device."]
+                  "your device. If your IP changes, press the "
+                  "same button again; the new IP automatically "
+                  "replaces the oldest one."]
     return "\n".join(lines) + _delivery_footer(conn, owner)
 
 

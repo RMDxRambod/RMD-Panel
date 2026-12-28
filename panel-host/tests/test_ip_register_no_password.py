@@ -126,6 +126,9 @@ class SubscriptionPageNoPasswordTest(NoPasswordBase):
                 self.assertIn("ثبت IP من", body, (on, key))
                 self.assertIn('name="manual_ip"', body, (on, key))
                 self.assertIn("راهنمای تنظیم", body, (on, key))
+                # No buyer delete section in any theme.
+                self.assertNotIn("confirm_delete", body, (on, key))
+                self.assertNotIn("تأیید حذف", body, (on, key))
                 if on:
                     self.assert_no_password_surface(
                         body, password, key)
@@ -175,55 +178,62 @@ class SubscriptionPageNoPasswordTest(NoPasswordBase):
             else:
                 self.assertIn("رمز ثبت IP", off)
 
-    def test_register_manual_delete_replace_both_modes(self):
+    def test_register_manual_auto_replace_both_modes(self):
         self.client.get("/lang/fa")
         token, password = self.make_user(
             max_clients=2,
             registered_ip="203.0.113.1,203.0.113.2")
         url = "/sub/%s/register-ip" % token
-        # ON: replace, delete and manual register need no password.
+        # ON: registering at a full cap auto-replaces the
+        # oldest IP, manual register too, no password needed.
+        # There is no buyer delete section or path.
         self.set_no_password(True)
         resp = self.client.post_form(
-            url, {"ip_action": "replace"}, csrf=False)
+            url, {"ip_action": "register"}, csrf=False)
         self.assertEqual(resp["status"], 200, resp["body"][:300])
+        self.assertIn("جایگزین قدیمی‌ترین IP شد", resp["body"])
         self.assertEqual(self.registered(),
                          "203.0.113.2," + CLIENT_IP)
         resp = self.client.post_form(
             url, {"ip_action": "delete:203.0.113.2",
                   "confirm_delete": "1"}, csrf=False)
-        self.assertEqual(resp["status"], 200, resp["body"][:300])
-        self.assertEqual(self.registered(), CLIENT_IP)
+        self.assertIn("از این صفحه IP حذف نمی‌شود", resp["body"])
+        self.assertEqual(self.registered(),
+                         "203.0.113.2," + CLIENT_IP)
         resp = self.client.post_form(
             url, {"ip_action": "register",
                   "manual_ip": "8.8.4.4"}, csrf=False)
         self.assertEqual(resp["status"], 200, resp["body"][:300])
         self.assertEqual(self.registered(), CLIENT_IP + ",8.8.4.4")
         self.assert_no_password_surface(resp["body"], password)
+        self.assertNotIn("confirm_delete", resp["body"])
         # OFF: no/wrong password is refused, nothing changes.
         self.set_no_password(False)
-        for form in ({"ip_action": "delete:8.8.4.4",
-                      "confirm_delete": "1"},
-                     {"ip_action": "delete:8.8.4.4",
-                      "confirm_delete": "1",
+        for form in ({"ip_action": "register",
+                      "manual_ip": "1.1.1.1"},
+                     {"ip_action": "register",
+                      "manual_ip": "1.1.1.1",
                       "reg_password": "wrong"},
-                     {"ip_action": "replace"}):
+                     {"ip_action": "delete:8.8.4.4",
+                      "confirm_delete": "1"}):
             resp = self.client.post_form(url, form, csrf=False)
             self.assertEqual(resp["status"], 403, form)
             self.assertEqual(self.registered(),
                              CLIENT_IP + ",8.8.4.4")
         self.assert_password_surface(resp["body"])
-        # OFF with the real password still works.
-        resp = self.client.post_form(
-            url, {"ip_action": "delete:8.8.4.4",
-                  "confirm_delete": "1",
-                  "reg_password": password}, csrf=False)
-        self.assertEqual(resp["status"], 200, resp["body"][:300])
-        self.assertEqual(self.registered(), CLIENT_IP)
+        # OFF with the real password still works (and replaces).
         resp = self.client.post_form(
             url, {"ip_action": "register", "manual_ip": "1.1.1.1",
                   "reg_password": password}, csrf=False)
         self.assertEqual(resp["status"], 200, resp["body"][:300])
-        self.assertEqual(self.registered(), CLIENT_IP + ",1.1.1.1")
+        self.assertIn("جایگزین قدیمی‌ترین IP شد", resp["body"])
+        self.assertEqual(self.registered(), "8.8.4.4,1.1.1.1")
+        resp = self.client.post_form(
+            url, {"ip_action": "delete:1.1.1.1",
+                  "confirm_delete": "1",
+                  "reg_password": password}, csrf=False)
+        self.assertIn("از این صفحه IP حذف نمی‌شود", resp["body"])
+        self.assertEqual(self.registered(), "8.8.4.4,1.1.1.1")
 
 
 class DeliverySurfacesNoPasswordTest(NoPasswordBase):
@@ -377,18 +387,32 @@ class MiniAppNoPasswordTest(NoPasswordBase):
         self.assertEqual(sub["reg_password"], "")
         self.assertNotIn("رمز ثبت IP", data["faq"])
         self.assertNotIn("رمز ثبت IP", data["texts"]["faq"])
-        for form, expected in (
-                ({"ip_action": "replace"},
-                 "203.0.113.2," + CLIENT_IP),
-                ({"ip_action": "delete:203.0.113.2"},
-                 CLIENT_IP),
-                ({"manual_ip": "8.8.4.4"},
-                 CLIENT_IP + ",8.8.4.4")):
-            resp = self.api(headers, "sub/register-ip",
-                            dict(form, sub_id=sub["id"],
-                                 password=""))
-            self.assertEqual(resp["status"], 200, resp["body"])
-            self.assertEqual(self.registered(), expected)
+        # Registering at a full cap auto-replaces the oldest.
+        resp = self.api(headers, "sub/register-ip", {
+            "sub_id": sub["id"], "password": ""})
+        self.assertEqual(resp["status"], 200, resp["body"])
+        self.assertIn("جایگزین قدیمی‌ترین IP شد",
+                      json.loads(resp["body"])["message"])
+        self.assertEqual(self.registered(),
+                         "203.0.113.2," + CLIENT_IP)
+        # No buyer delete path in the mini-app either.
+        resp = self.api(headers, "sub/register-ip", {
+            "sub_id": sub["id"], "password": "",
+            "ip_action": "delete:203.0.113.2"})
+        self.assertEqual(resp["status"], 400, resp["body"])
+        self.assertIn("حذف نمی‌شود", resp["body"])
+        self.assertEqual(self.registered(),
+                         "203.0.113.2," + CLIENT_IP)
+        resp = self.api(headers, "sub/reset-ip",
+                        {"sub_id": sub["id"]})
+        self.assertEqual(resp["status"], 404, resp["body"])
+        self.assertEqual(self.registered(),
+                         "203.0.113.2," + CLIENT_IP)
+        resp = self.api(headers, "sub/register-ip", {
+            "sub_id": sub["id"], "password": "",
+            "manual_ip": "8.8.4.4"})
+        self.assertEqual(resp["status"], 200, resp["body"])
+        self.assertEqual(self.registered(), CLIENT_IP + ",8.8.4.4")
         # OFF: password is delivered again and required.
         self.set_no_password(False)
         data = json.loads(self.api(headers, "bootstrap")["body"])
@@ -397,11 +421,9 @@ class MiniAppNoPasswordTest(NoPasswordBase):
         self.assertFalse(sub["ip_register_no_password"])
         self.assertEqual(sub["reg_password"], password)
         self.assertIn("رمز ثبت IP", data["faq"])
-        for form in ({"ip_action": "delete:8.8.4.4",
-                      "password": ""},
-                     {"ip_action": "delete:8.8.4.4",
-                      "password": "wrong"},
-                     {"manual_ip": "1.1.1.1", "password": ""}):
+        for form in ({"manual_ip": "1.1.1.1", "password": ""},
+                     {"manual_ip": "1.1.1.1",
+                      "password": "wrong"}):
             resp = self.api(headers, "sub/register-ip",
                             dict(form, sub_id=sub["id"]))
             self.assertEqual(resp["status"], 403, form)
@@ -409,9 +431,11 @@ class MiniAppNoPasswordTest(NoPasswordBase):
                              CLIENT_IP + ",8.8.4.4")
         resp = self.api(headers, "sub/register-ip", {
             "sub_id": sub["id"], "password": password,
-            "ip_action": "delete:8.8.4.4"})
+            "manual_ip": "1.1.1.1"})
         self.assertEqual(resp["status"], 200, resp["body"])
-        self.assertEqual(self.registered(), CLIENT_IP)
+        self.assertIn("جایگزین قدیمی‌ترین IP شد",
+                      json.loads(resp["body"])["message"])
+        self.assertEqual(self.registered(), "8.8.4.4,1.1.1.1")
 
 
 # Fixture only: do not let the loader re-run DnsSalesTest here.

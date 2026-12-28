@@ -414,6 +414,14 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 		bindIP = clientIP
 	}
 
+	// Snapshot the bound addresses so the success answer can say
+	// plainly whether the new IP replaced an old one (device cap
+	// full) — there is no buyer delete-IP path, registration is the
+	// only write and it must never dead-end on a full cap.
+	var prevIPs []string
+	if prev, perr := ws.clients.FindClientByToken(token); perr == nil && prev != nil {
+		prevIPs = append(prevIPs, prev.AllowedIPs...)
+	}
 	var client *database.Client
 	var alreadyPresent bool
 	var err error
@@ -498,6 +506,26 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 		// panel even though the account looked registered.
 		ws.bumpNodeGateway(client.NodeID)
 	}
+	replacedIPs := []string{}
+	for _, old := range prevIPs {
+		kept := false
+		for _, cur := range client.AllowedIPs {
+			if cur == old {
+				kept = true
+				break
+			}
+		}
+		if !kept {
+			replacedIPs = append(replacedIPs, old)
+		}
+	}
+	fa, en := portalBundle(portalLangFa), portalBundle(portalLangEn)
+	msgFa, msgEn := fa.MsgRegisterOK, en.MsgRegisterOK
+	if len(replacedIPs) > 0 {
+		msgFa, msgEn = fa.MsgRegisterReplaced, en.MsgRegisterReplaced
+	} else if alreadyPresent {
+		msgFa, msgEn = fa.MsgRegisterAlready, en.MsgRegisterAlready
+	}
 	dnsPrimary, dnsSecondary := ws.dnsPairForClient(client, ws.serverDNSForDisplay(r))
 	view := ws.clients.ViewClient(client)
 	// Same whitelist DTO as the read API (portal_dto.go): the
@@ -506,6 +534,9 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"success":              true,
 		"already_bound":        alreadyPresent,
+		"ip_replaced":          len(replacedIPs) > 0,
+		"message_fa":           msgFa,
+		"message_en":           msgEn,
 		"bound_ip":             normalizeIPString(bindIP),
 		"detected_ip":          normalizeIPString(clientIP),
 		"server_dns":           dnsPrimary,
@@ -1811,6 +1842,8 @@ const portalPageHTML = `<!DOCTYPE html>
          data-msg-copied="{{.T.MsgCopied}}"
          data-msg-copy-fail="{{.T.MsgCopyFail}}"
          data-msg-register-ok="{{.T.MsgRegisterOK}}"
+         data-msg-register-replaced="{{.T.MsgRegisterReplaced}}"
+         data-msg-register-already="{{.T.MsgRegisterAlready}}"
          data-msg-register-fail="{{.T.MsgRegisterFail}}"
          data-msg-register-denied="{{.T.MsgRegisterDenied}}"
          {{- if not .IPRegisterNoPassword}}

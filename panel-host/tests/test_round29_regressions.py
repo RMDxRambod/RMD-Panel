@@ -684,8 +684,12 @@ class Round29PanelTest(unittest.TestCase):
         self.assertTrue(result["doh_inconclusive"], result)
         self.assertTrue(result["warnings"], result)
         joined = "\n".join(result["lines"])
-        self.assertIn("inconclusive", joined)
+        # Plain buyer language: the warning stays, the raw
+        # technical wording does not.
         self.assertIn("هشدار", joined)
+        self.assertNotIn("inconclusive", joined)
+        self.assertNotIn("DoT", joined)
+        self.assertNotIn("DoH", joined)
 
 
 if __name__ == "__main__":

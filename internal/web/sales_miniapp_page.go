@@ -243,7 +243,7 @@ transferConfirm:"انتقال {amount} به کاربر {id} انجام شود؟ 
 trialBtn:"🧪 تست رایگان DNS",trialDone:"✅ تست رایگان فعال شد. جزئیات در ربات ارسال شد.",
 autoRenewOn:"🔁 تمدید خودکار: روشن (سقف {amount}) — خاموش کن",autoRenewOff:"🔁 تمدید خودکار از کیف پول ({amount})",
 autoRenewConfirm:"نزدیک انقضا {amount} از کیف پول کم و اشتراک تمدید شود؟ اگر قیمت بیشتر شود، تمدید خودکار متوقف می‌شود و مبلغی کم نمی‌شود.",
-registerIP:"📍 ثبت آی‌پی فعلی",resetIP:"🧹 بازنشانی آی‌پی",registeredIPs:"آی‌پی‌های ثبت‌شده: ",
+registerIP:"📍 ثبت آی‌پی فعلی",registeredIPs:"آی‌پی‌های ثبت‌شده: ",ipRegistered:"✅ آی‌پی فعلی با موفقیت ثبت شد.",ipReplaceNote:"اگر آی‌پی‌تان عوض شد فقط آی‌پی جدید را ثبت کنید؛ خودکار جای آی‌پی قدیمی می‌نشیند و حذف دستی لازم نیست.",
 continuePay:"🌐 ادامه پرداخت",resendReceipt:"🧾 ارسال مجدد رسید",resendPrompt:"متن رسید جدید را بنویسید",onlyLatestLink:"فقط آخرین لینک پرداخت را پرداخت کنید."},
 en:{shop:"Shop",balance:"Wallet balance: ",guideTitle:"🛒 Buy a gaming DNS subscription",buyIntro:"Get set up for online gaming in a few taps: pick a package, pay, and your subscription link is sent in the bot.",servers:"Servers:",online:"Online",offline:"Offline",noNode:"⚠️ This shop has no node yet, so subscriptions cannot be sold; add a node first (shop owner: connect your server from the panel Nodes section). No money is taken.",copyPrimary:"📋 Copy Primary DNS",copySecondary:"📋 Copy Secondary DNS",singleDNS:"This subscription currently has only one DNS address (single-address, not a full pair). On every device and network enter only the Primary and leave the second field blank; do not repeat the Primary and do not enter a public DNS or any other address. If a device or network will not accept a blank second field, the seller/admin must enable a second address on the same server.",dnsCopied:"DNS address copied.",
 cancelRenew:"Cancel renewal",renewing:"Renewing subscription “{name}” — pick a package and complete the payment; this is not a new purchase.",
@@ -288,7 +288,7 @@ transferConfirm:"Transfer {amount} to user {id}? The recipient must have started
 trialBtn:"🧪 Free DNS trial",trialDone:"✅ Free trial activated. Details were sent in the bot.",
 autoRenewOn:"🔁 Auto-renew: on (cap {amount}) — turn off",autoRenewOff:"🔁 Auto-renew from wallet ({amount})",
 autoRenewConfirm:"Charge {amount} from your wallet near expiry and renew? If the price rises, auto-renew stops and nothing is charged.",
-registerIP:"📍 Register current IP",resetIP:"🧹 Reset IP",registeredIPs:"Registered IPs: ",
+registerIP:"📍 Register current IP",registeredIPs:"Registered IPs: ",ipRegistered:"✅ Your current IP was registered.",ipReplaceNote:"If your IP changes, just register the new one; it replaces the old IP automatically and no manual delete is needed.",
 continuePay:"🌐 Continue payment",resendReceipt:"🧾 Resend receipt",resendPrompt:"Write the new receipt text",onlyLatestLink:"Pay only the latest payment link."}};
 function t(k, vars){ let v=(STR[LANG]&&STR[LANG][k])||STR.fa[k]||k;
   if(vars) Object.keys(vars).forEach(x=>{ v=String(v).replace("{"+x+"}", vars[x]); }); return v; }
@@ -372,7 +372,7 @@ function restoreFocus(sel){
 }
 let apiBusy = false, sessionToken = "";
 const pendingKeys = {};
-const mutating = {buy:1,renew:1,panel_buy:1,panel_charge:1,panel_trial:1,topup:1,gift:1,ticket_create:1,ticket_reply:1,accept_rules:1,"wallet/transfer":1,trial:1,"orders/continue-payment":1,"orders/resend":1,"sub/register-ip":1,"sub/reset-ip":1,"sub/auto-renew":1};
+const mutating = {buy:1,renew:1,panel_buy:1,panel_charge:1,panel_trial:1,topup:1,gift:1,ticket_create:1,ticket_reply:1,accept_rules:1,"wallet/transfer":1,trial:1,"orders/continue-payment":1,"orders/resend":1,"sub/register-ip":1,"sub/auto-renew":1};
 function newIdemKey(){
   if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
   return "k" + Date.now() + Math.random().toString(16).slice(2);
@@ -760,7 +760,7 @@ function render(){
         : '<button class="ghost" data-renew="'+esc(sb.client_id)+'" data-renew-name="'+esc(sb.name||t("sub"))+'">'+esc(t("renew"))+'</button>')+
       ((sb.registered_ips&&sb.registered_ips.length)? '<div class="muted">'+esc(t("registeredIPs"))+esc(sb.registered_ips.join(", "))+'</div>' : "")+
       '<button class="ghost" data-register-ip="'+esc(sb.client_id)+'"'+(!S.ip_register_no_password && sb.register_secret? ' data-secret="'+esc(sb.register_secret)+'"' : "")+'>'+esc(t("registerIP"))+'</button>'+
-      ((sb.registered_ips&&sb.registered_ips.length)? '<button class="ghost" data-reset-ip="'+esc(sb.client_id)+'">'+esc(t("resetIP"))+'</button>' : "")+
+      '<div class="muted" role="note">'+esc(t("ipReplaceNote"))+'</div>'+
       (!(sb.lifetime||!sb.expires_at) && (sb.auto_renew || sb.auto_renew_price)
         ? '<button class="ghost" data-auto-renew="'+esc(sb.client_id)+'" data-price="'+esc(sb.auto_renew_price||0)+'" data-on="'+(sb.auto_renew?1:0)+'">'+
           esc(sb.auto_renew ? t("autoRenewOn",{amount:fmt(sb.auto_renew_max_amount)}) : t("autoRenewOff",{amount:fmt(sb.auto_renew_price)}))+'</button>' : "")+
@@ -784,14 +784,10 @@ function render(){
     if (target && !target.disabled && !target.closest(".hide")) target.focus({preventScroll:true});
   });
   document.querySelectorAll("[data-register-ip]").forEach(el=>el.onclick=async()=>{
-    const payload = {client_id:el.dataset.registerIp, ip_action:"register"};
+    const payload = {client_id:el.dataset.registerIp};
     if (!S.ip_register_no_password && el.dataset.secret) payload.secret = el.dataset.secret;
     const r = await api("sub/register-ip", payload);
-    if (r.ok){ S=r.state; render(); msg(t("doneDefault"), true);} else msg(serverMsg(r)||t("error"));
-  });
-  document.querySelectorAll("[data-reset-ip]").forEach(el=>el.onclick=async()=>{
-    const r = await api("sub/reset-ip", {client_id:el.dataset.resetIp});
-    if (r.ok){ S=r.state; render(); msg(t("doneDefault"), true);} else msg(serverMsg(r)||t("error"));
+    if (r.ok){ S=r.state; render(); msg(serverMsg(r)||t("ipRegistered"), true);} else msg(serverMsg(r)||t("error"));
   });
   document.querySelectorAll("[data-auto-renew]").forEach(el=>el.onclick=async()=>{
     const on = el.dataset.on==="1", price = +el.dataset.price||0;

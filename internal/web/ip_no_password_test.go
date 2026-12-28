@@ -221,10 +221,10 @@ func TestIPRegisterNoPasswordMiniAppAndBot(t *testing.T) {
 	if text, _ := rt.deliveryText("fa", "sub_ready", "gaming", 0, 30, 50, nil, client); !strings.Contains(text, client.RegisterSecret) {
 		t.Fatal("password-mode delivery lost the secret")
 	}
-	if code := rt.registerSubIP(u, client.ID, "", "198.51.100.30", "register"); code != "secret_required" {
+	if code, _, _ := rt.registerSubIP(u, client.ID, "", "198.51.100.30"); code != "secret_required" {
 		t.Fatalf("password-mode miniapp register code = %q", code)
 	}
-	if code := rt.registerSubIP(u, client.ID, "wrong", "198.51.100.30", "register"); code == "" {
+	if code, _, _ := rt.registerSubIP(u, client.ID, "wrong", "198.51.100.30"); code == "" {
 		t.Fatal("password-mode miniapp wrong secret registered")
 	}
 
@@ -255,11 +255,17 @@ func TestIPRegisterNoPasswordMiniAppAndBot(t *testing.T) {
 	if _, ok := subs[0]["register_secret"]; ok {
 		t.Fatal("miniapp state still carries register_secret")
 	}
-	if code := rt.registerSubIP(u, client.ID, "", "198.51.100.31", "register"); code != "" {
+	if code, _, _ := rt.registerSubIP(u, client.ID, "", "198.51.100.31"); code != "" {
 		t.Fatalf("no-password miniapp register code = %q", code)
 	}
-	if code := rt.registerSubIP(u, client.ID, "wrong", "198.51.100.32", "replace"); code != "" {
-		t.Fatalf("no-password miniapp replace code = %q", code)
+	// A different IP replaces the old one automatically (cap 1);
+	// no delete/reset step exists for the buyer.
+	code, replaced, _ := rt.registerSubIP(u, client.ID, "wrong", "198.51.100.32")
+	if code != "" {
+		t.Fatalf("no-password miniapp re-register code = %q", code)
+	}
+	if len(replaced) != 1 || replaced[0] != "198.51.100.31" {
+		t.Fatalf("replaced = %v, want [198.51.100.31]", replaced)
 	}
 	// Page source: register button not gated on a secret and
 	// the secret block hidden behind the flag.

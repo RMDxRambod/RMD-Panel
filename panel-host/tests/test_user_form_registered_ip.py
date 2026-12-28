@@ -300,7 +300,7 @@ class IpCapAndPasswordTest(UserFormRegisteredIpTest):
             csrf=False)
         self.assertEqual(resp["status"], 200)
 
-    def test_cap_three_fourth_delete_and_replace(self):
+    def test_cap_three_fourth_auto_replaces_oldest(self):
         token, password, _page = self._created_delivery(
             self.client, "fulluser", 3)
         conn = self.conn()
@@ -314,36 +314,31 @@ class IpCapAndPasswordTest(UserFormRegisteredIpTest):
         self.assertIn("3 از 3 IP ثبت شده", page)
         self.assertIn("203.0.113.1", page)
         self.assertIn("سقف IP شما پر است", page)
+        self.assertIn("جایگزین قدیمی‌ترین", page)
+        self.assertNotIn("confirm_delete", page)
         self.assertIn("رمز ثبت IP را که از فروشنده گرفته‌ای", page)
-        # Fourth IP is refused, nothing silently dropped.
+        # Fourth IP auto-replaces the oldest; clear notice.
         resp = self.client.post_form(
             "/sub/%s/register-ip" % token,
             {"reg_password": password, "ip_action": "register"},
             csrf=False)
         self.assertEqual(resp["status"], 200)
-        self.assertIn("سقف IP شما پر است", resp["body"])
-        self.assertEqual(
-            self.user("fulluser")["registered_ip"],
-            "203.0.113.1,203.0.113.2,203.0.113.3")
-        # Explicit replace-oldest works.
-        resp = self.client.post_form(
-            "/sub/%s/register-ip" % token,
-            {"reg_password": password, "ip_action": "replace"},
-            csrf=False)
-        self.assertEqual(resp["status"], 200)
+        self.assertIn('id="ip-register-notice"', resp["body"])
+        self.assertIn("جایگزین قدیمی‌ترین IP شد", resp["body"])
         self.assertEqual(
             self.user("fulluser")["registered_ip"],
             "203.0.113.2,203.0.113.3,198.51.100.7")
-        # Delete works with the password.
+        # No buyer delete path, even with the password.
         resp = self.client.post_form(
             "/sub/%s/register-ip" % token,
             {"reg_password": password, "confirm_delete": "1",
              "ip_action": "delete:203.0.113.2"}, csrf=False)
         self.assertEqual(resp["status"], 200)
+        self.assertIn("از این صفحه IP حذف نمی‌شود", resp["body"])
         self.assertEqual(
             self.user("fulluser")["registered_ip"],
-            "203.0.113.3,198.51.100.7")
-        self.assertIn("2 از 3 IP ثبت شده", resp["body"])
+            "203.0.113.2,203.0.113.3,198.51.100.7")
+        self.assertIn("3 از 3 IP ثبت شده", resp["body"])
 
 
 class TwoClientCapTest(UserFormRegisteredIpTest):

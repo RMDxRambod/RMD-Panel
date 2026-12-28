@@ -21,7 +21,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import app as panel  # noqa: E402
 from test_panel_host import login, make_client  # noqa: E402
 
-DEVICES = ("ps5", "ps4", "xbox", "switch", "android", "iphone",
+DEVICES = ("ps5", "ps4", "xbox", "switch", "android-data",
+           "dns-changer", "android", "iphone",
            "windows", "macos", "router", "tv")
 PRIMARY = "203.0.113.7"
 # Single node: secondary repeats the node IP.
@@ -131,7 +132,12 @@ class SubDeviceGuideTest(unittest.TestCase):
         self.assertIn("does not", en)
         self.assertIn("mobile data", en)
         self.assertIn("این VPN نیست", fa)
-        self.assertIn("برنامه‌ای نصب نمی‌کنی", fa)
+        # Mobile-data alternative is explicit now: DNS Changer
+        # with a single DNS, second field always empty.
+        self.assertIn("DNS Changer", fa)
+        self.assertIn("خانهٔ دوم را همیشه خالی", fa)
+        self.assertNotIn("لازم نیست نصبشان", fa)
+        self.assertNotIn("do not need to install", en)
         # Both DNS values, primary first (single node repeats
         # the same IP as secondary).
         self.assertGreaterEqual(fa.count(PRIMARY), 2)

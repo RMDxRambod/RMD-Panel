@@ -12,7 +12,7 @@ import (
 )
 
 // Mini-app parity features (host reference): wallet transfer, free
-// DNS trial, continue-payment, receipt resend, IP reset/register
+// DNS trial, continue-payment, receipt resend, IP register
 // and wallet auto-renew. All run under salesBotMu like every other
 // mini-app action, so money moves stay atomic with one saveState.
 
@@ -162,87 +162,114 @@ func (rt *salesBotRuntime) ownSubClient(u *salesBotUser, clientID string) (*sale
 	return sub, client
 }
 
-// resetSubIP clears the registered IPs of the buyer's own sub.
-func (rt *salesBotRuntime) resetSubIP(u *salesBotUser, clientID string) string {
-	_, client := rt.ownSubClient(u, clientID)
-	if client == nil {
-		return "no_sub"
-	}
-	if len(client.AllowedIPs) == 0 {
-		return "ip_not_registered"
-	}
-	raw, err := rt.ws.db.GetClientRaw(client.ID)
-	if err != nil || raw == nil {
-		return "plan_unavailable"
-	}
-	raw.AllowedIPs = []string{}
-	if err := rt.ws.db.SaveClient(*raw); err != nil {
-		return "plan_unavailable"
-	}
-	if rt.ws.clients != nil {
-		rt.ws.clients.Reload()
-	}
-	rt.ws.bumpAllGatewayConfigs(rt.now)
-	return ""
-}
-
 // registerSubIP registers the request IP (never a buyer-typed one)
 // after checking the registration secret, like the portal. In
 // no-password mode the authenticated mini-app session alone
 // authorizes it and any secret field is ignored.
-func (rt *salesBotRuntime) registerSubIP(u *salesBotUser, clientID, secret, ip, action string) string {
+//
+// There is deliberately no buyer-side delete/reset-IP path: a new
+// address simply registers, and when the device cap is full the
+// database layer replaces the oldest entry, so the buyer is never
+// stuck needing to delete first. replaced names the displaced
+// addresses (empty when the address was added under the cap) and
+// already reports a repeat registration of the same address, so the
+// caller can answer with a clear registered/replaced notice.
+// Operator/reseller IP removal stays in the panel (remove_ip).
+func (rt *salesBotRuntime) registerSubIP(u *salesBotUser, clientID, secret, ip string) (string, []string, bool) {
 	_, client := rt.ownSubClient(u, clientID)
 	if client == nil {
-		return "no_sub"
+		return "no_sub", nil, false
 	}
 	noPassword := rt.ws.ipRegisterNoPassword()
 	if !noPassword && strings.TrimSpace(secret) == "" {
-		return "secret_required"
+		return "secret_required", nil, false
 	}
 	if net.ParseIP(ip) == nil {
-		return "ip_invalid"
+		return "ip_invalid", nil, false
 	}
-	if action == "delete" {
-		if len(client.AllowedIPs) == 0 {
-			return "ip_not_registered"
-		}
-		// Secret still required for delete (password mode).
-		if !noPassword && client.RegisterSecret != secret {
-			return "secret_invalid"
-		}
-		return rt.resetSubIP(u, clientID)
-	}
-	if action == "replace" {
-		if !noPassword && client.RegisterSecret != secret {
-			return "secret_invalid"
-		}
-		if code := rt.resetSubIP(u, clientID); code != "" && code != "ip_not_registered" {
-			return code
-		}
-	}
+	var already bool
+	var replaced []string
 	var regErr error
 	if noPassword {
-		_, _, regErr = rt.ws.db.RegisterIPForClient(client.ID, ip)
+		_, already, replaced, regErr = rt.ws.db.RegisterIPForClientResult(client.ID, ip)
 	} else {
-		_, _, regErr = rt.ws.db.RegisterIPForClientSecret(client.ID, secret, ip)
+		_, already, replaced, regErr = rt.ws.db.RegisterIPForClientSecretResult(client.ID, secret, ip)
 	}
 	if regErr != nil {
 		err := regErr
 		switch {
 		case strings.Contains(err.Error(), "duplicate") || strings.Contains(err.Error(), "already bound"):
-			return "ip_conflict"
+			return "ip_conflict", nil, false
 		case strings.Contains(err.Error(), "expired"):
-			return "sub_expired"
+			return "sub_expired", nil, false
 		case strings.Contains(err.Error(), "suspended") || strings.Contains(err.Error(), "quota"):
-			return "sub_inactive"
+			return "sub_inactive", nil, false
 		default:
-			return "secret_invalid"
+			return "secret_invalid", nil, false
 		}
 	}
 	if rt.ws.clients != nil {
 		rt.ws.clients.Reload()
 	}
 	rt.ws.bumpAllGatewayConfigs(rt.now)
+	return "", replaced, already
+}
+
+// ipRegisterNotice is the clear success line for a mini-app IP
+// registration: plain registered, already registered, or replaced
+// the oldest address when the device cap was full.
+func ipRegisterNotice(lang string, replaced []string, already bool) string {
+	switch {
+	case len(replaced) > 0:
+		return shopText(lang,
+			"✅ آی‌پی جدید ثبت شد و جای آی‌پی قدیمی نشست؛ نیازی به حذف دستی نیست.",
+			"✅ Your new IP is registered and replaced the old one; no manual delete is needed.")
+	case already:
+		return shopText(lang,
+			"✅ این آی‌پی از قبل روی اشتراک شما ثبت بود.",
+			"✅ This IP was already registered on your subscription.")
+	default:
+		return shopText(lang,
+			"✅ آی‌پی فعلی با موفقیت روی اشتراک شما ثبت شد.",
+			"✅ Your current IP was registered on your subscription.")
+	}
+}
+
+// ipRegisterErrText is the clear failure line for the IP codes
+// registerSubIP and the legacy delete/reset actions can return;
+// "" means the code is not an IP code and the caller falls back to
+// the generic checkout texts.
+func ipRegisterErrText(lang, code string) string {
+	switch code {
+	case "secret_required":
+		return shopText(lang,
+			"❌ ثبت آی‌پی انجام نشد: رمز ثبت را وارد کنید؛ رمز روی کارت تحویل اشتراک کنار لینک است.",
+			"❌ IP registration failed: enter your registration secret; it is on the delivery card next to the link.")
+	case "secret_invalid":
+		return shopText(lang,
+			"❌ ثبت آی‌پی انجام نشد: رمز ثبت اشتباه است. آی‌پی قبلی شما سر جایش ماند.",
+			"❌ IP registration failed: the registration secret is wrong. Your previous IP is unchanged.")
+	case "ip_invalid":
+		return shopText(lang,
+			"❌ ثبت آی‌پی انجام نشد: آی‌پی فعلی شما خوانا نبود؛ اینترنت را بررسی و دوباره تلاش کنید.",
+			"❌ IP registration failed: your current IP could not be read; check your connection and try again.")
+	case "ip_conflict":
+		return shopText(lang,
+			"❌ ثبت آی‌پی انجام نشد: این آی‌پی روی اشتراک دیگری ثبت است؛ به پشتیبانی پیام بدهید.",
+			"❌ IP registration failed: this IP is registered on another subscription; message support.")
+	case "sub_expired":
+		return shopText(lang,
+			"❌ ثبت آی‌پی انجام نشد: اشتراک شما منقضی شده است؛ اول تمدید کنید.",
+			"❌ IP registration failed: your subscription has expired; renew it first.")
+	case "sub_inactive":
+		return shopText(lang,
+			"❌ ثبت آی‌پی انجام نشد: اشتراک شما غیرفعال است یا حجمش تمام شده؛ به پشتیبانی پیام بدهید.",
+			"❌ IP registration failed: your subscription is suspended or out of traffic; message support.")
+	case "ip_action_unsupported":
+		return shopText(lang,
+			"❌ حذف آی‌پی برای خریدار وجود ندارد؛ برای عوض‌کردن آی‌پی فقط آی‌پی جدید را ثبت کنید تا خودکار جای قدیمی بنشیند.",
+			"❌ There is no buyer delete-IP option; to change your IP just register the new one and it replaces the old automatically.")
+	}
 	return ""
 }
 

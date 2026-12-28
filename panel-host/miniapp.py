@@ -82,7 +82,7 @@ IDEMPOTENT_ACTIONS = frozenset((
     "panel/buy",
     "panel/trial", "trial", "wallet/transfer", "gift", "ticket",
     "orders/resend", "orders/continue-payment",
-    "sub/register-ip", "sub/reset-ip",
+    "sub/register-ip",
     "sub/auto-renew"))
 # A pending claim older than this is treated as abandoned (the
 # owner crashed mid-action) and may be taken over. It must exceed
@@ -262,20 +262,13 @@ _EN_MESSAGES = {
     "مبلغ تمدید خودکار را تأیید کنید.": "Confirm the auto-renew amount.",
     "مبلغ تمدید خودکار مشخص نیست و فعلاً نمی‌شود روشنش کرد.":
         "The auto-renew amount is unknown and it cannot be enabled right now.",
-    "🧹 IP ثبت‌شده پاک شد.": "🧹 Registered IPs cleared.",
     "رمز ثبت IP اشتباه است.": "IP registration password is wrong.",
     "این اشتراک فعال نیست.": "This subscription is not active.",
     "IP شما خوانده نشد.": "Your IP could not be read.",
     "این IP قبلاً برای اشتراک دیگری روی همین سرور ثبت شده است؛ اگر IP شماست با پشتیبانی در تماس باشید.":
         "This IP is already registered to another subscription on this server; contact support if it is yours.",
-    "این IP ثبت نشده است.": "This IP is not registered.",
-    "IP حذف شد.": "IP deleted.",
-    "IP شما از قبل ثبت شده است.": "Your IP is already registered.",
-    "✅ IP شما ثبت شد.": "✅ Your IP is registered.",
-    "✅ IP شما ثبت شد؛ قدیمی‌ترین IP حذف شد.":
-        "✅ Your IP is registered; the oldest IP was removed.",
-    "سقف IP پر است؛ یک IP را حذف کنید یا قدیمی‌ترین را جایگزین کنید.":
-        "The IP limit is full; delete an IP or replace the oldest one.",
+    "از اینجا IP حذف نمی‌شود؛ IP تازه‌ات را ثبت کن تا خودکار جایگزین قدیمی‌ترین IP شود.":
+        "IPs are not deleted here; register your new IP and it will automatically replace the oldest one.",
     "خرید پنل در این ربات نیست.": "Panel purchase is not available in this bot.",
     "مبلغ ساخت پنل را تأیید کنید.": "Confirm the panel creation amount.",
     "شما پنل دارید؛ کیف پول پنل را شارژ کنید.":
@@ -318,6 +311,12 @@ _EN_PATTERNS = (
      None),  # handled below (on/off word)
     (r"👑 پنل شما ساخته شد؛ (.+) تومان از کیف پول ربات به کیف پول پنل منتقل شد\.",
      r"👑 Your panel was created; \1 Toman moved from the bot wallet to the panel wallet."),
+    (r"✅ IP تازهٔ شما \((.+)\) ثبت شد و جایگزین قدیمی‌ترین IP شد\.",
+     r"✅ Your new IP (\1) is registered and replaced your oldest IP."),
+    (r"✅ IP شما \((.+)\) ثبت شد\.",
+     r"✅ Your IP (\1) is registered."),
+    (r"IP شما \((.+)\) از قبل ثبت شده است؛ تغییری نکرد\.",
+     r"Your IP (\1) is already registered; nothing changed."),
 )
 
 
@@ -2380,7 +2379,7 @@ class MiniApp:
             return {"status": "pending",
                     "order_code": dns_sales.order_code(order["id"]),
                     "message": "🧾 رسید جدید ثبت شد."}
-        if name in ("sub/register-ip", "sub/reset-ip",
+        if name in ("sub/register-ip",
                     "sub/auto-renew"):
             sub = master.get_node_user(conn, body.get("sub_id", ""))
             owner = "" if self.scope == MAIN else self.scope
@@ -2412,22 +2411,6 @@ class MiniApp:
                         conn, sub, False, self.app.now())
                 result = {"message": "✅ تمدید خودکار %s شد." % (
                     "روشن" if body.get("enabled") else "خاموش")}
-                self._idem_checkpoint(conn, result)
-                conn.commit()
-                return result
-            if name == "sub/reset-ip":
-                if not (sub["registered_ip"] or "").strip():
-                    raise MiniAppError(
-                        "IP ثبت‌شده‌ای برای پاک‌کردن نیست.")
-                conn.execute(
-                    "UPDATE node_users SET registered_ip='',"
-                    "updated_at=? WHERE id=?",
-                    (self.app.now(), sub["id"]))
-                node = master.get_logical_node(conn, sub["node_id"])
-                if node is not None:
-                    master.bump_gateway_config(
-                        conn, node["gateway_id"], self.app.now())
-                result = {"message": "🧹 IP ثبت‌شده پاک شد."}
                 self._idem_checkpoint(conn, result)
                 conn.commit()
                 return result
@@ -2475,20 +2458,20 @@ class MiniApp:
                     "این IP قبلاً برای اشتراک دیگری روی همین "
                     "سرور ثبت شده است؛ اگر IP شماست با پشتیبانی "
                     "در تماس باشید.")
-            if outcome == "not_registered":
-                raise MiniAppError("این IP ثبت نشده است.", 404)
-            if outcome == "full":
+            if outcome == "delete_disabled":
                 raise MiniAppError(
-                    "سقف IP پر است؛ یک IP را حذف کنید یا "
-                    "قدیمی‌ترین را جایگزین کنید.")
+                    "از اینجا IP حذف نمی‌شود؛ IP تازه‌ات را ثبت "
+                    "کن تا خودکار جایگزین قدیمی‌ترین IP شود.")
             if outcome == "missing":
                 raise MiniAppError("اشتراک پیدا نشد.", 404)
             message = {
-                "deleted": "IP حذف شد.",
-                "already": "IP شما از قبل ثبت شده است.",
-                "replaced": "✅ IP شما ثبت شد؛ قدیمی‌ترین IP "
-                            "حذف شد.",
-            }.get(outcome, "✅ IP شما ثبت شد.")
+                "already": "IP شما (%s) از قبل ثبت شده است؛ "
+                           "تغییری نکرد." % current_ip,
+                "replaced": "✅ IP تازهٔ شما (%s) ثبت شد و "
+                            "جایگزین قدیمی‌ترین IP شد."
+                            % current_ip,
+            }.get(outcome,
+                  "✅ IP شما (%s) ثبت شد." % current_ip)
             node = master.get_logical_node(conn, sub["node_id"])
             if node is not None and outcome != "already":
                 master.bump_gateway_config(
@@ -2933,10 +2916,10 @@ mySubs:"🎮 اشتراک‌های من",
 noSubs:"هنوز اشتراکی ندارید.<br>قدم بعدی: یک پلن گیمینگ بخرید.",
 buySub:"خرید اشتراک",activeShort:"فعال",inactiveShort:"غیرفعال/منقضی",
 daysLeft:" روز مانده",usage:"مصرف: ",of:" از ",registeredIps:"IP ثبت‌شده",
-delete:"حذف",deleteIpAria:"حذف IP {ip}",noRegisteredIp:"IP ثبت‌شده‌ای نیست.",subLink:"لینک اشتراک",copyLink:"📋 کپی لینک",open:"بازکردن",
-ipPassword:"رمز ثبت IP",registerIp:"ثبت IP من",replaceOldest:"جایگزینی قدیمی‌ترین",manualIp:"IP دستی (اختیاری — اگر لینک فیلتر است IP خودت را وارد کن)",
+ipReplaceNote:"ثبت IP تازه، اگر سقف پر باشد، خودکار جایگزین قدیمی‌ترین IP می‌شود؛ نیازی به حذف نیست.",subLink:"لینک اشتراک",copyLink:"📋 کپی لینک",open:"بازکردن",
+ipPassword:"رمز ثبت IP",registerIp:"ثبت IP من",manualIp:"IP دستی (اختیاری — اگر لینک فیلتر است IP خودت را وارد کن)",
 renew:"🔁 تمدید",autoRenewOff:"🔕 خاموش‌کردن تمدید خودکار",
-autoRenewOn:"🔔 تمدید خودکار از کیف پول",resetIp:"🧹 بازنشانی IP",
+autoRenewOn:"🔔 تمدید خودکار از کیف پول",
 renewSubTitle:"تمدید اشتراک",noRenewPlan:"فعلاً پلنی برای تمدید فعال نیست.",
 backToSub:"بازگشت به اشتراک من",idLabel:"شناسه: ",refCode:"کد معرف: ",
 username:"یوزرنیم: ",dnsSubs:"اشتراک DNS: ",ordersCount:"سفارش: ",
@@ -3018,13 +3001,7 @@ confirmTransferTitle:"تأیید انتقال موجودی",
 confirmTransferText:"مبلغ <b class=\\\"price\\\">{amount}</b> به شناسه <span dir=\\\"ltr\\\">{target}</span> منتقل شود؟ این کار برگشت‌پذیر نیست.",
 confirmTransferBtn:"✅ تأیید انتقال",
 enterIpPassword:"اول رمز ثبت IP را وارد کنید.",
-deleteIpTitle:"حذف IP ثبت‌شده",
-deleteIpText:"IP <span dir=\\\"ltr\\\">{ip}</span> حذف شود؟ دستگاه آن IP دیگر وصل نمی‌شود.",
-yesDelete:"✅ بله، حذف کن",replaceIpTitle:"جایگزینی IP",
-replaceIpText:"سقف IP پر است. قدیمی‌ترین IP{oldest} حذف و IP فعلی شما ثبت شود؟",
-yesReplace:"✅ بله، جایگزین کن",resetIpTitle:"بازنشانی IP",
-resetIpText:"همهٔ IPهای ثبت‌شدهٔ این اشتراک{ips} پاک شود؟",
-yesClear:"✅ بله، پاک کن",autoRenewTitle:"تمدید خودکار",
+autoRenewTitle:"تمدید خودکار",
 autoRenewText:"نزدیک انقضا، حداکثر مبلغ <b class=\\\"price\\\">{amount}</b> از کیف پول شما کم و اشتراک با همان پلن تمدید می‌شود. اگر قیمت پلن بیشتر شود، تمدید خودکار انجام نمی‌شود و به شما اطلاع داده می‌شود.",
 autoRenewUnknown:"مبلغ تمدید خودکار این اشتراک مشخص نیست و فعلاً نمی‌شود روشنش کرد.",
 confirmAutoRenew:"✅ تأیید تمدید خودکار",send:"ارسال",
@@ -3068,12 +3045,12 @@ mySubs:"🎮 My subscriptions",
 noSubs:"You have no subscription yet.<br>Next step: buy a gaming plan.",
 buySub:"Buy subscription",activeShort:"Active",
 inactiveShort:"Inactive/expired",daysLeft:" days left",usage:"Used: ",
-of:" of ",registeredIps:"Registered IPs",delete:"Delete",deleteIpAria:"Delete IP {ip}",noRegisteredIp:"No registered IP.",
+of:" of ",registeredIps:"Registered IPs",ipReplaceNote:"Registering a new IP automatically replaces the oldest one when the limit is full; no need to delete anything.",
 subLink:"Subscription link",copyLink:"📋 Copy link",open:"Open",
 ipPassword:"IP registration password",registerIp:"Register my IP",manualIp:"Manual IP (optional — type your own IP if the link is filtered)",
-replaceOldest:"Replace oldest",renew:"🔁 Renew",
+renew:"🔁 Renew",
 autoRenewOff:"🔕 Turn off auto-renew",
-autoRenewOn:"🔔 Auto-renew from wallet",resetIp:"🧹 Reset IPs",
+autoRenewOn:"🔔 Auto-renew from wallet",
 renewSubTitle:"Renew subscription",
 noRenewPlan:"No plan is available for renewal right now.",
 backToSub:"Back to my subscription",idLabel:"ID: ",refCode:"Referral code: ",
@@ -3168,13 +3145,7 @@ confirmTransferTitle:"Confirm balance transfer",
 confirmTransferText:"Transfer <b class=\\\"price\\\">{amount}</b> to ID <span dir=\\\"ltr\\\">{target}</span>? This cannot be undone.",
 confirmTransferBtn:"✅ Confirm transfer",
 enterIpPassword:"Enter the IP registration password first.",
-deleteIpTitle:"Delete registered IP",
-deleteIpText:"Delete IP <span dir=\\\"ltr\\\">{ip}</span>? The device on that IP will no longer connect.",
-yesDelete:"✅ Yes, delete it",replaceIpTitle:"Replace IP",
-replaceIpText:"The IP limit is full. Delete the oldest IP{oldest} and register your current IP?",
-yesReplace:"✅ Yes, replace it",resetIpTitle:"Reset IPs",
-resetIpText:"Clear all registered IPs of this subscription{ips}?",
-yesClear:"✅ Yes, clear them",autoRenewTitle:"Auto-renew",
+autoRenewTitle:"Auto-renew",
 autoRenewText:"Near expiry, at most <b class=\\\"price\\\">{amount}</b> will be deducted from your wallet and the subscription renewed with the same plan. If the plan price rises, auto-renew will not run and you will be notified.",
 autoRenewUnknown:"The auto-renew amount for this subscription is unknown and it cannot be enabled right now.",
 confirmAutoRenew:"✅ Confirm auto-renew",send:"Send",
@@ -3543,8 +3514,7 @@ function vSubs(){
  '<br>'+t("usage")+esc(s.usage_text)+t("of")+esc(s.cap_text)+' · '+t("devices")+fa(s.max_clients)+
  '<br>'+t("registeredIps")+' ('+fa(s.registered_ips.length)+t("of")+fa(s.max_clients)+'):</p>'+
  (s.registered_ips.length?s.registered_ips.map(ip=>
-  '<div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(ip)+'</span>'+
-  '<button class="danger" aria-label="'+esc(t("deleteIpAria",{ip:ip}))+'" onclick="confirmDeleteIp(\\''+s.id+'\\',\\''+esc(ip)+'\\')">'+t("delete")+'</button></div>').join("")
+  '<div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(ip)+'</span></div>').join("")
   :'<p class="muted">—</p>')+
  (s.dns_primary?'<span class="muted">Primary DNS</span><div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(s.dns_primary)+'</span><button class="ghost" aria-label="Copy Primary DNS" onclick="copySub(\\''+s.id+'\\',\\'dns_primary\\')">'+t("copyLink")+'</button></div>':"")+
  (s.dns_secondary?'<span class="muted">Secondary DNS</span><div class="row"><span class="mono" style="flex:1;margin:2px 0">'+esc(s.dns_secondary)+'</span><button class="ghost" aria-label="Copy Secondary DNS" onclick="copySub(\\''+s.id+'\\',\\'dns_secondary\\')">'+t("copyLink")+'</button></div>' :(s.dns_primary&&s.single_dns_note?'<p class="muted" role="note">'+esc(s.single_dns_note)+'</p>':""))+
@@ -3561,15 +3531,13 @@ function vSubs(){
  'autocomplete="off" value="'+esc(s.reg_password||"")+'" '+
  'placeholder="'+t("ipPassword")+'" style="flex:1;min-width:140px"></div>')+
  '<div class="row"> '+
- '<button onclick="registerIp(\\''+s.id+'\\')">'+t("registerIp")+'</button>'+
- (s.registered_ips.length>=s.max_clients?
-  '<button class="ghost" onclick="confirmReplaceIp(\\''+s.id+'\\')">'+t("replaceOldest")+'</button>':"")+
- '</div>'+
+ '<button onclick="registerIp(\\''+s.id+'\\')">'+t("registerIp")+'</button></div>'+
+ '<p class="muted">'+t("ipReplaceNote")+'</p>'+
  '<div class="row" style="margin-top:8px">'+
  (s.expires_at?'<button class="ghost" onclick="renewSub(\\''+s.id+'\\')">'+t("renew")+'</button>':"")+
  ((s.expires_at||s.auto_renew)?'<button class="ghost" onclick="autoRenew(\\''+s.id+"',"+(!s.auto_renew)+')">'+
  (s.auto_renew?t("autoRenewOff"):t("autoRenewOn"))+'</button>':"")+
- '<button class="danger"'+(s.registered_ips.length?"":" disabled")+' onclick="confirmResetIp(\\''+s.id+'\\')">'+t("resetIp")+'</button></div></div>'
+ '</div></div>'
  ).join("");}
 window.renewSub=id=>{$("view").innerHTML=
  '<h2 style="font-size:15px;margin:4px 2px 10px">'+t("renewSubTitle")+'</h2>'+
@@ -4070,40 +4038,6 @@ window.registerIp=id=>{
  return simple("sub/register-ip",
   {sub_id:id,password:ipPassword(id),manual_ip:manualIp(id)});};
 function ipPassword(id){return ($("pw-"+id)||{}).value||"";}
-window.confirmDeleteIp=(id,ip)=>{
- if(!ipNoPassword(id)&&!ipPassword(id))return invalidField("pw-"+id,t("enterIpPassword"));
- openSheet('<h2 style="margin:0 0 8px">'+t("deleteIpTitle")+'</h2>'+
- '<p class="muted">'+t("deleteIpText",{ip:esc(ip)})+'</p>'+
- '<button class="block" onclick="deleteIp(\\''+id+'\\',\\''+esc(ip)+'\\')">'+t("yesDelete")+'</button><br>'+
- '<button class="ghost block" data-autofocus="1" '+
- 'onclick="closeSheet()">'+t("cancel")+'</button>');};
-window.deleteIp=async(id,ip)=>{closeSheet();
- await simple("sub/register-ip",{sub_id:id,
-  password:ipPassword(id),manual_ip:manualIp(id),ip_action:"delete:"+ip});};
-window.confirmReplaceIp=id=>{
- if(!ipNoPassword(id)&&!ipPassword(id))return invalidField("pw-"+id,t("enterIpPassword"));
- const s=(data.subs||[]).find(x=>x.id===id);
- const oldest=s&&s.registered_ips[0];
- openSheet('<h2 style="margin:0 0 8px">'+t("replaceIpTitle")+'</h2>'+
- '<p class="muted">'+t("replaceIpText",{oldest:oldest?
-  ' (<span dir="ltr">'+esc(oldest)+'</span>)':""})+'</p>'+
- '<button class="block" onclick="replaceIp(\\''+id+'\\')">'+t("yesReplace")+'</button><br>'+
- '<button class="ghost block" data-autofocus="1" '+
- 'onclick="closeSheet()">'+t("cancel")+'</button>');};
-window.replaceIp=async id=>{closeSheet();
- await simple("sub/register-ip",{sub_id:id,
-  password:ipPassword(id),manual_ip:manualIp(id),ip_action:"replace"});};
-window.confirmResetIp=id=>{
- const s=(data.subs||[]).find(x=>x.id===id);
- if(!s||!s.registered_ips.length){toast(t("noRegisteredIp"),1);return;}
- openSheet('<h2 style="margin:0 0 8px">'+t("resetIpTitle")+'</h2>'+
- '<p class="muted">'+t("resetIpText",{ips:s&&s.registered_ips.length?
-  ' ('+esc(s.registered_ips.join(", "))+')':""})+'</p>'+
- '<button class="block" onclick="resetIp(\\''+id+'\\')">'+t("yesClear")+'</button><br>'+
- '<button class="ghost block" data-autofocus="1" '+
- 'onclick="closeSheet()">'+t("cancel")+'</button>');};
-window.resetIp=async id=>{closeSheet();
- await simple("sub/reset-ip",{sub_id:id});};
 window.autoRenew=(id,on)=>{
  if(!on){simple("sub/auto-renew",{sub_id:id,enabled:false});
   return;}

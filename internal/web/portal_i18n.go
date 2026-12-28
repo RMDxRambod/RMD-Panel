@@ -242,8 +242,13 @@ type portalText struct {
 	HintSecret          string
 	HintNoPassword      string
 	MsgRegisterOK       string
-	MsgRegisterFail     string
-	MsgRegisterDenied   string
+	// MsgRegisterReplaced: the new address displaced the oldest
+	// registered one at the device cap (no buyer delete-IP path).
+	MsgRegisterReplaced string
+	// MsgRegisterAlready: this exact address was already bound.
+	MsgRegisterAlready string
+	MsgRegisterFail    string
+	MsgRegisterDenied  string
 	// One line per machine-readable `reason` the registration API can return.
 	// The portal is bilingual and the API answers in English, so these are what
 	// the subscriber actually reads when a bind is refused: telling someone with
@@ -457,9 +462,11 @@ var portalFa = portalText{
 	LabelManualIP:        "IP دستی (اختیاری) — فقط وقتی دستگاه بازی IP دیگری دارد",
 	PlaceholderManualIP:  "IP دستی (اختیاری)",
 	BtnRegister:          "ثبت آی‌پی من",
-	HintSecret:           "رمز ثبت روی کارت تحویل اشتراک (کنار لینک) نوشته شده است؛ اگر آن را ندارید از فروشنده بگیرید. با هر بار ری‌استارت مودم، همین صفحه را باز کنید، رمز را وارد کنید و دکمه را بزنید.",
-	HintNoPassword:       "برای ثبت آی‌پی همین دستگاه، دکمهٔ «ثبت آی‌پی من» را بزنید. اگر دستگاه بازی IP دیگری دارد، آن را در فیلد IP دستی وارد کنید. با هر بار ری‌استارت مودم، همین صفحه را باز کنید و دوباره دکمه را بزنید.",
-	MsgRegisterOK:        "آی‌پی جدید با موفقیت ثبت شد!",
+	HintSecret:           "رمز ثبت روی کارت تحویل اشتراک (کنار لینک) نوشته شده است؛ اگر آن را ندارید از فروشنده بگیرید. با هر بار ری‌استارت مودم، همین صفحه را باز کنید، رمز را وارد کنید و دکمه را بزنید. اگر آی‌پی عوض شد فقط آی‌پی جدید را ثبت کنید؛ خودکار جای آی‌پی قدیمی می‌نشیند و حذف دستی لازم نیست.",
+	HintNoPassword:       "برای ثبت آی‌پی همین دستگاه، دکمهٔ «ثبت آی‌پی من» را بزنید. اگر دستگاه بازی IP دیگری دارد، آن را در فیلد IP دستی وارد کنید. با هر بار ری‌استارت مودم، همین صفحه را باز کنید و دوباره دکمه را بزنید. اگر آی‌پی عوض شد فقط آی‌پی جدید را ثبت کنید؛ خودکار جای آی‌پی قدیمی می‌نشیند و حذف دستی لازم نیست.",
+	MsgRegisterOK:        "✅ آی‌پی جدید با موفقیت ثبت شد!",
+	MsgRegisterReplaced:  "✅ آی‌پی جدید ثبت شد و جای آی‌پی قدیمی نشست؛ نیازی به حذف دستی نیست.",
+	MsgRegisterAlready:   "✅ این آی‌پی از قبل روی اشتراک شما ثبت بود.",
 	MsgRegisterFail:      "ثبت آی‌پی انجام نشد؛ اینترنت‌تان را بررسی و دوباره تلاش کنید. اگر باز هم نشد به فروشنده پیام بدهید.",
 	MsgSecretEmpty:       "رمز ثبت را وارد کنید؛ رمز روی کارت تحویل اشتراک کنار لینک است و اگر آن را ندارید از فروشنده بگیرید.",
 	MsgSecretNotIssued:   "برای اشتراک شما رمز ثبت صادر نشده بود و همین حالا صادر شد؛ آن را از فروشنده بگیرید و دوباره تلاش کنید. آی‌پی هنوز ثبت نشده است.",
@@ -661,9 +668,11 @@ var portalEn = portalText{
 	LabelManualIP:        "Manual IP (optional) — only when the gaming device has a different IP",
 	PlaceholderManualIP:  "Manual IP (optional)",
 	BtnRegister:          "Register my IP",
-	HintSecret:           "The registration secret is on your delivery card, next to the link; if you do not have it, ask your seller. After a modem reset, open this page, paste the secret, and press the button.",
-	HintNoPassword:       "Press “Register my IP” to register this device’s IP. If the gaming device has a different IP, enter it in the manual IP field. After a modem reset, open this page again and press the button.",
-	MsgRegisterOK:        "Your new IP address was registered!",
+	HintSecret:           "The registration secret is on your delivery card, next to the link; if you do not have it, ask your seller. After a modem reset, open this page, paste the secret, and press the button. If your IP changed, just register the new one; it replaces the old IP automatically and no manual delete is needed.",
+	HintNoPassword:       "Press “Register my IP” to register this device’s IP. If the gaming device has a different IP, enter it in the manual IP field. After a modem reset, open this page again and press the button. If your IP changed, just register the new one; it replaces the old IP automatically and no manual delete is needed.",
+	MsgRegisterOK:        "✅ Your new IP address was registered!",
+	MsgRegisterReplaced:  "✅ Your new IP is registered and replaced the old one; no manual delete is needed.",
+	MsgRegisterAlready:   "✅ This IP was already registered on your subscription.",
 	MsgRegisterFail:      "Registration did not go through; check your connection and try again. If it still fails, message your seller.",
 	MsgSecretEmpty:       "Enter your registration secret; it is on the delivery card next to the link. If you do not have it, ask your seller for it.",
 	MsgSecretNotIssued:   "No registration secret had been issued for your subscription; one has just been issued. Ask your seller for it and try again. Your IP is not registered yet.",

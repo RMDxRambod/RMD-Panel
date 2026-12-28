@@ -22028,7 +22028,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.82"
+PANEL_VERSION = "1.0.83"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -24393,21 +24393,24 @@ def _user_form_fields(lang, values=None, allowed_plans=None,
                "ثبت IP (با کاما جدا کنید)",
                esc(v.get("registered_ip") or ""),
                ("Set, delete or clear (reset) the client IPs "
-                "here. They stay until you remove them. The buyer "
-                "can also register from the subscription link."
+                "here. The buyer registering a new IP from the "
+                "subscription link automatically replaces the "
+                "oldest one when the cap is full."
                 if no_password else
                 "Set, delete or clear (reset) the client IPs "
-                "here. They stay until you remove them. The buyer "
-                "can also register from the subscription link "
-                "with the registration password.") if en else
+                "here. The buyer registering a new IP from the "
+                "subscription link (with the registration "
+                "password) automatically replaces the oldest "
+                "one when the cap is full.") if en else
                ("IP مشتری را همین‌جا ثبت، حذف یا با خالی‌کردن "
-                "بازنشانی کنید؛ تا حذف دستی می‌ماند. مشتری هم از "
-                "لینک اشتراک می‌تواند IP خودش را ثبت کند."
+                "بازنشانی کنید. مشتری هم از لینک اشتراک IP "
+                "خودش را ثبت می‌کند و اگر سقف پر باشد، IP تازه "
+                "خودکار جایگزین قدیمی‌ترین می‌شود."
                 if no_password else
                 "IP مشتری را همین‌جا ثبت، حذف یا با خالی‌کردن "
-                "بازنشانی کنید؛ تا حذف دستی می‌ماند. مشتری هم از "
-                "لینک اشتراک با رمز ثبت می‌تواند IP خودش را ثبت "
-                "کند.")))
+                "بازنشانی کنید. مشتری هم از لینک اشتراک با رمز "
+                "ثبت IP خودش را ثبت می‌کند و اگر سقف پر باشد، "
+                "IP تازه خودکار جایگزین قدیمی‌ترین می‌شود.")))
     # Advanced settings: per-user game download/update routing.
     # Default (and a missing value) is open; only an explicit
     # closed value selects direct.
@@ -30566,11 +30569,14 @@ def _sub_device_guide_html(en, primary="", secondary="",
     One <details> per device with the exact manual-DNS path for that
     device, using this subscription's primary/secondary DNS and the
     IP-registration rule (the registered IP must be the public IP of
-    the internet the device plays on). Android gets two separate
+    the internet the device plays on). Android gets separate
     entries: mobile data uses the system Private DNS hostname
-    (only when the node really serves DoT for it), while Wi-Fi uses
-    the numeric DNS for that one network. No app to install and no
-    feature is promised that the service does not have.
+    (only when the node really serves DoT for it), the DNS
+    Changer alternative on mobile data (node IP as the only
+    DNS, second field always empty, register on the same data
+    first, then Start), and Wi-Fi uses the numeric DNS for
+    that one network. No feature is promised that the service
+    does not have.
     """
     primary = (primary or "").strip()
     secondary = (secondary or "").strip()
@@ -30706,9 +30712,12 @@ def _sub_device_guide_html(en, primary="", secondary="",
            "می‌کند.",
            "روی اینترنت موبایل (دیتای سیم‌کارت)، اندروید خانهٔ "
            "DNS عددی ندارد؛ "
-           "برای دیتا باید نام میزبان آماده از فروشنده بگیری. "
-           "تا آن موقع از آموزش Wi-Fi همین صفحه استفاده کن یا "
-           "به پشتیبانی پیام بده.",
+           "راه جایگزین روی دیتا آموزش «DNS Changer» همین "
+           "صفحه است: اول با همان دیتا لینک اشتراک را باز کن و "
+           "«ثبت IP من» را بزن، بعد در DNS Changer فقط DNS "
+           "اول را IP نود بگذار، خانهٔ دوم را همیشه خالی "
+           "بگذار و Start بزن. روی Wi-Fi هم از آموزش Wi-Fi "
+           "همین صفحه استفاده کن.",
            "اگر قبلاً چیزی در Private DNS وارد کرده‌ای و "
            "اینترنت نداری، آن را روی «خودکار» (Automatic) "
            "برگردان."]),
@@ -30734,16 +30743,18 @@ def _sub_device_guide_html(en, primary="", secondary="",
            "URL, because that field only accepts a hostname and "
            "guessing can cut the phone's internet.",
            "Android has no numeric DNS field for mobile data; "
-           "for mobile data you need a ready hostname from the "
-           "seller. Until then use the Wi-Fi guide on this page "
-           "or message support.",
+           "the alternative on mobile data is the DNS Changer "
+           "guide on this page: first open the subscription "
+           "link on that same mobile data and tap «Register "
+           "my IP», then in DNS Changer put only the node IP "
+           "as the first DNS, always leave the second field "
+           "empty, and tap Start. On Wi-Fi, use the Wi-Fi "
+           "guide on this page.",
            "If you already typed something into Private DNS and "
            "lost internet, set it back to Automatic."]),
          "Private DNS تنظیم کل گوشی است و روی دیتا و Wi-Fi اعمال "
          "می‌شود؛ با DNS عددی Wi-Fi فرق دارد که فقط همان یک "
-         "شبکهٔ Wi-Fi را عوض می‌کند. برنامه‌های DNS Changer هم "
-         "چیز دیگری‌اند: معمولاً یک VPN محلی می‌سازند، ممکن است "
-         "با VPN اصلی تداخل کنند و لازم نیست نصبشان کنی. سرور "
+         "شبکهٔ Wi-Fi را عوض می‌کند. سرور "
          "نمی‌تواند گوشی تو را مجبور کند از این DNS استفاده کند؛ "
          "VPN، مرورگر با Secure DNS داخلی، برنامه‌های دارای DNS "
          "داخلی و IPv6 اپراتور یا روتر می‌توانند بعضی درخواست‌ها "
@@ -30752,16 +30763,17 @@ def _sub_device_guide_html(en, primary="", secondary="",
          "اپراتور تو پورت 853 را بسته باشد، Private DNS کار "
          "نمی‌کند و اینترنت گوشی قطع می‌شود، حتی اگر نام میزبان "
          "درست باشد. در آن حالت Private DNS را روی «خودکار» "
-         "(Automatic) برگردان و از راه جایگزین استفاده کن: DNS "
-         "ساده (عددهای DNS اصلی/فرعی بالای همین آموزش، روی "
-         "Wi-Fi/کنسول/روتر) یا DoH (آدرس DoH بالای همین آموزش "
+         "(Automatic) برگردان و روی دیتا از راه جایگزین "
+         "استفاده کن: آموزش «DNS Changer» همین صفحه (DNS ساده "
+         "با تک‌DNS: اول با همان دیتا لینک اشتراک را باز کن و "
+         "«ثبت IP من» را بزن، بعد در DNS Changer فقط DNS اول "
+         "را IP نود بگذار، خانهٔ دوم را همیشه خالی بگذار و "
+         "Start بزن) یا DoH (آدرس DoH بالای همین آموزش "
          "در برنامه/مرورگری که DoH قبول می‌کند).",
          "Private DNS is a whole-phone setting and applies on "
          "mobile data and Wi-Fi; it differs from numeric Wi-Fi "
-         "DNS, which changes only that one Wi-Fi network. DNS "
-         "Changer apps are something else again: they usually "
-         "create a local VPN, can clash with a real VPN, and you "
-         "do not need to install one. The server cannot force "
+         "DNS, which changes only that one Wi-Fi network. The "
+         "server cannot force "
          "your phone to use this DNS; a VPN, a browser with "
          "built-in Secure DNS, apps with their own DNS, and "
          "carrier/router IPv6 can send some requests another "
@@ -30769,11 +30781,68 @@ def _sub_device_guide_html(en, primary="", secondary="",
          "853; if your network or carrier has blocked port 853, "
          "Private DNS will not work and the phone loses "
          "internet even with the correct hostname. In that case "
-         "set Private DNS back to Automatic and use the "
-         "alternative instead: plain DNS (the primary/secondary "
-         "DNS numbers above, on Wi-Fi/console/router) or DoH "
+         "set Private DNS back to Automatic and on mobile data "
+         "use the alternative instead: the DNS Changer guide "
+         "on this page (plain DNS with a single DNS: first "
+         "open the subscription link on that same mobile data "
+         "and tap «Register my IP», then in DNS Changer put "
+         "only the node IP as the first DNS, always leave the "
+         "second field empty, and tap Start) or DoH "
          "(the DoH URL above, in an app/browser that accepts "
          "DoH)."),
+        ("dns-changer",
+         "گوشی اندروید (دیتا / DNS Changer)",
+         "Android phone (mobile data / DNS Changer)",
+         ["اول Wi-Fi را خاموش کن و با همان دیتای سیم‌کارت "
+          "لینک اشتراک را باز کن و «ثبت IP من» را بزن؛ ترتیب "
+          "مهم است: اول ثبت IP با همان اینترنت، بعد DNS "
+          "Changer.",
+          "برنامهٔ DNS Changer را باز کن؛ DNS اول (DNS 1 / "
+          "Primary) را دقیقاً IP نود بالای همین صفحه بگذار"
+          + (": " + primary if primary else "") + ".",
+          "خانهٔ دوم (DNS 2 / Secondary) را همیشه خالی "
+          "بگذار؛ DNS اول را تکرار نکن و DNS عمومی یا آدرس "
+          "دیگری نگذار. این اشتراک تک‌DNS است.",
+          "ذخیره کن و Start را بزن؛ اگر گوشی اجازهٔ اتصال "
+          "خواست، تأیید کن.",
+          "یک سایت یا بازی باز کن، حدود ۳۰ ثانیه صبر کن و "
+          "«تست اتصال DNS» همین صفحه را بزن. برای برگشت به "
+          "حالت عادی، در همان برنامه Stop را بزن."],
+         ["First turn Wi-Fi off, open the subscription link "
+          "on that same mobile data and tap «Register my "
+          "IP»; the order matters: register the IP on the "
+          "same internet first, then DNS Changer.",
+          "Open the DNS Changer app; put exactly the node "
+          "IP shown above as the first DNS (DNS 1 / Primary)"
+          + (": " + primary if primary else "") + ".",
+          "Always leave the second field (DNS 2 / "
+          "Secondary) empty; do not repeat the first DNS "
+          "and do not enter a public DNS or any other "
+          "address. This subscription is single-DNS.",
+          "Save and tap Start; confirm if the phone asks "
+          "for connection permission.",
+          "Open a site or game, wait about 30 seconds, and "
+          "run the DNS connection test on this page. To go "
+          "back to normal, tap Stop in the same app."],
+         "این راه جایگزین روی دیتاست، مخصوصاً وقتی Private "
+         "DNS کار نمی‌کند (مثلاً شبکه یا اپراتور آن را بسته "
+         "باشد). هم‌زمان با VPN اصلی کار نمی‌کند، چون DNS "
+         "Changer معمولاً یک اتصال محلی روی خود گوشی می‌سازد؛ "
+         "VPN را خاموش کن و Private DNS را هم روی «خودکار» "
+         "(Automatic) بگذار تا تداخل نکنند. هر وقت اینترنت یا "
+         "IP‌ات عوض شد، اول Stop کن، با اینترنت تازه لینک "
+         "اشتراک را باز کن و «ثبت IP من» را بزن، بعد دوباره "
+         "Start کن.",
+         "This is the alternative on mobile data, especially "
+         "when Private DNS does not work (for example when "
+         "the network or carrier has blocked it). It does "
+         "not run together with a real VPN, because DNS "
+         "Changer usually creates a local connection on the "
+         "phone itself; turn the VPN off and set Private "
+         "DNS to Automatic so they do not clash. Whenever "
+         "your internet or IP changes, tap Stop first, open "
+         "the subscription link on the new internet and tap "
+         "«Register my IP», then Start again."),
         ("android", "گوشی اندروید (Wi-Fi)", "Android phone (Wi-Fi)",
          ["با همان Wi-Fi که بازی می‌کنی، در همین صفحه IP را ثبت کن.",
           "تنظیمات ← شبکه و اینترنت ← اینترنت ← روی شبکهٔ Wi-Fi "
@@ -30934,9 +31003,11 @@ def _dns_test_html(en, sub_token="", result=None, sample=False):
     """DNS connection-test button + honest result block.
 
     The test only reports what the panel can actually see
-    (registered IP, node online, DoT/DoH readiness, last query
-    the node reported for this IP/account); it never claims all
-    phone traffic goes through this DNS."""
+    (whether the current IP is registered, whether the node is
+    online, and the last query the node reported for this
+    IP/account) in plain buyer language -- no raw technical
+    error text; it never claims all phone traffic goes
+    through this DNS."""
     result_html = ""
     if result:
         lines = "".join(
@@ -30965,15 +31036,14 @@ def _dns_test_html(en, sub_token="", result=None, sample=False):
             % ("DNS connection test" if en else "تست اتصال DNS",
                ("After setting the DNS, open a site or game once, "
                 "wait about 30 seconds, then run this test. It "
-                "checks your registered IP, whether the node is "
-                "online, DoT/DoH readiness, and the last query "
-                "the node reported for your IP/account."
+                "checks whether your current IP is registered, "
+                "whether the node is online, and the last query "
+                "reported for your IP/account."
                 if en else
                 "بعد از تنظیم DNS، یک سایت یا بازی را یک بار باز "
                 "کن، حدود ۳۰ ثانیه صبر کن و بعد این تست را بزن. "
-                "تست، ثبت‌بودن IP فعلی، آنلاین‌بودن نود، "
-                "آماده‌بودن DoT/DoH و آخرین کوئری گزارش‌شده از "
-                "IP/حساب تو را بررسی می‌کند."),
+                "تست، ثبت‌بودن IP فعلی، آنلاین‌بودن نود و آخرین "
+                "کوئری گزارش‌شده از IP/حساب تو را بررسی می‌کند."),
                form, result_html))
 
 
@@ -31026,11 +31096,13 @@ def _sub_guide_html(en, primary="", secondary="", guide=None,
             "1. Register your IP first",
             "با همان اینترنتی که دستگاهت به آن وصل است این صفحه "
             "را باز کن و دکمهٔ «ثبت IP من» را بزن. اگر سقف IP پر "
-            "بود، اول IP قدیمی را حذف یا جایگزین کن. هر وقت "
-            "اینترنت یا IP‌ات عوض شد، دوباره همین کار را بکن.",
+            "بود، IP تازه خودکار جایگزین قدیمی‌ترین IP می‌شود. "
+            "هر وقت اینترنت یا IP‌ات عوض شد، دوباره همین کار را "
+            "بکن.",
             "Open this page on the same internet your device "
             "uses and tap «Register my IP». If your IP limit is "
-            "full, delete or replace the old IP first. Repeat "
+            "full, the new IP automatically replaces the oldest "
+            "one. Repeat "
             "whenever your internet or IP changes.")
     else:
         ip_step = step(
@@ -31039,12 +31111,13 @@ def _sub_guide_html(en, primary="", secondary="", guide=None,
             "با همان اینترنتی که دستگاهت به آن وصل است این صفحه "
             "را باز کن، رمز ثبت IP را که از فروشنده گرفته‌ای وارد "
             "کن و دکمهٔ «ثبت IP من» را بزن. اگر سقف IP پر بود، "
-            "اول IP قدیمی را حذف یا جایگزین کن. هر وقت اینترنت یا "
-            "IP‌ات عوض شد، دوباره همین کار را بکن.",
+            "IP تازه خودکار جایگزین قدیمی‌ترین IP می‌شود. هر وقت "
+            "اینترنت یا IP‌ات عوض شد، دوباره همین کار را بکن.",
             "Open this page on the same internet your device "
             "uses, enter the registration password you received "
             "from the seller, and tap «Register my IP». If your IP "
-            "limit is full, delete or replace the old IP first. "
+            "limit is full, the new IP automatically replaces "
+            "the oldest one. "
             "Repeat whenever your internet or IP changes.")
     steps = "".join([
         ip_step,
@@ -31084,9 +31157,13 @@ def _sub_guide_html(en, primary="", secondary="", guide=None,
         '<div class="guide-note">'
         '<p><b>%s</b> %s</p><p>%s</p><p>%s</p><p>%s</p></div>'
         % ("این VPN نیست." if not en else "This is not a VPN.",
-           "فقط DNS دستگاهت عوض می‌شود و برنامه‌ای نصب نمی‌کنی."
+           "فقط DNS دستگاهت عوض می‌شود؛ روی دیتا اگر Private "
+           "DNS کار نکرد، راه جایگزین DNS Changer در آموزش "
+           "دستگاه‌های پایین آمده است."
            if not en else
-           "Only your device DNS changes; you install nothing.",
+           "Only your device DNS changes; on mobile data, if "
+           "Private DNS does not work, the DNS Changer "
+           "alternative is in the device guide below.",
            "اگر دستگاهت فقط IP عددی قبول می‌کند و DNS اصلی این "
            "صفحه عددی نیست، حدس نزن؛ از فروشنده آدرس عددی بگیر. "
            "دانلود و آپدیت بازی هم اگر برای حسابت باز باشد ممکن "
@@ -31107,10 +31184,13 @@ def _sub_guide_html(en, primary="", secondary="", guide=None,
            "Secure DNS/DoH داخلی، برنامه‌های دارای DNS داخلی و "
            "IPv6 اپراتور یا روتر می‌توانند نشت بدهند؛ برای همین "
            "تست اتصال فقط نشانهٔ دیده‌شدن کوئری است، نه تضمین "
-           "اینکه همهٔ ترافیک گوشی از این DNS می‌گذرد. برنامهٔ "
-           "DNS Changer هم لازم نیست؛ آن‌ها معمولاً VPN محلی "
-           "می‌سازند و با تنظیم سیستمی Private DNS و DNS عددی "
-           "Wi-Fi فرق دارند."
+           "اینکه همهٔ ترافیک گوشی از این DNS می‌گذرد. اگر "
+           "Private DNS روی دیتا کار نکرد (مثلاً شبکه‌ات آن را "
+           "بسته باشد)، از آموزش DNS Changer همین صفحه استفاده "
+           "کن: اول با همان دیتا لینک اشتراک را باز کن و «ثبت "
+           "IP من» را بزن، بعد در DNS Changer فقط DNS اول را "
+           "IP نود بگذار، خانهٔ دوم را همیشه خالی بگذار و "
+           "Start بزن."
            if not en else
            "Honest warning: the server cannot force your phone "
            "to send every request through this DNS. A VPN, a "
@@ -31118,9 +31198,13 @@ def _sub_guide_html(en, primary="", secondary="", guide=None,
            "their own DNS, and carrier/router IPv6 can leak; so "
            "the connection test only shows whether a query was "
            "seen, never that all phone traffic uses this DNS. "
-           "You do not need a DNS Changer app either; those "
-           "usually create a local VPN and differ from the "
-           "system Private DNS setting and numeric Wi-Fi DNS."))
+           "If Private DNS does not work on mobile data (for "
+           "example your network has blocked it), use the DNS "
+           "Changer guide on this page: first open the "
+           "subscription link on that same mobile data and tap "
+           "«Register my IP», then in DNS Changer put only the "
+           "node IP as the first DNS, always leave the second "
+           "field empty, and tap Start."))
     return ('<div class="card" id="guide"><h2>%s</h2>'
             '<ol class="guide-steps">%s</ol>%s%s%s</div>'
             % ("راهنمای تنظیم، قدم‌به‌قدم" if not en else
@@ -32732,9 +32816,16 @@ def register_ip_form_html(req, token, current_ip, message="",
 
     note = ""
     if message:
-        note = ('<p role="%s" style="%s;margin:8px 0">%s</p>'
+        # Prominent notice (popup-style banner) so the buyer
+        # cannot miss whether registering/replacing worked.
+        _notice_color = "#22c55e" if ok else "#ef4444"
+        note = ('<div id="ip-register-notice" role="%s" '
+                'tabindex="-1" autofocus '
+                'style="%s;margin:10px 0;padding:13px 14px;'
+                'border:2px solid %s;border-radius:14px;'
+                'font-weight:800;line-height:1.9">%s</div>'
                 % ("status" if ok else "alert",
-                   msg_color("#22c55e" if ok else "#ef4444"),
+                   msg_color(_notice_color), _notice_color,
                    esc(message)))
     if not no_password and user is not None and \
             "reg_password_hash" in user.keys() and \
@@ -32753,45 +32844,22 @@ def register_ip_form_html(req, token, current_ip, message="",
     count_text = ("%d of %d IPs registered" % (len(ips), cap)
                   if en else "%d از %d IP ثبت شده" % (len(ips), cap))
     full = len(ips) >= cap and current_ip not in ips
-    # Each IP gets its OWN delete form (password + explicit
-    # confirm checkbox). Delete buttons used to sit inside the
-    # register form before the password field, so pressing
-    # Enter in the password field submitted the first delete
-    # button and removed an IP instead of registering.
+    # No buyer delete section at all: registered IPs are listed
+    # plainly, and registering a new IP automatically replaces
+    # the oldest one when the cap is full (server-enforced), so
+    # the buyer never has to delete anything and can never get
+    # stuck. (The old per-IP delete forms nested inside the
+    # register form also silently blocked «Register my IP» via
+    # their required confirm checkbox -- the live bug.)
     rows = ""
     for ip in ips:
-        # In no-password mode the delete form carries no
-        # password field at all (the server does not ask for
-        # one); otherwise it is required, as before.
-        password_field = "" if no_password else (
-            '<label for="del-pw-%s" class="sr-only">%s</label>'
-            '<input type="password" id="del-pw-%s" '
-            'name="reg_password" dir="ltr" '
-            'autocomplete="current-password" required '
-            'placeholder="%s" '
-            'style="flex:1;min-width:120px;padding:9px;'
-            'font-size:16px;border-radius:10px;'
-            'border:1px solid currentColor;'
-            'background:transparent;color:inherit">'
-            % (esc(ip.replace(".", "-").replace(":", "-")),
-               "Registration password" if en else "رمز ثبت IP",
-               esc(ip.replace(".", "-").replace(":", "-")),
-               "Registration password" if en else "رمز ثبت IP"))
         rows += (
-            '<form method="post" action="/sub/%s/register-ip" '
-            'style="display:flex;justify-content:space-between;'
-            'align-items:center;gap:8px;margin:6px 0;flex-wrap:wrap">'
-            '<b class="mono" dir="ltr">%s</b>%s'
-            '<label style="display:flex;gap:5px;align-items:center">'
-            '<input type="checkbox" name="confirm_delete" value="1" '
-            'required>%s</label>'
-            '<button type="submit" name="ip_action" value="delete:%s" '
-            'style="padding:7px 12px;border:1px solid currentColor;'
-            'border-radius:10px;background:transparent;color:inherit;'
-            'font:inherit;cursor:pointer">%s</button></form>'
-            % (esc(token), esc(ip), password_field,
-               "Confirm" if en else "تأیید حذف",
-               esc(ip), "Delete" if en else "حذف"))
+            '<div style="display:flex;justify-content:space-between;'
+            'align-items:center;gap:8px;margin:6px 0">'
+            '<b class="mono" dir="ltr">%s</b>'
+            '<span>%s</span></div>'
+            % (esc(ip),
+               "Registered" if en else "ثبت‌شده"))
     # Show every slot the cap allows, not only the filled ones: a
     # 2-client subscription with one IP registered must visibly
     # have a second, empty place for the other IP.
@@ -32816,26 +32884,15 @@ def register_ip_form_html(req, token, current_ip, message="",
             "No IP registered yet." if en else
             "هنوز IP ثبت نشده است.")
     full_note = ""
-    replace_button = ""
-    if full and cap > 1:
+    if full:
         full_note = '<p style="%s;margin:8px 0">%s</p>' % (
             msg_color("#f59e0b"),
-            "Your IP limit is full. Delete one IP, or replace the "
-            "oldest IP with your current IP." if en else
-            "سقف IP شما پر است. یک IP را حذف کنید یا قدیمی‌ترین IP "
-            "را با IP فعلی جایگزین کنید.")
-        replace_button = (
-            '<button type="submit" name="ip_action" value="replace" '
-            'style="width:100%%;margin-top:8px;padding:12px;border:1px '
-            'solid currentColor;border-radius:12px;font:inherit;'
-            'font-weight:700;cursor:pointer;background:transparent;'
-            'color:inherit">%s</button>'
-            % ("Replace oldest IP with my current IP" if en else
-               "جایگزینی قدیمی‌ترین IP با IP فعلی من"))
-    elif full and cap == 1:
-        full_note = '<p style="margin:8px 0">%s</p>' % (
-            "Registering again replaces your previous IP." if en else
-            "با ثبت دوباره، IP قبلی با IP فعلی جایگزین می‌شود.")
+            "Your IP limit is full; registering a new IP "
+            "automatically replaces your oldest IP. You do "
+            "not need to delete anything." if en else
+            "سقف IP شما پر است؛ ثبت IP تازه خودکار جایگزین "
+            "قدیمی‌ترین IP شما می‌شود و نیازی به حذف چیزی "
+            "نیست.")
     password_block = "" if no_password else (
         '<p style="margin:6px 0"><label for="reg-password">'
         '%s</label></p>'
@@ -32850,10 +32907,13 @@ def register_ip_form_html(req, token, current_ip, message="",
            "from the seller." if en else
            "رمز ثبت IP را که از فروشنده گرفته‌ای وارد کن.",
            "Registration password" if en else "رمز ثبت IP"))
+    # One single form: manual_ip, the password (when required)
+    # and the register button. No nested form and no required
+    # checkbox can silently block the POST.
     html_out = (
-        '<form method="post" action="/sub/%s/register-ip" '
-        'style="margin-top:16px;text-align:start">%s'
+        '<div style="margin-top:16px;text-align:start">%s'
         '<p style="margin:8px 0"><b>%s</b></p>%s%s'
+        '<form method="post" action="/sub/%s/register-ip">'
         '<label style="display:block;margin:12px 0 6px">%s: '
         '<b class="mono" dir="ltr">%s</b></label>'
         '<p style="margin:6px 0"><label for="manual-ip">'
@@ -32868,8 +32928,9 @@ def register_ip_form_html(req, token, current_ip, message="",
         'style="width:100%%;margin-top:10px;'
         'padding:13px;border:0;border-radius:12px;font:inherit;'
         'font-weight:700;cursor:pointer;background:%s;'
-        'color:%s">%s</button>%s</form>'
-        % (esc(token), note, esc(count_text), rows, full_note,
+        'color:%s">%s</button></form></div>'
+        % (note, esc(count_text), rows, full_note,
+           esc(token),
            "Your current IP" if en else "IP فعلی شما",
            esc(current_ip or "—"),
            "Manual IP (optional — type your own IP if the link "
@@ -32877,11 +32938,10 @@ def register_ip_form_html(req, token, current_ip, message="",
            "IP دستی (اختیاری — اگر لینک فیلتر است IP خودت را وارد کن)",
            password_block,
            accent, on_accent_color(accent),
-           "Register my IP" if en else "ثبت IP من",
-           replace_button))
+           "Register my IP" if en else "ثبت IP من"))
     if sample:
         # Display-only preview: no POST to a fake token, every
-        # register/delete control disabled.
+        # register control disabled.
         html_out = re.sub(
             r'action="/sub/[^"]*/register-ip"', 'action="#"',
             html_out)
@@ -33204,11 +33264,16 @@ def handle_subscription(app, req, conn, token, host_reseller=None):
 
 def apply_registered_ip_change(conn, user_id, current_ip,
                                action, now):
-    """Register/delete one IP under the write lock.
+    """Register one IP under the write lock (buyer paths).
 
     Returns (outcome, ips, user): outcome is one of
-    registered | replaced | already | deleted | full |
-    conflict | not_registered | missing. The row is re-read
+    registered | replaced | already | delete_disabled |
+    conflict | missing. There is no buyer delete: registering
+    a different IP when the device cap is full automatically
+    replaces the oldest IP (the cap is still enforced here,
+    server-side), so the buyer never gets stuck. Admin /
+    reseller IP management inside the panel is a separate
+    form and is untouched. The row is re-read
     inside the lock and the cross-account conflict check runs
     there too: two concurrent registrations (portal + mini-app,
     or two accounts claiming one IP) used to compute from the
@@ -33229,7 +33294,10 @@ def apply_registered_ip_change(conn, user_id, current_ip,
     ips = parse_registered_ips(user["registered_ip"])
     cap = max(1, int(user["max_clients"] or 1))
     action = (action or "register").strip()
-    if not action.startswith("delete:") and current_ip not in ips:
+    if action.startswith("delete:"):
+        # Old clients / crafted posts: never delete for a buyer.
+        return "delete_disabled", ips, user
+    if current_ip not in ips:
         conflict = conn.execute(
             "SELECT registered_ip FROM node_users WHERE "
             "node_id=? AND id<>? AND registered_ip<>''",
@@ -33237,22 +33305,17 @@ def apply_registered_ip_change(conn, user_id, current_ip,
         if any(current_ip in parse_registered_ips(row[0])
                for row in conflict):
             return "conflict", ips, user
-    if action.startswith("delete:"):
-        delete_ip = action.split(":", 1)[1]
-        if delete_ip not in ips:
-            return "not_registered", ips, user
-        ips = [ip for ip in ips if ip != delete_ip]
-        outcome = "deleted"
-    elif current_ip in ips:
+    if current_ip in ips:
         return "already", ips, user
-    elif len(ips) < cap:
+    if len(ips) < cap:
         ips.append(current_ip)
         outcome = "registered"
-    elif cap == 1 or action == "replace":
-        ips = ips[1:] + [current_ip] if ips else [current_ip]
-        outcome = "replaced"
     else:
-        return "full", ips, user
+        # Cap full (or the stored list is over a lowered cap):
+        # drop the oldest IP(s) so the result is exactly at the
+        # cap with the new IP last. Never refuse, never exceed.
+        ips = ips[len(ips) - cap + 1:] + [current_ip]
+        outcome = "replaced"
     cur = conn.execute(
         "UPDATE node_users SET registered_ip=?,updated_at=? "
         "WHERE id=? AND registered_ip=?",
@@ -33267,13 +33330,17 @@ def apply_registered_ip_change(conn, user_id, current_ip,
         fresh_ips = parse_registered_ips(
             fresh["registered_ip"]) if fresh else []
         return ("already" if current_ip in fresh_ips
-                else "full"), fresh_ips, fresh
+                else "conflict"), fresh_ips, fresh
     return outcome, ips, user
 
 
 def handle_register_ip(app, req, conn, token, host_reseller=None):
+    # Every failure is a clear message on a page the buyer can
+    # read (the subscription page itself, or the neutral error
+    # page when there is no subscription to render) -- never a
+    # silent no-op or a raw JSON body in the browser.
     if not sub_portal_settings(conn)["enabled"]:
-        return json_respond(req, 404, {"status": "not_found"})
+        return _sub_error_response(req, 404)
     lang = getattr(req, "lang", "en")
     en = lang == "en"
     # Per IP *and* per subscription token: rotating IPs must not
@@ -33285,7 +33352,7 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
             >= 10 or app.recent_failures(
                 conn, "reg_ip", req.ip, API_WINDOW,
                 subject=token_subject) >= 10:
-        return json_respond(req, 429, {"status": "rate_limited"})
+        return _sub_error_response(req, 429)
     user = conn.execute(
         "SELECT * FROM node_users WHERE sub_token_hash=? "
         "AND sub_token_hash<>''",
@@ -33294,12 +33361,12 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
         app.record_attempt(conn, "reg_ip", req.ip, False,
                            subject=token_subject)
         conn.commit()
-        return json_respond(req, 404, {"status": "not_found"})
+        return _sub_error_response(req, 404)
     reseller = get_reseller(conn, user["reseller_id"]) \
         if user["reseller_id"] else None
     if host_reseller is not None and (
             reseller is None or reseller["id"] != host_reseller["id"]):
-        return json_respond(req, 404, {"status": "not_found"})
+        return _sub_error_response(req, 404)
     password = req.form.get("reg_password") or ""
     expected = user["reg_password_hash"] or ""
     no_password = ip_register_no_password(conn)
@@ -33334,8 +33401,12 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
         conn.commit()
         return subscription_page(
             req, conn, user, reseller, now=app.now(), sub_token=token, status=403,
-            reg_message=("Registration password is wrong." if en
-                         else "رمز ثبت IP اشتباه است."))
+            reg_message=(
+                "Registration password is wrong; nothing was "
+                "registered. Check the password from the seller "
+                "and try again." if en else
+                "رمز ثبت IP اشتباه است و چیزی ثبت نشد؛ رمز را "
+                "از فروشنده بررسی کن و دوباره بزن."))
     if user_status_key(user, app.now()) != "active" or (
             user["traffic_cap_bytes"]
             and int(user["usage_bytes"] or 0)
@@ -33343,8 +33414,11 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
         return subscription_page(
             req, conn, user, reseller, now=app.now(), sub_token=token, status=403,
             reg_message=(
-                "This subscription is not active." if en else
-                "این اشتراک فعال نیست."))
+                "This subscription is not active (disabled, "
+                "expired, or out of volume), so the IP was not "
+                "registered. Message the seller." if en else
+                "این اشتراک فعال نیست (غیرفعال، منقضی یا حجمش "
+                "تمام شده) و IP ثبت نشد؛ به فروشنده پیام بده."))
     manual_ip = normalize_digits(
         req.form.get("manual_ip") or "").strip()
     try:
@@ -33356,29 +33430,26 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
         return subscription_page(
             req, conn, user, reseller, now=app.now(), sub_token=token,
             reg_message=(
-                "That IP is not a valid public IP." if en else
-                "این IP معتبر و عمومی نیست؛ IP ایران خودت را درست وارد کن."))
+                "That IP is not a valid public IP, so nothing "
+                "was registered. Type your public internet IP "
+                "correctly, or leave the manual IP empty and "
+                "tap «Register my IP»." if en else
+                "این IP معتبر و عمومی نیست و چیزی ثبت نشد؛ IP "
+                "عمومی اینترنت خودت را درست وارد کن، یا خانهٔ "
+                "IP دستی را خالی بگذار و «ثبت IP من» را بزن."))
 
-    # max_clients is the number of IPs this account may register.
-    # Legacy 0 means one IP. Cap 1 replaces; larger caps never
-    # silently drop an IP: the user deletes one or explicitly
-    # replaces the oldest. The change itself runs under the
-    # write lock on a fresh row (apply_registered_ip_change).
+    # max_clients is the number of IPs this account may register
+    # (legacy 0 means one). Registering a different IP when the
+    # cap is full automatically replaces the oldest IP -- there
+    # is no buyer delete and the buyer never gets stuck. The
+    # change runs under the write lock on a fresh row
+    # (apply_registered_ip_change).
     action = normalize_digits(
         req.form.get("ip_action") or "register").strip()
-    if action.startswith("delete:") and \
-            req.form.get("confirm_delete") != "1":
-        return subscription_page(
-            req, conn, user, reseller, now=app.now(), sub_token=token,
-            reg_message=(
-                "Tick the confirmation to delete this IP."
-                if en else
-                "برای حذف این IP، تیک تأیید حذف را بزنید."))
     outcome, ips, fresh = apply_registered_ip_change(
         conn, user["id"], current_ip, action, app.now())
     if fresh is not None:
         user = fresh
-    cap = max(1, int(user["max_clients"] or 1))
     if outcome == "conflict":
         # The same IP on another account of this node would
         # make the node matcher ambiguous: reject clearly
@@ -33389,41 +33460,39 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
             req, conn, user, reseller, now=app.now(), sub_token=token,
             reg_message=(
                 "This IP is already registered to another "
-                "subscription on this server. Contact the "
-                "seller if this is your IP." if en else
+                "subscription on this server; nothing was "
+                "registered. Contact the seller if this is "
+                "your IP." if en else
                 "این IP قبلاً برای اشتراک دیگری روی همین "
-                "سرور ثبت شده است؛ اگر IP شماست با فروشنده "
-                "در تماس باشید."))
-    if outcome == "not_registered":
-        conn.rollback()
-        return subscription_page(
-            req, conn, user, reseller, now=app.now(), sub_token=token,
-            reg_message=("That IP is not registered." if en else
-                         "این IP ثبت نشده است."))
-    if outcome == "full":
+                "سرور ثبت شده است و چیزی ثبت نشد؛ اگر IP "
+                "شماست با فروشنده در تماس باشید."))
+    if outcome == "delete_disabled":
         conn.rollback()
         return subscription_page(
             req, conn, user, reseller, now=app.now(), sub_token=token,
             reg_message=(
-                "Your IP limit is full (%d of %d). Delete one IP or "
-                "replace the oldest IP." % (len(ips), cap) if en else
-                "سقف IP شما پر است (%d از %d). یک IP را حذف کنید یا "
-                "قدیمی‌ترین IP را جایگزین کنید." % (len(ips), cap)))
+                "IPs are not deleted from this page. Register "
+                "your new IP and it will automatically replace "
+                "the oldest one." if en else
+                "از این صفحه IP حذف نمی‌شود؛ IP تازه‌ات را ثبت "
+                "کن تا خودکار جایگزین قدیمی‌ترین IP شود."))
     if outcome == "missing":
         conn.rollback()
         return _sub_error_response(req, 404)
-    delete_ip = action.split(":", 1)[1] \
-        if action.startswith("delete:") else ""
     message = {
-        "deleted": ("IP %s was deleted." % delete_ip if en else
-                    "IP %s حذف شد." % delete_ip),
-        "already": ("Your IP %s is already registered."
-                    % current_ip if en else
-                    "IP شما (%s) از قبل ثبت شده است."
-                    % current_ip),
-    }.get(outcome, ("Your IP %s was registered." % current_ip
-                    if en else
-                    "IP شما (%s) ثبت شد." % current_ip))
+        "already": (
+            "Your IP (%s) is already registered; nothing "
+            "changed." % current_ip if en else
+            "IP شما (%s) از قبل ثبت شده است؛ تغییری نکرد."
+            % current_ip),
+        "replaced": (
+            "✅ Your new IP (%s) is registered and replaced "
+            "your oldest IP." % current_ip if en else
+            "✅ IP تازهٔ شما (%s) ثبت شد و جایگزین "
+            "قدیمی‌ترین IP شد." % current_ip),
+    }.get(outcome, (
+        "✅ Your IP (%s) is registered." % current_ip if en
+        else "✅ IP شما (%s) ثبت شد." % current_ip))
     node = get_logical_node(conn, user["node_id"])
     if node is not None and outcome != "already":
         bump_gateway_config(conn, node["gateway_id"], app.now())
@@ -37609,38 +37678,36 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
          "message the seller if this stays." if en else
          "نود الان آفلاین است یا سرویس نمی‌دهد؛ اگر ماند به "
          "فروشنده پیام بده."),
-        ("Private DNS (DoT): ready — hostname %s"
-         % guide["private_dns_hostname"] if en else
-         "Private DNS (DoT): آماده است — نام میزبان %s"
-         % guide["private_dns_hostname"])
-        if guide["dot_ready"] else
-        ("Private DNS (DoT): not ready. %s"
-         % guide["private_dns_status"] if en else
-         "Private DNS (DoT): آماده نیست. %s"
-         % guide["private_dns_status"]),
-        ("DoH: ready." if en else "DoH: آماده است.")
-        if guide["doh_ready"] else
-        ("DoH: not ready. %s" % guide["doh_status"] if en
-         else "DoH: آماده نیست. %s" % guide["doh_status"]),
+        # Plain buyer language only: no raw technical error
+        # text (transport names, probe/firewall detail, ports,
+        # internal addresses) ever reaches this result.
+        (("Secure phone connection (Private DNS) is ready — "
+          "hostname %s" % guide["private_dns_hostname"] if en
+          else "اتصال امن گوشی (Private DNS) آماده است؛ نام "
+               "میزبان: %s" % guide["private_dns_hostname"])
+         if guide["dot_ready"] and guide["private_dns_hostname"]
+         else ("Secure DNS connection is ready." if en else
+               "اتصال امن DNS آماده است.")
+         if guide["doh_ready"] else
+         ("Secure phone connection is not ready for this "
+          "subscription yet; on mobile data use the DNS "
+          "Changer guide on this page, and message the seller "
+          "if it stays." if en else
+          "اتصال امن گوشی هنوز برای این اشتراک آماده نیست؛ روی "
+          "دیتا از راهنمای DNS Changer همین صفحه استفاده کن و "
+          "اگر ماند به فروشنده پیام بده.")),
     ]
-    # Round 29: an inconclusive external verdict is warned
-    # about in the DNS test result itself, not only buried in
-    # the guide status text.
+    # An inconclusive external verdict is warned about in the
+    # DNS test result itself, in plain words.
     warnings = []
-    for _label, _inc in (
-            ("Private DNS (DoT)", guide.get("dot_inconclusive")),
-            ("DoH", guide.get("doh_inconclusive"))):
-        if _inc:
-            warnings.append(
-                ("Warning: external verification of %s from "
-                 "this panel was inconclusive (cannot be "
-                 "verified from this panel); readiness rests "
-                 "on the node's fresh probe." % _label) if en
-                else
-                ("هشدار: راستی‌آزمایی خارجی %s از این پنل "
-                 "inconclusive بود (از این پنل قابل "
-                 "راستی‌آزمایی نیست)؛ آماده‌بودن بر پایهٔ تست "
-                 "تازهٔ خود نود است." % _label))
+    if guide.get("dot_inconclusive") or \
+            guide.get("doh_inconclusive"):
+        warnings.append(
+            "Warning: the outside check from this panel was "
+            "not conclusive; this result rests on the node's "
+            "fresh report." if en else
+            "هشدار: بررسی بیرونی از این پنل قطعی نبود؛ این "
+            "نتیجه بر پایهٔ گزارش تازهٔ خود نود است.")
     lines.extend(warnings)
     if seen:
         when = fmt_ts(last["at"], lang) if last["at"] else (
@@ -37653,20 +37720,16 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
                   else "از IP فعلی تو") if last["from_current_ip"] \
             else ("for your account" if en else "برای حساب تو")
         lines.append(
-            ("Last query the node reported %s: %s%s%s. The "
-             "queried domain is not shown here."
-             % (source, when,
-                (" · " + last["protocol"]) if last["protocol"]
-                else "",
-                (" · " + last["action"]) if last["action"]
-                else "") if en else
-             "آخرین کوئری گزارش‌شده از نود %s: %s%s%s. دامنهٔ "
-             "کوئری اینجا نشان داده نمی‌شود."
-             % (source, when,
-                (" · " + last["protocol"]) if last["protocol"]
-                else "",
-                (" · " + last["action"]) if last["action"]
-                else "")))
+            ("Last query reported %s: %s. The queried domain "
+             "is not shown here." % (source, when) if en else
+             "آخرین کوئری گزارش‌شده %s: %s. دامنهٔ کوئری اینجا "
+             "نشان داده نمی‌شود." % (source, when)))
+    else:
+        lines.append(
+            "Last query: no fresh query from your IP/account "
+            "has been seen yet." if en else
+            "آخرین کوئری: هنوز کوئری تازه‌ای از IP/حساب تو "
+            "دیده نشده است.")
     next_steps = []
     if not seen:
         if not ip_registered:
@@ -37678,56 +37741,71 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
                 "اول با همان اینترنتی که استفاده می‌کنی در همین "
                 "صفحه IP را ثبت کن (برای دیتای سیم‌کارت: Wi-Fi "
                 "خاموش و ثبت IP با همان دیتا).")
-        if guide["dot_ready"]:
+        if guide["dot_ready"] and guide["private_dns_hostname"]:
             next_steps.append(
-                "Set Private DNS provider hostname to %s (not "
-                "an IP, not the DoH URL), toggle mobile data or "
-                "airplane mode once, open a site/game, wait "
-                "about 30 seconds and test again. If your "
-                "network/carrier blocks port 853, Private DNS "
-                "will not work at all: set it back to Automatic "
-                "and use plain DNS or DoH instead."
+                "Set the Private DNS provider hostname to %s "
+                "(only that hostname, no numeric IP), toggle "
+                "mobile data or airplane mode once, open a "
+                "site/game, wait about 30 seconds and test "
+                "again. If that cuts your internet or does not "
+                "connect, set Private DNS back to Automatic "
+                "and use the DNS Changer alternative below."
                 % guide["private_dns_hostname"] if en else
-                "نام میزبان Private DNS را روی %s بگذار (نه IP "
-                "و نه آدرس DoH)، یک بار دیتا یا حالت پرواز را "
-                "خاموش و روشن کن، یک سایت یا بازی باز کن، حدود "
-                "۳۰ ثانیه صبر کن و دوباره تست بزن. اگر شبکه یا "
-                "اپراتورت پورت 853 را بسته باشد، Private DNS "
-                "اصلاً کار نمی‌کند: آن را روی «خودکار» "
-                "(Automatic) برگردان و از DNS ساده یا DoH "
-                "استفاده کن."
+                "نام میزبان Private DNS را روی %s بگذار (فقط "
+                "همان نام میزبان، نه IP عددی)، یک بار دیتا یا "
+                "حالت پرواز را خاموش و روشن کن، یک سایت یا بازی "
+                "باز کن، حدود ۳۰ ثانیه صبر کن و دوباره تست بزن. "
+                "اگر اینترنت گوشی قطع شد یا وصل نشدی، Private "
+                "DNS را روی «خودکار» (Automatic) برگردان و از "
+                "راه جایگزین DNS Changer پایین استفاده کن."
                 % guide["private_dns_hostname"])
         else:
             next_steps.append(
-                "Private DNS is not ready yet, so do not type "
-                "an IP or DoH URL into the Private DNS field; "
-                "use the numeric Wi-Fi DNS guide or ask the "
-                "seller for a ready hostname." if en else
-                "Private DNS هنوز آماده نیست؛ IP یا آدرس DoH را "
-                "در خانهٔ Private DNS وارد نکن؛ از آموزش DNS "
-                "عددی Wi-Fi استفاده کن یا نام میزبان آماده را "
-                "از فروشنده بگیر.")
+                "Do not type anything into the Private DNS "
+                "field for now; on mobile data use the DNS "
+                "Changer alternative below, and on Wi-Fi use "
+                "the numeric DNS guide on this page." if en
+                else
+                "فعلاً در خانهٔ Private DNS چیزی وارد نکن؛ روی "
+                "دیتا از راه جایگزین DNS Changer پایین و روی "
+                "Wi-Fi از آموزش DNS عددی همین صفحه استفاده کن.")
+        # The mobile-data alternative, always in this order:
+        # register on the same internet first, then the changer
+        # with the node IP as the only DNS, second field empty.
+        _primary = str(guide.get("primary") or "").strip()
         next_steps.append(
-            "Turn off any VPN and the browser's built-in "
-            "Secure DNS for the test, and check Private DNS is "
-            "not left on Automatic; carrier/router IPv6 can "
-            "also bypass this DNS." if en else
-            "برای تست، VPN و Secure DNS داخلی مرورگر را خاموش "
-            "کن و ببین Private DNS روی Automatic نمانده باشد؛ "
-            "IPv6 اپراتور یا روتر هم می‌تواند این DNS را دور "
-            "بزند.")
+            ("Alternative on mobile data (DNS Changer): first "
+             "open this subscription link on that same mobile "
+             "data and tap «Register my IP»; then in DNS "
+             "Changer put %s as the first DNS, always leave "
+             "the second field empty, and tap Start."
+             % (_primary or "the node IP shown above")) if en
+            else
+            ("راه جایگزین روی دیتا (DNS Changer): اول با همان "
+             "دیتا لینک اشتراک را باز کن و «ثبت IP من» را بزن؛ "
+             "بعد در DNS Changer، DNS اول را %s بگذار، خانهٔ "
+             "دوم را همیشه خالی بگذار و Start را بزن."
+             % (_primary or "IP نود بالای همین صفحه")))
+        next_steps.append(
+            "Turn off any VPN and the browser's own DNS "
+            "setting for the test; other apps and phone "
+            "settings can send some requests another way."
+            if en else
+            "برای تست، VPN و تنظیم DNS داخلی مرورگر را خاموش "
+            "کن؛ برنامه‌های دیگر و تنظیمات گوشی می‌توانند بعضی "
+            "درخواست‌ها را از مسیر دیگری ببرند.")
         lines.extend(next_steps)
     note = (
-        "This test only shows what the panel/node reported; it "
-        "does not prove all phone traffic goes through this "
-        "DNS. The server cannot force the phone: a VPN, "
-        "browser Secure DNS, apps with their own DNS, and "
-        "IPv6 can leak." if en else
-        "این تست فقط چیزی را نشان می‌دهد که پنل/نود گزارش "
-        "کرده است و ثابت نمی‌کند همهٔ ترافیک گوشی از این DNS "
-        "می‌گذرد. سرور نمی‌تواند گوشی را مجبور کند؛ VPN، "
-        "Secure DNS مرورگر، برنامه‌های دارای DNS داخلی و "
-        "IPv6 می‌توانند نشت بدهند.")
+        "This test only shows what was reported; it does not "
+        "prove all phone traffic goes through this DNS. The "
+        "server cannot force the phone: a VPN, the browser's "
+        "own DNS setting, and apps with their own DNS can "
+        "leak." if en else
+        "این تست فقط چیزی را نشان می‌دهد که گزارش شده است و "
+        "ثابت نمی‌کند همهٔ ترافیک گوشی از این DNS می‌گذرد. "
+        "سرور نمی‌تواند گوشی را مجبور کند؛ VPN، تنظیم DNS "
+        "داخلی مرورگر و برنامه‌های دارای DNS داخلی می‌توانند "
+        "نشت بدهند.")
     return {
         "status": "ok", "verdict": verdict, "title": title,
         "lines": lines, "next_steps": next_steps, "note": note,
@@ -37736,16 +37814,38 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
         "node_online": node_online,
         "private_dns_hostname": guide["private_dns_hostname"],
         "private_dns_ready": guide["private_dns_ready"],
-        "private_dns_status": guide["private_dns_status"],
+        # Buyer-safe generic status text only; the raw guide
+        # status (probe/firewall/port detail) stays admin-side.
+        "private_dns_status": (
+            "Secure phone connection is ready." if en else
+            "اتصال امن گوشی آماده است.")
+        if guide["private_dns_ready"] else (
+            "Secure phone connection is not ready yet; use "
+            "the DNS Changer guide or message the seller."
+            if en else
+            "اتصال امن گوشی هنوز آماده نیست؛ از راهنمای DNS "
+            "Changer استفاده کن یا به فروشنده پیام بده."),
         "dot_ready": guide["dot_ready"],
         "doh_url": guide["doh_url"],
         "doh_ready": guide["doh_ready"],
-        "doh_status": guide["doh_status"],
+        "doh_status": (
+            "Secure DNS connection is ready." if en else
+            "اتصال امن DNS آماده است.")
+        if guide["doh_ready"] else (
+            "Secure DNS connection is not ready yet." if en
+            else "اتصال امن DNS هنوز آماده نیست."),
         "dot_inconclusive": bool(guide.get("dot_inconclusive")),
         "doh_inconclusive": bool(guide.get("doh_inconclusive")),
         "warnings": warnings,
         "cert_not_after": guide["cert_not_after"],
-        "cert_status": guide["cert_status"],
+        "cert_status": (
+            "Certificate is valid." if en else
+            "گواهی معتبر است.")
+        if guide.get("cert_status_key") == "valid" else (
+            "Certificate is not ready yet; message the seller "
+            "if it stays." if en else
+            "گواهی هنوز آماده نیست؛ اگر ماند به فروشنده پیام "
+            "بده."),
         "last_query": {
             "seen": seen,
             "seen_from_current_ip": seen_ip,

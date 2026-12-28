@@ -230,8 +230,8 @@ var miniAppMutatingActions = map[string]bool{
 	"gift": true, "ticket_create": true, "ticket_reply": true,
 	"accept_rules": true, "wallet/transfer": true, "trial": true,
 	"orders/continue-payment": true, "orders/resend": true,
-	"sub/register-ip": true, "sub/reset-ip": true,
-	"sub/auto-renew": true,
+	"sub/register-ip": true,
+	"sub/auto-renew":  true,
 }
 
 func miniAppHash(s string) string {
@@ -579,9 +579,13 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fail := func(code string) {
+		message := ipRegisterErrText(lang, code)
+		if message == "" {
+			message = checkoutErrText(lang, code)
+		}
 		payload := map[string]any{
 			"ok": false, "error": code,
-			"message": checkoutErrText(lang, code),
+			"message": message,
 		}
 		if issuedSession != "" {
 			payload["session_token"] = issuedSession
@@ -983,18 +987,31 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(http.StatusOK, map[string]any{"ok": true, "order_id": req.OrderID, "state": rt.miniAppState(u)})
-	case "sub/reset-ip":
-		if code := rt.resetSubIP(u, req.ClientID); code != "" {
-			fail(code)
-			return
-		}
-		writeJSON(http.StatusOK, map[string]any{"ok": true, "state": rt.miniAppState(u)})
 	case "sub/register-ip":
-		if code := rt.registerSubIP(u, req.ClientID, req.Secret, netutil.ClientIP(r), req.IPAction); code != "" {
+		// No buyer delete/reset-IP action exists any more: a legacy
+		// ip_action=delete/reset/replace is refused plainly instead
+		// of silently registering (or clearing) anything. A new IP
+		// registers and replaces the oldest at the device cap.
+		if req.IPAction != "" && req.IPAction != "register" {
+			fail("ip_action_unsupported")
+			return
+		}
+		code, replaced, already := rt.registerSubIP(u, req.ClientID, req.Secret, netutil.ClientIP(r))
+		if code != "" {
 			fail(code)
 			return
 		}
-		writeJSON(http.StatusOK, map[string]any{"ok": true, "state": rt.miniAppState(u)})
+		if replaced == nil {
+			replaced = []string{}
+		}
+		writeJSON(http.StatusOK, map[string]any{
+			"ok": true, "state": rt.miniAppState(u),
+			"message":       ipRegisterNotice(lang, replaced, already),
+			"message_fa":    ipRegisterNotice("fa", replaced, already),
+			"message_en":    ipRegisterNotice("en", replaced, already),
+			"ip_replaced":   len(replaced) > 0,
+			"already_bound": already,
+		})
 	case "sub/auto-renew":
 		enable := req.Enabled != nil && *req.Enabled
 		if code := rt.setAutoRenew(u, req.ClientID, enable, req.ConfirmAmount); code != "" {
@@ -1003,6 +1020,10 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(http.StatusOK, map[string]any{"ok": true, "state": rt.miniAppState(u)})
 	default:
+		if req.Action == "sub/reset-ip" {
+			fail("ip_action_unsupported")
+			return
+		}
 		writeJSON(http.StatusBadRequest, map[string]any{"ok": false, "error": "unknown_action"})
 	}
 }

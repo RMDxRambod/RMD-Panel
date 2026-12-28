@@ -106,7 +106,7 @@
     return String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
   }
 
-  function showToast(text, tone) {
+  function showToast(text, tone, ms) {
     var el = toastEl();
     if (!el || !text) return;
     el.textContent = text;
@@ -117,7 +117,7 @@
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(function () {
       el.classList.remove('is-shown');
-    }, 1800);
+    }, ms || 1800);
   }
 
   // The clipboard, with a fallback that is not optional here.
@@ -493,10 +493,15 @@
             pill.textContent = STR.boundOtherPill;
           }
         }
-        if (boundHere) showToast(msg('register-ok'), 'is-ok');
+        // Clear registered/replaced/already notice: a new IP at a
+        // full device cap replaced the oldest one automatically —
+        // there is no delete-IP step for the buyer to do first.
+        var okMsg = r.data.ip_replaced ? msg('register-replaced')
+          : (r.data.already_bound ? msg('register-already') : msg('register-ok'));
+        if (boundHere) showToast(okMsg || msg('register-ok'), 'is-ok', 4500);
         else {
           registerError(STR.boundOther);
-          showToast(STR.boundOther, 'is-warn');
+          showToast(r.data.ip_replaced && okMsg ? okMsg : STR.boundOther, 'is-warn', 4500);
         }
         if (secretEl) secretEl.value = '';
         // Fresh evidence, not the pre-registration snapshot.
