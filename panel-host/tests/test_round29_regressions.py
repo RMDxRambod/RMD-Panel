@@ -554,7 +554,7 @@ class Round29PanelTest(unittest.TestCase):
                   "doh_port": 8443, "dot_port": 853}
         seen = {}
 
-        def fake_probe(host, doh_port, dot_port, override_url=""):
+        def fake_probe(host, doh_port, dot_port, override_url="", fallback_ip=""):
             seen.update(host=host, doh_port=doh_port,
                         dot_port=dot_port)
             return {"dot_ok": False, "doh_ok": True,
@@ -597,7 +597,7 @@ class Round29PanelTest(unittest.TestCase):
                                  "cert_not_after": CERT_OK},
                   "doh_port": 8443, "dot_port": 853}
 
-        def fake_probe(host, doh_port, dot_port, override_url=""):
+        def fake_probe(host, doh_port, dot_port, override_url="", fallback_ip=""):
             return {"dot_ok": True, "doh_ok": True,
                     "dot_error": "", "doh_error": "",
                     "dot_inconclusive": False,

@@ -24,8 +24,14 @@ func TestHeartbeatWaitBackoffPendingJitter(t *testing.T) {
 	if got := heartbeatWait(interval, 1, false, nil); got != 60*time.Second {
 		t.Fatalf("backoff1 = %v", got)
 	}
-	if got := heartbeatWait(interval, 9, false, nil); got != 4*time.Minute {
+	// Round 31: cap 90s so a serving node does not flap
+	// offline on the panel (120s online window) after two
+	// transient heartbeat failures.
+	if got := heartbeatWait(interval, 9, false, nil); got != 90*time.Second {
 		t.Fatalf("backoff cap = %v", got)
+	}
+	if got := heartbeatWait(interval, 9, false, func() float64 { return 1 }); got > 108*time.Second {
+		t.Fatalf("backoff cap+jitter = %v, want <=108s", got)
 	}
 	lo := heartbeatWait(interval, 0, false, func() float64 { return 0 })
 	hi := heartbeatWait(interval, 0, false, func() float64 { return 1 })

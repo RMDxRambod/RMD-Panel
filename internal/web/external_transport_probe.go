@@ -164,6 +164,9 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 	externalProbeMu.Unlock()
 	// Round 28: probe only the active transport(s).
 	dotPort, dohPort := externalProbePorts(g)
+	// Round 31 split-horizon fallback: this gateway's verified
+	// public address from its authenticated heartbeat record.
+	fallbackIP := g.ServerIP
 	go func(id, host string, dotPort, dohPort int) {
 		defer func() {
 			externalProbeMu.Lock()
@@ -172,7 +175,7 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		probe := coredns.ProbeTransportsExternal(ctx, host, dotPort, dohPort)
+		probe := coredns.ProbeTransportsExternalWithFallback(ctx, host, dotPort, dohPort, fallbackIP)
 		gatewayMu.Lock()
 		defer gatewayMu.Unlock()
 		cur, err := ws.db.GetGateway(id)
@@ -186,7 +189,11 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 		// comparing its output covers both (round 28).
 		curDoT, curDoH := externalProbePorts(cur)
 		if curDoH != dohPort || curDoT != dotPort ||
-			cur.CertNotAfter != g.CertNotAfter {
+			cur.CertNotAfter != g.CertNotAfter ||
+			cur.ServerIP != fallbackIP {
+			// ServerIP included (round 31): the verdict may
+			// have been probed at that verified IP when the
+			// panel resolver answered split-horizon.
 			return
 		}
 		applyExternalProbeVerdict(cur, probe, dotPort, dohPort)

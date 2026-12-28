@@ -373,7 +373,11 @@ func (r *HeartbeatResponse) isExpired() bool {
 func (r *HeartbeatResponse) isAuthInvalid() bool {
 	switch normalizedStatus(r.Status) {
 	case "invalid_credential", "invalid_gateway_credential", "gateway_mismatch",
-		"unauthorized", "invalid_token", "unknown_node":
+		"unauthorized", "invalid_token", "unknown_node",
+		// Round 31: both panels answer a bad/missing node
+		// signature with this code; it is an auth refusal the
+		// node knows, not an unknown status.
+		"invalid_node_signature":
 		return true
 	}
 	return false
@@ -403,7 +407,7 @@ func (r *HeartbeatResponse) desiredEnabled() *bool {
 		"pending_approval", "pending", "awaiting_approval", "rejected", "denied", "refused",
 		"expired", "credential_expired", "invalid_credential",
 		"invalid_gateway_credential", "gateway_mismatch", "unauthorized",
-		"invalid_token", "unknown_node",
+		"invalid_token", "unknown_node", "invalid_node_signature",
 		"duplicate_credential", "duplicate", "credential_conflict", "already_joined",
 		"instance_mismatch":
 		f := false

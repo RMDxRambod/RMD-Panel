@@ -198,6 +198,58 @@ func setProbeLegs(dot, doh func(context.Context, string, int) error) {
 	probeLegsMu.Unlock()
 }
 
+// probeLookupIP is the resolver seam (round 31) so split-horizon
+// regression tests can answer a private address deterministically.
+var probeLookupIP = func(ctx context.Context, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
+func getProbeLookupIP() func(context.Context, string) ([]net.IP, error) {
+	probeLegsMu.RLock()
+	defer probeLegsMu.RUnlock()
+	return probeLookupIP
+}
+
+func setProbeLookupIP(fn func(context.Context, string) ([]net.IP, error)) {
+	probeLegsMu.Lock()
+	probeLookupIP = fn
+	probeLegsMu.Unlock()
+}
+
+// probeFallback carries the round-31 split-horizon fallback in
+// the leg context: the gateway's own verified public IP (from
+// its authenticated heartbeat record, never user input). When
+// the panel resolver answers the node hostname with a
+// non-public address (shared-host split-horizon, live:
+// dns.my-dns.cc.cd -> 10.10.34.35 on the panel host while the
+// public A record is the node's public IP), no resolved
+// address is dialled; the leg dials only this vetted IP with
+// SNI/Host still the hostname, and note records the
+// substitution so it is never silent. Control legs strip it.
+type probeFallback struct {
+	ip   net.IP
+	note *string
+}
+
+type probeFallbackKey struct{}
+
+func withProbeFallback(ctx context.Context, fallbackIP string, note *string) context.Context {
+	ip := net.ParseIP(strings.TrimSpace(fallbackIP))
+	if ip == nil || !isPublicProbeIP(ip) {
+		return ctx
+	}
+	return context.WithValue(ctx, probeFallbackKey{}, probeFallback{ip: ip, note: note})
+}
+
+func withoutProbeFallback(ctx context.Context) context.Context {
+	return context.WithValue(ctx, probeFallbackKey{}, probeFallback{})
+}
+
+func probeFallbackFrom(ctx context.Context) (probeFallback, bool) {
+	fb, ok := ctx.Value(probeFallbackKey{}).(probeFallback)
+	return fb, ok && fb.ip != nil
+}
+
 // probeStage classifies where a probe leg failed (round 28).
 // Only a dial/connect failure may ever read "inconclusive" (the
 // panel's egress may be blocked); once TCP connects, a TLS, HTTP
@@ -292,7 +344,7 @@ func validProbeAnswer(req *dns.Msg, raw []byte) error {
 }
 
 func publicProbeIPs(ctx context.Context, host string) ([]net.IP, error) {
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	ips, err := getProbeLookupIP()(ctx, host)
 	if err != nil {
 		// Round 28: a hostname that does not resolve (or only
 		// to non-public addresses) is a conclusive node/config
@@ -304,6 +356,15 @@ func publicProbeIPs(ctx context.Context, host string) ([]net.IP, error) {
 	}
 	for _, ip := range ips {
 		if !isPublicProbeIP(ip) {
+			// Round 31 split-horizon: dial NONE of the
+			// tainted answer, only the gateway's verified
+			// public IP (vetted in withProbeFallback).
+			if fb, ok := probeFallbackFrom(ctx); ok {
+				if fb.note != nil && *fb.note == "" {
+					*fb.note = fmt.Sprintf("panel resolver returned non-public %s for %s (split-horizon); probed the node's verified public IP %s with SNI %s instead", ip, host, fb.ip, host)
+				}
+				return []net.IP{fb.ip}, nil
+			}
 			return nil, stageErr(probeStageResolve, fmt.Errorf("refusing non-public probe address %s for %s", ip, host))
 		}
 	}
@@ -544,6 +605,16 @@ func probeDoHAddr(ctx context.Context, host string, ip net.IP, port int, req *dn
 // A port <= 0 means that transport is disabled on the node and is
 // not probed at all (round 28: only the active transport).
 func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort int) TransportProbe {
+	return ProbeTransportsExternalWithFallback(ctx, host, dotPort, dohPort, "")
+}
+
+// ProbeTransportsExternalWithFallback is ProbeTransportsExternal
+// plus the round-31 split-horizon fallback: fallbackIP is the
+// gateway's verified public address from its authenticated
+// heartbeat record. It is used ONLY when the panel resolver
+// answers the node hostname with a non-public address, and
+// never for control legs.
+func ProbeTransportsExternalWithFallback(ctx context.Context, host string, dotPort, dohPort int, fallbackIP string) TransportProbe {
 	probe := TransportProbe{Hostname: strings.ToLower(strings.TrimSpace(host))}
 	var errs []string
 	// Round 27/28: each leg gets its own bounded budget inside
@@ -560,8 +631,14 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 		// ready drops, no hysteresis, no inconclusive.
 		errs = append(errs, fmt.Sprintf("external DoT %s:%d: refusing to probe a sensitive/non-transport port", host, dotPort))
 	} else if dotPort > 0 {
-		if err := leg(func(c context.Context) error { return getProbeDoT()(c, host, dotPort) }); err != nil {
+		note := ""
+		if err := leg(func(c context.Context) error {
+			return getProbeDoT()(withProbeFallback(c, fallbackIP, &note), host, dotPort)
+		}); err != nil {
 			msg := fmt.Sprintf("external DoT %s:%d: %v", host, dotPort, err)
+			if note != "" {
+				msg += " (" + note + ")"
+			}
 			// Round 26 control probe: shared-host panels often
 			// cannot dial outbound 853 at all. If a known-healthy
 			// public DoT endpoint fails too, this panel cannot
@@ -574,7 +651,7 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 			// as the node (custom DoT port included): egress
 			// being open on 853 says nothing about a custom port.
 			if isDialProbeError(err) {
-				if cerr := leg(func(c context.Context) error { return getProbeDoT()(c, "dns.google", dotPort) }); cerr != nil && isDialProbeError(cerr) && ctx.Err() == nil {
+				if cerr := leg(func(c context.Context) error { return getProbeDoT()(withoutProbeFallback(c), "dns.google", dotPort) }); cerr != nil && isDialProbeError(cerr) && ctx.Err() == nil {
 					probe.DoTInconclusive = true
 					msg += fmt.Sprintf(" (control DoT probe on same port also failed to connect: %v; panel outbound TCP %d appears blocked, external DoT verification inconclusive)", cerr, dotPort)
 				} else {
@@ -587,13 +664,22 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 			errs = append(errs, msg)
 		} else {
 			probe.DoTOK = true
+			if note != "" {
+				errs = append(errs, fmt.Sprintf("external DoT %s:%d: %s", host, dotPort, note))
+			}
 		}
 	}
 	if dohPort > 0 && !probePortAllowed(dohPort) {
 		errs = append(errs, fmt.Sprintf("external DoH %s:%d: refusing to probe a sensitive/non-transport port", host, dohPort))
 	} else if dohPort > 0 {
-		if err := leg(func(c context.Context) error { return getProbeDoH()(c, host, dohPort) }); err != nil {
+		note := ""
+		if err := leg(func(c context.Context) error {
+			return getProbeDoH()(withProbeFallback(c, fallbackIP, &note), host, dohPort)
+		}); err != nil {
 			msg := fmt.Sprintf("external DoH %s:%d: %v", host, dohPort, err)
+			if note != "" {
+				msg += " (" + note + ")"
+			}
 			// Round 27: same egress trap as DoT. Shared-host
 			// panels commonly cannot dial outbound 8443 either;
 			// live 1.0.76 DoH answered real queries from a phone
@@ -609,7 +695,9 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 			// conclusive not-ready.
 			if isDialProbeError(err) && ctx.Err() == nil {
 				if dohPort == 8443 || dohPort == 443 {
-					if cerr := leg(func(c context.Context) error { return getProbeDoH()(c, "cloudflare-dns.com", dohPort) }); cerr != nil && isDialProbeError(cerr) && ctx.Err() == nil {
+					if cerr := leg(func(c context.Context) error {
+						return getProbeDoH()(withoutProbeFallback(c), "cloudflare-dns.com", dohPort)
+					}); cerr != nil && isDialProbeError(cerr) && ctx.Err() == nil {
 						probe.DoHInconclusive = true
 						msg += fmt.Sprintf(" (control DoH probe also failed to connect: %v; panel outbound TCP %d appears blocked, external DoH verification inconclusive)", cerr, dohPort)
 					}
@@ -625,6 +713,9 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 			errs = append(errs, msg)
 		} else {
 			probe.DoHOK = true
+			if note != "" {
+				errs = append(errs, fmt.Sprintf("external DoH %s:%d: %s", host, dohPort, note))
+			}
 		}
 	}
 	// Stamp completion, not start: with control probes the run
@@ -677,6 +768,7 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 	dohWanted, dotWanted := s.dohWanted, s.dotWanted
 	dohPort, dotPort := s.dohPort, s.dotPort
 	running := s.running
+	bindHost := s.bindHost
 	s.tlsMu.Unlock()
 
 	probe := TransportProbe{Hostname: host}
@@ -698,24 +790,47 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 		if dotWanted && dotPort > 0 && !probePortAllowed(dotPort) {
 			errs = append(errs, fmt.Sprintf("DoT %s:%d: refusing to probe a sensitive/non-transport port", host, dotPort))
 		} else if dotWanted && dotPort > 0 {
-			if err := leg(func(c context.Context) error { return getProbeDoT()(c, host, dotPort) }); err != nil {
+			// Round 31: own public bind address is the
+			// split-horizon fallback (vetted public inside
+			// withProbeFallback; 0.0.0.0/private = absent).
+			note := ""
+			if err := leg(func(c context.Context) error {
+				return getProbeDoT()(withProbeFallback(c, bindHost, &note), host, dotPort)
+			}); err != nil {
 				// Round 29: dial/connect failure is the
 				// hysteresis-eligible network kind;
 				// resolve/TLS/certificate/DNS is hard.
 				probe.DoTNetworkFailure = isDialProbeError(err)
-				errs = append(errs, fmt.Sprintf("DoT %s:%d: %v", host, dotPort, err))
+				msg := fmt.Sprintf("DoT %s:%d: %v", host, dotPort, err)
+				if note != "" {
+					msg += " (" + note + ")"
+				}
+				errs = append(errs, msg)
 			} else {
 				probe.DoTOK = true
+				if note != "" {
+					errs = append(errs, fmt.Sprintf("DoT %s:%d: %s", host, dotPort, note))
+				}
 			}
 		}
 		if dohWanted && dohPort > 0 && !probePortAllowed(dohPort) {
 			errs = append(errs, fmt.Sprintf("DoH %s:%d: refusing to probe a sensitive/non-transport port", host, dohPort))
 		} else if dohWanted && dohPort > 0 {
-			if err := leg(func(c context.Context) error { return getProbeDoH()(c, host, dohPort) }); err != nil {
+			note := ""
+			if err := leg(func(c context.Context) error {
+				return getProbeDoH()(withProbeFallback(c, bindHost, &note), host, dohPort)
+			}); err != nil {
 				probe.DoHNetworkFailure = isDialProbeError(err)
-				errs = append(errs, fmt.Sprintf("DoH %s:%d: %v", host, dohPort, err))
+				msg := fmt.Sprintf("DoH %s:%d: %v", host, dohPort, err)
+				if note != "" {
+					msg += " (" + note + ")"
+				}
+				errs = append(errs, msg)
 			} else {
 				probe.DoHOK = true
+				if note != "" {
+					errs = append(errs, fmt.Sprintf("DoH %s:%d: %s", host, dohPort, note))
+				}
 			}
 		}
 		if len(errs) > 0 {

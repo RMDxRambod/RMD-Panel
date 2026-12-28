@@ -1619,6 +1619,42 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 		// to the offline path and keep serving the cached config.
 		var failClosed *heartbeatFailClosedError
 		if errors.As(err, &failClosed) {
+			// Round 31 grace: an UNKNOWN status is not a
+			// panel decision -- it is a panel/intermediary
+			// malfunction or version skew (live: one 400
+			// bad_request from the host panel closed a
+			// healthy node, stopped DoH/DoT, then the next
+			// heartbeat unblocked it: online/unknown_status/
+			// offline flap). An already-approved node with
+			// an applied config keeps serving the cached
+			// config through the first two consecutive
+			// unknown answers (nothing they carry is
+			// applied); the third consecutive unknown
+			// answer fails closed as before. Known
+			// decisions and auth refusals (401/403/404)
+			// still close immediately.
+			if failClosed.blockedState() == "unknown_status" {
+				a.mu.Lock()
+				conn.unknownStreak++
+				streak := conn.unknownStreak
+				grace := cred.IsApproved() && conn.hasApplied && streak < 3
+				if grace {
+					conn.lastErr = err.Error()
+					conn.heartbeatErr = conn.lastErr
+					if a.serving && a.connAnyTenantServableLocked(conn) {
+						conn.state = "serving"
+					} else if conn.enabled {
+						conn.state = "degraded"
+					}
+					a.syncLegacyLocked()
+				}
+				a.mu.Unlock()
+				if grace {
+					log.Printf("[Node] panel %s: unknown heartbeat status (%d in a row); serving cached config, not applying the answer", conn.label(), streak)
+					a.writeStatus()
+					return err
+				}
+			}
 			a.blockConnection(conn, failClosed.blockedState(), failClosed.Error())
 			return nil
 		}
@@ -1644,6 +1680,7 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 	}
 
 	a.mu.Lock()
+	conn.unknownStreak = 0
 	conn.lastHeartbeat = time.Now()
 	conn.notePanelContact(conn.lastHeartbeat)
 	// Round 22: the panel answered, so a transient heartbeat

@@ -86,6 +86,9 @@ type panelConnection struct {
 	// It never closes another panel's tenants or the shared listeners
 	// while any tenant is still servable.
 	blockedState string
+	// unknownStreak counts consecutive unknown-status heartbeat
+	// answers (round 31 grace, see heartbeatConnectionOnce).
+	unknownStreak int
 	// tenantKeys are the internal (namespaced) keys of the tenants in
 	// this connection's currently applied snapshot, sorted.
 	tenantKeys []string

@@ -21929,7 +21929,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.80"
+PANEL_VERSION = "1.0.81"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -34185,6 +34185,18 @@ def parse_node_fields(req):
     An empty heartbeat body is fine ({}); a non-object body is not.
     Usage lists truncate/skip instead of rejecting (see above);
     fields["usage_truncated"] reports that some usage was dropped.
+
+    Round 31: REPORT fields (health/error/transport text,
+    percents, recent queries, usage stats, reinstall/benchmark
+    notes) truncate/clamp/skip instead of rejecting, exactly
+    like the Go panel's capNodeString. Rejecting the whole
+    heartbeat with 400 bad_request for one long error string
+    (ACME/firewall/probe text over its cap) made the node read
+    an unknown status, fail closed and stop DoH/DoT, and the
+    unrecorded heartbeat then read offline -- the live
+    online/unknown_status/offline flap. Identity and binding
+    fields (join code, instance, identity key, domain/IP
+    binding, applied config version) stay strict.
     """
     data = req.json_body
     if data is None:
@@ -34221,6 +34233,15 @@ def parse_node_fields(req):
             if raw is None:
                 continue
             if not isinstance(raw, str) or len(raw) > 512:
+                if name in ("version", "arch",
+                            "reported_status",
+                            "secondary_public_ip"):
+                    # Report-only: truncate/skip, never
+                    # reject the heartbeat (round 31).
+                    if isinstance(raw, str) and raw.strip():
+                        value = raw.strip()[:512]
+                        break
+                    continue
                 return None
             if raw.strip():
                 value = raw.strip()
@@ -34247,9 +34268,7 @@ def parse_node_fields(req):
     fields["reported_status"] = fields["reported_status"][:64]
     for name in ("client_count", "traffic_bytes", "rx_bytes", "tx_bytes"):
         value = _node_int_field(data, name)
-        if value == "invalid":
-            return None
-        fields[name] = value
+        fields[name] = None if value == "invalid" else value
     usage = fields["traffic_bytes"]
     if usage is None and fields["rx_bytes"] is not None \
             and fields["tx_bytes"] is not None:
@@ -34257,14 +34276,15 @@ def parse_node_fields(req):
     # Go agent shape: usage{bytes_sent,bytes_recv,cpu_percent,
     # mem_percent,uptime_sec,...} nested, not top-level fields.
     agent_usage = data.get("usage")
-    if agent_usage is not None and not isinstance(agent_usage, dict):
-        return None
-    agent_usage = agent_usage or {}
+    if not isinstance(agent_usage, dict):
+        agent_usage = {}
     if usage is None:
         sent = _node_int_field(agent_usage, "bytes_sent")
         recv = _node_int_field(agent_usage, "bytes_recv")
-        if sent == "invalid" or recv == "invalid":
-            return None
+        if sent == "invalid":
+            sent = None
+        if recv == "invalid":
+            recv = None
         if sent is not None and recv is not None:
             usage = sent + recv
     fields["usage_bytes"] = usage
@@ -34277,19 +34297,16 @@ def parse_node_fields(req):
                  "cache_hits", "cache_misses", "goroutines",
                  "bytes_sent", "bytes_recv"):
         value = _node_int_field(agent_usage, name)
-        if value == "invalid":
-            return None
-        if value is not None:
+        if value is not None and value != "invalid":
             stats[name] = value
     for name in ("mem_used_mb", "mem_total_mb", "mem_percent",
                  "cpu_percent"):
         value = agent_usage.get(name)
         if value is None or isinstance(value, bool):
             continue
-        if not isinstance(value, (int, float)) \
-                or not 0 <= value <= 10 ** 9:
-            return None
-        stats[name] = float(value)
+        if not isinstance(value, (int, float)):
+            continue
+        stats[name] = float(min(max(value, 0), 10 ** 9))
     fields["stats"] = stats
     # Optional per-logical-node usage: [{node_id|tenant_id,
     # client_count, traffic_bytes}]. Unknown ids are ignored later.
@@ -34297,7 +34314,7 @@ def parse_node_fields(req):
     raw_usage = data.get("nodes_usage")
     if raw_usage is not None:
         if not isinstance(raw_usage, list):
-            return None
+            raw_usage = []
         if len(raw_usage) > HEARTBEAT_MAX_TENANTS:
             fields["usage_truncated"] = True
             raw_usage = raw_usage[:HEARTBEAT_MAX_TENANTS]
@@ -34333,7 +34350,7 @@ def parse_node_fields(req):
     raw_tenants = data.get("tenants")
     if raw_tenants is not None:
         if not isinstance(raw_tenants, list):
-            return None
+            raw_tenants = []
         if len(raw_tenants) > HEARTBEAT_MAX_TENANTS:
             fields["usage_truncated"] = True
             raw_tenants = raw_tenants[:HEARTBEAT_MAX_TENANTS]
@@ -34400,21 +34417,21 @@ def parse_node_fields(req):
             fields["client_count"] = sum(counts)
     # Health / error reporting + applied config version (stale check).
     health = data.get("health")
-    if health is not None and not isinstance(health, dict):
-        return None
-    health = health or {}
+    if not isinstance(health, dict):
+        health = {}
     health_status = health.get(
         "status", health.get("state", data.get("health_status", "")))
     health_message = health.get("message")
     error = data.get("error", data.get(
         "last_error", health.get("last_error")))
-    for value in (health_status, health_message):
-        if value is not None and (not isinstance(value, str)
-                                  or len(value) > 512):
-            return None
-    if error is not None and (not isinstance(error, str)
-                              or len(error) > 1024):
-        return None
+    # Round 31: truncate report text, never reject for it.
+    if not isinstance(health_status, str):
+        health_status = ""
+    if health_message is not None \
+            and not isinstance(health_message, str):
+        health_message = None
+    if error is not None and not isinstance(error, str):
+        error = None
     fields["health_status"] = (health_status or "").strip()[:64]
     # None = not reported (keep), "" = explicitly cleared.
     fields["health_message"] = None if health_message is None \
@@ -34431,20 +34448,20 @@ def parse_node_fields(req):
                 alias, fields["_agent_usage"].get(alias)))
             if value is not None:
                 break
-        if value is None or isinstance(value, bool):
+        if value is None or isinstance(value, bool) \
+                or not isinstance(value, (int, float)):
             fields[name] = None
-        elif isinstance(value, (int, float)) and 0 <= value <= 100:
-            fields[name] = float(value)
         else:
-            return None
+            # Clamp, never reject (round 31): a multi-core
+            # CPU report over 100 used to 400 the heartbeat.
+            fields[name] = float(min(max(value, 0), 100))
     uptime_raw = health.get("uptime_seconds", health.get(
         "uptime_sec", data.get("uptime_seconds", data.get(
             "uptime_sec", fields["_agent_usage"].get("uptime_sec")))))
     uptime = _node_int_field(
         {"uptime_seconds": uptime_raw}, "uptime_seconds")
-    if uptime == "invalid":
-        return None
-    fields["uptime_seconds"] = uptime
+    fields["uptime_seconds"] = \
+        None if uptime == "invalid" else uptime
     applied = _node_int_field(data, "applied_config_version")
     if applied == "invalid":
         return None
@@ -34457,65 +34474,59 @@ def parse_node_fields(req):
     fields["applied_config_version"] = applied
     if fields.get("config_hash") and not re.fullmatch(
             r"[A-Za-z0-9_-]{1,128}", fields["config_hash"]):
-        return None
+        fields["config_hash"] = ""
     disk_free = fields["_agent_usage"].get(
         "disk_free_mb", data.get("disk_free_mb"))
-    if disk_free is None or isinstance(disk_free, bool):
+    if disk_free is None or isinstance(disk_free, bool) \
+            or not isinstance(disk_free, (int, float)):
         fields["disk_free_mb"] = None
-    elif isinstance(disk_free, (int, float)) and \
-            0 <= disk_free <= 10 ** 9:
-        fields["disk_free_mb"] = float(disk_free)
     else:
-        return None
+        fields["disk_free_mb"] = float(
+            min(max(disk_free, 0), 10 ** 9))
     update_status = data.get(
         "update_status", fields["_agent_usage"].get("update_status"))
     # None = not reported (keep unless stale, below), "" =
     # explicitly cleared by a current node after restart/update.
-    if update_status is not None and (
-            not isinstance(update_status, str)
-            or len(update_status) > 128):
-        return None
+    if update_status is not None \
+            and not isinstance(update_status, str):
+        update_status = None
     fields["update_status"] = None if update_status is None \
         else update_status.strip()[:128]
     # Panel-requested reinstall report (fixed contract):
-    # reinstall_status {id, state, message, updated_at}. Strictly
-    # shaped like every other heartbeat field; unknown keys are
-    # ignored, a malformed report rejects the heartbeat.
+    # reinstall_status {id, state, message, updated_at}.
+    # Unknown keys are ignored; a malformed report is ignored
+    # too (round 31: report fields never reject the heartbeat).
     fields["reinstall_status"] = None
     raw_reinstall = data.get("reinstall_status")
-    if raw_reinstall is not None:
-        if not isinstance(raw_reinstall, dict):
-            return None
+    if isinstance(raw_reinstall, dict):
         rid = raw_reinstall.get("id")
         rstate = raw_reinstall.get("state")
         rmessage = raw_reinstall.get("message", "")
         if rmessage is None:
             rmessage = ""
         rupdated = _node_int_field(raw_reinstall, "updated_at")
-        if not isinstance(rid, str) or not re.fullmatch(
+        if isinstance(rid, str) and re.fullmatch(
                 r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                 r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", rid.strip()) \
-                or rstate not in NODE_REINSTALL_STATES \
-                or not isinstance(rmessage, str) \
-                or len(rmessage) > 512 \
-                or rupdated == "invalid":
-            return None
-        fields["reinstall_status"] = {
-            "id": rid.strip(),
-            "state": rstate,
-            "message": rmessage.strip()[:512],
-            "updated_at": rupdated or 0,
-        }
+                and rstate in NODE_REINSTALL_STATES \
+                and rupdated != "invalid":
+            fields["reinstall_status"] = {
+                "id": rid.strip(),
+                "state": rstate,
+                "message": (rmessage.strip()[:512]
+                            if isinstance(rmessage, str)
+                            else ""),
+                "updated_at": rupdated or 0,
+            }
     # Panel-requested upstream benchmark report (fixed
     # contract): benchmark_result {id, state, message,
     # updated_at, upstreams:[{address, latency_ms, hits,
-    # errors}]}. Same strict shaping; caps keep a hostile or
-    # buggy node from stuffing the panel.
+    # errors}]}. Caps keep a hostile or buggy node from
+    # stuffing the panel; a malformed report is ignored, not
+    # a heartbeat rejection (round 31).
     fields["benchmark_result"] = None
     raw_bench = data.get("benchmark_result")
-    if raw_bench is not None:
-        if not isinstance(raw_bench, dict):
-            return None
+    if isinstance(raw_bench, dict):
         bid = raw_bench.get("id")
         bstate = raw_bench.get("state")
         bmessage = raw_bench.get("message", "")
@@ -34523,113 +34534,107 @@ def parse_node_fields(req):
             bmessage = ""
         bupdated = _node_int_field(raw_bench, "updated_at")
         raw_ups = raw_bench.get("upstreams") or []
-        if not isinstance(bid, str) or not re.fullmatch(
+        if isinstance(bid, str) and re.fullmatch(
                 r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                 r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", bid.strip()) \
-                or bstate not in NODE_BENCHMARK_STATES \
-                or not isinstance(bmessage, str) \
-                or len(bmessage) > 512 \
-                or bupdated == "invalid" \
-                or not isinstance(raw_ups, list) \
-                or len(raw_ups) > 32:
-            return None
-        upstreams = []
-        for item in raw_ups:
-            if not isinstance(item, dict):
-                return None
-            address = item.get("address", "")
-            latency = item.get("latency_ms")
-            hits = item.get("hits", 0)
-            errors = item.get("errors", 0)
-            if not isinstance(address, str) \
-                    or not address.strip() \
-                    or len(address) > 255 \
-                    or isinstance(latency, bool) \
-                    or not isinstance(latency, (int, float)) \
-                    or not 0 <= latency <= 600000 \
-                    or isinstance(hits, bool) \
-                    or not isinstance(hits, int) \
-                    or not 0 <= hits <= 1000000 \
-                    or isinstance(errors, bool) \
-                    or not isinstance(errors, int) \
-                    or not 0 <= errors <= 1000000:
-                return None
-            upstreams.append({
-                "address": address.strip(),
-                "latency_ms": float(latency),
-                "hits": hits, "errors": errors})
-        fields["benchmark_result"] = {
-            "id": bid.strip(),
-            "state": bstate,
-            "message": bmessage.strip()[:512],
-            "updated_at": bupdated or 0,
-            "upstreams": upstreams,
-        }
-    # 1.0.38: recent query batch for the admin live log. Strictly
-    # shaped and capped; a malformed batch rejects the heartbeat
-    # like every other malformed field.
+                and bstate in NODE_BENCHMARK_STATES \
+                and bupdated != "invalid":
+            upstreams = []
+            if isinstance(raw_ups, list):
+                for item in raw_ups[:32]:
+                    if not isinstance(item, dict):
+                        continue
+                    address = item.get("address", "")
+                    latency = item.get("latency_ms")
+                    hits = item.get("hits", 0)
+                    errors = item.get("errors", 0)
+                    if not isinstance(address, str) \
+                            or not address.strip() \
+                            or isinstance(latency, bool) \
+                            or not isinstance(
+                                latency, (int, float)) \
+                            or isinstance(hits, bool) \
+                            or not isinstance(hits, int) \
+                            or isinstance(errors, bool) \
+                            or not isinstance(errors, int):
+                        continue
+                    upstreams.append({
+                        "address": address.strip()[:255],
+                        "latency_ms": float(min(
+                            max(latency, 0), 600000)),
+                        "hits": min(max(hits, 0), 1000000),
+                        "errors": min(
+                            max(errors, 0), 1000000)})
+            fields["benchmark_result"] = {
+                "id": bid.strip(),
+                "state": bstate,
+                "message": (bmessage.strip()[:512]
+                            if isinstance(bmessage, str)
+                            else ""),
+                "updated_at": bupdated or 0,
+                "upstreams": upstreams,
+            }
+    # 1.0.38: recent query batch for the admin live log.
+    # Capped and truncated/skipped, never a heartbeat
+    # rejection (round 31).
     # None = field absent (older node: keep the last batch);
     # [] = the node explicitly reports no recent queries and
     # the previous batch must be cleared, or the DNS test
     # keeps succeeding on a stale query.
     recent = None
     raw_recent = data.get("recent_queries")
-    if raw_recent is not None:
-        if not isinstance(raw_recent, list) or len(raw_recent) > 50:
-            return None
+    if isinstance(raw_recent, list):
         recent = []
-        for item in raw_recent:
+        for item in raw_recent[:50]:
             if not isinstance(item, dict):
-                return None
+                continue
             entry = {}
             for key, cap in (("timestamp", 40), ("client_ip", 64),
                              ("account_name", 128), ("protocol", 16),
                              ("domain", 253), ("action", 32),
                              ("rule", 128), ("tenant_id", 128)):
                 raw = item.get(key, "")
-                if raw is None:
-                    raw = ""
-                if not isinstance(raw, str) or len(raw) > cap:
-                    return None
-                entry[key] = raw.strip()
+                entry[key] = (raw.strip()[:cap]
+                              if isinstance(raw, str) else "")
             latency = item.get("latency_ms", 0)
             if isinstance(latency, bool) or \
-                    not isinstance(latency, (int, float)) or \
-                    not 0 <= latency <= 600000:
-                return None
-            entry["latency_ms"] = int(latency)
+                    not isinstance(latency, (int, float)):
+                latency = 0
+            entry["latency_ms"] = int(
+                min(max(latency, 0), 600000))
             entry["cached"] = bool(item.get("cached"))
             recent.append(entry)
     fields["recent_queries"] = recent
     transports = data.get("transports")
-    if transports is not None and not isinstance(transports, dict):
-        return None
-    transports = transports or {}
+    if not isinstance(transports, dict):
+        transports = {}
     fields["transports"] = None
     if transports:
+        # Round 31: truncate report text (a long ACME/firewall/
+        # probe error used to 400 the heartbeat and close the
+        # node as unknown_status).
         terr = transports.get("error", "")
+        terr = terr[:512] if isinstance(terr, str) else ""
         acme_status = transports.get("acme_status", "")
-        if not isinstance(terr, str) or len(terr) > 512 or \
-                not isinstance(acme_status, str) or \
-                len(acme_status) > 512:
-            return None
+        acme_status = (acme_status[:512]
+                       if isinstance(acme_status, str) else "")
         cert_expiry = _node_int_field(transports, "cert_not_after")
         if cert_expiry == "invalid":
-            return None
+            cert_expiry = None
         probe_error = transports.get("probe_error", "")
-        if not isinstance(probe_error, str) or len(probe_error) > 1024:
-            return None
+        probe_error = (probe_error[:1024]
+                       if isinstance(probe_error, str) else "")
         firewall_error = transports.get("firewall_error", "")
-        if not isinstance(firewall_error, str) or \
-                len(firewall_error) > 1024:
-            return None
+        firewall_error = (firewall_error[:1024]
+                          if isinstance(firewall_error, str)
+                          else "")
         probe_checked = _node_int_field(transports, "probe_checked_at")
         if probe_checked == "invalid":
-            return None
+            probe_checked = 0
         shared_host = transports.get("hostname", "")
-        if not isinstance(shared_host, str) or \
-                len(shared_host) > 253:
-            return None
+        if not isinstance(shared_host, str) \
+                or len(shared_host) > 253:
+            shared_host = ""
         shared_host = normalize_domain(shared_host)
         if shared_host and (not valid_domain(shared_host)
                             or is_public_resolver(shared_host)
@@ -34657,7 +34662,7 @@ def parse_node_fields(req):
     raw_users = data.get("users_usage")
     if raw_users is not None:
         if not isinstance(raw_users, list):
-            return None
+            raw_users = []
         room = HEARTBEAT_MAX_USAGE_ENTRIES - len(agent_users_usage)
         if len(raw_users) > room:
             fields["usage_truncated"] = True
@@ -34720,7 +34725,8 @@ _EXTERNAL_PROBE_RESOLVE_SLOTS = threading.BoundedSemaphore(4)
 
 
 def _external_transport_probe(host, doh_port, dot_port=853,
-                              override_url=""):
+                              override_url="",
+                              fallback_ip=""):
     """Panel-side DoT/DoH probe (rounds 25-30).
 
     Returns dict(dot_ok, doh_ok, dot_error, doh_error,
@@ -34769,6 +34775,22 @@ def _external_transport_probe(host, doh_port, dot_port=853,
 
     A manual DoH override URL, when given and valid/public,
     is probed with its own host/port/path in the same call.
+
+    Round 31 split-horizon: a shared-host panel's resolver can
+    answer the node's public hostname with the host's INTERNAL
+    address (live: dns.my-dns.cc.cd -> 10.10.34.35 on the panel
+    host while the public A record is the node's public IP),
+    so the probe refused a healthy node forever. When the
+    caller passes ``fallback_ip`` -- the gateway's own
+    verified public address from its authenticated heartbeat
+    record, never user input -- and the node hostname's answer
+    contains a non-public address, NO resolved address is
+    dialled (the answer is tainted, rebinding included); the
+    leg dials only the vetted fallback IP, SNI/Host still the
+    hostname, and the substitution is noted in the error text
+    even on success. Without a public fallback the refusal
+    stays a definite failure, and control/override legs never
+    use the fallback.
     """
     import base64 as _b64
     import contextlib as _contextlib
@@ -34795,13 +34817,35 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         "100.64.0.0/10", "fec0::/10", "64:ff9b::/96",
         "64:ff9b:1::/48", "2001::/32", "2002::/16"))
 
+    def _is_public(addr):
+        return not (addr.is_loopback or addr.is_private
+                    or addr.is_link_local or addr.is_multicast
+                    or addr.is_unspecified or addr.is_reserved
+                    or any(addr.version == net.version
+                           and addr in net
+                           for net in _blocked_nets))
+
+    # Round 31: the fallback is vetted exactly like a resolved
+    # address; a private/garbage fallback is simply absent.
+    _fallback = ""
+    try:
+        _fb = _ipaddr.ip_address(str(fallback_ip or "").strip())
+        if _is_public(_fb):
+            _fallback = str(_fb)
+    except ValueError:
+        _fallback = ""
+    # Set by _resolve when a leg dialled the fallback instead
+    # of the (tainted) resolved answer; surfaced in the error
+    # text so a split-horizon substitution is never silent.
+    _fallback_note = {}
+
     def _timeout(deadline):
         left = deadline - time.monotonic()
         if left <= 0:
             raise OSError("external probe deadline exceeded")
         return min(4.0, left)
 
-    def _resolve(name, deadline):
+    def _resolve(name, deadline, allow_fallback=False):
         """Vetted public IPs for ``name``, bounded (round 30).
 
         getaddrinfo has no timeout: a slow/hostile authoritative
@@ -34843,14 +34887,20 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 for info in infos:
                     ip = info[4][0]
                     addr = _ipaddr.ip_address(ip)
-                    if (addr.is_loopback or addr.is_private
-                            or addr.is_link_local
-                            or addr.is_multicast
-                            or addr.is_unspecified
-                            or addr.is_reserved
-                            or any(addr.version == net.version
-                                   and addr in net
-                                   for net in _blocked_nets)):
+                    if not _is_public(addr):
+                        if allow_fallback and _fallback:
+                            # Split-horizon/rebinding answer:
+                            # dial NONE of it, only the
+                            # gateway's verified public IP.
+                            _fallback_note[name] = (
+                                "panel resolver returned "
+                                "non-public %s for %s "
+                                "(split-horizon); probed the "
+                                "node's verified public IP %s "
+                                "with SNI %s instead"
+                                % (ip, name, _fallback, name))
+                            result["ips"] = [_fallback]
+                            return
                         raise OSError(
                             "refusing non-public probe "
                             "address %s" % ip)
@@ -34988,13 +35038,14 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 best = exc
         return best
 
-    def _probe_dot(name, port):
+    def _probe_dot(name, port, allow_fallback=False):
         # Round 29: this leg's own budget. Round 30: the
         # budget is absolute -- resolve, handshake and the
         # answer read all share it and none can trickle past.
         deadline = time.monotonic() + _EXTERNAL_PROBE_LEG_SECONDS
         try:
-            ips = _resolve(name, deadline)
+            ips = _resolve(name, deadline,
+                           allow_fallback=allow_fallback)
         except Exception as exc:
             return exc
         errors = []
@@ -35049,10 +35100,12 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 errors.append(exc)
         return _pick_error(errors)
 
-    def _probe_doh(name, port, path="/dns-query"):
+    def _probe_doh(name, port, path="/dns-query",
+                   allow_fallback=False):
         deadline = time.monotonic() + _EXTERNAL_PROBE_LEG_SECONDS
         try:
-            ips = _resolve(name, deadline)
+            ips = _resolve(name, deadline,
+                           allow_fallback=allow_fallback)
         except Exception as exc:
             return exc
         errors = []
@@ -35145,9 +35198,14 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         "verification inconclusive)")
 
     if dot_port:
-        dot_exc = _probe_dot(host, dot_port)
+        dot_exc = _probe_dot(host, dot_port,
+                             allow_fallback=True)
         if dot_exc is None:
             out["dot_ok"] = True
+            if host in _fallback_note:
+                out["dot_error"] = ("external DoT %s:%d: %s"
+                                    % (host, dot_port,
+                                       _fallback_note[host]))
         else:
             out["dot_error"] = "external DoT %s:%d: %s" % (
                 host, dot_port, dot_exc)
@@ -35173,9 +35231,14 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                             "blocked, external DoT verification "
                             "inconclusive)" % control_exc)
     if doh_port:
-        doh_exc = _probe_doh(host, doh_port)
+        doh_exc = _probe_doh(host, doh_port,
+                             allow_fallback=True)
         if doh_exc is None:
             out["doh_ok"] = True
+            if host in _fallback_note:
+                out["doh_error"] = ("external DoH %s:%d: %s"
+                                    % (host, doh_port,
+                                       _fallback_note[host]))
         else:
             out["doh_error"] = "external DoH %s:%d: %s" % (
                 host, doh_port, doh_exc)
@@ -35200,6 +35263,14 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                             "blocked, external DoH verification "
                             "inconclusive)"
                             % (control_exc, doh_port))
+    if host in _fallback_note and not out["dot_ok"] \
+            and out["dot_error"] \
+            and _fallback_note[host] not in out["dot_error"]:
+        out["dot_error"] += " (%s)" % _fallback_note[host]
+    if host in _fallback_note and not out["doh_ok"] \
+            and out["doh_error"] \
+            and _fallback_note[host] not in out["doh_error"]:
+        out["doh_error"] += " (%s)" % _fallback_note[host]
     override = _valid_doh_override_url(override_url)
     if override:
         out["override_skipped"] = False
@@ -35401,7 +35472,14 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
     probe_dot_port = dot_port if (transports_due
                                   and dot_enabled) else 0
     probe_override_url = override_url if override_due else ""
+    # Round 31: verified public IP of THIS gateway for the
+    # split-horizon fallback -- this heartbeat's authenticated
+    # report wins, else the stored record (the same value
+    # _record_gateway_report just persisted as server_ip).
+    fallback_ip = (fields.get("server_ip") or "").strip() \
+        or (_row_value(gateway, "server_ip") or "").strip()
     snapshot = {
+        "fallback_ip": fallback_ip,
         "host": host,
         "doh_port": probe_doh_port,
         "dot_port": probe_dot_port,
@@ -35459,7 +35537,9 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
                 try:
                     result = _external_transport_probe(
                         host, probe_doh_port, probe_dot_port,
-                        override_url=probe_override_url)
+                        override_url=probe_override_url,
+                        fallback_ip=snapshot.get(
+                            "fallback_ip", ""))
                 except Exception as exc:
                     # Round 28: never crash silently -- record
                     # the failure and advance checked_at like
@@ -35623,6 +35703,13 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
         params.append(snapshot["cert_not_after"])
         guards.append("external_probe_checked_at<=?")
         params.append(started_at)
+        if snapshot.get("fallback_ip"):
+            # Round 31: the verdict may have been probed at
+            # this verified IP (split-horizon fallback); a
+            # gateway that moved to another address mid-probe
+            # must not inherit it.
+            guards.append("COALESCE(server_ip,'')=?")
+            params.append(snapshot["fallback_ip"])
         if snapshot["doh_port"]:
             guards.append("COALESCE(doh_port,0) IN (0,?)")
             params.append(snapshot["doh_port"])

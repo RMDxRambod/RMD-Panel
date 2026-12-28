@@ -30,6 +30,7 @@ func TestHeartbeatClassificationFailClosedVsTransport(t *testing.T) {
 		{"404 approved body", 404, `{"status":"approved","enabled":true}`, "unknown_node", false},
 		{"401 approved body", 401, `{"status":"ok","enabled":true}`, "credential_invalid", false},
 		{"403 known decision", 403, `{"status":"gateway_mismatch"}`, "", true},
+		{"403 invalid_node_signature", 403, `{"status":"invalid_node_signature"}`, "", true},
 		{"403 pending", 403, `{"status":"pending_approval"}`, "", true},
 		{"500 revoked body is transport", 500, `{"status":"revoked"}`, "", false},
 		{"429 invalid body is transport", 429, `{"status":"invalid_credential"}`, "", false},
@@ -156,8 +157,18 @@ func TestHeartbeatFailClosedClosesAndTransportKeepsServing(t *testing.T) {
 	}
 
 	// Unknown status carrying a credential rotation + newer config:
-	// closed, and neither is applied.
+	// round 31 grace -- the first two consecutive unknown answers
+	// keep the cached config serving and apply nothing; the third
+	// consecutive unknown answer fails closed.
 	central.set(200, `{"status":"maintenance_xyz","enabled":true,"credential":"attacker-secret","config_version":99}`)
+	for i := 1; i <= 2; i++ {
+		if err := agent.heartbeatOnce(context.Background()); err == nil {
+			t.Fatalf("unknown-status heartbeat %d: want grace error", i)
+		}
+		if serving, st := state(); !serving || st != "serving" {
+			t.Fatalf("unknown status grace %d: serving=%v state=%q, want serving/serving", i, serving, st)
+		}
+	}
 	if err := agent.heartbeatOnce(context.Background()); err != nil {
 		t.Fatalf("unknown-status heartbeat: %v", err)
 	}

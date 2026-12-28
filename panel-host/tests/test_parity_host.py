@@ -119,13 +119,19 @@ class ParityTest(unittest.TestCase):
             "/admin/nodes/gateways/gw1/benchmark")
         self.assertIn("1.1.1.1", html)
         self.assertIn("12.5 ms", html)
-        # Malformed report rejects the heartbeat fields.
-        self.assertIsNone(master.parse_node_fields(
+        # Round 31: a malformed report field no longer
+        # rejects the whole heartbeat (that 400 closed the
+        # node as unknown_status); it is clamped/ignored.
+        fields = master.parse_node_fields(
             types.SimpleNamespace(json_body={
                 "benchmark_result": {
                     "id": directive["id"], "state": "succeeded",
                     "upstreams": [{"address": "x",
-                                   "latency_ms": -1}]}})))
+                                   "latency_ms": -1}]}}))
+        self.assertIsNotNone(fields)
+        self.assertEqual(
+            fields["benchmark_result"]["upstreams"][0]
+            ["latency_ms"], 0.0)
         conn.close()
 
     def test_benchmark_old_node_expires_honestly(self):
