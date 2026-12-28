@@ -34,9 +34,9 @@ func stubProbeLegs(t *testing.T, nodeErr, controlErr error) *[]probeCall {
 		}
 		return controlErr
 	}
-	oldDoT, oldDoH := probeDoTFn, probeDoHFn
-	probeDoTFn, probeDoHFn = fake, fake
-	t.Cleanup(func() { probeDoTFn, probeDoHFn = oldDoT, oldDoH })
+	oldDoT, oldDoH := getProbeDoT(), getProbeDoH()
+	setProbeLegs(fake, fake)
+	t.Cleanup(func() { setProbeLegs(oldDoT, oldDoH) })
 	return calls
 }
 
@@ -157,20 +157,20 @@ func TestRound28ExternalOnlyActiveTransport(t *testing.T) {
 }
 
 func TestRound28InternalProbeSeparateLegBudgets(t *testing.T) {
-	oldTimeout := transportProbeLegTimeout
-	transportProbeLegTimeout = 120 * time.Millisecond
-	t.Cleanup(func() { transportProbeLegTimeout = oldTimeout })
-	oldDoT, oldDoH := probeDoTFn, probeDoHFn
-	t.Cleanup(func() { probeDoTFn, probeDoHFn = oldDoT, oldDoH })
+	oldTimeout := transportProbeLegTimeout.get()
+	transportProbeLegTimeout.set(120 * time.Millisecond)
+	t.Cleanup(func() { transportProbeLegTimeout.set(oldTimeout) })
+	oldDoT, oldDoH := getProbeDoT(), getProbeDoH()
+	t.Cleanup(func() { setProbeLegs(oldDoT, oldDoH) })
 
 	// DoT blackholes for its whole leg budget; DoH must still
 	// get a fresh, full budget of its own.
-	probeDoTFn = func(ctx context.Context, host string, port int) error {
+	dotFn := func(ctx context.Context, host string, port int) error {
 		<-ctx.Done()
 		return stageErr(probeStageDial, ctx.Err())
 	}
 	var dohRemaining time.Duration
-	probeDoHFn = func(ctx context.Context, host string, port int) error {
+	dohFn := func(ctx context.Context, host string, port int) error {
 		deadline, ok := ctx.Deadline()
 		if !ok {
 			return errors.New("DoH leg has no deadline")
@@ -178,6 +178,7 @@ func TestRound28InternalProbeSeparateLegBudgets(t *testing.T) {
 		dohRemaining = time.Until(deadline)
 		return nil
 	}
+	setProbeLegs(dotFn, dohFn)
 	s := &Server{dohWanted: true, dotWanted: true, running: true,
 		certHostname: "dns.node.example", dohPort: 8443, dotPort: 853}
 	p := s.ProbeTransports(context.Background())

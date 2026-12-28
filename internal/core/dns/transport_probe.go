@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -51,14 +52,54 @@ const (
 // DoT, DoH and every control leg get a separate context, so one
 // blackholed leg cannot starve the next into a false failure (or
 // a false inconclusive). A var so tests can shrink it.
-var transportProbeLegTimeout = 6 * time.Second
+var transportProbeLegTimeout atomicDuration = atomicDuration{ns: int64(6 * time.Second)}
+
+// atomicDuration guards the leg budget: kick goroutines read it
+// while tests shrink it, and the race detector rightly flags a
+// plain var.
+type atomicDuration struct {
+	mu sync.RWMutex
+	ns int64
+}
+
+func (a *atomicDuration) get() time.Duration {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return time.Duration(a.ns)
+}
+
+func (a *atomicDuration) set(d time.Duration) {
+	a.mu.Lock()
+	a.ns = int64(d)
+	a.mu.Unlock()
+}
 
 // Probe legs are vars so round-28 regression tests can drive the
-// verdict logic deterministically without a live network.
+// verdict logic deterministically without a live network. Access
+// goes through probeLegsMu for the same race reason.
 var (
-	probeDoTFn = probeDoT
-	probeDoHFn = probeDoH
+	probeLegsMu sync.RWMutex
+	probeDoTFn  = probeDoT
+	probeDoHFn  = probeDoH
 )
+
+func getProbeDoT() func(context.Context, string, int) error {
+	probeLegsMu.RLock()
+	defer probeLegsMu.RUnlock()
+	return probeDoTFn
+}
+
+func getProbeDoH() func(context.Context, string, int) error {
+	probeLegsMu.RLock()
+	defer probeLegsMu.RUnlock()
+	return probeDoHFn
+}
+
+func setProbeLegs(dot, doh func(context.Context, string, int) error) {
+	probeLegsMu.Lock()
+	probeDoTFn, probeDoHFn = dot, doh
+	probeLegsMu.Unlock()
+}
 
 // probeStage classifies where a probe leg failed (round 28).
 // Only a dial/connect failure may ever read "inconclusive" (the
@@ -390,12 +431,12 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 	// the caller's ctx, so a blackholed node leg cannot starve
 	// the control leg into a false inconclusive (expired ctx).
 	leg := func(fn func(context.Context) error) error {
-		lctx, cancel := context.WithTimeout(ctx, transportProbeLegTimeout)
+		lctx, cancel := context.WithTimeout(ctx, transportProbeLegTimeout.get())
 		defer cancel()
 		return fn(lctx)
 	}
 	if dotPort > 0 {
-		if err := leg(func(c context.Context) error { return probeDoTFn(c, host, dotPort) }); err != nil {
+		if err := leg(func(c context.Context) error { return getProbeDoT()(c, host, dotPort) }); err != nil {
 			msg := fmt.Sprintf("external DoT %s:%d: %v", host, dotPort, err)
 			// Round 26 control probe: shared-host panels often
 			// cannot dial outbound 853 at all. If a known-healthy
@@ -409,7 +450,7 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 			// as the node (custom DoT port included): egress
 			// being open on 853 says nothing about a custom port.
 			if isDialProbeError(err) {
-				if cerr := leg(func(c context.Context) error { return probeDoTFn(c, "dns.google", dotPort) }); cerr != nil && isDialProbeError(cerr) && ctx.Err() == nil {
+				if cerr := leg(func(c context.Context) error { return getProbeDoT()(c, "dns.google", dotPort) }); cerr != nil && isDialProbeError(cerr) && ctx.Err() == nil {
 					probe.DoTInconclusive = true
 					msg += fmt.Sprintf(" (control DoT probe on same port also failed to connect: %v; panel outbound TCP %d appears blocked, external DoT verification inconclusive)", cerr, dotPort)
 				}
@@ -420,7 +461,7 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 		}
 	}
 	if dohPort > 0 {
-		if err := leg(func(c context.Context) error { return probeDoHFn(c, host, dohPort) }); err != nil {
+		if err := leg(func(c context.Context) error { return getProbeDoH()(c, host, dohPort) }); err != nil {
 			msg := fmt.Sprintf("external DoH %s:%d: %v", host, dohPort, err)
 			// Round 27: same egress trap as DoT. Shared-host
 			// panels commonly cannot dial outbound 8443 either;
@@ -437,7 +478,7 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 			// conclusive not-ready.
 			if isDialProbeError(err) && ctx.Err() == nil {
 				if dohPort == 8443 || dohPort == 443 {
-					if cerr := leg(func(c context.Context) error { return probeDoHFn(c, "cloudflare-dns.com", dohPort) }); cerr != nil && isDialProbeError(cerr) && ctx.Err() == nil {
+					if cerr := leg(func(c context.Context) error { return getProbeDoH()(c, "cloudflare-dns.com", dohPort) }); cerr != nil && isDialProbeError(cerr) && ctx.Err() == nil {
 						probe.DoHInconclusive = true
 						msg += fmt.Sprintf(" (control DoH probe also failed to connect: %v; panel outbound TCP %d appears blocked, external DoH verification inconclusive)", cerr, dohPort)
 					}
@@ -511,19 +552,19 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 		// whole budget and DoH then failed on an expired ctx
 		// without ever being tried.
 		leg := func(fn func(context.Context) error) error {
-			lctx, cancel := context.WithTimeout(ctx, transportProbeLegTimeout)
+			lctx, cancel := context.WithTimeout(ctx, transportProbeLegTimeout.get())
 			defer cancel()
 			return fn(lctx)
 		}
 		if dotWanted && dotPort > 0 {
-			if err := leg(func(c context.Context) error { return probeDoTFn(c, host, dotPort) }); err != nil {
+			if err := leg(func(c context.Context) error { return getProbeDoT()(c, host, dotPort) }); err != nil {
 				errs = append(errs, fmt.Sprintf("DoT %s:%d: %v", host, dotPort, err))
 			} else {
 				probe.DoTOK = true
 			}
 		}
 		if dohWanted && dohPort > 0 {
-			if err := leg(func(c context.Context) error { return probeDoHFn(c, host, dohPort) }); err != nil {
+			if err := leg(func(c context.Context) error { return getProbeDoH()(c, host, dohPort) }); err != nil {
 				errs = append(errs, fmt.Sprintf("DoH %s:%d: %v", host, dohPort, err))
 			} else {
 				probe.DoHOK = true
@@ -565,7 +606,7 @@ func (s *Server) startTransportProbeLoop() {
 				return
 			case <-timer.C:
 				// Round 28: parent budget covers both legs' separate budgets.
-				probeCtx, probeCancel := context.WithTimeout(ctx, 2*transportProbeLegTimeout+3*time.Second)
+				probeCtx, probeCancel := context.WithTimeout(ctx, 2*transportProbeLegTimeout.get()+3*time.Second)
 				s.ProbeTransports(probeCtx)
 				probeCancel()
 				timer.Reset(transportProbeInterval)
@@ -595,7 +636,7 @@ func (s *Server) KickTransportProbe() { s.kickTransportProbe() }
 func (s *Server) kickTransportProbe() {
 	go func() {
 		time.Sleep(500 * time.Millisecond)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*transportProbeLegTimeout+3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*transportProbeLegTimeout.get()+3*time.Second)
 		defer cancel()
 		s.ProbeTransports(ctx)
 	}()
