@@ -294,20 +294,16 @@ func allowedNodeIDsFrom(reseller *database.Reseller, nodes []database.LogicalNod
 		owner[g.ID] = g.OwnerResellerID
 	}
 	var out []string
-	if database.NormalizeNodeMode(reseller.NodeMode) == database.NodeModeOwn {
-		for _, n := range nodes {
-			if owner[n.GatewayID] == reseller.ID {
-				out = append(out, n.ID)
-			}
-		}
-		return out
-	}
 	assigned := map[string]bool{}
 	for _, id := range reseller.AllowedNodeIDs {
 		assigned[id] = true
 	}
+	own := database.NormalizeNodeMode(reseller.NodeMode) == database.NodeModeOwn
 	for _, n := range nodes {
-		if assigned[n.ID] && owner[n.GatewayID] == "" {
+		// Round 33: explicit admin assignment shares the node
+		// whatever the mode/owner; own mode also gets its own
+		// gateways' nodes.
+		if assigned[n.ID] || (own && owner[n.GatewayID] == reseller.ID) {
 			out = append(out, n.ID)
 		}
 	}

@@ -401,7 +401,7 @@ class ProbeClassificationTest(unittest.TestCase):
                 kwargs.pop("dot_port", 853), **kwargs)
         return out, calls
 
-    def test_control_gaierror_not_inconclusive(self):
+    def test_control_gaierror_inconclusive_round33(self):
         def gai(name, *args, **kw):
             if name == "dns.google":
                 raise socket.gaierror(-2, "Name or service "
@@ -414,7 +414,9 @@ class ProbeClassificationTest(unittest.TestCase):
         out, calls = self._probe(gai, connect)
         self.assertFalse(out["dot_ok"])
         self.assertTrue(out["dot_network"], out)
-        self.assertFalse(out["dot_inconclusive"], out)
+        # Round 33: control resolver failure = panel cannot
+        # verify = inconclusive, not a definite node failure.
+        self.assertTrue(out["dot_inconclusive"], out)
 
     def test_node_gaierror_network_not_inconclusive(self):
         def gai(name, *args, **kw):
@@ -425,6 +427,9 @@ class ProbeClassificationTest(unittest.TestCase):
                                  doh_port=8443)
         self.assertTrue(out["dot_network"], out)
         self.assertTrue(out["doh_network"], out)
+        # No fallback: a hostname that does not resolve may
+        # genuinely not exist -- network hysteresis, not
+        # inconclusive (round 33 keeps this).
         self.assertFalse(out["dot_inconclusive"], out)
         self.assertFalse(out["doh_inconclusive"], out)
         self.assertEqual(calls, [])

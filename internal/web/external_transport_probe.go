@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"log"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -218,8 +219,13 @@ func externalProbeFallbackIP(g *database.Gateway) string {
 	if g == nil {
 		return ""
 	}
-	if ip := strings.TrimSpace(g.LastReportedIP); ip != "" {
-		return ip
+	// Round 33 vet-or: a non-public LastReportedIP must not
+	// shadow a valid admin ServerIP.
+	for _, cand := range []string{g.LastReportedIP, g.ServerIP} {
+		ip := strings.TrimSpace(cand)
+		if parsed := net.ParseIP(ip); parsed != nil && !parsed.IsPrivate() && !parsed.IsLoopback() && !parsed.IsLinkLocalUnicast() && !parsed.IsUnspecified() {
+			return ip
+		}
 	}
-	return strings.TrimSpace(g.ServerIP)
+	return ""
 }

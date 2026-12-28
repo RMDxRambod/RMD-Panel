@@ -61,7 +61,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
   const qc = useQueryClient()
   const [form] = Form.useForm<FormValues>()
   const [secret, setSecret] = useState('')
-  const [showSecret, setShowSecret] = useState(false)
+  const [showSecret, setShowSecret] = useState(true)
   const editing = client !== null
   const duration = Form.useWatch('duration', form)
   const expiry = Form.useWatch('expiry', form)

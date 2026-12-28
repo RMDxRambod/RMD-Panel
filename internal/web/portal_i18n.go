@@ -400,8 +400,8 @@ var portalFa = portalText{
 	RouterTitle: "تنظیم DNS روی مودم و روتر",
 	RouterSteps: []string{
 		"با مرورگر وارد پنل مودم شوید (معمولاً ۱۹۲.۱۶۸.۱.۱ یا ۱۹۲.۱۶۸.۰.۱).",
-		"به بخش WAN یا Internet یا DHCP بروید و گزینهٔ DNS را از Automatic به Manual/Static تغییر دهید.",
-		"فقط Primary زیر را وارد کنید و خانهٔ دوم (Secondary) را همیشه خالی بگذارید؛ Primary را در خانهٔ دوم تکرار نکنید، ذخیره کنید و یک بار مودم را ری‌استارت کنید. از این پس همهٔ دستگاه‌های خانه بدون تنظیم جداگانه از این DNS استفاده می‌کنند.",
+		"به بخش شبکهٔ داخلی (LAN/DHCP) مودم بروید — نه فقط WAN، چون DNS بخش WAN در خیلی مودم‌ها DNSای که به دستگاه‌ها داده می‌شود را عوض نمی‌کند — و گزینهٔ DNS را از Automatic به Manual/Static تغییر دهید.",
+		"فقط Primary زیر را وارد کنید و خانهٔ دوم (Secondary) را همیشه خالی بگذارید؛ Primary را در خانهٔ دوم تکرار نکنید. خانهٔ دوم خودکارپرشده و DNS IPv6 مودم را هم پاک/خاموش کنید، ذخیره کنید و یک بار مودم را ری‌استارت کنید؛ دستگاه را یک بار از Wi-Fi جدا و وصل کنید تا تنظیم تازه را بگیرد و بعد در همین صفحه IP را دوباره ثبت کنید (ری‌استارت ممکن است IP عمومی را عوض کرده باشد).",
 	},
 	AppleTitle: "تنظیم DNS روی iOS و macOS",
 	ApplePhone: "آیفون و آیپد: مسیر Settings ➔ Wi-Fi ➔ آیکن (i) کنار نام شبکه ➔ Configure DNS ➔ Manual را باز کنید، " +
@@ -430,7 +430,7 @@ var portalFa = portalText{
 	AndroidWifiTitle: "وای‌فای",
 	AndroidWifiSteps: []string{
 		"Private DNS بالا روی وای‌فای هم کار می‌کند و لازم نیست برای هر شبکه جدا تنظیمش کنی.",
-		"اگر Private DNS آماده نیست، برای همان شبکهٔ وای‌فای: Settings ➔ Wi-Fi ➔ نگه‌داشتن نام شبکه ➔ Modify network ➔ Advanced، گزینهٔ IP settings را Static کن و DNS 1 زیر را بنویس؛ DNS 2 را همیشه خالی بگذارید و DNS 1 را در آن تکرار نکنید.",
+		"اگر Private DNS آماده نیست، برای همان شبکهٔ وای‌فای: Settings ➔ Wi-Fi ➔ نگه‌داشتن نام شبکه ➔ Modify network ➔ Advanced، گزینهٔ IP settings را Static کن. ⚠️ مهم: خانه‌های «IP address» و «Gateway» گوشی را اصلاً دست نزن و همان عددهای خودش بماند؛ عدد DNS فقط و فقط در خانهٔ «DNS 1» نوشته می‌شود و «DNS 2» کاملاً خالی می‌ماند. اگر عدد DNS را اشتباهی در IP address یا Gateway بگذاری، اینترنت گوشی کامل قطع می‌شود و علامت تعجب می‌آید. DNS 1 زیر را بنویس؛ DNS 2 را همیشه خالی بگذارید و DNS 1 را در آن تکرار نکنید.",
 		"تنظیم DNS وای‌فای فقط روی همان شبکه اثر دارد و با عوض‌کردن شبکه یا روشن‌کردن دیتای سیم‌کارت اعمال نمی‌شود.",
 	},
 	AndroidChangerNote:  "تفاوت DNS Changer و DNS وای‌فای: برنامهٔ DNS Changer یک VPN محلی روی گوشی می‌سازد و روی دیتا و وای‌فای هر دو اثر می‌گذارد، ولی باتری و سرعت را تحت‌تأثیر می‌گذارد و با VPN واقعی تداخل دارد. DNS وای‌فای فقط تنظیم همان شبکه است، برنامه‌ای اجرا نمی‌کند و روی دیتای سیم‌کارت اثری ندارد. Private DNS خود اندروید بدون برنامه و روی هر دو اینترنت کار می‌کند. در برنامهٔ DNS Changer فقط DNS 1 را همین آدرس بگذارید و DNS 2 را همیشه خالی بگذارید؛ اگر برنامه DNS 2 را خودکار با همان آدرس یا DNS عمومی پر کرده، پاکش کنید.",
@@ -609,8 +609,8 @@ var portalEn = portalText{
 	RouterTitle: "Setting the DNS on a modem or router",
 	RouterSteps: []string{
 		"Open your modem's admin page in a browser (usually 192.168.1.1 or 192.168.0.1).",
-		"Find the WAN, Internet or DHCP section and change DNS from Automatic to Manual/Static.",
-		"Enter only the Primary below and always leave the second field (Secondary) blank — do not repeat the Primary in it (routers reject the duplicate) — then save and restart the modem once. Every device in the house then uses this DNS with no setup of its own.",
+		"Find the LAN/DHCP section (not only WAN -- on many routers the WAN DNS does not change what devices receive) and change DNS from Automatic to Manual/Static.",
+		"Enter only the Primary below and always leave the second field (Secondary) blank — do not repeat the Primary in it (routers reject the duplicate). Clear any auto-filled second field and the router IPv6 DNS too, save and restart the modem once; reconnect the device to Wi-Fi so it picks up the new settings, then register your IP again on this page (a restart can change your public IP).",
 	},
 	AppleTitle: "Setting the DNS on iOS and macOS",
 	ApplePhone: "iPhone and iPad: go to Settings ➔ Wi-Fi ➔ the (i) icon next to your network ➔ Configure DNS ➔ Manual, " +
@@ -639,7 +639,7 @@ var portalEn = portalText{
 	AndroidWifiTitle: "Wi-Fi",
 	AndroidWifiSteps: []string{
 		"The Private DNS above also works on Wi-Fi; you do not set it per network.",
-		"If Private DNS is not ready, for that Wi-Fi network only: Settings ➔ Wi-Fi ➔ long-press the network ➔ Modify network ➔ Advanced, set IP settings to Static and enter DNS 1 below and always leave DNS 2 blank; do not repeat DNS 1 in DNS 2.",
+		"If Private DNS is not ready, for that Wi-Fi network only: Settings ➔ Wi-Fi ➔ long-press the network ➔ Modify network ➔ Advanced, set IP settings to Static. ⚠️ Important: do NOT touch the phone's “IP address” and “Gateway” fields; leave their own values exactly as shown. The DNS number goes ONLY in “DNS 1” and “DNS 2” stays completely blank. Putting the DNS number in IP address or Gateway cuts the phone's internet completely (exclamation mark). Enter DNS 1 below and always leave DNS 2 blank; do not repeat DNS 1 in DNS 2.",
 		"Wi-Fi DNS settings affect only that network and do not apply to mobile data or another network.",
 	},
 	AndroidChangerNote:  "DNS Changer vs Wi-Fi DNS: a DNS Changer app creates a local VPN on the phone and affects both mobile data and Wi-Fi, but costs battery/speed and conflicts with a real VPN. Wi-Fi DNS is only that network's setting, runs no app, and does nothing on mobile data. Android's own Private DNS needs no app and works on both. In a DNS Changer app set only DNS 1 to this address and always leave DNS 2 blank; if the app auto-filled DNS 2 with the same address or a public DNS, clear it.",

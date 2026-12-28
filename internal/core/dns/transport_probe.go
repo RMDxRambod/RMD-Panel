@@ -375,6 +375,13 @@ func isDialProbeError(err error) bool {
 	return errors.As(err, &pe) && pe.stage == probeStageDial
 }
 
+// isResolveProbeError: the panel/node resolver itself failed
+// (round 33) -- that is the verifier failing, not the node.
+func isResolveProbeError(err error) bool {
+	var pe *probeError
+	return errors.As(err, &pe) && pe.stage == probeStageResolve
+}
+
 // aggregateProbeErr folds per-address failures: any conclusive
 // (non-dial) failure wins over dial failures, because something
 // answered on at least one address and answered wrong; only when
@@ -429,13 +436,19 @@ func validProbeAnswer(req *dns.Msg, raw []byte) error {
 
 func publicProbeIPs(ctx context.Context, host string) ([]net.IP, error) {
 	ips, err := getProbeLookupIP()(ctx, host)
-	if err != nil {
-		// Round 28: a hostname that does not resolve (or only
-		// to non-public addresses) is a conclusive node/config
-		// failure, never panel-egress inconclusive.
-		return nil, stageErr(probeStageResolve, err)
-	}
-	if len(ips) == 0 {
+	if err != nil || len(ips) == 0 {
+		// Round 33: the verifier's resolver failing is not a
+		// node failure. With a verified fallback, dial that
+		// (SNI stays the hostname), like split-horizon.
+		if fb, ok := probeFallbackFrom(ctx); ok {
+			if fb.note != nil && *fb.note == "" {
+				*fb.note = fmt.Sprintf("panel resolver failed for %s (%v); probed the node's verified public IP %s with SNI %s instead", host, err, fb.ip, host)
+			}
+			return []net.IP{fb.ip}, nil
+		}
+		if err != nil {
+			return nil, stageErr(probeStageResolve, err)
+		}
 		return nil, stageErr(probeStageResolve, fmt.Errorf("no addresses for %s", host))
 	}
 	for _, ip := range ips {
@@ -717,7 +730,11 @@ func ProbeTransportsExternalWithFallback(ctx context.Context, host string, dotPo
 	} else if dotPort > 0 {
 		note := ""
 		if err := leg(func(c context.Context) error {
-			return getProbeDoT()(withProbeFallback(c, fallbackIP, &note), host, dotPort)
+			fb := ""
+			if dotPort == 853 {
+				fb = fallbackIP
+			}
+			return getProbeDoT()(withProbeFallback(c, fb, &note), host, dotPort)
 		}); err != nil {
 			msg := fmt.Sprintf("external DoT %s:%d: %v", host, dotPort, err)
 			if note != "" {
@@ -735,7 +752,7 @@ func ProbeTransportsExternalWithFallback(ctx context.Context, host string, dotPo
 			// as the node (custom DoT port included): egress
 			// being open on 853 says nothing about a custom port.
 			if isDialProbeError(err) {
-				if cerr := leg(func(c context.Context) error { return getProbeDoT()(withoutProbeFallback(c), "dns.google", dotPort) }); cerr != nil && isDialProbeError(cerr) && ctx.Err() == nil {
+				if cerr := leg(func(c context.Context) error { return getProbeDoT()(withoutProbeFallback(c), "dns.google", dotPort) }); cerr != nil && (isDialProbeError(cerr) || isResolveProbeError(cerr)) && ctx.Err() == nil {
 					probe.DoTInconclusive = true
 					msg += fmt.Sprintf(" (control DoT probe on same port also failed to connect: %v; panel outbound TCP %d appears blocked, external DoT verification inconclusive)", cerr, dotPort)
 				} else {
@@ -758,7 +775,11 @@ func ProbeTransportsExternalWithFallback(ctx context.Context, host string, dotPo
 	} else if dohPort > 0 {
 		note := ""
 		if err := leg(func(c context.Context) error {
-			return getProbeDoH()(withProbeFallback(c, fallbackIP, &note), host, dohPort)
+			fb := ""
+			if dohPort == 8443 {
+				fb = fallbackIP
+			}
+			return getProbeDoH()(withProbeFallback(c, fb, &note), host, dohPort)
 		}); err != nil {
 			msg := fmt.Sprintf("external DoH %s:%d: %v", host, dohPort, err)
 			if note != "" {
@@ -781,7 +802,7 @@ func ProbeTransportsExternalWithFallback(ctx context.Context, host string, dotPo
 				if dohPort == 8443 || dohPort == 443 {
 					if cerr := leg(func(c context.Context) error {
 						return getProbeDoH()(withoutProbeFallback(c), "cloudflare-dns.com", dohPort)
-					}); cerr != nil && isDialProbeError(cerr) && ctx.Err() == nil {
+					}); cerr != nil && (isDialProbeError(cerr) || isResolveProbeError(cerr)) && ctx.Err() == nil {
 						probe.DoHInconclusive = true
 						msg += fmt.Sprintf(" (control DoH probe also failed to connect: %v; panel outbound TCP %d appears blocked, external DoH verification inconclusive)", cerr, dohPort)
 					}

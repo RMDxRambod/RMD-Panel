@@ -357,9 +357,16 @@ func (s *ClientService) EnsureRegisterSecret(id string) (string, error) {
 // regenerable from the panel — which is what makes a leaked link read-only
 // (Mantis C-03).
 func GenerateRegisterSecret() string {
-	b := make([]byte, 12)
+	// 8 readable chars: buyers type this by hand from the
+	// delivery card; 24 hex chars was the top support pain.
+	// Registration attempts are rate-limited per token/IP.
+	const alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+	b := make([]byte, 8)
 	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	for i := range b {
+		b[i] = alphabet[int(b[i])%len(alphabet)]
+	}
+	return string(b)
 }
 
 // internalEligibility decides which accounts the PANEL's internal

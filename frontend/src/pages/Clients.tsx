@@ -321,7 +321,7 @@ export default function Clients() {
       mobileListRef.current?.focus({ preventScroll: true })
     })
   }
-  const [secretShown, setSecretShown] = useState(false)
+  const [secretShown, setSecretShown] = useState(true)
   const [params, setParams] = useSearchParams()
   useEffect(() => {
     if (params.get('new') === '1' && roleLoaded) {

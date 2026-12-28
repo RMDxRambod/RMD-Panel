@@ -857,19 +857,22 @@ func (ws *WebServer) gatewayConfigErrBoundary(g *database.Gateway, now int64) (m
 				// gateway receives master users plus users of
 				// resellers assigned this node (master mode) —
 				// never another tenant's users.
-				if g.OwnerResellerID != "" {
-					if c.OwnerResellerID != g.OwnerResellerID {
-						continue
-					}
-				} else if c.OwnerResellerID != "" {
+				// Round 33: an admin assignment in
+				// AllowedNodeIDs is explicit node sharing and
+				// wins over mode/owner (host parity). The old
+				// filter silently dropped a sub-reseller's
+				// client on a shared parent node: IP showed
+				// registered, the tenant never reached the
+				// node, DNS REFUSED. Unassigned clients of
+				// another tenant still never leak.
+				if c.OwnerResellerID != "" && c.OwnerResellerID != g.OwnerResellerID {
 					owner := resellerByID[c.OwnerResellerID]
-					if owner == nil || database.NormalizeNodeMode(owner.NodeMode) != database.NodeModeMaster {
-						continue
-					}
 					assigned := false
-					for _, id := range owner.AllowedNodeIDs {
-						if id == node.ID {
-							assigned = true
+					if owner != nil {
+						for _, id := range owner.AllowedNodeIDs {
+							if id == node.ID {
+								assigned = true
+							}
 						}
 					}
 					if !assigned {

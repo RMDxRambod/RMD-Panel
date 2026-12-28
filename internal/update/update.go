@@ -252,6 +252,18 @@ func (c *Checker) latest(ctx context.Context) (release, error) {
 	for page := 1; page <= 10; page++ {
 		rels, err := c.releasesPage(ctx, page)
 		if err != nil {
+			if best.Tag != "" {
+				break
+			}
+			// Round 33: api.github.com rate-limits per IP
+			// (60/h unauthenticated, shared on shared
+			// hosting) and a 403 read as "no update" for
+			// days. The direct latest/download asset has
+			// no API rate limit; discover the version
+			// there. Applying still verifies checksums.
+			if fb, ferr := c.latestViaVersionAsset(ctx); ferr == nil {
+				return fb, nil
+			}
 			return release{}, err
 		}
 		for _, r := range rels {
@@ -287,6 +299,38 @@ type githubRelease struct {
 	Body       string `json:"body"`
 	Draft      bool   `json:"draft"`
 	Prerelease bool   `json:"prerelease"`
+}
+
+// latestViaVersionAsset reads panel-version.json from the
+// latest release download path (round 33 fallback).
+func (c *Checker) latestViaVersionAsset(ctx context.Context) (release, error) {
+	base := strings.TrimSuffix(c.downloadBase, "/download")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		base+"/latest/download/panel-version.json", nil)
+	if err != nil {
+		return release{}, err
+	}
+	req.Header.Set("User-Agent", "WhitePrivateDns-update-check")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return release{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return release{}, fmt.Errorf("update: version asset answered %s", resp.Status)
+	}
+	var info struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&info); err != nil {
+		return release{}, err
+	}
+	tag := "v" + strings.TrimPrefix(strings.TrimSpace(info.Version), "v")
+	if !tagRe.MatchString(tag) {
+		return release{}, errors.New("update: bad version asset")
+	}
+	return release{Tag: tag,
+		URL: "https://github.com/" + c.repo + "/releases/tag/" + tag}, nil
 }
 
 func (c *Checker) releasesPage(ctx context.Context,

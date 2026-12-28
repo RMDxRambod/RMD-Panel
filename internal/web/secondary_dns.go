@@ -228,7 +228,8 @@ type dnsPairResolver struct {
 	// was migrated onto must not leak the master address into
 	// an own-node shop (round 18, Go1/Go4).
 	modes    map[string]string
-	fallback string // master public IP, master-owned/no client only
+	allowed  map[string]map[string]bool // reseller -> assigned node IDs (round 33 sharing)
+	fallback string                     // master public IP, master-owned/no client only
 }
 
 func (ws *WebServer) newDNSPairResolver(fallbackPrimary string) *dnsPairResolver {
@@ -252,6 +253,14 @@ func (ws *WebServer) newDNSPairResolver(fallbackPrimary string) *dnsPairResolver
 		if resellers, err := ws.db.ListResellers(); err == nil {
 			for i := range resellers {
 				r.modes[resellers[i].ID] = database.NormalizeNodeMode(resellers[i].NodeMode)
+				if r.allowed == nil {
+					r.allowed = map[string]map[string]bool{}
+				}
+				set := map[string]bool{}
+				for _, id := range resellers[i].AllowedNodeIDs {
+					set[id] = true
+				}
+				r.allowed[resellers[i].ID] = set
 			}
 		}
 	}
@@ -286,7 +295,9 @@ func (r *dnsPairResolver) pair(client *database.Client) (string, string) {
 		// master/internal node, never another reseller's); a
 		// master-mode reseller's client only gets master
 		// gateways. A missing reseller record fails closed.
-		if client.OwnerResellerID != "" {
+		// Round 33: explicit admin assignment shares the node
+		// whatever the mode/owner (host parity).
+		if client.OwnerResellerID != "" && !r.allowed[client.OwnerResellerID][node.ID] {
 			switch r.modes[client.OwnerResellerID] {
 			case database.NodeModeOwn:
 				if g.OwnerResellerID != client.OwnerResellerID {

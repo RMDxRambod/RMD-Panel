@@ -16871,8 +16871,16 @@ def handle_general_settings(app, req, conn):
                     else domain)
     set_setting(conn, "master_lang", master_language)
     if "ip_register_no_password" in form or True:
+        _np_old = ip_register_no_password(conn)
+        _np_new = bool(form.get("ip_register_no_password"))
         set_setting(conn, "ip_register_no_password",
-                    "1" if form.get("ip_register_no_password") else "")
+                    "1" if _np_new else "")
+        if _np_old != _np_new:
+            # Round 33: the flag rides in every tenant config;
+            # bump so nodes pick the toggle up next heartbeat.
+            conn.execute(
+                "UPDATE gateways SET config_version="
+                "config_version+1")
     for key, value in values.items():
         set_setting(conn, key, value)
     if "session_idle_minutes" in form:
@@ -18091,16 +18099,26 @@ def gateway_dns_pair(gateway, conn=None, reseller_id=None,
         gateway, "last_reported_secondary_ip"))
     if not _is_ip(reported_secondary):
         reported_secondary = ""
+    # Round 33: never hand out DNS for a disabled/unapproved
+    # gateway, and never a hostname as Primary (a router DNS
+    # field only accepts an IP; the hostname silently did
+    # nothing). Missing fields (legacy dicts) stay permissive.
+    if _gateway_has_field(gateway, "enabled"):
+        _enabled = _gateway_raw_field(gateway, "enabled")
+        if _enabled is not None and not _transport_flag(_enabled):
+            return "", ""
+    _approval = _gateway_field(gateway, "approval_status")
+    if _approval and _approval != "approved":
+        return "", ""
     # Round 31 (operator rule): single DNS everywhere, the
     # second field always stays empty -- no pair delivery.
     primary = server_ip or reported_ip
     if primary:
         return primary, ""
-    for key in ("guide_primary", "domain"):
-        value = _own_dns_value(_gateway_field(gateway, key))
-        if value and not _is_ip(value):
-            return value, ""
-    return "", ""
+    # Legacy gateway with only a domain: hostname primary is
+    # still better than nothing for DNS-Changer style apps.
+    domain = _own_dns_value(_gateway_field(gateway, "domain"))
+    return (domain, "") if domain and not _is_ip(domain) else ("", "")
 
 
 def _gateway_has_field(gateway, key):
@@ -19039,9 +19057,10 @@ def parse_registered_ips(raw):
             continue
         if value not in out:
             out.append(value)
-        if len(out) >= 16:
-            break
-    return out
+    # Newest wins (round 33): the list is oldest-first, so a
+    # cap must keep the tail -- keeping the head silently
+    # dropped the router IP the buyer just registered.
+    return out[-16:]
 
 
 def registered_ip_conflict(conn, node_id, ips, exclude_user_id=""):
@@ -19289,7 +19308,8 @@ def _gateway_config_fingerprint(conn, gateway):
              "'dns_sales_payg_display_dns_price',"
              "'dns_sales_payg_fixed_hourly',"
              "'dns_sales_payg_user_hourly',"
-             "'dns_sales_payg_min_charge') ORDER BY key", ()),
+             "'dns_sales_payg_min_charge','ip_register_no_password') "
+             "ORDER BY key", ()),
         )
         digest = hashlib.sha256()
         for sql, params in queries:
@@ -19511,7 +19531,8 @@ def gateway_config(conn, gateway, now=None, app=None,
                 # Every registered IP syncs (multi-IP accounts);
                 # max_clients caps the count, 0 means uncapped up
                 # to the node's 16-IP ceiling.
-                allowed_ips = allowed_ips[:cap if cap > 0 else 16]
+                _cap = cap if cap > 0 else 16
+                allowed_ips = allowed_ips[-_cap:]
                 # Per-user download routing: open adds the
                 # enable_downloads client policy (the node lifts
                 # its download veto for this client only, so game
@@ -19585,6 +19606,14 @@ def gateway_config(conn, gateway, now=None, app=None,
                     and node_enabled and not allow_all_assigned),
                 "custom_blocked": policy["custom_blocked"],
                 "custom_direct": policy["custom_direct"],
+                # Round 33: the agent reads these ONLY from the
+                # tenant (remote.go); they used to travel only
+                # in nodes[], so node-level registered IPs and
+                # no-password registration never reached it.
+                "registered_user_ips": _json_list(
+                    node["registered_user_ips"]),
+                "ip_register_no_password":
+                    ip_register_no_password(conn),
                 "clients": clients,
             }
             if tenant["allow_all"]:
@@ -22035,7 +22064,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.87"
+PANEL_VERSION = "1.0.88"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22110,7 +22139,35 @@ def fetch_panel_update(opener=None):
                 "published_at": str(
                     release.get("published_at") or "")}
     except Exception:
-        return None
+        pass
+    # Round 33: api.github.com is rate-limited per IP (60/h
+    # unauthenticated) and shared-host egress IPs are shared
+    # with every other tenant -- a 403 there read as "no
+    # update" for days on a panel stuck at 1.0.67. The direct
+    # latest/download asset has no API rate limit; use it as
+    # the discovery fallback (version only -- applying still
+    # needs the zip + checksum from a full API answer).
+    try:
+        with open_url(
+                "https://github.com/%s/releases/latest/download/"
+                "panel-version.json" % UPDATE_REPO) as resp:
+            info = json.loads(_read_limited(
+                resp, 64 * 1024).decode("utf-8"))
+        version = str(info.get("version") or "")
+        if version:
+            return {"version": version,
+                    "current": PANEL_VERSION,
+                    "available": _version_tuple(version) >
+                    _version_tuple(PANEL_VERSION),
+                    "zip_url": "", "sha256": "",
+                    "release_url":
+                    "https://github.com/%s/releases/latest"
+                    % UPDATE_REPO,
+                    "published_at": ""}
+    except Exception:
+        logger.warning("panel update check failed",
+                       exc_info=True)
+    return None
 
 
 def _kick_update_check(app):
@@ -22193,11 +22250,20 @@ def panel_update_status(app, conn, force=False, opener=None,
             return 0
     checked = _stamp("panel_update_checked_at")
     attempt = _stamp("panel_update_last_attempt_at")
+    # Round 33: a future stamp (host clock / restored backup)
+    # must not wedge the check for days.
+    if checked > now:
+        checked = 0
+    if attempt > now:
+        attempt = 0
     check_failed = get_setting(
         conn, "panel_update_check_failed", "") == "1"
     if not isinstance(cached, dict):
         cached = {}
-    due = force or now - max(checked, attempt) >= 6 * 3600 \
+    # Round 33: a FAILED check retries in 30 minutes, not 6
+    # hours -- one rate-limited answer hid updates for days.
+    _interval = 1800 if check_failed else 6 * 3600
+    due = force or now - max(checked, attempt) >= _interval \
         or (not cached and not attempt)
     if due and not force and not inline_refresh \
             and opener is None \
@@ -30913,8 +30979,7 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "تنظیمات ← شبکه و اینترنت ← اینترنت ← روی شبکهٔ Wi-Fi "
           "خودت بزن (چرخ‌دنده/ویرایش).",
           "تنظیمات IP را روی ثابت (Static) بگذار تا خانه‌های DNS "
-          "باز شوند؛ IP و آدرس روتر را همان مقداری که خودش نشان "
-          "می‌دهد نگه دار و عوض نکن.",
+          "باز شوند. ⚠️ مهم: خانه‌های «IP address» و «Gateway» گوشی را اصلاً دست نزن و همان عددهای خودش بماند؛ عدد DNS فقط و فقط در خانهٔ «DNS 1» نوشته می‌شود و «DNS 2» کاملاً خالی می‌ماند. اگر عدد DNS را اشتباهی در IP address یا Gateway بگذاری، اینترنت گوشی کامل قطع می‌شود و علامت تعجب می‌آید.",
           "DNS 1 را DNS اصلی بالای همین آموزش بگذار و DNS 2 را "
           "فقط اگر DNS فرعی نمایش داده شده؛ اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره کن.",
           "Wi-Fi را یک بار خاموش و روشن کن و بازی را تست کن."],
@@ -30922,8 +30987,7 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "play on.",
           "Settings → Network & internet → Internet → tap your "
           "Wi-Fi network (gear/edit).",
-          "Set IP settings to Static so the DNS fields appear; "
-          "keep the IP address and router address exactly as shown.",
+          "Set IP settings to Static so the DNS fields appear. ⚠️ Important: do NOT touch the phone's “IP address” and “Gateway” fields; leave their own values exactly as shown. The DNS number goes ONLY in “DNS 1” and “DNS 2” stays completely blank. Putting the DNS number in IP address or Gateway cuts the phone's internet completely (exclamation mark).",
           "Put the primary DNS above in DNS 1 and the secondary "
           "in DNS 2 only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, then save.",
           "Toggle Wi-Fi off and on once and test your game."],
@@ -31006,13 +31070,13 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "دستگاه‌های پشت روتر با همان IP دیده می‌شوند.",
           "صفحهٔ تنظیمات روتر را باز کن؛ آدرس و رمز ورود معمولاً "
           "روی برچسب خود روتر نوشته شده.",
-          "در بخش اینترنت (Internet/WAN) یا DHCP، DNS اصلی "
+          "در بخش شبکهٔ داخلی (LAN/DHCP) روتر — نه فقط WAN، چون DNS بخش WAN در خیلی روترها DNSای که به دستگاه‌ها داده می‌شود را عوض نمی‌کند — DNS اصلی "
           "بالای همین آموزش را فقط در خانهٔ اول وارد کن و "
           "خانهٔ دوم را خالی بگذار؛ همان DNS را در هر دو خانه "
           "نزن (روتر خطا می‌دهد که نباید یکی باشند) و DNS "
           "عمومی یا آدرس دیگری هم نگذار؛ این اشتراک تک‌DNS "
           "است، نه جفت کامل.",
-          "ذخیره کن و روتر را یک بار ری‌استارت کن.",
+          "خانهٔ دوم خودکارپرشده و DNS IPv6 روتر را هم پاک/خاموش کن، ذخیره کن و روتر را یک بار ری‌استارت کن؛ دستگاه را یک بار از Wi-Fi جدا و وصل کن تا تنظیم تازه را بگیرد، بعد در همین صفحه IP را دوباره ثبت کن (ری‌استارت ممکن است IP عمومی را عوض کرده باشد).",
           "روی یکی از دستگاه‌ها بازی را تست کن؛ اگر روتر خانهٔ "
           "دوم خالی را قبول نکرد، DNS را روی خود همان دستگاه "
           "طبق آموزش خودش بگذار؛ آن روتر با این اشتراک تک‌DNS "
@@ -31022,13 +31086,13 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "every device behind the router shares that IP.",
           "Open the router settings page; its address and login "
           "are usually printed on the router label.",
-          "In Internet/WAN or DHCP, enter the primary DNS "
+          "In the router LAN/DHCP section (not only WAN -- on many routers the WAN DNS does not change what devices receive), enter the primary DNS "
           "shown above in the first field only and leave the "
           "second field empty; do not put the same DNS in both "
           "fields (routers reject identical values) and do not "
           "enter a public DNS or any other address; this "
           "subscription is single-DNS, not a full pair.",
-          "Save and restart the router once.",
+          "Clear any auto-filled second field and the router IPv6 DNS too, save and restart the router once; reconnect the device to Wi-Fi so it picks up the new settings, then register your IP again on this page (a restart can change your public IP).",
           "Test a game on one device; if the router will not "
           "accept a blank second field, set the DNS on that "
           "device itself using its own steps; that router "
@@ -31105,7 +31169,7 @@ def _sub_popup_html(en, popup_id, title, body_html, ok=True):
         'margin-top:16px;padding:12px;border-radius:12px;'
         'background:%s;color:#06130a;font-weight:800;'
         'cursor:pointer">%s</label></div></div>'
-        '<style>#%s:checked + .sub-popup{display:none}</style>'
+        '<style>#%s:checked + .sub-popup{display:none!important}</style>'
         % (esc(close_id), esc(popup_id), esc(title), color,
            esc(title), body_html, esc(close_id), color,
            "Got it" if en else "متوجه شدم", esc(close_id)))
@@ -32713,7 +32777,7 @@ def ensure_user_reg_password(app, conn, user, commit=True):
     only to the owning admin/reseller."""
     return _ensure_user_secret(
         app, conn, user, "reg_password_hash", "reg_password_enc",
-        lambda: secrets.token_urlsafe(9), commit=commit)
+        lambda: ''.join(secrets.choice('abcdefghjkmnpqrstuvwxyz23456789') for _ in range(8)), commit=commit)
 
 
 def mint_user_delivery_secrets(app, conn, user_id):
@@ -32766,7 +32830,8 @@ def regenerate_user_reg_password(app, conn, user):
     commit: without it the heartbeat hash cache could keep
     answering "unchanged" with the old register_secret until
     its 24h validity expired."""
-    raw = secrets.token_urlsafe(9)
+    raw = ''.join(secrets.choice(
+        'abcdefghjkmnpqrstuvwxyz23456789') for _ in range(8))
     conn.execute(
         "UPDATE node_users SET reg_password_hash=?,"
         "reg_password_enc=?,updated_at=? WHERE id=?",
@@ -33087,8 +33152,9 @@ def register_ip_form_html(req, token, current_ip, message="",
         html_out = re.sub(
             r'action="/sub/[^"]*/register-ip"', 'action="#"',
             html_out)
-        html_out = re.sub(r"<(button|input)\b",
-                          r"<\1 disabled", html_out)
+        html_out = re.sub(
+            r"<(button|input)(?![^>]*sub-popup-toggle)\b",
+            r"<\1 disabled", html_out)
         html_out = (
             '<p role="status" style="margin:8px 0">%s</p>'
             % esc("Sample preview — IP registration is "
@@ -35166,12 +35232,14 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         budget = min(_EXTERNAL_PROBE_RESOLVE_SECONDS,
                      deadline - time.monotonic())
         if budget <= 0:
-            raise OSError("external probe deadline exceeded")
+            raise OSError(
+                "external probe resolve deadline exceeded")
         if not _EXTERNAL_PROBE_RESOLVE_SLOTS.acquire(
                 blocking=False):
             # Too many hung resolvers already: fail as a leg
             # deadline instead of piling up another thread.
-            raise OSError("external probe deadline exceeded")
+            raise OSError(
+                "external probe resolve deadline exceeded")
         result = {}
 
         def _lookup():
@@ -35222,9 +35290,25 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         worker.start()
         worker.join(budget)
         if worker.is_alive():
-            raise OSError("external probe deadline exceeded")
+            result["error"] = OSError(
+                "external probe resolve deadline exceeded")
         if "error" in result:
-            raise result["error"]
+            exc = result["error"]
+            # Round 33: a resolver failure on the NODE leg is
+            # the panel's own resolver failing, not the node.
+            # With a verified fallback (standard ports only,
+            # enforced by the caller) dial that, exactly like
+            # the split-horizon answer above.
+            if allow_fallback and _fallback and (
+                    isinstance(exc, _socket.gaierror)
+                    or "resolve deadline" in str(exc)):
+                _fallback_note[name] = (
+                    "panel resolver failed for %s (%s); "
+                    "probed the node's verified public IP %s "
+                    "with SNI %s instead"
+                    % (name, exc, _fallback, name))
+                return [_fallback]
+            raise exc
         return result["ips"]
 
     def _read_full(sock, size, deadline):
@@ -35279,8 +35363,13 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             timer.cancel()
 
     def _is_deadline(exc):
-        return isinstance(exc, OSError) \
-            and str(exc) == "external probe deadline exceeded"
+        return isinstance(exc, OSError) and str(exc) in (
+            "external probe deadline exceeded",
+            "external probe resolve deadline exceeded")
+
+    def _is_resolve_deadline(exc):
+        return isinstance(exc, OSError) and str(exc) == \
+            "external probe resolve deadline exceeded"
 
     def _is_network_error(exc):
         """Transport-level failure that may become
@@ -35497,8 +35586,16 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         evidence for the node leg); a control that answered
         with a TLS/HTTP error -- or only hit our internal
         deadline -- likewise proves nothing."""
-        return control_exc is not None \
-            and _is_network_error(control_exc)
+        # Round 33: a control leg that cannot even resolve
+        # (gaierror / resolve deadline / non-public answer)
+        # proves the panel cannot verify -- inconclusive,
+        # never a definite node failure. Only a control that
+        # connected and answered TLS/HTTP proves egress.
+        return control_exc is not None and (
+            _is_network_error(control_exc)
+            or isinstance(control_exc, _socket.gaierror)
+            or _is_resolve_deadline(control_exc)
+            or "refusing non-public" in str(control_exc))
 
     _unverifiable = (
         " (custom port %d cannot be verified from this panel "
@@ -35666,6 +35763,8 @@ def _claim_external_probe(db_path, gid, snapshot, started_at):
     token = secrets.token_hex(16)
     now = int(time.time())
     conn = sqlite3.connect(db_path, timeout=10)
+    conn.execute("PRAGMA busy_timeout=10000")
+    conn.execute("PRAGMA synchronous=NORMAL")
     try:
         # Round 31: a claim_until implausibly far in the
         # future (over an hour; a real lease is 75s) can never
@@ -35691,6 +35790,8 @@ def _release_external_probe_claim(db_path, gid, token):
     if not token:
         return
     conn = sqlite3.connect(db_path, timeout=10)
+    conn.execute("PRAGMA busy_timeout=10000")
+    conn.execute("PRAGMA synchronous=NORMAL")
     try:
         conn.execute(
             "UPDATE gateways SET external_probe_claim_token='',"
@@ -35913,6 +36014,8 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
                             not probe_override_url}
                 if db_path and db_path != ":memory:":
                     conn = sqlite3.connect(db_path, timeout=10)
+                    conn.execute("PRAGMA busy_timeout=10000")
+                    conn.execute("PRAGMA synchronous=NORMAL")
                     conn.row_factory = sqlite3.Row
                     try:
                         _write_external_probe_verdict(
@@ -37035,8 +37138,8 @@ def handle_api_node_heartbeat(app, req, conn):
                 # cap 0 = uncapped (admin users): keep the
                 # node's list up to the 16-IP ceiling instead
                 # of truncating it to one address.
-                ips = reported_ips[:cap] if cap > 0 \
-                    else reported_ips[:16]
+                ips = reported_ips[-cap:] if cap > 0 \
+                    else reported_ips[-16:]
                 kept = []
                 for _ip in ips:
                     _owner = ip_owners.get((row[6], _ip))
@@ -41582,6 +41685,17 @@ def _dispatch_inner(app, req):
             conn.execute(
                 "PRAGMA busy_timeout=%d"
                 % min(1000, DB_BUSY_TIMEOUT_MS))
+        elif req.method == "POST" and (
+                re.fullmatch(r"/sub/[^/]+/register-ip",
+                             req.path or "")
+                or req.path == "/miniapp/api/sub/register-ip"):
+            # Round 33: dispatch replays this idempotent POST
+            # up to 4 times; cap each attempt's queueing so the
+            # total budget stays ~the old single 10s wait while
+            # landing between writers far more often.
+            conn.execute(
+                "PRAGMA busy_timeout=%d"
+                % min(2000, DB_BUSY_TIMEOUT_MS))
         # One batched settings read for the whole request shell
         # (was four separate SELECTs before routing even
         # started, on every request incl. login/status/heartbeat).
@@ -42447,9 +42561,18 @@ def dispatch(app, req):
     # database_busy for 30 minutes); eight short, jittered
     # attempts fit inside the node timeout and almost always
     # land between writers.
+    # Round 33: IP registration is idempotent (already/replaced
+    # verdicts, conflict check inside the write lock), so a
+    # locked-DB attempt may be replayed like login's internal
+    # retry -- a single attempt turned ordinary writer traffic
+    # into a buyer-visible 503 on the subscription page.
+    _register_ip_post = req.method == "POST" and (
+        re.fullmatch(r"/sub/[^/]+/register-ip", req.path or "")
+        or req.path == "/miniapp/api/sub/register-ip")
     attempts = 3 if req.method in ("GET", "HEAD") else \
         8 if req.path in ("/api/node/heartbeat",
-                          "/api/node/join") else 1
+                          "/api/node/join") else \
+        4 if _register_ip_post else 1
     for attempt in range(attempts):
         try:
             response = _dispatch_inner(app, req)
@@ -42473,7 +42596,8 @@ def dispatch(app, req):
                 # fresh attempt, not stay marked done.
                 req._session_refreshed = False
                 if req.path in ("/api/node/heartbeat",
-                                "/api/node/join"):
+                                "/api/node/join") or \
+                        _register_ip_post:
                     time.sleep(min(
                         0.8, 0.05 * (2 ** attempt))
                         + secrets.randbelow(100) / 1000.0)

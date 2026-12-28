@@ -405,6 +405,21 @@ var (
 		"*.codwarzone.com",
 		"callofdutywarzone.com",
 		"*.callofdutywarzone.com",
+		// CoD Mobile config/login plane (TiMi/Tencent): the
+		// game downloads its config from these before it can
+		// start; without them Wi-Fi users got a config
+		// download error while the request itself registered
+		// (round 33 live report).
+		"gcloud.qq.com",
+		"*.gcloud.qq.com",
+		"gcloudcs.com",
+		"*.gcloudcs.com",
+		"timi.qq.com",
+		"*.timi.qq.com",
+		"msdk.qq.com",
+		"*.msdk.qq.com",
+		"tpns.tencent.com",
+		"*.tpns.tencent.com",
 	}
 
 	// Supercell: Brawl Stars, Clash of Clans, Clash Royale, Squad Busters, Hay Day, Boom Beach, Supercell ID
