@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"path/filepath"
 	"testing"
 
@@ -23,6 +24,20 @@ func openCmdTestDB(t *testing.T) *database.DB {
 	}
 	t.Cleanup(func() { db.Close() })
 	return db
+}
+
+// freePanelPort picks a currently-free TCP port: a hardcoded
+// target port is busy on some CI runners (round 29 Quality Gate:
+// port_busy on a fixed port) and flakes the release.
+func freePanelPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
 }
 
 // TestPanelPortChangeCarriesTheSubscriptionCopy: the subscription record is
@@ -51,7 +66,8 @@ func TestPanelPortChangeCarriesTheSubscriptionCopy(t *testing.T) {
 	}
 
 	d := &daemonControl{db: db, settings: settings, subs: subs}
-	if err := d.ControlPersistPanelPort(48224); err != nil {
+	newPort := freePanelPort(t)
+	if err := d.ControlPersistPanelPort(newPort); err != nil {
 		t.Fatalf("ControlPersistPanelPort: %v", err)
 	}
 
@@ -62,19 +78,19 @@ func TestPanelPortChangeCarriesTheSubscriptionCopy(t *testing.T) {
 	if err := db.GetSetting("server", &storedServer); err != nil {
 		t.Fatalf("read server back: %v", err)
 	}
-	if storedServer.WebPort != 48224 {
-		t.Fatalf("stored panel port = %d, want 48224", storedServer.WebPort)
+	if storedServer.WebPort != newPort {
+		t.Fatalf("stored panel port = %d, want %d", storedServer.WebPort, newPort)
 	}
 	// The subscription copy followed — in memory and in the store.
-	if got := subs.GetPort(); got != 48224 {
+	if got := subs.GetPort(); got != newPort {
 		t.Fatalf("the subscription record's port copy stayed at %d — the next boot would bind a subscriber listener on the abandoned port", got)
 	}
 	var stored database.SubscriptionSettings
 	if err := db.GetSetting("subscription", &stored); err != nil {
 		t.Fatalf("read back: %v", err)
 	}
-	if stored.GetPort() != 48224 {
-		t.Fatalf("stored subscription port = %d, want 48224", stored.GetPort())
+	if stored.GetPort() != newPort {
+		t.Fatalf("stored subscription port = %d, want %d", stored.GetPort(), newPort)
 	}
 }
 
@@ -94,7 +110,8 @@ func TestPanelPortChangePreservesADeliberatePortalPort(t *testing.T) {
 	}
 
 	d := &daemonControl{db: db, settings: settings, subs: subs}
-	if err := d.ControlPersistPanelPort(48224); err != nil {
+	newPort := freePanelPort(t)
+	if err := d.ControlPersistPanelPort(newPort); err != nil {
 		t.Fatalf("ControlPersistPanelPort: %v", err)
 	}
 	if got := subs.GetPort(); got != 18443 {
