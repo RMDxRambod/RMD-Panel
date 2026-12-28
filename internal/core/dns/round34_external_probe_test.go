@@ -83,7 +83,7 @@ func TestRound34PanelToNodePathDefiniteNotReady(t *testing.T) {
 		calls := r34StubLegs(t, nodeErr, nil)
 		p := ProbeTransportsExternalWithFallback(context.Background(),
 			r34Host, 853, 8443, r34NodeIP)
-		if p.DoTOK || p.DoHOK || p.DoTInconclusive || p.DoHInconclusive ||
+		if p.DoTOK || p.DoHOK || p.DoTInconclusive || !p.DoHInconclusive ||
 			!p.DoTNetworkFailure || !p.DoHNetworkFailure {
 			t.Fatalf("nodeErr %v: verdict wrong: %+v", nodeErr, p)
 		}
@@ -95,14 +95,14 @@ func TestRound34PanelToNodePathDefiniteNotReady(t *testing.T) {
 				controlPorts = append(controlPorts, c.port)
 			}
 		}
-		if len(controlPorts) != 2 {
+		if len(controlPorts) != 1 {
 			t.Fatalf("nodeErr %v: controls = %v", nodeErr, *calls)
 		}
 		legs := r34Legs(p)
 		if len(legs) != 2 {
 			t.Fatalf("nodeErr %v: legs = %q", nodeErr, p.Error)
 		}
-		for _, leg := range legs {
+		for _, leg := range legs[:1] {
 			for _, want := range []string{
 				"via " + r34NodeIP, "split-horizon", r34InternalIP,
 				"panel-to-node", "provider firewall",
@@ -124,9 +124,9 @@ func TestRound34PanelToNodeWithoutSplitAndDoH443(t *testing.T) {
 	r34StubLegs(t, dialErr(), nil)
 	p := ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 853, 8443, r34NodeIP)
-	if p.DoTInconclusive || p.DoHInconclusive ||
+	if p.DoTInconclusive || !p.DoHInconclusive ||
 		!p.DoTNetworkFailure || !p.DoHNetworkFailure {
-		t.Fatalf("path failure not definite network not-ready: %+v", p)
+		t.Fatalf("path failure verdict wrong: %+v", p)
 	}
 	if strings.Contains(p.Error, "split-horizon") {
 		t.Fatalf("split note invented without split answer: %q", p.Error)

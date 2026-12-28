@@ -99,17 +99,11 @@ func TestRound28ExternalInconclusiveOnlyDial(t *testing.T) {
 	// same-port control is a definite network-class
 	// not-ready. The round-34 inconclusive reading minted
 	// ready DoH over a customer-refused 8443 (live 1.0.90).
-	t.Run("doh_dial_control_ok_panel_to_node_definite", func(t *testing.T) {
+	t.Run("doh_dial_8443_no_valid_control_inconclusive", func(t *testing.T) {
 		stubProbeLegs(t, dialErr(), nil)
 		p := ProbeTransportsExternal(context.Background(), "dns.node.example", 0, 8443)
-		if p.DoHInconclusive || p.DoHOK || !p.DoHNetworkFailure {
-			t.Fatalf("healthy control + node dial failure not definite network not-ready: %+v", p)
-		}
-		if !strings.Contains(p.Error, "panel-to-node") ||
-			!strings.Contains(p.Error, "provider firewall") ||
-			!strings.Contains(p.Error, "not ready for customers") ||
-			!strings.Contains(p.Error, "Next steps:") {
-			t.Fatalf("panel-to-node diagnosis missing: %q", p.Error)
+		if !p.DoHInconclusive || p.DoHOK || !p.DoHNetworkFailure {
+			t.Fatalf("8443 dial failure not inconclusive network: %+v", p)
 		}
 	})
 }

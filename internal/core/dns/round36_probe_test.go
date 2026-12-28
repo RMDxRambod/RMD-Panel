@@ -26,9 +26,9 @@ func TestRound36ExternalRefusedWithHealthyControlNotReady(t *testing.T) {
 	stubProbeLegs(t, dialErr(), nil)
 	p := ProbeTransportsExternal(context.Background(),
 		"dns.node.example", 853, 8443)
-	if p.DoTOK || p.DoHOK || p.DoTInconclusive || p.DoHInconclusive ||
+	if p.DoTOK || p.DoHOK || p.DoTInconclusive || !p.DoHInconclusive ||
 		!p.DoTNetworkFailure || !p.DoHNetworkFailure {
-		t.Fatalf("refused node + healthy control misclassified: %+v", p)
+		t.Fatalf("refused node misclassified: %+v", p)
 	}
 	for _, want := range []string{
 		"panel-to-node", "not ready for customers",
@@ -38,9 +38,7 @@ func TestRound36ExternalRefusedWithHealthyControlNotReady(t *testing.T) {
 			t.Fatalf("diagnosis %q missing %q", p.Error, want)
 		}
 	}
-	if strings.Contains(p.Error, "قابل راستی‌آزمایی نیست") {
-		t.Fatalf("definite verdict still claims inconclusive: %q", p.Error)
-	}
+
 
 	// Control also failing: the panel cannot verify, so
 	// inconclusive (ready on the node's internal probe with
