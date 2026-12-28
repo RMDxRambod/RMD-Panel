@@ -349,7 +349,8 @@ def ensure_tables(conn):
         "telegram_user_id TEXT NOT NULL, username TEXT NOT NULL"
         " DEFAULT '', csrf_hash TEXT NOT NULL,"
         "init_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL,"
-        "expires_at INTEGER NOT NULL)")
+        "expires_at INTEGER NOT NULL,"
+        "bot_token_hash TEXT NOT NULL DEFAULT '')")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS miniapp_idempotency ("
         "scope TEXT NOT NULL, telegram_user_id TEXT NOT NULL,"
@@ -377,6 +378,18 @@ def ensure_tables(conn):
                 ).fetchall()}
                 if column not in cols:
                     raise
+    scols = {row[1] for row in conn.execute(
+        "PRAGMA table_info(miniapp_sessions)").fetchall()}
+    if scols and "bot_token_hash" not in scols:
+        try:
+            conn.execute(
+                "ALTER TABLE miniapp_sessions ADD COLUMN "
+                "bot_token_hash TEXT NOT NULL DEFAULT ''")
+        except Exception:
+            scols = {row[1] for row in conn.execute(
+                "PRAGMA table_info(miniapp_sessions)").fetchall()}
+            if "bot_token_hash" not in scols:
+                raise
     # Retention/cap pruning deletes oldest-first by created_at;
     # without these it is a full scan on the claim path.
     conn.execute(
@@ -541,10 +554,11 @@ class MiniApp:
             conn.execute(
                 "INSERT INTO miniapp_sessions(token_hash,scope,"
                 "telegram_user_id,username,csrf_hash,init_hash,"
-                "created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)",
+                "created_at,expires_at,bot_token_hash) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
                 (_sha(token), self.scope, user["id"],
                  user["username"], _sha(csrf), user["hash"], now,
-                 now + SESSION_TTL))
+                 now + SESSION_TTL, _sha(settings["token"])))
             self.bot.get_user(conn, user["id"], user["username"])
             # Buyer language: a stored English choice wins, and an
             # English Telegram client seeds it (like the server
@@ -578,7 +592,17 @@ class MiniApp:
             "SELECT * FROM miniapp_sessions WHERE token_hash=? "
             "AND scope=?", (_sha(token), self.scope)).fetchone()
         now = self.app.now()
+        # Bind the session to the bot token that authenticated
+        # its initData (parity with the server panel): rotating
+        # or replacing the bot token must kill live sessions at
+        # once, not after the 12h absolute cap. Legacy rows
+        # without a fingerprint are rejected too.
+        settings = self.settings(conn)
+        bound = row["bot_token_hash"] if row is not None else ""
         if row is None or int(row["expires_at"]) <= now \
+                or not bound \
+                or not hmac.compare_digest(
+                    bound, _sha(settings["token"])) \
                 or not hmac.compare_digest(row["csrf_hash"],
                                            _sha(csrf)):
             raise MiniAppError("نشست منقضی شده است؛ مینی‌اپ را "

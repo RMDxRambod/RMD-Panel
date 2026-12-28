@@ -615,11 +615,13 @@ class Round19HostFrontTest(unittest.TestCase):
         self.assertIn("background:#2563eb", html)
         self.assertIn("color:%s" % master.on_accent_color("#2563eb"),
                       html)
-        # New prominent notice banner: id + role + tabindex/
-        # autofocus, then the clamped error colour in style.
+        # Round 32: the notice is a real fixed popup; the inline
+        # copy kept for after dismissal carries the clamped
+        # error colour in its style.
+        self.assertIn('id="ip-register-notice" role="alertdialog"',
+                      html)
         m = re.search(
-            r'id="ip-register-notice" role="alert" '
-            r'tabindex="-1" autofocus '
+            r'id="ip-register-notice-inline" role="alert" '
             r'style="color:(#[0-9a-f]{6});[^"]*'
             r'border:2px solid #[0-9a-f]{6}',
             html)

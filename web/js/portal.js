@@ -506,7 +506,7 @@
         if (secretEl) secretEl.value = '';
         // Fresh evidence, not the pre-registration snapshot.
         var testBtn = document.getElementById('dns-test-btn');
-        if (testBtn) runDNSTest(testBtn);
+        if (testBtn) runDNSTest(testBtn, true);
       })
       .catch(function () {
         registerError(msg('register-fail'));
@@ -567,7 +567,7 @@
     el.classList.toggle('is-gone', !text);
   }
 
-  function runDNSTest(btn) {
+  function runDNSTest(btn, quiet) {
     var url = btn.getAttribute('data-test');
     if (!url || btn.disabled || btn.getAttribute('aria-busy') === 'true') return;
     var card = document.getElementById('dns-test-card');
@@ -610,6 +610,13 @@
         var tr = document.getElementById('dns-test-transports');
         if (tr) tr.textContent = 'DoT: ' + (t.dot_ready ? '✓' : '—') + ' · DoH: ' + (t.doh_ready ? '✓' : '—');
         dnsTestError('');
+        // Clear verdict popup/toast: silently updating the card
+        // left the buyer unsure whether the test passed at all.
+        if (seen && !quiet) {
+          if (t.seen && !stale) showToast(seen.getAttribute('data-seen'), 'is-ok', 6000);
+          else if (t.seen) showToast(STR.dnsSeenStale, 'is-warn', 6000);
+          else showToast(seen.getAttribute('data-notseen'), 'is-warn', 6000);
+        }
       })
       .catch(function () {
         // Keep the old values, but say plainly they are old.

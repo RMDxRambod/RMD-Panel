@@ -3714,8 +3714,13 @@ def _secret_material(app, create=False):
             material = read_existing()
             break
         except SecretError:
-            if _attempt == 49 or not os.path.lexists(path) \
-                    or os.path.exists(path):
+            # Retry while the path exists at all: the winning
+            # worker may have linked the complete key between
+            # our ENOENT and this check, in which case the next
+            # read succeeds. (The old condition re-raised exactly
+            # then -- exists() true -- causing the spurious
+            # "broken link" 500 on concurrent first use.)
+            if _attempt == 49 or not os.path.lexists(path):
                 raise
             time.sleep(0.02)
     if material is not None:
@@ -22030,7 +22035,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.86"
+PANEL_VERSION = "1.0.87"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22898,11 +22903,21 @@ def _extract_update_zip(payload_or_path, staging, strip_prefix="",
                 if not name.startswith(strip_prefix):
                     continue
                 name = name[len(strip_prefix):]
+            # Re-check after stripping: "panel-host//tmp/x"
+            # passes the first check, then strips to "/tmp/x"
+            # and os.path.join would discard staging entirely.
+            if name.startswith("/") or ".." in name.split("/"):
+                continue
             if not name or name.split("/")[0] in _UPDATE_SKIP_DIRS:
                 continue
             if os.path.basename(name) == ".rmd-sync-journal.json":
                 continue
             target = os.path.join(staging, name)
+            _staging_abs = os.path.abspath(staging)
+            if os.path.commonpath(
+                    [_staging_abs, os.path.abspath(target)]) \
+                    != _staging_abs:
+                continue
             os.makedirs(os.path.dirname(target), exist_ok=True)
             if name.endswith("/"):
                 continue
@@ -31061,7 +31076,43 @@ def _sub_device_guide_html(en, primary="", secondary="",
                dns_line, items))
 
 
-def _dns_test_html(en, sub_token="", result=None, sample=False):
+def _sub_popup_html(en, popup_id, title, body_html, ok=True):
+    """Real buyer popup, CSS-only (no script): custom themes are
+    sandboxed without scripts, and after a form POST the page
+    reloads at the top -- a notice buried inside a card (or a
+    hidden tab panel) is exactly what the buyer missed live.
+    A fixed overlay is visible wherever the page lands; the
+    hidden checkbox + label dismisses it without any JS."""
+    color = ("#f59e0b" if ok == "warn"
+             else "#22c55e" if ok else "#ef4444")
+    close_id = popup_id + "-close"
+    return (
+        '<input type="checkbox" id="%s" class="sub-popup-toggle" '
+        'style="position:absolute;opacity:0;pointer-events:none">'
+        '<div class="sub-popup" id="%s" role="alertdialog" '
+        'aria-modal="true" aria-label="%s" '
+        'style="position:fixed;inset:0;z-index:9999;display:flex;'
+        'align-items:center;justify-content:center;padding:18px;'
+        'background:rgba(0,0,0,.62)">'
+        '<div style="max-width:440px;width:100%%;max-height:86vh;'
+        'overflow:auto;background:#10181a;color:#e8f0ec;'
+        'border:2px solid %s;border-radius:18px;padding:20px;'
+        'line-height:1.9;font-family:Vazirmatn,Tahoma,sans-serif;'
+        'box-shadow:0 18px 50px rgba(0,0,0,.5)">'
+        '<p style="margin:0 0 8px;font-size:17px;font-weight:800">'
+        '%s</p>%s'
+        '<label for="%s" style="display:block;text-align:center;'
+        'margin-top:16px;padding:12px;border-radius:12px;'
+        'background:%s;color:#06130a;font-weight:800;'
+        'cursor:pointer">%s</label></div></div>'
+        '<style>#%s:checked + .sub-popup{display:none}</style>'
+        % (esc(close_id), esc(popup_id), esc(title), color,
+           esc(title), body_html, esc(close_id), color,
+           "Got it" if en else "متوجه شدم", esc(close_id)))
+
+
+def _dns_test_html(en, sub_token="", result=None, sample=False,
+                   show_result=True):
     """DNS connection-test button + honest result block.
 
     The test only reports what the panel can actually see
@@ -31071,11 +31122,27 @@ def _dns_test_html(en, sub_token="", result=None, sample=False):
     error text; it never claims all phone traffic goes
     through this DNS."""
     result_html = ""
-    if result:
+    if result and show_result:
+        # The verdict must be unmissable: after the POST the page
+        # reloads at the top and this block sits far below (or in
+        # a hidden tab), so live the buyer saw no clear result.
+        # Show it as a popup, and keep the same text inline under
+        # the button for after the popup is dismissed.
         lines = "".join(
             "<li>%s</li>" % esc(line)
             for line in result.get("lines") or [])
-        result_html = (
+        # result["lines"] already carries the next steps.
+        body = ('<ul style="margin:6px 0;padding-inline-start:22px">'
+                '%s</ul><p style="margin:8px 0">%s</p>'
+                % (lines, esc(result.get("note") or "")))
+        result_html = _sub_popup_html(
+            en, "dns-test-result",
+            result.get("title") or
+            ("DNS connection test" if en else "نتیجهٔ تست اتصال DNS"),
+            body, ok=("warn" if result.get("verdict")
+                      == "seen_with_issues"
+                      else result.get("verdict") == "seen"))
+        result_html += (
             '<div class="guide-note" role="status">'
             '<p><b>%s</b></p><ul>%s</ul><p>%s</p></div>'
             % (esc(result.get("title") or ""), lines,
@@ -31111,7 +31178,7 @@ def _dns_test_html(en, sub_token="", result=None, sample=False):
 
 def _sub_guide_html(en, primary="", secondary="", guide=None,
                     sub_token="", dns_test=None, sample=False,
-                    no_password=False):
+                    no_password=False, dns_test_popup=True):
     """Simple step-by-step setup guide for buyers. No ports, no
     technical terms: register IP, copy DNS, enter it, restart, test."""
     guide = guide or {}
@@ -31130,7 +31197,8 @@ def _sub_guide_html(en, primary="", secondary="", guide=None,
                    "DNS این اشتراک هنوز تنظیم نشده است؛ به "
                    "پشتیبانی پیام بدهید و فعلاً DNS دستگاه را "
                    "عوض نکنید.",
-                   _dns_test_html(en, sub_token, dns_test, sample)
+                   _dns_test_html(en, sub_token, dns_test, sample,
+                                  show_result=dns_test_popup)
                    if sub_token or dns_test else ""))
     icons = {
         "ip": '<path d="M12 21s-7-5.5-7-11a7 7 0 1 1 14 0c0 5.5-7 11-7 11z"/><circle cx="12" cy="10" r="2.6"/>',
@@ -31272,7 +31340,8 @@ def _sub_guide_html(en, primary="", secondary="", guide=None,
             % ("راهنمای تنظیم، قدم‌به‌قدم" if not en else
                "Setup guide, step by step",
                steps, device_html, notes,
-               _dns_test_html(en, sub_token, dns_test, sample)
+               _dns_test_html(en, sub_token, dns_test, sample,
+                                  show_result=dns_test_popup)
                if sub_token or dns_test else ""))
 
 
@@ -31368,6 +31437,7 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
                       esc(reseller["bot_username"])))
     guide = _sub_guide_html(
         en, primary, secondary, guide=guide_data,
+        dns_test_popup=False,
         no_password=ip_register_no_password(conn))
     hero = (
         '<section class="hero" id="status">'
@@ -32878,17 +32948,27 @@ def register_ip_form_html(req, token, current_ip, message="",
 
     note = ""
     if message:
-        # Prominent notice (popup-style banner) so the buyer
-        # cannot miss whether registering/replacing worked.
+        # Real popup: after the POST the page reloads at the top
+        # and this form sits far below (or in a hidden tab), so a
+        # banner inside the card was missed live -- the buyer
+        # never saw whether registering/replacing worked. Keep
+        # the same text inline too, for after dismissal.
         _notice_color = "#22c55e" if ok else "#ef4444"
-        note = ('<div id="ip-register-notice" role="%s" '
-                'tabindex="-1" autofocus '
-                'style="%s;margin:10px 0;padding:13px 14px;'
-                'border:2px solid %s;border-radius:14px;'
-                'font-weight:800;line-height:1.9">%s</div>'
-                % ("status" if ok else "alert",
-                   msg_color(_notice_color), _notice_color,
-                   esc(message)))
+        note = _sub_popup_html(
+            en, "ip-register-notice",
+            ("IP registered" if en else "ثبت IP انجام شد")
+            if ok else
+            ("IP registration failed" if en
+             else "ثبت IP انجام نشد"),
+            '<p style="margin:0;font-weight:700">%s</p>'
+            % esc(message), ok=ok)
+        note += ('<div id="ip-register-notice-inline" role="%s" '
+                 'style="%s;margin:10px 0;padding:13px 14px;'
+                 'border:2px solid %s;border-radius:14px;'
+                 'font-weight:800;line-height:1.9">%s</div>'
+                 % ("status" if ok else "alert",
+                    msg_color(_notice_color), _notice_color,
+                    esc(message)))
     if not no_password and user is not None and \
             "reg_password_hash" in user.keys() and \
             not user["reg_password_hash"]:

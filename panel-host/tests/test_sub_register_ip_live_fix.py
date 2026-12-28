@@ -370,5 +370,48 @@ class SubscriptionLivePathTest(unittest.TestCase):
             self.assertNotIn(raw, resp["body"])
 
 
+class PopupNoticeTest(unittest.TestCase):
+    """Round 32 live: the register/replace notice and the DNS
+    test verdict were buried inside cards below the fold (or in
+    a hidden tab) after the POST reload, so the buyer saw
+    neither. Both must render as a real fixed popup, once."""
+
+    def test_register_notice_is_fixed_popup_once(self):
+        req = types.SimpleNamespace(lang="fa", ip=CLIENT_IP)
+        user = {"registered_ip": "203.0.113.1",
+                "max_clients": 1, "reg_password_hash": "x"}
+        html = panel.register_ip_form_html(
+            req, TOKEN, CLIENT_IP,
+            message="IP تازه ثبت شد و جایگزین قدیمی‌ترین IP شد.",
+            ok=True, user=user, no_password=True)
+        self.assertEqual(html.count('id="ip-register-notice"'), 1)
+        self.assertIn('role="alertdialog"', html)
+        self.assertIn("position:fixed", html)
+        self.assertIn('for="ip-register-notice-close"', html)
+        self.assertIn("متوجه شدم", html)
+        # The dismiss checkbox must not sit inside the register
+        # form, where a required control once blocked the POST.
+        parser = parse_forms(html)
+        reg = register_form(parser)
+        self.assertFalse(
+            [i for i in reg["inputs"]
+             if i.get("type") == "checkbox"])
+
+    def test_dns_test_result_is_fixed_popup_once(self):
+        result = {"verdict": "not_seen", "title": "هنوز دیده نشد",
+                  "lines": ["IP فعلی ثبت نشده است."],
+                  "next_steps": [], "note": "دوباره تست کن."}
+        html = panel._dns_test_html(False, TOKEN, result)
+        self.assertEqual(html.count('id="dns-test-result"'), 1)
+        self.assertIn('role="alertdialog"', html)
+        self.assertIn("position:fixed", html)
+        self.assertIn('for="dns-test-result-close"', html)
+        # Guide copy of the test block must not repeat the popup.
+        guide = panel._sub_guide_html(
+            False, NODE_IP, "", sub_token=TOKEN,
+            dns_test=result, dns_test_popup=False)
+        self.assertNotIn('id="dns-test-result"', guide)
+
+
 if __name__ == "__main__":
     unittest.main()
