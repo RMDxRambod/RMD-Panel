@@ -5205,6 +5205,15 @@ def create_order(conn, owner, offer, telegram_user_id,
             stock = 0
         if stock and offer_sold_count(conn, offer["id"]) >= stock:
             raise ProvisionError("ظرفیت این پلن تمام شده است.")
+        if renew_user_id:
+            _u = master.get_node_user(conn, renew_user_id)
+            if _u is None or str(
+                    _u["telegram_user_id"] or "") != str(
+                    telegram_user_id) or (
+                    (_u["reseller_id"] or MAIN) != owner
+                    and not (owner == MAIN
+                             and not _u["reseller_id"])):
+                raise ProvisionError("اشتراک پیدا نشد.")
         if offer["kind"] == "reseller":
             if renew_reseller_id:
                 # Ownership is checked at order creation, not
@@ -9807,14 +9816,15 @@ class DnsSalesBot:
                 "referral_percent", "wallet_user", "admin_add",
                 "report_group", "donate_url", "payg_display",
                 "payg_fixed", "payg_user", "payg_min",
-                "panel_min_balance", "panel_cap"}
+                "panel_min_balance", "panel_cap", "trial_days",
+                "panel_trial_days", "panel_trial_max_users"}
             blocked = sub in primary_only or (
                 sub == "set" and len(parts) > 3 and
                 (parts[3] in sensitive_set or
                  parts[3].startswith("panel_"))) or (
                 sub == "user" and len(parts) > 4 and
                 parts[4] in ("wallet", "panelwallet", "extend",
-                             "subtoggle"))
+                             "subtoggle", "paneltoggle"))
             if blocked:
                 conn.commit()
                 self.present(
@@ -12328,8 +12338,9 @@ class DnsSalesBot:
                 # identical receipt changes nothing. For a split
                 # order the wallet share was already deducted at
                 # creation, so a re-sent receipt deducts nothing.
-                if file_id and receipt_in_use(
+                if (file_id or text) and receipt_in_use(
                         conn, self.scope, file_id,
+                        receipt_text=text[:2000],
                         exclude_order_id=dup["id"]):
                     self.clear_session(conn, user_id)
                     conn.commit()
@@ -12362,9 +12373,11 @@ class DnsSalesBot:
                     conn.execute(
                         "UPDATE sales_orders SET receipt_file_id=?,"
                         "receipt_kind=?,receipt_text=?,"
+                        "receipt_text_hash=?,"
                         "receipt_submitted_at=?,updated_at=? "
-                        "WHERE id=?",
+                        "WHERE id=? AND status='pending'",
                         (file_id, kind, text[:2000],
+                         master.receipt_text_hash(text[:2000]),
                          self.app.now(), self.app.now(), dup["id"]))
                 order = get_order(conn, dup["id"])
             else:
@@ -13714,6 +13727,7 @@ class DnsSalesBot:
             sub = parts[2] if len(parts) > 2 else ""
             if sub == "mode" and len(parts) > 3 and \
                     self.scope == MAIN and \
+                    self.is_primary(settings, user_id) and \
                     parts[3] in SELL_MODES:
                 master.set_setting(conn, "dns_sales_sell_mode",
                                    parts[3])
@@ -13722,7 +13736,8 @@ class DnsSalesBot:
                 settings = settings_for(self.app, conn, self.scope)
                 self.show_admin(conn, settings, token, chat_id,
                                 lang, message_id)
-            elif sub == "pause" and len(parts) > 3:
+            elif sub == "pause" and len(parts) > 3 and \
+                    self.is_primary(settings, user_id):
                 if parts[3] == "dns":
                     if self.scope == MAIN:
                         cur = master.get_setting(

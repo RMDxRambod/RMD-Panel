@@ -213,7 +213,7 @@ func (e *firewallEnsurer) ensureUFW(ctx context.Context, ports []int, st *firewa
 }
 
 var ufwNumberedRe = regexp.MustCompile(
-	`^\[\s*\d+\]\s+(\S+)(?:\s+\(v6\))?\s+(ALLOW|DENY|REJECT|LIMIT)\s+(IN|OUT|FWD)\b`)
+	`^\[\s*\d+\]\s+(\S+)(?:\s+\(v6\))?\s+(ALLOW|DENY|REJECT|LIMIT)\s+(IN|OUT|FWD)\b\s*(.*)$`)
 
 // ufwToMatchesPort: the numbered rule's To column selects the
 // port ("853/tcp", "853", a range "8000:9000/tcp", or the
@@ -247,8 +247,14 @@ func ufwDenyBeforeAllow(numbered string, port int) bool {
 		v6 := strings.Contains(line, "(v6)")
 		switch m[2] {
 		case "ALLOW":
-			allowSeen[v6] = true
-		case "DENY", "REJECT":
+			// Round 40: only an unrestricted allow opens
+			// the port; a source-limited allow ahead of a
+			// deny does not.
+			from := strings.TrimSpace(m[4])
+			if from == "Anywhere" || from == "Anywhere (v6)" {
+				allowSeen[v6] = true
+			}
+		case "DENY", "REJECT", "LIMIT":
 			if !allowSeen[v6] {
 				return true
 			}

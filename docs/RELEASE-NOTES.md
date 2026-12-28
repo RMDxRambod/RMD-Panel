@@ -1,3 +1,16 @@
+# RMD PANEL v1.0.93
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.93
+
+- **دور چهلم ممیزی — ready دروغین DoH/DoT بسته شد**: «از این پنل قابل راستی‌آزمایی نیست» (inconclusive) دیگر ready نمی‌سازد و hostname/DoH URL تأییدشده تحویل نمی‌دهد؛ نام تنظیم‌شده با برچسب «تأیید بیرونی نشده» دیده می‌شود. کنترل DoH روی 8443 که endpoint واقعی نداشت حذف شد (کنترل فقط روی 443 معتبر است) و موفقیت از مسیر fallback آی‌پی نود هم دیگر «verified» نیست، چون رکورد عمومی hostname ثابت نشده است. پاسخ HTTP 401 هم موفقیت DoH حساب نمی‌شود.
+- **ربات فروش**: ادمین اضافه دیگر از مسیر صفحهٔ کاربر نمی‌تواند پنل نماینده را خاموش کند و حالت فروش/توقف و روزهای تست فقط دست ادمین اصلی است؛ رسید متنی اصلاح‌شده dedupe را دور نمی‌زند و یک رسید دو سفارش را تأمین نمی‌کند؛ سفارش تمدید اشتراک دیگری از همان ساخت سفارش رد می‌شود، نه بعد از پرداخت.
+- **فایروال نود**: قانون LIMIT و ALLOW محدود به منبع در ufw دیگر ensure را فریب نمی‌دهند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.93: round 40 audit — inconclusive external verification no longer mints DoH/DoT ready or a verified hostname/URL (configured values stay labelled unverified), the invalid DoH control on 8443 is gone (control only on 443), fallback-IP success is unverified, and HTTP 401 is not DoH success. Extra bot admins can no longer disable reseller panels via the user page or change sell mode/pause/trial settings; corrected text receipts cannot bypass dedupe; renewing another buyer's subscription is refused at order creation. ufw LIMIT and source-limited ALLOW no longer fool firewall ensure. The node install command is unchanged.
+
 # RMD PANEL v1.0.92
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

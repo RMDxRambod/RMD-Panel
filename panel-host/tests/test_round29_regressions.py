@@ -114,7 +114,7 @@ class ProbeUnitTest(unittest.TestCase):
              "1.1.1.1": refused})
         self.assertTrue(out["dot_inconclusive"], out)
         self.assertIn(("8.8.4.4", 853), calls)
-        self.assertIn(("1.1.1.1", 8443), calls)
+        self.assertNotIn(("1.1.1.1", 8443), calls)
 
     def test_deadline_never_inconclusive(self):
         deadline = OSError("external probe deadline exceeded")
@@ -129,7 +129,7 @@ class ProbeUnitTest(unittest.TestCase):
             {"8.8.8.8": refused, "8.8.4.4": deadline,
              "1.1.1.1": deadline})
         self.assertFalse(out["dot_inconclusive"], out)
-        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertTrue(out["doh_inconclusive"], out)
 
     def test_definite_error_wins_aggregation_any_order(self):
         refused = ConnectionRefusedError(111, "refused")

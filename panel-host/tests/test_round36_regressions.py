@@ -639,13 +639,13 @@ class ExternalProbeClassificationTest(Round36Base):
             self.assertFalse(out["dot_ok"], out)
             self.assertFalse(out["doh_ok"], out)
             self.assertFalse(out["dot_inconclusive"], out)
-            self.assertFalse(out["doh_inconclusive"], out)
+            self.assertTrue(out["doh_inconclusive"], out)
             # Network-class: hysteresis absorbs a transient.
             self.assertTrue(out["dot_network"], out)
             self.assertTrue(out["doh_network"], out)
+            self.assertIn("inconclusive", out["doh_error"])
             for label, port, error in (
-                    ("DoT", 853, out["dot_error"]),
-                    ("DoH", 8443, out["doh_error"])):
+                    ("DoT", 853, out["dot_error"]),):
                 self.assertIn(
                     "control %s probe on TCP %d succeeded"
                     % (label, port), error)
@@ -702,7 +702,7 @@ class ExternalProbeClassificationTest(Round36Base):
                 fallback_ip=NODE_IP)
         self.assertTrue(out["dot_inconclusive"], out)
         self.assertTrue(out["doh_inconclusive"], out)
-        self.assertIn("custom port", out["doh_error"])
+        self.assertIn("no valid same-port control", out["doh_error"])
 
     def _seed_gateway(self, conn, **overrides):
         from test_private_dns_1069 import CERT_OK, HOSTNAME

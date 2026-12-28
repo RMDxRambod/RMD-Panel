@@ -288,8 +288,8 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 		default:
 			out.CertStatus = service.CertStatusValid
 		}
-		out.DoTReady = certValid && gatewayDoTOnStandardPort(g) && boolOrDefault(g.DoTEnabled, true) && g.DoTRunning && g.DoTProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix()) && (g.ExternalDoTProbeOK || g.ExternalDoTInconclusive) && externalProbeFresh(g, time.Now().Unix())
-		out.DoHReady = certValid && boolOrDefault(g.DoHEnabled, true) && g.DoHRunning && g.DoHProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix()) && (g.ExternalDoHProbeOK || g.ExternalDoHInconclusive) && externalProbeFresh(g, time.Now().Unix())
+		out.DoTReady = certValid && gatewayDoTOnStandardPort(g) && boolOrDefault(g.DoTEnabled, true) && g.DoTRunning && g.DoTProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix()) && g.ExternalDoTProbeOK && externalProbeFresh(g, time.Now().Unix())
+		out.DoHReady = certValid && boolOrDefault(g.DoHEnabled, true) && g.DoHRunning && g.DoHProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix()) && g.ExternalDoHProbeOK && externalProbeFresh(g, time.Now().Unix())
 		// Round 29: ready on an inconclusive external check
 		// says so explicitly, in the contract itself.
 		switch {
@@ -325,7 +325,7 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 			if out.ExternalVerification == "" {
 				out.ExternalVerification = "panel_to_node_failed"
 			}
-			out.PanelEgressBlocked = externalProbeFresh(g, time.Now().Unix())
+			out.PanelEgressBlocked = externalProbeFresh(g, time.Now().Unix()) && (g.ExternalDoTInconclusive || g.ExternalDoHInconclusive)
 			out.Warning = "هشدار: نود سالم گزارش می‌دهد و نام میزبان تنظیم شده است، ولی تست اتصال این پنل به نود ناموفق بود و آماده‌بودن از اینجا تأیید نشده است؛ ممکن است از شبکهٔ مشتری کار کند. Warning: the node reports healthy and the hostname is set, but this panel's connection test to the node failed, so readiness is not verified from here; it may still work from the customer's network."
 		}
 		// Round 27: unprobed override never replaces a
@@ -333,7 +333,8 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 		if override := validDoHOverride(g.GuideDoHURL); override != "" && !out.DoHReady &&
 			!(resellerOwned && isMasterDomainHost(master, mustHostname(override))) &&
 			!(resellerOwned && mustHostname(override) == ws.rawResellerSubDomain(client)) {
-			out.DoHURL = override
+			out.DoHURLConfigured = override
+			out.DoHURLUnverified = true
 		} else if internalDoH {
 			dohPort := g.DoHPort
 			if dohPort < 1 || dohPort > 65535 {
@@ -457,7 +458,8 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 	}
 	if override := ws.publicDoHOverride(); override != "" && !out.DoHReady &&
 		!(resellerOwned && isMasterDomainHost(master, mustHostname(override))) {
-		out.DoHURL = override
+		out.DoHURLConfigured = override
+		out.DoHURLUnverified = true
 	} else if out.DoHReady {
 		out.DoHURL = dohURLForHost(host, ws.dohPort())
 	}

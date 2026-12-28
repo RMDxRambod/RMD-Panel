@@ -79,7 +79,7 @@ class GatewayGuideTest(unittest.TestCase):
             ({"acme_status": "issued:other.example.com"},
              "mismatch"),
             ({"acme_status": "issued"}, "unconfirmed"),
-            ({"acme_status": "requested"}, "requested"),
+            ({"acme_status": "requested", "transports_available": 0}, "requested"),
             ({"acme_status": "failed: rate limited"}, "failed"),
             ({"acme_status": "weird-raw-status"}, "unknown"),
             ({"cert_not_after": NOW - 1}, "expired"),
@@ -129,14 +129,15 @@ class GatewayGuideTest(unittest.TestCase):
         # ready rests on the node's fresh probe with a warning.
         guide = self.guide(external_dot_probe_ok=0,
                            external_dot_inconclusive=1)
-        self.assertTrue(guide["dot_ready"])
-        self.assertEqual(guide["private_dns_hostname"], HOSTNAME)
-        self.assertIn("راستی‌آزمایی خارجی", guide["private_dns_status"])
+        self.assertFalse(guide["dot_ready"])
+        self.assertEqual(guide["private_dns_hostname"], "")
+        self.assertEqual(guide["private_dns_hostname_configured"], HOSTNAME)
+        self.assertIn("تأیید نشده", guide["private_dns_status"])
         # Round 27: same for DoH (panel egress 8443 blocked).
         guide = self.guide(external_doh_probe_ok=0,
                            external_doh_inconclusive=1)
-        self.assertTrue(guide["doh_ready"])
-        self.assertIn("راستی‌آزمایی خارجی", guide["doh_status"])
+        self.assertFalse(guide["doh_ready"])
+        self.assertIn("تأیید نشده", guide["doh_status"])
         # Round 26: each transport status quotes only its own
         # probe error (live bug: DoH status quoted the DoT EOF
         # while DoH answered real queries). Round 31: that raw

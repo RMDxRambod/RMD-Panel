@@ -126,7 +126,7 @@ class ExternalProbeUnitTest(unittest.TestCase):
             ssl.SSLCertVerificationError(
                 "certificate verify failed"))
         self.assertTrue(out["dot_inconclusive"], out)
-        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertTrue(out["doh_inconclusive"], out)
 
 
 class Round28PanelTest(unittest.TestCase):

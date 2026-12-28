@@ -1024,7 +1024,9 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 		return v
 	}
 	if err == nil {
-		v := externalLegVerdict{ok: true}
+		// Round 40: fallback-IP success never verified the
+		// public hostname record: unverified, not ok.
+		v := externalLegVerdict{ok: note == "", inconclusive: note != ""}
 		if note != "" {
 			v.msg = fmt.Sprintf("external %s %s:%d%s: %s",
 				label, host, port, via, note)
@@ -1146,12 +1148,14 @@ func ProbeTransportsExternalWithFallback(ctx context.Context, host string, dotPo
 	} else if dohPort > 0 {
 		// 443 is a standard DoH port with a same-port control
 		// endpoint, exactly like 8443.
-		standard := dohPort == 8443 || dohPort == 443
+		// Round 40: cloudflare-dns.com only serves DoH on
+		// 443; an 8443 control proved nothing.
+		standard := dohPort == 443
 		var control func() error
 		if standard {
 			control = func() error {
 				return leg(func(c context.Context) error {
-					return getProbeDoH()(withoutProbeFallback(c), "cloudflare-dns.com", dohPort)
+					return getProbeDoH()(withoutProbeFallback(c), "cloudflare-dns.com", 443)
 				})
 			}
 		}

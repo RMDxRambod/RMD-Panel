@@ -18511,7 +18511,8 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         _gateway_field(gateway, "transports_hostname"))
     _available_proves_cert = bool(
         _transports_available and acme_valid
-        and _reported_host == acme_domain)
+        and _reported_host == acme_domain
+        and kind in ("empty", "pending", "requested"))
     cert_valid = bool(acme_valid and not domain_conflict
                       and (kind == "issued_same"
                            or _available_proves_cert)
@@ -18754,11 +18755,11 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                      and serving and not suppressed
                      and dot_port == 853
                      and probe_fresh and dot_probe_ok
-                     and ext_fresh and (ext_dot_ok or ext_dot_inc))
+                     and ext_fresh and ext_dot_ok)
     doh_ready = bool(cert_valid and doh_enabled and doh_running
                      and serving and not suppressed
                      and probe_fresh and doh_probe_ok
-                     and ext_fresh and (ext_doh_ok or ext_doh_inc))
+                     and ext_fresh and ext_doh_ok)
     # Round 37: live proof (direct IP+SNI test) showed the
     # node answering DoT/DoH from outside while this panel's
     # egress path to the node was filtered, and the buyer saw
@@ -18788,9 +18789,12 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
     panel_egress_blocked = bool(
         not suppressed and ext_fresh
         and (internal_dot_healthy or internal_doh_healthy)
+        and not (ext_dot_ok and ext_doh_ok)
         and any(tok in _ext_err_low for tok in (
             "local egress block", "outbound tcp",
-            "split-horizon", "panel-to-node")))
+            "control dot probe also failed",
+            "control doh probe also failed",
+            "cannot be verified from this panel")))
 
     def _transport_status(label, ready, enabled, running):
         if ready:
@@ -18881,9 +18885,9 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                      "است و نام میزبان Private DNS قابل تحویل "
                      "نیست؛ باید روی TCP 853 باشد." % dot_port))
         if not probe_fresh or not ext_fresh or not (
-                (dot_probe_ok and (ext_dot_ok or ext_dot_inc))
+                (dot_probe_ok and ext_dot_ok)
                 if "DoT" in label
-                else (doh_probe_ok and (ext_doh_ok or ext_doh_inc))):
+                else (doh_probe_ok and ext_doh_ok)):
             own_error = (dot_probe_error if "DoT" in label
                          else doh_probe_error)
             # Round 29: only freshness lapsed and there is no
@@ -18902,7 +18906,7 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                 # itself reports healthy, this panel's path
                 # to it failed; the hostname above may still
                 # work from the customer's network.
-                return ((("The node reports %s healthy and the "
+                return ((("Warning: the node reports %s healthy and the "
                           "hostname is configured, but this "
                           "panel's connection test to the node "
                           "(TCP %d) failed, so readiness is not "
@@ -18910,7 +18914,7 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                           "from your network; if it does not, "
                           "message support.") % (label, port))
                         if en else
-                        ("نود %s را سالم گزارش می‌دهد و نام "
+                        ("هشدار: نود %s را سالم گزارش می‌دهد و نام "
                          "میزبان تنظیم شده است، ولی تست "
                          "اتصال این پنل به نود (TCP %d) ناموفق "
                          "بود و آماده‌بودن از اینجا تأیید نشده "
@@ -22303,7 +22307,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.92"
+PANEL_VERSION = "1.0.93"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -37562,8 +37566,6 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                     if watchdog["fired"]:
                         raise OSError(
                             "external probe deadline exceeded")
-                    if resp.status == 401:
-                        return None  # token gate proves transport
                     if resp.status != 200 or len(body) < 12 \
                             or body[0:2] != query[0:2]:
                         raise OSError(
@@ -37606,7 +37608,7 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             or "refusing non-public" in str(control_exc))
 
     _unverifiable = (
-        " (custom port %d cannot be verified from this panel "
+        " (port %d has no valid same-port control and cannot be verified from this panel "
         "/ از این پنل قابل راستی‌آزمایی نیست, external %s "
         "verification inconclusive)")
 
@@ -37635,8 +37637,14 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         previously positive verdict.
         """
         if exc is None:
-            out[prefix + "_ok"] = True
             note = _leg(leg_key)["note"]
+            if note:
+                # Round 40: dialled only the fallback IP; the
+                # public hostname record was never verified,
+                # so this is unverified, never verified-ready.
+                out[prefix + "_inconclusive"] = True
+            else:
+                out[prefix + "_ok"] = True
             if note:
                 out[prefix + "_error"] = (
                     "external %s %s:%d%s: %s"
@@ -37734,8 +37742,8 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             _probe_doh(host, doh_port,
                        allow_fallback=doh_port in (8443, 443),
                        leg_key="doh", node_leg=True),
-            "doh", (8443, 443),
-            lambda: _probe_doh("cloudflare-dns.com", doh_port,
+            "doh", (443,),
+            lambda: _probe_doh("cloudflare-dns.com", 443,
                                leg_key="control-doh"))
     override = _valid_doh_override_url(override_url)
     if override:

@@ -228,8 +228,8 @@ class SplitHorizonProbeTest(unittest.TestCase):
                                   FakeConn):
             out = panel._external_transport_probe(
                 HOSTNAME, 8443, 853, fallback_ip=NODE_IP)
-        self.assertTrue(out["dot_ok"], out)
-        self.assertTrue(out["doh_ok"], out)
+        self.assertFalse(out["dot_ok"], out)
+        self.assertFalse(out["doh_ok"], out)
         self.assertEqual(dials, [(NODE_IP, 853),
                                  (NODE_IP, 8443)])
         # SNI/Host stay the hostname, not the fallback IP.

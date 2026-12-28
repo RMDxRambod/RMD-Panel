@@ -217,15 +217,15 @@ class PanelToNodePathTest(unittest.TestCase):
             self.assertFalse(out["dot_ok"], out)
             self.assertFalse(out["doh_ok"], out)
             self.assertFalse(out["dot_inconclusive"], out)
-            self.assertFalse(out["doh_inconclusive"], out)
+            self.assertTrue(out["doh_inconclusive"], out)
             self.assertTrue(out["dot_network"], out)
             self.assertTrue(out["doh_network"], out)
             # Controls really ran on the same ports and passed.
             self.assertIn((CONTROL_DOT_IP, 853), harness.calls)
-            self.assertIn((CONTROL_DOH_IP, 8443), harness.calls)
+            self.assertNotIn((CONTROL_DOH_IP, 8443), harness.calls)
             self.assertNotIn(INTERNAL_IP,
                              [c[0] for c in harness.calls])
-            for error in (out["dot_error"], out["doh_error"]):
+            for error in (out["dot_error"],):
                 self.assertIn("via " + NODE_IP, error)
                 self.assertIn("split-horizon", error)
                 self.assertIn("panel-to-node", error)
@@ -246,10 +246,10 @@ class PanelToNodePathTest(unittest.TestCase):
             (NODE_IP, 8443): TimeoutError("timed out")})
         out = harness.run(fallback_ip=NODE_IP)
         self.assertFalse(out["dot_inconclusive"], out)
-        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertTrue(out["doh_inconclusive"], out)
         self.assertTrue(out["dot_network"], out)
         self.assertTrue(out["doh_network"], out)
-        self.assertIn("panel-to-node", out["doh_error"])
+        self.assertIn("inconclusive", out["doh_error"])
         self.assertNotIn("split-horizon", out["doh_error"])
 
     def test_doh_443_fallback_and_path_definite(self):
@@ -291,7 +291,7 @@ class PanelToNodePathTest(unittest.TestCase):
             ("tls", CONTROL_DOH_IP, 8443): cert})
         out = harness.run(fallback_ip=NODE_IP)
         self.assertFalse(out["dot_inconclusive"], out)
-        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertTrue(out["doh_inconclusive"], out)
         self.assertIn("definite error", out["dot_error"])
 
     def test_deadline_never_path_inconclusive(self):
@@ -355,7 +355,7 @@ class PerLegNoteTest(unittest.TestCase):
         self.assertTrue(out["dot_ok"], out)
         self.assertEqual(out["dot_error"], "", out)
         self.assertIn("split-horizon", out["doh_error"])
-        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertTrue(out["doh_inconclusive"], out)
         self.assertTrue(out["doh_network"], out)
 
 
@@ -401,11 +401,15 @@ class ReadyOnInternalProbeTest(unittest.TestCase):
                 ("en", "Warning")):
             guide = panel.gateway_guide(
                 self._gateway(), now=NOW, lang=lang)
-            self.assertTrue(guide["dot_ready"], guide)
-            self.assertTrue(guide["doh_ready"], guide)
-            self.assertEqual(guide["private_dns_hostname"],
-                             HOSTNAME)
-            self.assertTrue(guide["doh_url"].endswith(
+            # Round 40: inconclusive is unverified, not ready.
+            self.assertFalse(guide["dot_ready"], guide)
+            self.assertFalse(guide["doh_ready"], guide)
+            self.assertEqual(guide["private_dns_hostname"], "")
+            self.assertEqual(
+                guide["private_dns_hostname_configured"], HOSTNAME)
+            self.assertTrue(guide["private_dns_hostname_unverified"])
+            self.assertEqual(guide["doh_url"], "")
+            self.assertTrue(guide["doh_url_configured"].endswith(
                 ":8443/dns-query"), guide)
             self.assertTrue(guide["dot_inconclusive"], guide)
             self.assertTrue(guide["doh_inconclusive"], guide)
