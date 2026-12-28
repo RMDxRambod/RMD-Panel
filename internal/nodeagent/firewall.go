@@ -28,8 +28,17 @@ import (
 // false "ready".
 
 type firewallStatus struct {
-	OK        bool     `json:"ok"`
-	Error     string   `json:"error,omitempty"`
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+	// Warning (round 31): a backend problem that did NOT keep
+	// the ports closed because another backend really opened
+	// them (live: `ufw status` exit 1 on the Turkey node while
+	// iptables had the ACCEPT at the chain head and check-host
+	// reached both ports — the hard error kept ready off
+	// forever). OK follows the real opening; the warning is
+	// persisted and reported so the broken backend is never
+	// silent.
+	Warning   string   `json:"warning,omitempty"`
 	Ports     []int    `json:"ports,omitempty"`
 	Backends  []string `json:"backends,omitempty"`
 	CheckedAt int64    `json:"checked_at"`
@@ -118,6 +127,22 @@ type firewallEnsurer struct {
 	lookPath func(string) (string, error)
 	euid     func() int
 	now      func() time.Time
+	// readFile + ufwConfPath (round 31): second detection
+	// source when `ufw status` itself fails. Test seams; nil
+	// readFile means the bounded real read.
+	readFile    func(string) ([]byte, error)
+	ufwConfPath string
+}
+
+func (e *firewallEnsurer) readUFWConf() ([]byte, error) {
+	path := e.ufwConfPath
+	if path == "" {
+		path = "/etc/ufw/ufw.conf"
+	}
+	if e.readFile != nil {
+		return e.readFile(path)
+	}
+	return readStateFileBounded(path, 64<<10)
 }
 
 func (e *firewallEnsurer) runCmd(ctx context.Context, name string, args ...string) (string, error) {
@@ -150,11 +175,13 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 	defer cancel()
 	ports, portsErr := cfg.transportPorts()
 	st := firewallStatus{Ports: ports, CheckedAt: e.now().Unix()}
+	var warnings []string
 	finish := func(err error) error {
 		st.OK = err == nil
 		if err != nil {
 			st.Error = err.Error()
 		}
+		st.Warning = strings.Join(warnings, "؛ ")
 		// Round 29: a status-write failure is never swallowed
 		// — claiming OK while the heartbeat keeps reporting
 		// the previous (failed) status is a false ready.
@@ -188,40 +215,23 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 	recordedInactive := []string{}
 
 	// --- ufw ---
+	// Round 31: a ufw problem (status exit 1, broken install,
+	// container without netfilter access, allow refused) is a
+	// WARNING when another backend really opened the ports —
+	// live on the Turkey node it was a permanent hard error
+	// while iptables had the ACCEPT at the chain head and the
+	// ports answered from outside, so ready never lit. It
+	// stays a hard error only when nothing else opened them.
+	ufwProblem := ""
 	if _, err := e.lookPath("ufw"); err == nil {
-		out, runErr := e.runCmd(ctx, "ufw", "status")
-		lower := strings.ToLower(out)
-		switch {
-		case runErr != nil:
-			errs = append(errs, fmt.Errorf("تشخیص وضعیت ufw ناموفق بود: %v (%s)؛ فعال/غیرفعال بودنش مشخص نیست و OK اعلام نمی‌شود", runErr, out))
-		case strings.Contains(lower, "status: active"):
-			ok := true
-			for _, p := range ports {
-				if _, err := e.runCmd(ctx, "ufw", "allow",
-					fmt.Sprintf("%d/tcp", p)); err != nil {
-					ok = false
-					errs = append(errs, fmt.Errorf(
-						"بازکردن TCP %d در ufw ناموفق بود: %v؛ دستی بزنید: sudo ufw allow %d/tcp",
-						p, err, p))
-				}
-			}
-			if ok {
-				st.Backends = append(st.Backends, "ufw")
-				activeOK++
-			}
-		case strings.Contains(lower, "status: inactive"):
-			// Record the rule for the day it is enabled; that
-			// alone opens nothing now.
-			for _, p := range ports {
-				if _, err := e.runCmd(ctx, "ufw", "allow", fmt.Sprintf("%d/tcp", p)); err != nil {
-					errs = append(errs, fmt.Errorf("ثبت قانون TCP %d در ufw غیرفعال ناموفق بود: %v", p, err))
-				}
-			}
-			st.Backends = append(st.Backends, "ufw (inactive, rule recorded)")
-			recordedInactive = append(recordedInactive, "ufw")
-		default:
-			errs = append(errs, fmt.Errorf("خروجی تشخیص ufw قابل فهم نبود (%q)؛ فعال/غیرفعال بودنش مشخص نیست و OK اعلام نمی‌شود", out))
+		opened, recorded, problem := e.ensureUFW(ctx, ports, &st)
+		if opened {
+			activeOK++
 		}
+		if recorded {
+			recordedInactive = append(recordedInactive, "ufw")
+		}
+		ufwProblem = problem
 	}
 
 	// --- firewalld ---
@@ -274,36 +284,52 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 			if _, err := e.lookPath(tool); err != nil {
 				continue
 			}
+			// Round 31: rule POSITION decides, not existence.
+			// `-C` said OK while an earlier DROP/REJECT (or a
+			// jump into a dropping user chain) sat in front of
+			// our ACCEPT and customers were refused. Read the
+			// chain order from `-S INPUT`; only an unrestricted
+			// ACCEPT ahead of every blocker counts as open,
+			// otherwise insert at the chain head. No flush, no
+			// policy change, no user rule is ever deleted.
+			listing, listErr := e.runCmd(ctx, tool, "--wait", "5", "-S", "INPUT")
+			if listErr != nil {
+				if tool == "ip6tables" && ip6Unsupported(listing) {
+					continue
+				}
+				errs = append(errs, fmt.Errorf(
+					"خواندن زنجیره INPUT در %s ناموفق بود: %v (%s)؛ ترتیب قوانین مشخص نیست و OK اعلام نمی‌شود؛ دستی بررسی کنید: sudo %s -S INPUT",
+					tool, listErr, truncateFirewallOut(listing), tool))
+				continue
+			}
 			ok := true
 			for _, p := range ports {
+				if iptablesPortOpen(listing, p) {
+					continue // unrestricted ACCEPT ahead of blockers
+				}
 				args := []string{"-p", "tcp", "--dport",
 					fmt.Sprint(p), "-m", "comment", "--comment",
 					"rmd-node-dot-doh", "-j", "ACCEPT"}
-				if _, err := e.runCmd(ctx, tool,
-					append([]string{"--wait", "5", "-C", "INPUT"}, args...)...); err == nil {
-					continue // exact rule already there
-				}
 				out, err := e.runCmd(ctx, tool,
 					append([]string{"--wait", "5", "-I", "INPUT", "1"}, args...)...)
 				if err != nil {
-					// xt_comment may be missing: retry without it.
+					// xt_comment may be missing: retry without it,
+					// still at the chain head (position is the fix).
 					plain := []string{"-p", "tcp", "--dport", fmt.Sprint(p), "-j", "ACCEPT"}
-					if _, err2 := e.runCmd(ctx, tool, append([]string{"--wait", "5", "-C", "INPUT"}, plain...)...); err2 == nil {
-						err = nil
-					} else if out2, err2 := e.runCmd(ctx, tool, append([]string{"--wait", "5", "-I", "INPUT", "1"}, plain...)...); err2 == nil {
+					if out2, err2 := e.runCmd(ctx, tool, append([]string{"--wait", "5", "-I", "INPUT", "1"}, plain...)...); err2 == nil {
 						err = nil
 					} else {
 						out, err = out2, err2
 					}
 				}
 				if err != nil {
-					if tool == "ip6tables" && (strings.Contains(strings.ToLower(out), "ipv6") || strings.Contains(strings.ToLower(out), "protocol not supported") || strings.Contains(strings.ToLower(out), "address family not supported")) {
+					if tool == "ip6tables" && ip6Unsupported(out) {
 						continue
 					}
 					ok = false
 					errs = append(errs, fmt.Errorf(
-						"بازکردن TCP %d در %s ناموفق بود: %v؛ دستی بزنید: sudo %s -I INPUT 1 -p tcp --dport %d -j ACCEPT",
-						p, tool, err, tool, p))
+						"بازکردن TCP %d در %s ناموفق بود: %v (%s)؛ دستی بزنید: sudo %s -I INPUT 1 -p tcp --dport %d -j ACCEPT",
+						p, tool, err, truncateFirewallOut(out), tool, p))
 				}
 			}
 			if ok {
@@ -366,12 +392,23 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 		}
 	}
 
+	if ufwProblem != "" {
+		if activeOK > 0 && len(errs) == 0 {
+			// Another backend really opened the ports (rule
+			// at the chain head); ufw stays an explicit
+			// warning, never a permanent hard error.
+			warnings = append(warnings, ufwProblem+
+				"؛ بااین‌حال بک‌اند دیگری قانون ACCEPT را سر chain زده و پورت‌ها بازند، پس وضعیت OK است و این فقط هشدار است")
+		} else {
+			errs = append([]error{fmt.Errorf("%s", ufwProblem)}, errs...)
+		}
+	}
 	if len(errs) > 0 {
 		return finish(errors.Join(errs...))
 	}
 	if activeOK == 0 {
 		if len(recordedInactive) > 0 {
-			return finish(fmt.Errorf("%s غیرفعال است و قانون فقط ثبت شد؛ ورودی TCP %s هنوز از این مسیر باز نشده است",
+			return finish(fmt.Errorf("%s غیرفعال است و قانون فقط ثبت شد؛ ورودی TCP %s هنوز از این مسیر باز نشده است؛ اگر فایروال ارائه‌دهنده فعال است همین پورت‌ها را همان‌جا باز کنید",
 				strings.Join(recordedInactive, " و "), joinPorts(ports)))
 		}
 		return finish(fmt.Errorf(
@@ -440,6 +477,7 @@ func nftInputChains(ruleset string) []nftChain {
 // (round 27), as do port sets and ranges containing the port.
 func nftRulePresent(ruleset string, ch nftChain, port int) bool {
 	inTable, inChain := false, false
+	policyDrop := false
 	for _, line := range strings.Split(ruleset, "\n") {
 		if m := nftTableRe.FindStringSubmatch(line); m != nil {
 			inTable = m[1] == ch.family && m[2] == ch.table
@@ -448,30 +486,68 @@ func nftRulePresent(ruleset string, ch nftChain, port int) bool {
 		}
 		if m := nftChainRe.FindStringSubmatch(line); m != nil {
 			inChain = inTable && m[1] == ch.chain
+			policyDrop = false
 			continue
 		}
 		if !inChain {
 			continue
 		}
 		rule := strings.TrimSpace(line)
-		if rule == "" || strings.HasPrefix(rule, "type ") || rule == "}" {
+		if strings.HasPrefix(rule, "type ") {
+			policyDrop = strings.Contains(rule, "policy drop")
 			continue
 		}
-		if !nftRuleMatchesPort(rule, port) {
+		if rule == "" || rule == "}" {
 			continue
 		}
-		// A drop/reject for this port anywhere before an
-		// unrestricted accept means the accept (if any later)
-		// does not reliably open the port: not present, the
-		// caller inserts at the chain head.
-		if nftRuleVerdict(rule) == "drop" || nftRuleVerdict(rule) == "reject" {
-			return false
-		}
-		if nftRuleVerdict(rule) == "accept" && nftAcceptUnrestricted(rule, port) {
+		// An unrestricted accept ahead of every blocker is
+		// the only "present" (round 29/31 ordering).
+		if nftRuleMatchesPort(rule, port) &&
+			nftRuleVerdict(rule) == "accept" &&
+			nftAcceptUnrestricted(rule, port) {
 			return true
+		}
+		// Blockers ahead of that accept (round 31): a
+		// drop/reject selecting this port, a GENERIC
+		// drop/reject with no dport selector at all, a
+		// jump/goto into another chain that may drop it
+		// (port-specific or generic), or return under a
+		// drop policy. Any of them means the accept (if
+		// any later) does not reliably open the port: not
+		// present, the caller inserts at the chain head.
+		// A rule selecting OTHER ports (dport present, not
+		// matching, negated or not) never blocks this one.
+		if nftRuleBlocksPort(rule, port, policyDrop) {
+			return false
 		}
 	}
 	return false
+}
+
+// nftRuleBlocksPort reports whether one nft rule, sitting
+// ahead of an accept for port, can keep the port closed.
+func nftRuleBlocksPort(rule string, port int, policyDrop bool) bool {
+	bare := nftCommentRe.ReplaceAllString(rule, "")
+	fields := strings.Fields(bare)
+	jump := false
+	for _, f := range fields {
+		if f == "jump" || f == "goto" {
+			jump = true
+		}
+	}
+	verdict := nftRuleVerdict(rule)
+	if verdict != "drop" && verdict != "reject" && !jump &&
+		!(policyDrop && verdict == "" && len(fields) > 0 &&
+			fields[len(fields)-1] == "return") {
+		return false
+	}
+	if nftRuleMatchesPort(rule, port) {
+		return true
+	}
+	// Generic blocker: no dport selector at all. A selector
+	// for other ports (including `tcp dport != 853 drop` and
+	// `udp dport 853 drop`) does not block this port.
+	return !strings.Contains(bare, "dport")
 }
 
 // nftRuleMatchesPort: the rule selects tcp dport == port

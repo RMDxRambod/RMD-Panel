@@ -266,7 +266,12 @@ func walletView(w *database.ResellerWallet, prices paygSettings) map[string]any 
 			"fixed_hourly":      prices.FixedHourly, "user_hourly": prices.UserHourly,
 			"min_charge": prices.MinCharge, "panel_min_balance": prices.PanelMinBalance,
 			"panel_duration_days": prices.PanelDurationDays, "panel_max_users": prices.PanelMaxUsers,
-			"panel_products": panelProductsOf(prices),
+			// Round 31: no panel_products here. The upstream
+			// panel-product catalogue is the master's shop
+			// (sold/renewed through the master bot, which reads
+			// enabledPanelProducts server-side); the reseller
+			// wallet view never rendered it and must not leak
+			// the upstream catalogue/prices to the reseller.
 		},
 	}
 }
@@ -1476,6 +1481,9 @@ func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resell
 	if err != nil {
 		return nil, err
 	}
+	if err := ws.validateManualClientIPs(ips); err != nil {
+		return nil, err
+	}
 	if len(ips) > 0 {
 		resellerClientIPMu.Lock()
 		defer resellerClientIPMu.Unlock()
@@ -1709,6 +1717,14 @@ var errPrivateClientIP = errors.New("IP باید IP عمومی اینترنت ب
 // another tenant's user stays invisible, only the conflict shows).
 var errDuplicateClientIP = errors.New("این IP قبلاً برای اشتراک دیگری ثبت شده است؛ اول از آن اشتراک حذفش کنید یا IP دیگری بگذارید")
 
+// Round 31 manual-IP refusals, each with its own clear Persian
+// reason: documentation/reserved/broadcast addresses, public
+// resolvers and the node's/panel's own address can never be the
+// buyer's source IP the node sees.
+var errReservedClientIP = errors.New("این IP قابل ثبت نیست؛ آدرس مستندات/رزرو/برودکست است و IP عمومی واقعی خریدار نیست")
+var errResolverClientIP = errors.New("این IP آدرس DNS عمومی است و IP خریدار نیست؛ IP عمومی اینترنت خریدار را وارد کنید")
+var errOwnNodeClientIP = errors.New("این IP آدرس خود نود/پنل است و IP خریدار نیست؛ IP عمومی اینترنت خریدار را وارد کنید")
+
 // resellerClientIPMu serialises manual-IP duplicate-check + save
 // across resellers (create and edit). Lock order: per-reseller cap
 // lock -> this mutex; nothing takes it the other way round.
@@ -1717,6 +1733,32 @@ var resellerClientIPMu sync.Mutex
 var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 var benchmarkingPrefix = netip.MustParsePrefix("198.18.0.0/15")
 
+// Documentation/reserved ranges (round 31): TEST-NET-1/2/3,
+// 2001:db8::/32, IETF special 192.0.0.0/24, deprecated 6to4 relay
+// 192.88.99.0/24, "this network" 0.0.0.0/8, reserved 240.0.0.0/4
+// (includes the 255.255.255.255 broadcast), discard 100::/64.
+var reservedClientIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("100::/64"),
+}
+
+func isReservedClientIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, prefix := range reservedClientIPPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 func isNonPublicClientIP(addr netip.Addr) bool {
 	addr = addr.Unmap()
 	return addr.IsPrivate() || addr.IsLoopback() ||
@@ -1724,6 +1766,49 @@ func isNonPublicClientIP(addr netip.Addr) bool {
 		addr.IsMulticast() || addr.IsUnspecified() ||
 		(addr.Is4() && (cgnatPrefix.Contains(addr) ||
 			benchmarkingPrefix.Contains(addr)))
+}
+
+// validateManualClientIPs refuses the panel's/node's own
+// addresses as a manually registered buyer IP (round 31): the
+// master public/secondary IP and every gateway's configured,
+// reported and guide addresses. Checked on create and edit,
+// before anything is saved.
+func (ws *WebServer) validateManualClientIPs(ips []string) error {
+	if len(ips) == 0 {
+		return nil
+	}
+	own := map[string]bool{}
+	add := func(v string) {
+		if addr, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(v), "[]")); err == nil {
+			own[addr.Unmap().String()] = true
+		}
+	}
+	if ws != nil && ws.settings != nil {
+		add(ws.settings.GetPublicIP())
+		add(ws.settings.GetSecondaryPublicIP())
+		if pub, _ := ws.settings.Endpoint(); pub != "" {
+			add(pub)
+		}
+	}
+	if ws != nil && ws.db != nil {
+		if gateways, err := ws.db.ListGateways(); err == nil {
+			for i := range gateways {
+				g := &gateways[i]
+				add(g.ServerIP)
+				add(g.LastReportedIP)
+				add(g.LastReportedSecondaryIP)
+				add(g.GuidePrimary)
+				add(g.GuideSecondary)
+				add(g.GuidePublicIP)
+			}
+		}
+	}
+	for _, ip := range ips {
+		if own[ip] {
+			return errOwnNodeClientIP
+		}
+	}
+	return nil
 }
 
 // normalizeIPDigits maps Persian/Arabic digits to ASCII (typed IPs
@@ -1754,6 +1839,12 @@ func normalizeClientIPs(in []string, cap int) ([]string, error) {
 			if err != nil || addr.Zone() != "" {
 				return nil, errInvalidClientIP
 			}
+			if isReservedClientIP(addr) {
+				return nil, errReservedClientIP
+			}
+			if isPublicResolver(addr.Unmap().String()) {
+				return nil, errResolverClientIP
+			}
 			if isNonPublicClientIP(addr) {
 				return nil, errPrivateClientIP
 			}
@@ -1778,6 +1869,9 @@ func normalizeClientIPs(in []string, cap int) ([]string, error) {
 func writeMutateClientErr(w http.ResponseWriter, err error) {
 	if errors.Is(err, errInvalidClientIP) ||
 		errors.Is(err, errPrivateClientIP) ||
+		errors.Is(err, errReservedClientIP) ||
+		errors.Is(err, errResolverClientIP) ||
+		errors.Is(err, errOwnNodeClientIP) ||
 		errors.Is(err, errDuplicateClientIP) {
 		httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -2067,6 +2161,9 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 		if present("allowed_ips") {
 			ips, err := normalizeClientIPs(
 				in.AllowedIPs, in.effectiveMaxClients())
+			if err == nil {
+				err = ws.validateManualClientIPs(ips)
+			}
 			if err != nil {
 				writeMutateClientErr(w, err)
 				return

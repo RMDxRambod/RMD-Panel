@@ -164,9 +164,13 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 	externalProbeMu.Unlock()
 	// Round 28: probe only the active transport(s).
 	dotPort, dohPort := externalProbePorts(g)
-	// Round 31 split-horizon fallback: this gateway's verified
-	// public address from its authenticated heartbeat record.
-	fallbackIP := g.ServerIP
+	// Round 31 split-horizon fallback: the node's own
+	// heartbeat-reported public address (LastReportedIP) is
+	// the verified one; the admin-entered ServerIP is only a
+	// fallback when the node has never reported (it can be
+	// stale or simply wrong, and probing it proved nothing
+	// about this node).
+	fallbackIP := externalProbeFallbackIP(g)
 	go func(id, host string, dotPort, dohPort int) {
 		defer func() {
 			externalProbeMu.Lock()
@@ -190,10 +194,11 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 		curDoT, curDoH := externalProbePorts(cur)
 		if curDoH != dohPort || curDoT != dotPort ||
 			cur.CertNotAfter != g.CertNotAfter ||
-			cur.ServerIP != fallbackIP {
-			// ServerIP included (round 31): the verdict may
+			externalProbeFallbackIP(cur) != fallbackIP {
+			// Fallback IP included (round 31): the verdict may
 			// have been probed at that verified IP when the
-			// panel resolver answered split-horizon.
+			// panel resolver answered split-horizon; a changed
+			// heartbeat address makes it stale.
 			return
 		}
 		applyExternalProbeVerdict(cur, probe, dotPort, dohPort)
@@ -204,4 +209,17 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 			log.Printf("[Node] external transport probe verdict for gateway %s could not be saved: %v", id, err)
 		}
 	}(g.ID, host, dotPort, dohPort)
+}
+
+// externalProbeFallbackIP resolves the split-horizon fallback
+// address: LastReportedIP (authenticated heartbeat) first,
+// admin ServerIP only when the node never reported one.
+func externalProbeFallbackIP(g *database.Gateway) string {
+	if g == nil {
+		return ""
+	}
+	if ip := strings.TrimSpace(g.LastReportedIP); ip != "" {
+		return ip
+	}
+	return strings.TrimSpace(g.ServerIP)
 }

@@ -69,16 +69,19 @@ func TestRound29FirewallDetectionErrorExplicit(t *testing.T) {
 		outputs: map[string]string{},
 	}
 	cfg := firewallTestConfig(t)
-	err := firewallTestEnsurer(f).ensure(context.Background(), cfg)
-	if err == nil || !strings.Contains(err.Error(), "تشخیص وضعیت ufw") {
-		t.Fatalf("detection failure not explicit: %v", err)
+	// Round 31 (Turkey node live): ufw status exit 1 while
+	// iptables really opened the ports is OK with an explicit
+	// warning naming the ufw problem, not a permanent hard
+	// error. Other backends are still applied.
+	if err := firewallTestEnsurer(f).ensure(context.Background(), cfg); err != nil {
+		t.Fatalf("ufw detection failure with iptables open must be OK+warning: %v", err)
 	}
-	// Other backends still applied; overall not OK.
 	if !strings.Contains(strings.Join(f.calls, "\n"), "iptables") {
 		t.Fatalf("iptables not applied after ufw detection error: %v", f.calls)
 	}
-	if st := cfg.loadFirewallStatus(); st.OK {
-		t.Fatalf("status OK despite detection error: %+v", st)
+	st := cfg.loadFirewallStatus()
+	if !st.OK || !strings.Contains(st.Warning, "تشخیص وضعیت ufw") {
+		t.Fatalf("status = %+v, want OK with explicit ufw warning", st)
 	}
 	// firewalld detection garbage is explicit too.
 	f2 := &fakeFirewall{
@@ -408,11 +411,25 @@ func TestRound29UpdateHealthGate(t *testing.T) {
 	if !a2.localHealthOK(context.Background(), serving(&fresh)) {
 		t.Fatal("fresh probe verdict did not satisfy health gate")
 	}
-	// Enabled+cert but not running: unhealthy.
+	// Round 31 gate order: Running=false here only means the
+	// PUBLIC probe was refused (TransportsState folds it in);
+	// the local listener answers with a valid certificate, so
+	// the update is healthy — the public verdict must not
+	// roll back a good binary.
 	down := *active
-	down.DoTRunning = false
-	if a.localHealthOK(context.Background(), serving(&down)) {
-		t.Fatal("enabled DoT not running read healthy")
+	down.DoTRunning, down.DoHRunning = false, false
+	down.DoTProbeOK, down.DoHProbeOK, down.ProbeCheckedAt = false, false, now
+	if !a.localHealthOK(context.Background(), serving(&down)) {
+		t.Fatal("local handshake healthy but public-probe refusal vetoed update health")
+	}
+	// Enabled+cert but the local listener really is dead:
+	// unhealthy, Running flag or not.
+	deadTLS := &stagedUpdateApplier{cfg: &InstanceConfig{DataDir: cfg.DataDir,
+		BindIP: "127.0.0.1", DNSPort: dnsPort,
+		TLS: &TLSConfig{DoTPort: freeUDPPort(t), DoHPort: dohPort}},
+		now: time.Now, healthRootCAs: pool}
+	if deadTLS.localHealthOK(context.Background(), serving(&down)) {
+		t.Fatal("dead local DoT listener read healthy")
 	}
 	// Transports off: exempt (DNS still answers).
 	off := *active

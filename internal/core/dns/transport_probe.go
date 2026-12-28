@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -196,6 +197,89 @@ func setProbeLegs(dot, doh func(context.Context, string, int) error) {
 	probeLegsMu.Lock()
 	probeDoTFn, probeDoHFn = dot, doh
 	probeLegsMu.Unlock()
+}
+
+// Local (NAT/no-hairpin) probe legs, round 31: dial the
+// node's own listener address directly with SNI = hostname
+// and a real DNS question. Vars for deterministic tests.
+var (
+	probeLocalDoTFn = probeLocalDoT
+	probeLocalDoHFn = probeLocalDoH
+)
+
+func getProbeLocalLeg(doh bool) func(context.Context, string, net.IP, int, *x509.CertPool) error {
+	probeLegsMu.RLock()
+	defer probeLegsMu.RUnlock()
+	if doh {
+		return probeLocalDoHFn
+	}
+	return probeLocalDoTFn
+}
+
+func setProbeLocalLegs(dot, doh func(context.Context, string, net.IP, int, *x509.CertPool) error) {
+	probeLegsMu.Lock()
+	probeLocalDoTFn, probeLocalDoHFn = dot, doh
+	probeLegsMu.Unlock()
+}
+
+func probeLocalDoT(ctx context.Context, host string, ip net.IP, port int, roots *x509.CertPool) error {
+	req, raw, err := probeQuery()
+	if err != nil {
+		return stageErr(probeStageDNS, err)
+	}
+	return probeDoTAddr(ctx, host, ip, port, req, raw, roots)
+}
+
+func probeLocalDoH(ctx context.Context, host string, ip net.IP, port int, roots *x509.CertPool) error {
+	req, raw, err := probeQuery()
+	if err != nil {
+		return stageErr(probeStageDNS, err)
+	}
+	return probeDoHAddr(ctx, host, ip, port, req, raw, roots)
+}
+
+// localProbeCandidates: where this server's own listeners
+// actually are — the specific bind address first (a listener
+// bound only there does not answer on loopback), then
+// loopback for a wildcard bind.
+func localProbeCandidates(bindHost string) []net.IP {
+	var out []net.IP
+	seen := map[string]bool{}
+	add := func(ip net.IP) {
+		if ip != nil && !seen[ip.String()] {
+			seen[ip.String()] = true
+			out = append(out, ip)
+		}
+	}
+	if ip := net.ParseIP(strings.TrimSpace(bindHost)); ip != nil &&
+		!ip.IsUnspecified() {
+		add(ip)
+	}
+	add(net.ParseIP("127.0.0.1"))
+	add(net.ParseIP("::1"))
+	return out
+}
+
+// probeLocalTransport proves the local listener itself: TLS
+// with SNI = hostname (certificate verified) plus a real DNS
+// question/answer, at the bind/loopback address.
+func (s *Server) probeLocalTransport(ctx context.Context, host, bindHost string, port int, doh bool) (net.IP, error) {
+	fn := getProbeLocalLeg(doh)
+	var lastErr error
+	for _, ip := range localProbeCandidates(bindHost) {
+		if err := fn(ctx, host, ip, port, s.probeRootCAs); err == nil {
+			return ip, nil
+		} else {
+			lastErr = err
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no local listener address to probe")
+	}
+	return nil, lastErr
 }
 
 // probeLookupIP is the resolver seam (round 31) so split-horizon
@@ -460,7 +544,7 @@ func probeDoT(ctx context.Context, host string, port int) error {
 	// conclusive failure on any address outranks dial failures.
 	var lastDial, firstConclusive error
 	for _, ip := range ips {
-		err := probeDoTAddr(ctx, host, ip, port, req, raw)
+		err := probeDoTAddr(ctx, host, ip, port, req, raw, nil)
 		if err == nil {
 			return nil
 		}
@@ -473,7 +557,7 @@ func probeDoT(ctx context.Context, host string, port int) error {
 	return aggregateProbeErr(lastDial, firstConclusive)
 }
 
-func probeDoTAddr(ctx context.Context, host string, ip net.IP, port int, req *dns.Msg, raw []byte) error {
+func probeDoTAddr(ctx context.Context, host string, ip net.IP, port int, req *dns.Msg, raw []byte, roots *x509.CertPool) error {
 	// Round 28: dial TCP and handshake separately so the failure
 	// stage is known — only a connect failure may read
 	// inconclusive; a TLS failure after a successful connect is
@@ -488,7 +572,7 @@ func probeDoTAddr(ctx context.Context, host string, ip net.IP, port int, req *dn
 		deadline = d
 	}
 	_ = rawConn.SetDeadline(deadline)
-	conn := tls.Client(rawConn, &tls.Config{ServerName: host, NextProtos: []string{alpnDoT}, MinVersion: tls.VersionTLS12})
+	conn := tls.Client(rawConn, &tls.Config{ServerName: host, NextProtos: []string{alpnDoT}, MinVersion: tls.VersionTLS12, RootCAs: roots})
 	if err := conn.HandshakeContext(ctx); err != nil {
 		_ = rawConn.Close()
 		return stageErr(probeStageTLS, err)
@@ -527,7 +611,7 @@ func probeDoH(ctx context.Context, host string, port int) error {
 	}
 	var lastDial, firstConclusive error
 	for _, ip := range ips {
-		err := probeDoHAddr(ctx, host, ip, port, req, raw)
+		err := probeDoHAddr(ctx, host, ip, port, req, raw, nil)
 		if err == nil {
 			return nil
 		}
@@ -540,7 +624,7 @@ func probeDoH(ctx context.Context, host string, port int) error {
 	return aggregateProbeErr(lastDial, firstConclusive)
 }
 
-func probeDoHAddr(ctx context.Context, host string, ip net.IP, port int, req *dns.Msg, raw []byte) error {
+func probeDoHAddr(ctx context.Context, host string, ip net.IP, port int, req *dns.Msg, raw []byte, roots *x509.CertPool) error {
 	pinned := net.JoinHostPort(ip.String(), strconv.Itoa(port))
 	transport := &http.Transport{
 		// Round 28: dial + handshake by hand so a connect
@@ -552,7 +636,7 @@ func probeDoHAddr(ctx context.Context, host string, ip net.IP, port int, req *dn
 			if err != nil {
 				return nil, stageErr(probeStageDial, err)
 			}
-			tlsConn := tls.Client(rawConn, &tls.Config{ServerName: host, NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12})
+			tlsConn := tls.Client(rawConn, &tls.Config{ServerName: host, NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12, RootCAs: roots})
 			if err := tlsConn.HandshakeContext(ctx); err != nil {
 				_ = rawConn.Close()
 				return nil, stageErr(probeStageTLS, err)
@@ -772,7 +856,7 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 	s.tlsMu.Unlock()
 
 	probe := TransportProbe{Hostname: host}
-	var errs []string
+	var errs, notes []string
 	if !running {
 		probe.Error = "DNS server is not running"
 	} else if host == "" {
@@ -787,55 +871,83 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 			defer cancel()
 			return fn(lctx)
 		}
-		if dotWanted && dotPort > 0 && !probePortAllowed(dotPort) {
-			errs = append(errs, fmt.Sprintf("DoT %s:%d: refusing to probe a sensitive/non-transport port", host, dotPort))
-		} else if dotWanted && dotPort > 0 {
-			// Round 31: own public bind address is the
-			// split-horizon fallback (vetted public inside
-			// withProbeFallback; 0.0.0.0/private = absent).
+		// runLeg is one transport's internal verdict.
+		// Round 31 NAT/no-hairpin: when the PUBLIC dial fails
+		// at the network stage but the local listener (bind /
+		// loopback address, SNI = hostname, real DNS answer)
+		// is healthy, the internal verdict is ok with an
+		// explicit note — a node behind NAT whose router will
+		// not hairpin its own public address otherwise never
+		// read ready internally. Public reachability remains
+		// the panel external probe's proof, never this one's.
+		// Resolve/TLS/certificate/DNS failures stay hard: the
+		// local leg is not consulted for them.
+		runLeg := func(name string, doh bool, port int,
+			fn func(context.Context, string, int) error) (ok, networkFailure bool) {
+			// Own public bind address is the split-horizon
+			// fallback (vetted public inside withProbeFallback;
+			// 0.0.0.0/private = absent).
 			note := ""
-			if err := leg(func(c context.Context) error {
-				return getProbeDoT()(withProbeFallback(c, bindHost, &note), host, dotPort)
-			}); err != nil {
-				// Round 29: dial/connect failure is the
-				// hysteresis-eligible network kind;
-				// resolve/TLS/certificate/DNS is hard.
-				probe.DoTNetworkFailure = isDialProbeError(err)
-				msg := fmt.Sprintf("DoT %s:%d: %v", host, dotPort, err)
+			err := leg(func(c context.Context) error {
+				return fn(withProbeFallback(c, bindHost, &note), host, port)
+			})
+			if err == nil {
+				if note != "" {
+					notes = append(notes, fmt.Sprintf("%s %s:%d: %s", name, host, port, note))
+				}
+				return true, false
+			}
+			if isDialProbeError(err) {
+				var localIP net.IP
+				var localErr error
+				_ = leg(func(c context.Context) error {
+					localIP, localErr = s.probeLocalTransport(c, host, bindHost, port, doh)
+					return nil
+				})
+				if localErr == nil {
+					notes = append(notes, fmt.Sprintf(
+						"%s %s:%d: public dial failed (%v); local listener at %s answered with SNI %s and a real DNS answer — internal verdict ok (NAT without hairpin possible); public reachability is proven by the panel external probe, not this internal check",
+						name, host, port, err,
+						net.JoinHostPort(localIP.String(), strconv.Itoa(port)), host))
+					if note != "" {
+						notes = append(notes, fmt.Sprintf("%s %s:%d: %s", name, host, port, note))
+					}
+					return true, false
+				}
+				msg := fmt.Sprintf("%s %s:%d: %v (local listener check also failed: %v)",
+					name, host, port, err, localErr)
 				if note != "" {
 					msg += " (" + note + ")"
 				}
 				errs = append(errs, msg)
-			} else {
-				probe.DoTOK = true
-				if note != "" {
-					errs = append(errs, fmt.Sprintf("DoT %s:%d: %s", host, dotPort, note))
-				}
+				// Round 29: dial/connect failure is the
+				// hysteresis-eligible network kind.
+				return false, true
 			}
+			msg := fmt.Sprintf("%s %s:%d: %v", name, host, port, err)
+			if note != "" {
+				msg += " (" + note + ")"
+			}
+			errs = append(errs, msg)
+			return false, false
+		}
+		if dotWanted && dotPort > 0 && !probePortAllowed(dotPort) {
+			errs = append(errs, fmt.Sprintf("DoT %s:%d: refusing to probe a sensitive/non-transport port", host, dotPort))
+		} else if dotWanted && dotPort > 0 {
+			probe.DoTOK, probe.DoTNetworkFailure =
+				runLeg("DoT", false, dotPort, getProbeDoT())
 		}
 		if dohWanted && dohPort > 0 && !probePortAllowed(dohPort) {
 			errs = append(errs, fmt.Sprintf("DoH %s:%d: refusing to probe a sensitive/non-transport port", host, dohPort))
 		} else if dohWanted && dohPort > 0 {
-			note := ""
-			if err := leg(func(c context.Context) error {
-				return getProbeDoH()(withProbeFallback(c, bindHost, &note), host, dohPort)
-			}); err != nil {
-				probe.DoHNetworkFailure = isDialProbeError(err)
-				msg := fmt.Sprintf("DoH %s:%d: %v", host, dohPort, err)
-				if note != "" {
-					msg += " (" + note + ")"
-				}
-				errs = append(errs, msg)
-			} else {
-				probe.DoHOK = true
-				if note != "" {
-					errs = append(errs, fmt.Sprintf("DoH %s:%d: %s", host, dohPort, note))
-				}
-			}
+			probe.DoHOK, probe.DoHNetworkFailure =
+				runLeg("DoH", true, dohPort, getProbeDoH())
 		}
 		if len(errs) > 0 {
-			probe.Error = strings.Join(errs, "; ") +
+			probe.Error = strings.Join(append(errs, notes...), "; ") +
 				" (listener may be bound locally but unreachable publicly: check firewall/provider rules for TCP 853/8443 and the hostname A record)"
+		} else if len(notes) > 0 {
+			probe.Error = strings.Join(notes, "; ")
 		}
 	}
 	probe.CheckedAt = time.Now().Unix()
@@ -874,7 +986,7 @@ func (s *Server) startTransportProbeLoop() {
 				return
 			case <-timer.C:
 				// Round 28: parent budget covers both legs' separate budgets.
-				probeCtx, probeCancel := context.WithTimeout(ctx, 2*transportProbeLegTimeout.get()+3*time.Second)
+				probeCtx, probeCancel := context.WithTimeout(ctx, 4*transportProbeLegTimeout.get()+3*time.Second)
 				s.ProbeTransports(probeCtx)
 				probeCancel()
 				timer.Reset(transportProbeInterval)
@@ -904,7 +1016,7 @@ func (s *Server) KickTransportProbe() { s.kickTransportProbe() }
 func (s *Server) kickTransportProbe() {
 	go func() {
 		time.Sleep(500 * time.Millisecond)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*transportProbeLegTimeout.get()+3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 4*transportProbeLegTimeout.get()+3*time.Second)
 		defer cancel()
 		s.ProbeTransports(ctx)
 	}()

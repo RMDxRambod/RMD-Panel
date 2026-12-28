@@ -223,14 +223,13 @@ class Fixes1030Test(unittest.TestCase):
             pair({"domain": "  gw.example.com  ",
                   "server_ip": "203.0.113.5",
                   "last_reported_ip": "198.51.100.7"}),
-            # Different proven address of the SAME gateway is
-            # the Secondary (server vs last reported).
-            ("203.0.113.5", "198.51.100.7"))
+            # Round 31: single DNS everywhere, second empty.
+            ("203.0.113.5", ""))
         self.assertEqual(
             pair({"domain": "   ",
                   "server_ip": " 203.0.113.5 ",
                   "last_reported_ip": "198.51.100.7"}),
-            ("203.0.113.5", "198.51.100.7"))
+            ("203.0.113.5", ""))
         self.assertEqual(
             pair({"domain": " ", "server_ip": None,
                   "last_reported_ip": " 198.51.100.7 "}),

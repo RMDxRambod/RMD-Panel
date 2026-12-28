@@ -276,6 +276,11 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 				dotOn = true
 			}
 		}
+		if a.cfg != nil && a.cfg.TransportsDisabled {
+			// Round 31: --disable-extra-ports wins over every
+			// panel directive; 853/8443 must never bind.
+			dohOn, dotOn = false, false
+		}
 		var errs []string
 		if err := a.dnsServer.SetDoHEnabled(dohOn); err != nil {
 			errs = append(errs, fmt.Sprintf("DoH: %v", err))
@@ -774,6 +779,13 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 	if conn != nil && conn.transportsErr != "" {
 		errText = conn.transportsErr
 	}
+	if errText == "" && a.cfg != nil && a.cfg.TLSCertError != "" &&
+		a.certNotAfter <= time.Now().Unix() {
+		// Round 31: the deferred manual-certificate reason
+		// survives heartbeat directives clearing transportsErr,
+		// until a valid (ACME) pair actually lands.
+		errText = a.cfg.TLSCertError
+	}
 	rep := TransportReport{Error: errText, CertExpiry: a.certNotAfter,
 		ACMEStatus: a.acmeStatus, Hostname: a.acmeDomain, Shared: a.multiPanel()}
 	// Desired union across panels; before the first panel
@@ -798,6 +810,12 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 		fw := a.cfg.loadFirewallStatus()
 		rep.FirewallOK = fw.OK
 		rep.FirewallError = fw.Error
+		if rep.FirewallError == "" && fw.Warning != "" {
+			// Round 31: OK via another backend with a broken
+			// ufw is reported with its explicit warning, not
+			// silently clean.
+			rep.FirewallError = fw.Warning
+		}
 		if fw.OK && fw.CheckedAt > a.firewallSeenAt {
 			a.firewallSeenAt = fw.CheckedAt
 			if a.dnsServer != nil {

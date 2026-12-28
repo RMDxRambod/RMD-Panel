@@ -1288,9 +1288,6 @@ type deliveryResolver struct {
 	// modes: reseller id -> node mode (owner filter, round 18).
 	modes    map[string]string
 	fallback string // master public IP; master-owned/no-node only
-	// fallbackSecondary: built-in node's second address while
-	// it really serves (round 22).
-	fallbackSecondary string
 }
 
 func (a *API) newDeliveryResolver() *deliveryResolver {
@@ -1301,7 +1298,6 @@ func (a *API) newDeliveryResolver() *deliveryResolver {
 	}
 	if a.settings != nil {
 		r.fallback, _ = a.settings.Endpoint()
-		r.fallbackSecondary = a.settings.AdvertisedSecondaryIP()
 	}
 	if a.db != nil {
 		if gateways, err := a.db.ListGateways(); err == nil {
@@ -1323,15 +1319,15 @@ func (a *API) newDeliveryResolver() *deliveryResolver {
 	return r
 }
 
-// pair applies the one Secondary rule (round 22, same as
-// internal/web dnsPairResolver): Secondary is a DIFFERENT proven
-// address of the SAME node serving this client, else empty
-// (leave the router's second DNS field blank) — never a repeat
-// of the Primary, never another node's address, never the
-// master address for a reseller-owned client, never a public
-// resolver or a private/LAN address. A disabled/unapproved
-// serving node (or a disabled logical node, or another
-// reseller's node) is not advertised at all.
+// pair applies the single-DNS rule (round 31, same as
+// internal/web dnsPairResolver): only the Primary is handed
+// out and dns_secondary is ALWAYS empty (leave the second DNS
+// field blank on every device/network) — never a repeat of the
+// Primary, never another node's address, never the master
+// address for a reseller-owned client, never a public resolver
+// or a private/LAN address. A disabled/unapproved serving node
+// (or a disabled logical node, or another reseller's node) is
+// not advertised at all.
 func (r *deliveryResolver) pair(c *database.Client) (string, string) {
 	if c != nil && c.NodeID != "" {
 		node := r.nodes[c.NodeID]
@@ -1362,8 +1358,8 @@ func (r *deliveryResolver) pair(c *database.Client) (string, string) {
 		}
 		// Only proven addresses of this gateway: an operator-typed
 		// guide value could name another node and must not leak.
-		// The reported secondary (round 22) is the real second
-		// address of this same node while it serves there.
+		// Round 31: the node's second address is never handed
+		// out; Primary choice is unchanged.
 		serverIP := apiUsableNodeIP(g.ServerIP)
 		reportedIP := apiUsableNodeIP(g.LastReportedIP)
 		if sec := apiUsableNodeIP(g.LastReportedSecondaryIP); sec != "" {
@@ -1371,22 +1367,11 @@ func (r *deliveryResolver) pair(c *database.Client) (string, string) {
 			if primary == "" || primary == sec {
 				primary = serverIP
 			}
-			if primary != "" && primary != sec {
-				return primary, sec
-			}
 			return primary, ""
 		}
 		primary := serverIP
 		if primary == "" {
 			primary = reportedIP
-		}
-		if primary == "" {
-			return "", ""
-		}
-		for _, cand := range []string{reportedIP, serverIP} {
-			if cand != "" && cand != primary {
-				return primary, cand
-			}
 		}
 		return primary, ""
 	}
@@ -1394,9 +1379,6 @@ func (r *deliveryResolver) pair(c *database.Client) (string, string) {
 		return "", ""
 	}
 	if p := apiUsableNodeIP(r.fallback); p != "" {
-		if sec := apiUsableNodeIP(r.fallbackSecondary); sec != "" && sec != p {
-			return p, sec
-		}
 		return p, ""
 	}
 	return "", ""

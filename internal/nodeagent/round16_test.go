@@ -183,17 +183,21 @@ func TestRound16TLSCertExpiryChecked(t *testing.T) {
 		}
 		return path
 	}
+	// Round 31: an expired/not-yet-valid manual pair defers
+	// DoT/DoH with the reason recorded; it must NOT fail
+	// config load (that killed plain DNS and every panel
+	// repair path that loads the config).
 	expiredCert, expiredKey := round16Pair(t,
 		time.Now().Add(-48*time.Hour), time.Now().Add(-time.Hour))
-	if _, err := LoadInstanceConfig(write(t, expiredCert, expiredKey)); err == nil ||
-		!strings.Contains(err.Error(), "expired") {
-		t.Fatalf("expired TLS cert error = %v", err)
+	cfg, err := LoadInstanceConfig(write(t, expiredCert, expiredKey))
+	if err != nil || !strings.Contains(cfg.TLSCertError, "expired") {
+		t.Fatalf("expired TLS cert: cfg=%+v err=%v, want load ok + deferred reason", cfg, err)
 	}
 	futureCert, futureKey := round16Pair(t,
 		time.Now().Add(24*time.Hour), time.Now().Add(48*time.Hour))
-	if _, err := LoadInstanceConfig(write(t, futureCert, futureKey)); err == nil ||
-		!strings.Contains(err.Error(), "not valid before") {
-		t.Fatalf("future TLS cert error = %v", err)
+	cfg, err = LoadInstanceConfig(write(t, futureCert, futureKey))
+	if err != nil || !strings.Contains(cfg.TLSCertError, "not valid before") {
+		t.Fatalf("future TLS cert: cfg=%+v err=%v, want load ok + deferred reason", cfg, err)
 	}
 	goodCert, goodKey := round16Pair(t,
 		time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))

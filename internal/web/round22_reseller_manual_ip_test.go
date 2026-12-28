@@ -57,14 +57,14 @@ func TestRound22ResellerManualIPAtCreate(t *testing.T) {
 
 	// Over the device cap: refused whole, nothing created.
 	w := mtReq(t, h, http.MethodPost, "/api/reseller/clients",
-		`{"name":"over","days":30,"max_clients":1,"allowed_ips":["8.8.8.8","8.8.4.4"]}`, tok1)
+		`{"name":"over","days":30,"max_clients":1,"allowed_ips":["45.33.10.1","45.33.10.2"]}`, tok1)
 	if w.Code != http.StatusBadRequest || count() != 0 {
 		t.Fatalf("over-cap create = %d %s (clients %d)", w.Code, w.Body.String(), count())
 	}
 
 	// Public IPs (one typed with Persian digits) save at creation.
 	w = mtReq(t, h, http.MethodPost, "/api/reseller/clients",
-		`{"name":"first-buyer-secret-name","days":30,"max_clients":2,"allowed_ips":["8.8.8.8","۸.۸.۴.۴"]}`, tok1)
+		`{"name":"first-buyer-secret-name","days":30,"max_clients":2,"allowed_ips":["45.33.10.1","۴۵.۳۳.۱۰.۲"]}`, tok1)
 	if w.Code != http.StatusOK {
 		t.Fatalf("create with manual IPs = %d %s", w.Code, w.Body.String())
 	}
@@ -75,8 +75,8 @@ func TestRound22ResellerManualIPAtCreate(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
 		t.Fatal(err)
 	}
-	if len(created.AllowedIPs) != 2 || created.AllowedIPs[0] != "8.8.8.8" ||
-		created.AllowedIPs[1] != "8.8.4.4" {
+	if len(created.AllowedIPs) != 2 || created.AllowedIPs[0] != "45.33.10.1" ||
+		created.AllowedIPs[1] != "45.33.10.2" {
 		t.Fatalf("created allowed_ips = %v", created.AllowedIPs)
 	}
 	stored, err := ws.db.GetClientRaw(created.ID)
@@ -91,7 +91,7 @@ func TestRound22ResellerManualIPAtCreate(t *testing.T) {
 		t.Fatalf("cross-tenant GET = %d %s", w.Code, w.Body.String())
 	}
 	w = mtReq(t, h, http.MethodPut, "/api/reseller/clients/"+created.ID,
-		`{"allowed_ips":["1.1.1.1"]}`, tok2)
+		`{"allowed_ips":["45.33.10.3"]}`, tok2)
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("cross-tenant edit = %d %s", w.Code, w.Body.String())
 	}
@@ -99,7 +99,7 @@ func TestRound22ResellerManualIPAtCreate(t *testing.T) {
 	// Nor claim its address at creation (and the refusal must not
 	// leak the owning user's name).
 	w = mtReq(t, h, http.MethodPost, "/api/reseller/clients",
-		`{"name":"thief","days":30,"max_clients":1,"allowed_ips":["8.8.8.8"]}`, tok2)
+		`{"name":"thief","days":30,"max_clients":1,"allowed_ips":["45.33.10.1"]}`, tok2)
 	if w.Code != http.StatusBadRequest ||
 		!strings.Contains(w.Body.String(), "قبلاً برای اشتراک دیگری") ||
 		strings.Contains(w.Body.String(), "first-buyer-secret-name") {
@@ -112,8 +112,8 @@ func TestRound22ResellerManualIPAtCreate(t *testing.T) {
 	// The singular ip field still works for older callers, and
 	// editing onto a private or another tenant's address refuses.
 	w = mtReq(t, h, http.MethodPost, "/api/reseller/clients",
-		`{"name":"second","days":30,"max_clients":1,"ip":"1.1.1.1"}`, tok2)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "1.1.1.1") {
+		`{"name":"second","days":30,"max_clients":1,"ip":"45.33.10.3"}`, tok2)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "45.33.10.3") {
 		t.Fatalf("singular-ip create = %d %s", w.Code, w.Body.String())
 	}
 	var second struct {
@@ -124,7 +124,7 @@ func TestRound22ResellerManualIPAtCreate(t *testing.T) {
 	}
 	for _, body := range []string{
 		`{"allowed_ips":["192.168.0.9"]}`,
-		`{"allowed_ips":["8.8.4.4"]}`,
+		`{"allowed_ips":["45.33.10.2"]}`,
 	} {
 		w = mtReq(t, h, http.MethodPut, "/api/reseller/clients/"+second.ID, body, tok2)
 		if w.Code != http.StatusBadRequest {
@@ -132,7 +132,7 @@ func TestRound22ResellerManualIPAtCreate(t *testing.T) {
 		}
 	}
 	stored, _ = ws.db.GetClientRaw(second.ID)
-	if len(stored.AllowedIPs) != 1 || stored.AllowedIPs[0] != "1.1.1.1" {
+	if len(stored.AllowedIPs) != 1 || stored.AllowedIPs[0] != "45.33.10.3" {
 		t.Fatalf("refused edits changed stored IPs: %v", stored.AllowedIPs)
 	}
 }

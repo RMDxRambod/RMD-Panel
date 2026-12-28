@@ -48,6 +48,7 @@ func salesPlanWire(p service.SalesPlan) map[string]any {
 		"profile": p.ProfilePlan, "profile_plan": p.ProfilePlan,
 		"price": p.Price, "currency": p.Currency,
 		"duration_days": p.Days, "days": p.Days,
+		"duration_months": p.Months, "months": p.Months,
 		"quota_gb": p.TrafficGB, "traffic_gb": p.TrafficGB,
 		"quota_reset_cycle": p.TrafficReset,
 		"enabled":           p.Enabled,
@@ -215,6 +216,21 @@ func (a *API) handleV1SalesBotClients(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteMethodNotAllowed(w, "POST")
 		return
 	}
+	// Round 31: same Idempotency-Key contract as POST
+	// /api/v1|v2/clients — a retried sale must replay the first
+	// subscriber, never mint (and hand out) a second one.
+	a.idempotentClientCreate(w, r, func(w http.ResponseWriter) {
+		a.handleV1SalesBotClientsCreate(w, r)
+	})
+}
+
+func (a *API) handleV1SalesBotClientsCreate(w http.ResponseWriter, r *http.Request) {
+	// A disabled sales bot sells nothing through this endpoint
+	// either: cfg.Enabled is the operator's off switch.
+	if !service.LoadSalesBotConfig(a.db).Enabled {
+		httpx.WriteJSONError(w, http.StatusForbidden, "sales bot is disabled")
+		return
+	}
 	var req struct {
 		PlanID string `json:"plan_id"`
 		Name   string `json:"name"`
@@ -231,7 +247,9 @@ func (a *API) handleV1SalesBotClients(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client, err := a.clients.ProvisionClient(service.CreateClientRequest{
-		Name: req.Name, Days: plan.Days, IP: req.IP,
+		// Months must ride along: a monthly plan (Days=0,
+		// Months=1) provisioned with Days alone was lifetime.
+		Name: req.Name, Days: plan.Days, Months: plan.Months, IP: req.IP,
 		TrafficLimitGB: plan.TrafficGB, TrafficResetCycle: plan.TrafficReset,
 		Note: req.Note, ProfilePlan: plan.ProfilePlan,
 	})

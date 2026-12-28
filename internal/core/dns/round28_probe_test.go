@@ -230,10 +230,10 @@ func TestRound28ProbeStageRealSockets(t *testing.T) {
 	closedPort := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
 	ctx := context.Background()
-	if err := probeDoTAddr(ctx, "localhost", net.ParseIP("127.0.0.1"), closedPort, req, raw); !isDialProbeError(err) {
+	if err := probeDoTAddr(ctx, "localhost", net.ParseIP("127.0.0.1"), closedPort, req, raw, nil); !isDialProbeError(err) {
 		t.Fatalf("DoT refused connect not dial-stage: %v", err)
 	}
-	if err := probeDoHAddr(ctx, "localhost", net.ParseIP("127.0.0.1"), closedPort, req, raw); !isDialProbeError(err) {
+	if err := probeDoHAddr(ctx, "localhost", net.ParseIP("127.0.0.1"), closedPort, req, raw, nil); !isDialProbeError(err) {
 		t.Fatalf("DoH refused connect not dial-stage: %v", err)
 	}
 
@@ -254,10 +254,10 @@ func TestRound28ProbeStageRealSockets(t *testing.T) {
 		}
 	}()
 	port := ln.Addr().(*net.TCPAddr).Port
-	if err := probeDoTAddr(ctx, "localhost", net.ParseIP("127.0.0.1"), port, req, raw); err == nil || isDialProbeError(err) {
+	if err := probeDoTAddr(ctx, "localhost", net.ParseIP("127.0.0.1"), port, req, raw, nil); err == nil || isDialProbeError(err) {
 		t.Fatalf("DoT plaintext peer not conclusive TLS failure: %v", err)
 	}
-	if err := probeDoHAddr(ctx, "localhost", net.ParseIP("127.0.0.1"), port, req, raw); err == nil || isDialProbeError(err) {
+	if err := probeDoHAddr(ctx, "localhost", net.ParseIP("127.0.0.1"), port, req, raw, nil); err == nil || isDialProbeError(err) {
 		t.Fatalf("DoH plaintext peer not conclusive TLS failure: %v", err)
 	}
 }

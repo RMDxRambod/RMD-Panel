@@ -172,6 +172,21 @@ type InstanceConfig struct {
 	// per-tenant DoT hostnames are not part of this MVP.
 	TLS *TLSConfig `json:"tls,omitempty"`
 
+	// TLSCertError (round 31): why the manual TLS pair cannot
+	// serve right now (expired / not yet valid / missing /
+	// mismatched / incomplete), recorded at load instead of
+	// failing it. An expired manual certificate used to make
+	// LoadInstanceConfig fatal, which killed the whole node
+	// (53/80/443 included) AND every repair path that loads
+	// the config (ensure-firewall, apply-staged-update,
+	// apply-reinstall-request) — the panel could not fix the
+	// very node it needed to reach. Now plain DNS keeps
+	// serving, DoT/DoH defer, and this reason is reported.
+	// Path containment violations stay fatal (round 16): a
+	// config pointing at another instance's key is tampering,
+	// not an expired certificate.
+	TLSCertError string `json:"-"`
+
 	// configDir is where the file was loaded from (path resolution).
 	configDir string
 	// configPath is the file itself.
@@ -545,58 +560,64 @@ func (c *InstanceConfig) applyDefaultsAndValidate() error {
 	}
 
 	if c.TLS != nil {
-		if c.TLS.CertFile == "" || c.TLS.KeyFile == "" {
-			return fmt.Errorf("node config: tls.cert_file and tls.key_file are both required when tls is set")
-		}
-		c.TLS.CertFile = filepath.Clean(c.resolve(strings.TrimSpace(c.TLS.CertFile)))
-		c.TLS.KeyFile = filepath.Clean(c.resolve(strings.TrimSpace(c.TLS.KeyFile)))
-		// Round 16: custom TLS paths had no containment at all --
-		// a copied/tampered config pointed DoT/DoH at any key on
-		// the host (another instance's, the panel's). The pair
-		// must live inside this instance (certs/ is its home),
-		// never in bin/backups/logs/run/nodes.
-		for _, tlsPath := range []struct{ field, path string }{
-			{"tls.cert_file", c.TLS.CertFile},
-			{"tls.key_file", c.TLS.KeyFile},
-		} {
-			canonical, err := c.containedInInstance(tlsPath.field, tlsPath.path)
-			if err != nil {
-				return err
+		if strings.TrimSpace(c.TLS.CertFile) == "" ||
+			strings.TrimSpace(c.TLS.KeyFile) == "" {
+			// Incomplete pair (round 31): defer transports,
+			// never kill the node or the repair paths.
+			c.TLSCertError = "گواهی دستی DoH/DoT ناقص است: tls.cert_file و tls.key_file هر دو لازم‌اند؛ DoT/DoH تا کامل‌شدن جفت گواهی متوقف است و DNS ساده ادامه دارد"
+		} else {
+			c.TLS.CertFile = filepath.Clean(c.resolve(strings.TrimSpace(c.TLS.CertFile)))
+			c.TLS.KeyFile = filepath.Clean(c.resolve(strings.TrimSpace(c.TLS.KeyFile)))
+			// Round 16: custom TLS paths had no containment at all --
+			// a copied/tampered config pointed DoT/DoH at any key on
+			// the host (another instance's, the panel's). The pair
+			// must live inside this instance (certs/ is its home),
+			// never in bin/backups/logs/run/nodes.
+			for _, tlsPath := range []struct{ field, path string }{
+				{"tls.cert_file", c.TLS.CertFile},
+				{"tls.key_file", c.TLS.KeyFile},
+			} {
+				canonical, err := c.containedInInstance(tlsPath.field, tlsPath.path)
+				if err != nil {
+					return err
+				}
+				if err := c.checkReservedFilePath(tlsPath.field, canonical, "certs"); err != nil {
+					return err
+				}
+				if tlsPath.field == "tls.cert_file" {
+					c.TLS.CertFile = canonical
+				} else {
+					c.TLS.KeyFile = canonical
+				}
 			}
-			if err := c.checkReservedFilePath(tlsPath.field, canonical, "certs"); err != nil {
-				return err
-			}
-			if tlsPath.field == "tls.cert_file" {
-				c.TLS.CertFile = canonical
-			} else {
-				c.TLS.KeyFile = canonical
+			if c.TLS.CertFile == c.TLS.KeyFile {
+				c.TLSCertError = "گواهی دستی DoH/DoT ناقص است: tls.cert_file و tls.key_file نباید یک فایل باشند؛ DoT/DoH تا اصلاح جفت گواهی متوقف است و DNS ساده ادامه دارد"
 			}
 		}
-		if c.TLS.CertFile == c.TLS.KeyFile {
-			return fmt.Errorf("node config: tls.cert_file and tls.key_file must be different files")
-		}
-		// Load the pair now: a missing/mismatched/expired cert must
-		// fail config load loudly, not silently degrade DoT/DoH.
-		pair, err := tls.LoadX509KeyPair(c.TLS.CertFile, c.TLS.KeyFile)
-		if err != nil {
-			return fmt.Errorf("node config: tls cert/key invalid: %w", err)
-		}
-		if len(pair.Certificate) == 0 {
-			return fmt.Errorf("node config: tls cert_file contains no certificate")
-		}
-		// Round 16: expiry was never checked -- an expired custom
-		// pair loaded fine and DoT/DoH served a dead certificate
-		// forever. The leaf must be valid now (5m clock skew).
-		leaf, err := x509.ParseCertificate(pair.Certificate[0])
-		if err != nil {
-			return fmt.Errorf("node config: tls cert_file leaf is unparsable: %w", err)
-		}
-		now := time.Now()
-		if !leaf.NotAfter.After(now) {
-			return fmt.Errorf("node config: tls certificate expired at %s; renew it or re-run the node installer to regenerate the instance pair", leaf.NotAfter.UTC().Format(time.RFC3339))
-		}
-		if leaf.NotBefore.After(now.Add(5 * time.Minute)) {
-			return fmt.Errorf("node config: tls certificate is not valid before %s", leaf.NotBefore.UTC().Format(time.RFC3339))
+		if c.TLSCertError == "" {
+			// Validate the pair now, but defer — never fatal
+			// (round 31, see TLSCertError). Round 16 expiry
+			// honesty is kept: an expired pair is named and
+			// DoT/DoH stay deferred, it just no longer takes
+			// plain DNS and the repair paths down with it.
+			pair, err := tls.LoadX509KeyPair(c.TLS.CertFile, c.TLS.KeyFile)
+			switch {
+			case err != nil:
+				c.TLSCertError = fmt.Sprintf("گواهی دستی DoH/DoT خوانده نشد (%v)؛ DoT/DoH تا صدور/اصلاح گواهی معتبر متوقف است و DNS ساده ادامه دارد", err)
+			case len(pair.Certificate) == 0:
+				c.TLSCertError = "گواهی دستی DoH/DoT ناقص است: فایل گواهی هیچ certificate ندارد؛ DoT/DoH تا اصلاح جفت گواهی متوقف است و DNS ساده ادامه دارد"
+			default:
+				leaf, err := x509.ParseCertificate(pair.Certificate[0])
+				now := time.Now()
+				switch {
+				case err != nil:
+					c.TLSCertError = fmt.Sprintf("گواهی دستی DoH/DoT قابل خواندن نیست (%v)؛ DoT/DoH تا اصلاح جفت گواهی متوقف است و DNS ساده ادامه دارد", err)
+				case !leaf.NotAfter.After(now):
+					c.TLSCertError = fmt.Sprintf("گواهی دستی DoH/DoT در %s منقضی شده است (expired)؛ DoT/DoH تا صدور گواهی تازه متوقف است و DNS ساده ادامه دارد", leaf.NotAfter.UTC().Format(time.RFC3339))
+				case leaf.NotBefore.After(now.Add(5 * time.Minute)):
+					c.TLSCertError = fmt.Sprintf("گواهی دستی DoH/DoT هنوز معتبر نیست (not valid before %s)؛ DoT/DoH تا معتبرشدن آن متوقف است و DNS ساده ادامه دارد", leaf.NotBefore.UTC().Format(time.RFC3339))
+				}
+			}
 		}
 		if c.TLS.DoTPort == 0 {
 			c.TLS.DoTPort = StandardDoTPort
@@ -949,7 +970,7 @@ func (c *InstanceConfig) BindSpecs() []BindSpec {
 	}
 	// Round 23: --disable-extra-ports must not preflight (and
 	// crash-loop on) 853/8443 it will never bind.
-	if c.TLS != nil && !c.TransportsDisabled {
+	if c.TLS != nil && !c.TransportsDisabled && c.TLSCertError == "" {
 		if c.TLS.DoTPort > 0 {
 			specs = append(specs, BindSpec{"tcp", net.JoinHostPort(c.BindIP, itoa(c.TLS.DoTPort)), "DoT"})
 		}

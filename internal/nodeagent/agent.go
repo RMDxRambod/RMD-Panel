@@ -335,9 +335,15 @@ func (a *Agent) prepare() error {
 	// Round 21: --disable-extra-ports promise. Explicit field,
 	// plus migration inference for installs written before it:
 	// every game port -1 and no tls block was that shape.
-	if a.cfg.TransportsDisabled || (a.cfg.TLS == nil &&
+	// Round 31: disabled WINS over a tls block — the old shape
+	// set -1/-1 here and then let the ACME/manual branches
+	// below overwrite both ports from cfg.TLS, so a node with
+	// transports_disabled AND a tls block bound 853/8443
+	// anyway. Every port assignment below is gated on this.
+	transportsDisabled := a.cfg.TransportsDisabled || (a.cfg.TLS == nil &&
 		a.cfg.GameChatTLSPort < 0 && a.cfg.GameChatXMPPPort < 0 &&
-		a.cfg.RiotRTMPort < 0 && a.cfg.RiotPatcherPort < 0) {
+		a.cfg.RiotRTMPort < 0 && a.cfg.RiotPatcherPort < 0)
+	if transportsDisabled {
 		dotPort, dohPort = -1, -1
 	}
 	a.loadACMEStateLocked()
@@ -353,28 +359,52 @@ func (a *Agent) prepare() error {
 		// A panel-requested ACME pair from a previous run wins over
 		// the file pair in config.
 		tlsCfg = acmeCfg
-		if a.cfg.TLS != nil {
+		if a.cfg.TLS != nil && !transportsDisabled {
 			dotPort, dohPort = a.cfg.TLS.DoTPort, a.cfg.TLS.DoHPort
 		}
 	} else if a.cfg.TLS != nil {
+		if !transportsDisabled {
+			dotPort, dohPort = a.cfg.TLS.DoTPort, a.cfg.TLS.DoHPort
+		}
+		// Round 31: a missing/mismatched/expired manual pair
+		// defers DoT/DoH, it never fails prepare — plain DNS
+		// (53/80/443) and the panel repair paths must survive
+		// a dead manual certificate. The reason recorded at
+		// config load (TLSCertError) is reported as-is; the
+		// pair is still loaded when possible so its real
+		// expiry reaches the panel.
 		cert, err := tls.LoadX509KeyPair(a.cfg.TLS.CertFile, a.cfg.TLS.KeyFile)
 		if err != nil {
-			return fmt.Errorf("load DoT/DoH certificate: %w", err)
-		}
-		dotPort, dohPort = a.cfg.TLS.DoTPort, a.cfg.TLS.DoHPort
-		leaf := certLeaf(&cert)
-		if leaf != nil {
-			a.certNotAfter = leaf.NotAfter.Unix()
-		}
-		// Manual pair: same validity bar as ACME. An expired or
-		// non-covering pair defers DoT/DoH (plain DNS still
-		// serves) instead of occupying 853/8443 with a handshake
-		// every client rejects.
-		if status := transportCertStatus(leaf, a.knownTransportDomain()); status != "valid" {
-			a.transportsErr = "گواهی دستی DoH/DoT معتبر نیست (" + status + ")؛ DoT/DoH تا صدور گواهی معتبر متوقف است"
-			log.Printf("[Node] Manual DoT/DoH certificate is not valid (%s) — transports deferred", status)
+			a.transportsErr = a.cfg.TLSCertError
+			if a.transportsErr == "" {
+				a.transportsErr = "گواهی دستی DoH/DoT خوانده نشد (" + err.Error() + ")؛ DoT/DoH تا صدور/اصلاح گواهی معتبر متوقف است و DNS ساده ادامه دارد"
+			}
+			// Expiry honesty even when the pair cannot load:
+			// report the cert file's own notAfter if it parses.
+			if raw, rerr := readStateFileBounded(a.cfg.TLS.CertFile, 1<<20); rerr == nil {
+				if leaf := parseCertPEMLeaf(raw); leaf != nil {
+					a.certNotAfter = leaf.NotAfter.Unix()
+				}
+			}
+			log.Printf("[Node] Manual DoT/DoH certificate cannot load (%v) — transports deferred, plain DNS continues", err)
 		} else {
-			tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+			leaf := certLeaf(&cert)
+			if leaf != nil {
+				a.certNotAfter = leaf.NotAfter.Unix()
+			}
+			// Manual pair: same validity bar as ACME. An expired or
+			// non-covering pair defers DoT/DoH (plain DNS still
+			// serves) instead of occupying 853/8443 with a handshake
+			// every client rejects.
+			if status := transportCertStatus(leaf, a.knownTransportDomain()); status != "valid" {
+				a.transportsErr = a.cfg.TLSCertError
+				if a.transportsErr == "" {
+					a.transportsErr = "گواهی دستی DoH/DoT معتبر نیست (" + status + ")؛ DoT/DoH تا صدور گواهی معتبر متوقف است"
+				}
+				log.Printf("[Node] Manual DoT/DoH certificate is not valid (%s) — transports deferred", status)
+			} else {
+				tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+			}
 		}
 	}
 	// Even with no valid pair yet, hand the DNS server an empty

@@ -86,7 +86,7 @@ func TestRound18DNSPairMatrix(t *testing.T) {
 		client       *database.Client
 		wantP, wantS string
 	}{
-		{"own serving node alternate", cl(own.ID, "n-own"), "203.0.113.10", "203.0.113.11"},
+		{"own serving node single (round 31)", cl(own.ID, "n-own"), "203.0.113.10", ""},
 		{"own no node no master leak", cl(own.ID, ""), "", ""},
 		{"own on other reseller node", cl(own.ID, "n-other"), "", ""},
 		{"own on master node", cl(own.ID, "n-master"), "", ""},

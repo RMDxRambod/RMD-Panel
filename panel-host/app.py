@@ -2917,6 +2917,11 @@ def _migrate_db_inner(conn):
             ("doh_override_checked_at",
              "INTEGER NOT NULL DEFAULT 0"),
             ("doh_override_url", "TEXT NOT NULL DEFAULT ''"),
+            # Round 31: the manual override verdict gets the
+            # same network-failure hysteresis as the derived
+            # transports (kept through 2, dropped on the 3rd).
+            ("doh_override_fail_streak",
+             "INTEGER NOT NULL DEFAULT 0"),
             # Round 30: cross-worker single-flight claim for the
             # panel-side external probe. cPanel runs several
             # Passenger workers, each with its own in-process
@@ -15582,21 +15587,11 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
         if values["guide_secondary"] and \
                 values["guide_secondary"] != _derived[1]:
             return _advanced_error(req, (
-                "Secondary DNS must be the distinct second "
-                "address of this same node while it really "
-                "serves there; a duplicate, another node or an "
-                "unproven address is never delivered. Leave "
-                "it empty for honest single-address delivery, "
-                "or enable the second address on the node "
-                "(secondary_bind_ip in node.json + restart)."
+                "Single DNS only: leave Secondary DNS empty; "
+                "the second field always stays empty."
                 if en else
-                "Secondary DNS باید آدرس دوم متفاوت همین نود "
-                "باشد وقتی واقعاً روی آن سرویس می‌دهد؛ تکرار "
-                "Primary، نود دیگر یا آدرس اثبات‌نشده هرگز "
-                "تحویل داده نمی‌شود. برای تحویل صادقانهٔ "
-                "تک‌آدرس خالی بگذارید، یا آدرس دوم را روی نود "
-                "فعال کنید (secondary_bind_ip در node.json و "
-                "ری‌استارت)."))
+                "فقط تک‌DNS: Secondary DNS را خالی بگذارید؛ "
+                "خانهٔ دوم همیشه خالی می‌ماند."))
         if public_ip and normalize_ip(public_ip) not in _proven:
             return _advanced_error(req, (
                 "Public IP must be a proven address of this "
@@ -15609,7 +15604,7 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
         _ov_reset = "" if doh == (_gateway_field(
             gateway, "guide_doh_url") or "") else (
             ",doh_override_probe_ok=0,doh_override_checked_at=0,"
-            "doh_override_url=''")
+            "doh_override_url='',doh_override_fail_streak=0")
         conn.execute(
             "UPDATE gateways SET guide_primary=?,guide_secondary=?,"
             "guide_doh_url=?,guide_public_ip=?,updated_at=?"
@@ -18062,11 +18057,9 @@ def _sanitized_guide_pair(gateway):
     if primary not in ips:
         primary = ""
     effective = primary or (ips[0] if ips else "")
-    secondary = _own_dns_value(
-        _gateway_field(gateway, "guide_secondary"))
-    if secondary not in ips or secondary == effective:
-        secondary = ""
-    return primary, secondary
+    # Round 31 (operator rule): single DNS everywhere, the
+    # second field always stays empty.
+    return primary, ""
 
 
 def gateway_dns_pair(gateway, conn=None, reseller_id=None,
@@ -18096,18 +18089,10 @@ def gateway_dns_pair(gateway, conn=None, reseller_id=None,
         gateway, "last_reported_secondary_ip"))
     if not _is_ip(reported_secondary):
         reported_secondary = ""
-    if reported_secondary:
-        primary = reported_ip
-        if not primary or primary == reported_secondary:
-            primary = server_ip
-        if primary and primary != reported_secondary:
-            return primary, reported_secondary
-        return primary, ""
+    # Round 31 (operator rule): single DNS everywhere, the
+    # second field always stays empty -- no pair delivery.
     primary = server_ip or reported_ip
     if primary:
-        for cand in (reported_ip, server_ip):
-            if cand and cand != primary:
-                return primary, cand
         return primary, ""
     for key in ("guide_primary", "domain"):
         value = _own_dns_value(_gateway_field(gateway, key))
@@ -18169,6 +18154,35 @@ _EXTERNAL_PROBE_RESET_SQL = (
 
 def _external_probe_reset_clause(changed):
     return "," + _EXTERNAL_PROBE_RESET_SQL if changed else ""
+
+
+# Ranges ipaddress alone does not refuse for probe dialling
+# (deprecated site-local, NAT64, Teredo, 6to4); shared by the
+# probe's address vetting and the split-horizon fallback pick.
+_PROBE_BLOCKED_NETS = tuple(ipaddress.ip_network(net) for net in (
+    "100.64.0.0/10", "fec0::/10", "64:ff9b::/96",
+    "64:ff9b:1::/48", "2001::/32", "2002::/16"))
+
+
+def _is_public_probe_ip(value):
+    """Canonical public IP the external probe may dial, else ''.
+
+    Exactly the probe's own vetting: loopback/private/
+    link-local/multicast/unspecified/reserved (documentation
+    ranges included) and the blocked transition ranges are
+    never dialled, so they never count as a usable fallback.
+    """
+    try:
+        addr = ipaddress.ip_address(str(value or "").strip())
+    except ValueError:
+        return ""
+    if addr.is_loopback or addr.is_private \
+            or addr.is_link_local or addr.is_multicast \
+            or addr.is_unspecified or addr.is_reserved \
+            or any(addr.version == net.version and addr in net
+                   for net in _PROBE_BLOCKED_NETS):
+        return ""
+    return str(addr)
 
 
 def _valid_doh_override_url(value):
@@ -18319,7 +18333,7 @@ def _gateway_serving_now(gateway, conn, now, reseller_id=None):
 
 
 def gateway_guide(gateway, conn=None, reseller_id=None,
-                  now=None, lang="fa"):
+                  now=None, lang="fa", admin_detail=False):
     """The full connection guide shown to a buyer for one node.
 
     Private DNS (DoT) hostname and the derived DoH URL are only
@@ -18332,10 +18346,18 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
     given) -- a disabled/offline node's stale "running" flags
     never read as ready. The derived DoH URL is
     ``https://<acme-domain>:8443/dns-query`` (the node's DoH
-    port). A manual guide_doh_url override is preserved as typed
-    even while DoH is not ready, with doh_ready/doh_status saying
-    so plainly. guide_public_ip overrides the public IP; the raw
-    server IP is only the public IP when it is itself the primary
+    port). A manual guide_doh_url override is delivered only
+    while DoH itself is ready and the override's own probe is
+    fresh and successful; a broken/untested override never
+    suppresses a healthy derived URL. The Private DNS hostname
+    is delivered only on the standard DoT port 853 (Android
+    Private DNS has no port field). Status text is buyer-safe
+    by default -- generic, no raw probe/firewall error text and
+    no internal/node IP from a split-horizon note; the raw
+    detail is included only with admin_detail=True (the admin
+    node page / admin API). guide_public_ip overrides the
+    public IP; the raw server IP is only the public IP when
+    it is itself the primary
     DNS (no domain/guide in front of it); behind a domain it
     stays undisclosed. A public-resolver/private DoH host is
     dropped, never shown.
@@ -18506,11 +18528,14 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                            "است.")
     elif kind == "failed":
         cert_key = "failed"
+        # The node-reported failure detail is raw self-reported
+        # text: admin detail only, never verbatim to a buyer.
+        _detail = detail if admin_detail else ""
         cert_status = ("Certificate issuance failed on the node"
-                       + (": " + detail if detail else ".")
+                       + (": " + _detail if _detail else ".")
                        if en else
                        "صدور گواهی روی نود ناموفق بود"
-                       + ("؛ " + detail if detail else "."))
+                       + ("؛ " + _detail if _detail else "."))
     elif kind == "pending":
         cert_key = "pending"
         cert_status = ("Certificate issuance is in progress on "
@@ -18613,8 +18638,28 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
 
     dot_probe_error = _split_probe_error("DoT")
     doh_probe_error = _split_probe_error("DoH")
+    # Effective ports (stored 0/missing = the defaults); the
+    # status messages name the real port, never a fixed
+    # 853/8443, and Private DNS is ready only on 853 -- a
+    # custom DoT port cannot be typed into Android Private
+    # DNS, so it must not mint a ready hostname.
+    try:
+        dot_port = int(_gateway_raw_field(
+            gateway, "dot_port") or 0)
+    except (TypeError, ValueError):
+        dot_port = 0
+    if not 1 <= dot_port <= 65535:
+        dot_port = 853
+    try:
+        doh_port = int(_gateway_raw_field(
+            gateway, "doh_port") or 0)
+    except (TypeError, ValueError):
+        doh_port = 0
+    if not 1 <= doh_port <= 65535:
+        doh_port = 8443
     dot_ready = bool(cert_valid and dot_enabled and dot_running
                      and serving and not suppressed
+                     and dot_port == 853
                      and probe_fresh and dot_probe_ok
                      and ext_fresh and (ext_dot_ok or ext_dot_inc))
     doh_ready = bool(cert_valid and doh_enabled and doh_running
@@ -18658,6 +18703,16 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                     if en else
                     "نود الان آفلاین است یا سرویس نمی‌دهد، پس "
                     "%s هنوز قابل استفاده نیست." % label)
+        if "DoT" in label and dot_port != 853:
+            # Custom DoT port: no Private DNS hostname can be
+            # delivered for it, however healthy the probe is.
+            return (("Private DNS (DoT) runs on custom port "
+                     "%d, so no Private DNS hostname can be "
+                     "given to buyers; it must run on TCP 853."
+                     % dot_port) if en else
+                    ("Private DNS (DoT) روی پورت سفارشی %d "
+                     "است و نام میزبان Private DNS قابل تحویل "
+                     "نیست؛ باید روی TCP 853 باشد." % dot_port))
         if not probe_fresh or not ext_fresh or not (
                 (dot_probe_ok and (ext_dot_ok or ext_dot_inc))
                 if "DoT" in label
@@ -18672,7 +18727,20 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                 return (("%s is waiting for the connection "
                          "test." % label) if en else
                         ("%s در انتظار تست اتصال است." % label))
-            port = 853 if "DoT" in label else 8443
+            port = dot_port if "DoT" in label else doh_port
+            if not admin_detail:
+                # Buyer-safe: generic, the real port, and no
+                # raw probe/firewall text -- the split-horizon
+                # note carries the host's internal IP and the
+                # node IP, and probe_error/firewall_error are
+                # node self-reports; none of that is buyer text.
+                return (("%s is not ready yet; the public "
+                         "connection test (TCP %d) did not pass. "
+                         "If this stays, message support."
+                         % (label, port)) if en else
+                        ("%s هنوز آماده نیست؛ تست اتصال عمومی "
+                         "(TCP %d) موفق نبود. اگر ماند به "
+                         "پشتیبانی پیام بدهید." % (label, port)))
             return (("%s listener is bound but the public "
                      "connection test failed: %s Check firewall/"
                      "provider rules for TCP %d and the "
@@ -18693,42 +18761,59 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
     # thread as the external transport probe) and is handed to
     # a buyer ONLY when that probe is fresh (420s), succeeded,
     # and probed exactly the current guide_doh_url value.
-    # Otherwise doh_url stays empty and the status says plainly
-    # that the manual address is untested / its test failed.
+    # Round 31: AND only while DoH itself is ready -- a healthy
+    # override must not paper over an offline node or an
+    # invalid certificate. Conversely a broken/untested/stale
+    # override never suppresses the healthy derived URL.
     # In suppressed (reseller does not own the gateway) the
     # override is removed outright, whatever host it names.
     doh_url = ""
     doh_override = False
     _override_raw = _gateway_field(gateway, "guide_doh_url")
     _override = _valid_doh_override_url(_override_raw)
+    _ov_note = ""
     if _override and not suppressed:
-        _ov_checked = int(_gateway_raw_field(
-            gateway, "doh_override_checked_at") or 0)
+        try:
+            _ov_checked = int(_gateway_raw_field(
+                gateway, "doh_override_checked_at") or 0)
+        except (TypeError, ValueError):
+            _ov_checked = 0
         _ov_fresh = now - 420 < _ov_checked <= now + 300
         _ov_ok = _transport_flag(_gateway_raw_field(
             gateway, "doh_override_probe_ok"))
         _ov_url = str(_gateway_raw_field(
             gateway, "doh_override_url") or "")
-        if _ov_fresh and _ov_ok and _ov_url == _override[0]:
+        _ov_healthy = bool(_ov_fresh and _ov_ok
+                           and _ov_url == _override[0])
+        if _ov_healthy and doh_ready:
             doh_url, doh_override = _override[0], True
+        elif _ov_healthy:
+            _ov_note = (("The manual DoH address tested OK, "
+                         "but DoH on this node is not ready, so "
+                         "it is not given to buyers yet. ")
+                        if en else
+                        "تست آدرس دستی DoH سالم بود، ولی DoH "
+                        "این نود آماده نیست و فعلاً به خریدار "
+                        "داده نمی‌شود. ")
         elif _ov_checked and _ov_url == _override[0] \
                 and not _ov_ok:
-            doh_status = (("The manual DoH address test failed, "
-                           "so it is not given to buyers. ")
-                          if en else
-                          "تست آدرس دستی DoH ناموفق بود و به "
-                          "خریدار داده نمی‌شود. ") + doh_status
+            _ov_note = (("The manual DoH address test failed, "
+                         "so it is not given to buyers. ")
+                        if en else
+                        "تست آدرس دستی DoH ناموفق بود و به "
+                        "خریدار داده نمی‌شود. ")
         else:
-            doh_status = (("The manual DoH address is not "
-                           "tested yet, so it is not given to "
-                           "buyers. ") if en else
-                          "آدرس دستی DoH هنوز تست نشده است و به "
-                          "خریدار داده نمی‌شود. ") + doh_status
-    if not doh_url and not _override and doh_ready:
-        _doh_port = int(_gateway_raw_field(gateway, "doh_port") or 0)
-        if not 1 <= _doh_port <= 65535:
-            _doh_port = 8443
-        doh_url = "https://%s:%d/dns-query" % (acme_domain, _doh_port)
+            _ov_note = (("The manual DoH address is not "
+                         "tested yet, so it is not given to "
+                         "buyers. ") if en else
+                        "آدرس دستی DoH هنوز تست نشده است و به "
+                        "خریدار داده نمی‌شود. ")
+    if not doh_url and doh_ready:
+        doh_url = "https://%s:%d/dns-query" % (acme_domain, doh_port)
+    if _ov_note and (admin_detail or not doh_url):
+        # A buyer who got the healthy derived URL does not need
+        # the manual-address saga; the admin always sees it.
+        doh_status = _ov_note + doh_status
     public_ip = _own_dns_value(
         _gateway_field(gateway, "guide_public_ip"))
     if _parse_ip_loose(public_ip) is None or \
@@ -18759,7 +18844,8 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
             "doh_url_is_override": doh_override,
             # Round 29: fresh inconclusive external verdicts,
             # surfaced as an explicit warning in the DNS test.
-            "dot_inconclusive": bool(ext_fresh and ext_dot_inc),
+            "dot_inconclusive": bool(ext_fresh and ext_dot_inc
+                                     and dot_port == 853),
             "doh_inconclusive": bool(ext_fresh and ext_doh_inc),
             "cert_not_after": shown_cert_not_after,
             "cert_expires_at": shown_cert_not_after,
@@ -20290,7 +20376,7 @@ def _transports_panel_html(lang, gateway, now, csrf, action_base,
     en = lang == "en"
     guide = gateway_guide(gateway, conn=conn,
                           reseller_id=reseller_id,
-                          now=now, lang=lang)
+                          now=now, lang=lang, admin_detail=True)
 
     def _row(label, desired, running, ready):
         # "Running" alone read as success while the external
@@ -21942,7 +22028,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.81"
+PANEL_VERSION = "1.0.82"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -32535,7 +32621,7 @@ def _reg_password_note(app, conn, user, lang, action_url="",
     _guide = gateway_guide(
         _gw, conn=conn,
         reseller_id=_gateway_field(user, "reseller_id"),
-        now=app.now(), lang=lang)
+        now=app.now(), lang=lang, admin_detail=True)
     _primary, _secondary = _guide["primary"], _guide["secondary"]
     # Only a real value gets a copy button: copying "—"/"" and
     # showing "copied" (or a dead button) misleads the admin.
@@ -34767,8 +34853,13 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     level (no control exists for it -- explicitly "cannot be
     verified from this panel", never a claim that egress is
     blocked). Certificate/TLS-config errors, invalid or
-    HTTP-error answers, unresolvable hostnames and refused
-    non-public addresses are definite failures. Each leg
+    HTTP-error answers and refused non-public addresses are
+    definite failures. Round 31: a gaierror on the NODE leg
+    is a network failure for hysteresis (a resolver hiccup
+    must not drop a positive verdict at once) but never
+    inconclusive, and a gaierror on the CONTROL leg proves
+    nothing inconclusive either -- only a transport-level
+    control failure does. Each leg
     (DoT, control DoT, DoH, control DoH, override) has its
     own 8s budget (round 29); the internal deadline itself
     never creates an inconclusive verdict. Round 30: that
@@ -34803,7 +34894,10 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     hostname, and the substitution is noted in the error text
     even on success. Without a public fallback the refusal
     stays a definite failure, and control/override legs never
-    use the fallback.
+    use the fallback. Round 31: the fallback is dialled only
+    on the standard ports (DoT 853 / DoH 8443) -- a custom
+    port plus a self-reported server_ip would otherwise be a
+    port-scan oracle against that address.
     """
     import base64 as _b64
     import contextlib as _contextlib
@@ -34824,29 +34918,12 @@ def _external_transport_probe(host, doh_port, dot_port=853,
            "doh_skipped": not doh_port, "override_ok": False,
            "override_error": "", "override_network": False,
            "override_skipped": True}
-    # Round 29: non-public ranges ipaddress alone does not
-    # refuse (deprecated site-local, NAT64, Teredo, 6to4).
-    _blocked_nets = tuple(_ipaddr.ip_network(net) for net in (
-        "100.64.0.0/10", "fec0::/10", "64:ff9b::/96",
-        "64:ff9b:1::/48", "2001::/32", "2002::/16"))
-
     def _is_public(addr):
-        return not (addr.is_loopback or addr.is_private
-                    or addr.is_link_local or addr.is_multicast
-                    or addr.is_unspecified or addr.is_reserved
-                    or any(addr.version == net.version
-                           and addr in net
-                           for net in _blocked_nets))
+        return bool(_is_public_probe_ip(str(addr)))
 
     # Round 31: the fallback is vetted exactly like a resolved
     # address; a private/garbage fallback is simply absent.
-    _fallback = ""
-    try:
-        _fb = _ipaddr.ip_address(str(fallback_ip or "").strip())
-        if _is_public(_fb):
-            _fallback = str(_fb)
-    except ValueError:
-        _fallback = ""
+    _fallback = _is_public_probe_ip(fallback_ip)
     # Set by _resolve when a leg dialled the fallback instead
     # of the (tainted) resolved answer; surfaced in the error
     # text so a split-horizon substitution is never silent.
@@ -35025,8 +35102,13 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         """Network failure for hysteresis: like
         _is_network_error, plus the internal deadline (a leg
         that timed out overall is not a definite verdict
-        about the node)."""
-        return _is_network_error(exc) or _is_deadline(exc)
+        about the node) and a node-leg gaierror (round 31: a
+        resolver failure is network-class for hysteresis,
+        but -- unlike a transport failure -- never makes the
+        verdict inconclusive, so it stays out of
+        _is_network_error)."""
+        return _is_network_error(exc) or _is_deadline(exc) \
+            or isinstance(exc, _socket.gaierror)
 
     def _local_egress_block(exc):
         return isinstance(exc, OSError) and exc.errno in (
@@ -35042,7 +35124,9 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 return 0
             if _local_egress_block(exc):
                 return 2
-            if _is_network_error(exc):
+            if _is_network_failure(exc):
+                # gaierror/deadline rank with network errors,
+                # never as a definite verdict (round 31).
                 return 1
             return 3
         best = None
@@ -35196,14 +35280,14 @@ def _external_transport_probe(host, doh_port, dot_port=853,
 
     def _control_inconclusive(control_exc):
         """The control proves panel egress trouble only when
-        it fails at transport level too (a resolve failure of
-        the control name also means this panel cannot
-        verify); a control that answered with a TLS/HTTP
-        error -- or only hit our internal deadline -- proves
-        nothing inconclusive."""
-        return control_exc is not None and (
-            _is_network_error(control_exc)
-            or isinstance(control_exc, _socket.gaierror))
+        it fails at transport level too. Round 31: a control
+        gaierror proves nothing inconclusive (the panel
+        resolver failing on the control name is not egress
+        evidence for the node leg); a control that answered
+        with a TLS/HTTP error -- or only hit our internal
+        deadline -- likewise proves nothing."""
+        return control_exc is not None \
+            and _is_network_error(control_exc)
 
     _unverifiable = (
         " (custom port %d cannot be verified from this panel "
@@ -35211,8 +35295,10 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         "verification inconclusive)")
 
     if dot_port:
+        # Round 31: split-horizon fallback only on the
+        # standard port (scan-oracle limit, see docstring).
         dot_exc = _probe_dot(host, dot_port,
-                             allow_fallback=True)
+                             allow_fallback=dot_port == 853)
         if dot_exc is None:
             out["dot_ok"] = True
             if host in _fallback_note:
@@ -35245,7 +35331,7 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                             "inconclusive)" % control_exc)
     if doh_port:
         doh_exc = _probe_doh(host, doh_port,
-                             allow_fallback=True)
+                             allow_fallback=doh_port == 8443)
         if doh_exc is None:
             out["doh_ok"] = True
             if host in _fallback_note:
@@ -35346,29 +35432,43 @@ def _claim_external_probe(db_path, gid, snapshot, started_at):
     """
     due = []
     due_params = []
+    # Round 31: a checked_at implausibly in the future
+    # (clock jump / corrupt row) self-heals -- it is due
+    # again instead of suppressing probes until that future
+    # time. 300s is the freshness window's future tolerance.
     if snapshot.get("transports_due"):
         due.append(
-            "COALESCE(external_probe_checked_at,0)<=?")
-        due_params.append(int(started_at) - 60)
+            "(COALESCE(external_probe_checked_at,0)<=? "
+            "OR COALESCE(external_probe_checked_at,0)>?)")
+        due_params.extend(
+            [int(started_at) - 60, int(started_at) + 300])
     if snapshot.get("override_url"):
         due.append(
             "(COALESCE(doh_override_checked_at,0)<=? "
+            "OR COALESCE(doh_override_checked_at,0)>? "
             "OR COALESCE(doh_override_url,'')<>?)")
         due_params.extend(
-            [int(started_at) - 60, snapshot["override_url"]])
+            [int(started_at) - 60, int(started_at) + 300,
+             snapshot["override_url"]])
     if not due:
         return None
     token = secrets.token_hex(16)
     now = int(time.time())
     conn = sqlite3.connect(db_path, timeout=10)
     try:
+        # Round 31: a claim_until implausibly far in the
+        # future (over an hour; a real lease is 75s) can never
+        # be a live lease, so it self-heals instead of wedging
+        # probes until that future time. A merely future lease
+        # still blocks, exactly as round 30 requires.
         cur = conn.execute(
             "UPDATE gateways SET external_probe_claim_token=?,"
             "external_probe_claim_until=? WHERE id=? "
-            "AND COALESCE(external_probe_claim_until,0)<=? "
+            "AND (COALESCE(external_probe_claim_until,0)<=? "
+            "OR COALESCE(external_probe_claim_until,0)>?) "
             "AND (" + " AND ".join(due) + ")",
             [token, now + _EXTERNAL_PROBE_CLAIM_LEASE_SECONDS,
-             gid, now] + due_params)
+             gid, now, now + 3600] + due_params)
         conn.commit()
         return token if cur.rowcount == 1 else None
     finally:
@@ -35447,14 +35547,27 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
         or 8443
     stored_dot_port = int(_row_value(gateway, "dot_port") or 0) \
         or 853
+    # Round 31: a server_ip change likewise zeroes the
+    # verdict in _record_gateway_report (the fallback/probed
+    # address moved), so it re-probes immediately too. A
+    # private bind_ip report is not a move: the stored public
+    # address stays the fallback (below), so no reset.
+    reported_ip = (fields.get("server_ip") or "").strip()
+    stored_ip = (_row_value(gateway, "server_ip") or "").strip()
     if host != stored_host \
             or (doh_enabled and doh_port != stored_doh_port) \
-            or (dot_enabled and dot_port != stored_dot_port):
+            or (dot_enabled and dot_port != stored_dot_port) \
+            or (reported_ip and reported_ip != stored_ip
+                and not is_private_ip(reported_ip)):
+        checked = 0
+    # Round 31: a checked_at implausibly in the future
+    # self-heals (due again), never wedges probing.
+    if checked > now + 300:
         checked = 0
     transports_due = want_transports and checked <= now - 60
     # The override leg is due when it was never probed, the
     # probed URL is not the current value, or its probe is
-    # older than the 60s gate.
+    # older than the 60s gate (or implausibly future-dated).
     try:
         ov_checked = int(_row_value(
             gateway, "doh_override_checked_at") or 0)
@@ -35462,7 +35575,8 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
         ov_checked = 0
     ov_url = str(_row_value(gateway, "doh_override_url") or "")
     override_due = bool(override_url) and (
-        ov_url != override_url or ov_checked <= now - 60)
+        ov_url != override_url or ov_checked <= now - 60
+        or ov_checked > now + 300)
     if not transports_due and not override_due:
         return
     gid = gateway["id"]
@@ -35487,10 +35601,12 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
     probe_override_url = override_url if override_due else ""
     # Round 31: verified public IP of THIS gateway for the
     # split-horizon fallback -- this heartbeat's authenticated
-    # report wins, else the stored record (the same value
-    # _record_gateway_report just persisted as server_ip).
-    fallback_ip = (fields.get("server_ip") or "").strip() \
-        or (_row_value(gateway, "server_ip") or "").strip()
+    # report wins WHEN it is public; a private bind_ip report
+    # falls back to the stored public address instead of
+    # silently disabling the fallback (the probe would vet
+    # the private value away and refuse a healthy node).
+    fallback_ip = _is_public_probe_ip(reported_ip) \
+        or _is_public_probe_ip(stored_ip)
     snapshot = {
         "fallback_ip": fallback_ip,
         "host": host,
@@ -35632,15 +35748,20 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
     open, so the previous verdict/streak read cannot race a
     concurrent writer between SELECT and UPDATE.
 
-    Round 29 hysteresis, per transport: success or
-    inconclusive resets the fail streak to 0. A definite
-    NETWORK failure against a previously positive verdict
+    Round 29 hysteresis, per transport: success resets the
+    fail streak to 0. A definite NETWORK failure (round 31:
+    gaierror included) against a previously positive verdict
     (ok or inconclusive) keeps that verdict (checked_at and
     error still advance) and increments the streak while it
     is below 2; the third consecutive network failure drops
-    the verdict. A non-network failure (certificate/TLS/
-    HTTP/resolve) drops it immediately. A skipped transport
-    (port 0 / disabled) keeps its stored verdict untouched.
+    the verdict. Round 31: an inconclusive verdict PRESERVES
+    the streak instead of resetting it, so alternating
+    network-failure/inconclusive rounds still drop the
+    verdict on the third failure. A non-network failure
+    (certificate/TLS/HTTP) drops it immediately. A skipped
+    transport (port 0 / disabled) keeps its stored verdict
+    untouched. The manual DoH override verdict gets the same
+    network-failure hysteresis (round 31).
     """
     own_txn = not conn.in_transaction
     if own_txn:
@@ -35672,8 +35793,12 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
             return prev_ok, prev_inc, prev_streak
         ok = 1 if result.get("%s_ok" % prefix) else 0
         inc = 1 if result.get("%s_inconclusive" % prefix) else 0
-        if ok or inc:
+        if ok:
             return ok, inc, 0
+        if inc:
+            # Preserve the streak (round 31): inconclusive
+            # must not launder alternating failures forever.
+            return ok, inc, prev_streak
         if result.get("%s_network" % prefix) \
                 and (prev_ok or prev_inc) and prev_streak < 2:
             return prev_ok, prev_inc, prev_streak + 1
@@ -35714,8 +35839,12 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
         params.append(snapshot["dot_enabled"])
         guards.append("COALESCE(cert_not_after,0)=?")
         params.append(snapshot["cert_not_after"])
-        guards.append("external_probe_checked_at<=?")
-        params.append(started_at)
+        # A future-dated checked_at self-heals (round 31):
+        # the re-probe it triggered must be able to land.
+        guards.append(
+            "(external_probe_checked_at<=? "
+            "OR external_probe_checked_at>?)")
+        params.extend([started_at, started_at + 300])
         if snapshot.get("fallback_ip"):
             # Round 31: the verdict may have been probed at
             # this verified IP (split-horizon fallback); a
@@ -35746,6 +35875,27 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
             dot_streak, doh_streak, int(time.time()), error])
     if snapshot["override_url"] and not result.get(
             "override_skipped"):
+        # Round 31 override hysteresis: a network failure
+        # against a previously positive verdict for THIS url
+        # keeps it (checked_at still advances) through 2
+        # rounds; the third, or any definite failure, drops
+        # it. Success resets the streak.
+        _ov_prev_ok = _transport_flag(
+            _prev("doh_override_probe_ok")) \
+            and str(_prev("doh_override_url") or "") \
+            == snapshot["override_url"]
+        try:
+            _ov_prev_streak = int(_prev(
+                "doh_override_fail_streak") or 0)
+        except Exception:
+            _ov_prev_streak = 0
+        if result.get("override_ok"):
+            _ov_ok, _ov_streak = 1, 0
+        elif result.get("override_network") and _ov_prev_ok \
+                and _ov_prev_streak < 2:
+            _ov_ok, _ov_streak = 1, _ov_prev_streak + 1
+        else:
+            _ov_ok, _ov_streak = 0, 0
         # Only stamp the override verdict while the stored
         # guide_doh_url is still the probed value.
         sets.extend([
@@ -35754,12 +35904,14 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
             "doh_override_checked_at=CASE WHEN guide_doh_url=? "
             "THEN ? ELSE doh_override_checked_at END",
             "doh_override_url=CASE WHEN guide_doh_url=? "
-            "THEN ? ELSE doh_override_url END"])
+            "THEN ? ELSE doh_override_url END",
+            "doh_override_fail_streak=CASE WHEN guide_doh_url=? "
+            "THEN ? ELSE doh_override_fail_streak END"])
         set_params.extend([
-            snapshot["override_url"],
-            1 if result.get("override_ok") else 0,
+            snapshot["override_url"], _ov_ok,
             snapshot["override_url"], int(time.time()),
-            snapshot["override_url"], snapshot["override_url"]])
+            snapshot["override_url"], snapshot["override_url"],
+            snapshot["override_url"], _ov_streak])
     if claim_token:
         # Release the lease in the same UPDATE (and therefore
         # the same commit) as the verdict. If a snapshot guard
@@ -35780,6 +35932,20 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
 
 def _record_gateway_report(conn, gateway, fields, now):
     """Store reported identity/usage/health/error from join/heartbeat."""
+    # Round 31: a private bind_ip report must not clobber the
+    # stored public server_ip -- that address is the
+    # split-horizon fallback, and overwriting it silently
+    # disabled the fallback (and broke the verdict guard).
+    # With no stored public address the private value is
+    # still recorded for the admin.
+    _old_server_ip = (_row_value(gateway, "server_ip")
+                      or "").strip()
+    _reported_ip = (fields.get("server_ip") or "").strip()
+    _effective_ip = _reported_ip
+    if _reported_ip and is_private_ip(_reported_ip) \
+            and _old_server_ip \
+            and not is_private_ip(_old_server_ip):
+        _effective_ip = ""
     conn.execute(
         "UPDATE gateways SET last_heartbeat_at=?,"
         "domain=CASE WHEN ?<>'' THEN ? ELSE domain END,"
@@ -35813,9 +35979,9 @@ def _record_gateway_report(conn, gateway, fields, now):
         "updated_at=? WHERE id=?",
         (now,
          fields["domain"], fields["domain"],
-         fields["server_ip"], fields["server_ip"],
+         _effective_ip, _effective_ip,
          fields["domain"], fields["domain"],
-         fields["server_ip"], fields["server_ip"],
+         _effective_ip, _effective_ip,
          fields.get("secondary_public_ip", ""),
          fields["version"], fields["version"],
          fields.get("arch", ""), fields.get("arch", ""),
@@ -35832,6 +35998,14 @@ def _record_gateway_report(conn, gateway, fields, now):
          json.dumps(fields.get("stats") or {})
          if fields.get("stats") else "",
          now, gateway["id"]))
+    if _effective_ip and _effective_ip != _old_server_ip:
+        # Round 31: the gateway moved -- the external verdict
+        # probed the old address (split-horizon fallback
+        # included), so it is zeroed and re-probed at once,
+        # like a hostname/port change.
+        conn.execute(
+            "UPDATE gateways SET " + _EXTERNAL_PROBE_RESET_SQL
+            + " WHERE id=?", (gateway["id"],))
     # An older node omits update_status after restart (omitempty),
     # so a pre-update "downgrade refused" note used to survive a
     # successful update forever. Once the reported running
@@ -38553,7 +38727,9 @@ def _rest_page(req, items, total):
 
 def _rest_gateway_json(conn, gateway, now, nodes=None,
                        user_counts=None):
-    guide = gateway_guide(gateway, conn=conn, now=now)
+    # Admin API: raw probe detail belongs here, not to buyers.
+    guide = gateway_guide(gateway, conn=conn, now=now,
+                          admin_detail=True)
     primary, secondary = guide["primary"], guide["secondary"]
     return {
         "id": gateway["id"], "name": gateway["name"],

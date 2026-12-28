@@ -18,6 +18,11 @@ type fakeFirewall struct {
 	tools   map[string]bool
 	outputs map[string]string
 	fail    map[string]bool
+	// failOutputs: output returned alongside the failure for a
+	// call prefix (round 31: ufw exit 1 with a real message).
+	failOutputs map[string]string
+	// ufwConf: /etc/ufw/ufw.conf content; nil = unreadable.
+	ufwConf []byte
 	calls   []string
 }
 
@@ -31,19 +36,28 @@ func (f *fakeFirewall) lookPath(name string) (string, error) {
 func (f *fakeFirewall) run(_ context.Context, name string, args ...string) (string, error) {
 	call := name + " " + strings.Join(args, " ")
 	f.calls = append(f.calls, call)
+	// Longest matching prefix wins, so "ufw status numbered"
+	// can differ from "ufw status" deterministically.
+	longest := func(m map[string]string) (string, bool) {
+		best := ""
+		for prefix := range m {
+			if strings.HasPrefix(call, prefix) && len(prefix) > len(best) {
+				best = prefix
+			}
+		}
+		if best == "" {
+			return "", false
+		}
+		return m[best], true
+	}
 	for prefix := range f.fail {
 		if strings.HasPrefix(call, prefix) {
-			return "", fmt.Errorf("boom")
+			out, _ := longest(f.failOutputs)
+			return out, fmt.Errorf("exit status 1")
 		}
 	}
-	for prefix, out := range f.outputs {
-		if strings.HasPrefix(call, prefix) {
-			return out, nil
-		}
-	}
-	// iptables -C: rule absent unless a test says otherwise.
-	if strings.Contains(call, " -C INPUT ") {
-		return "", fmt.Errorf("no rule")
+	if out, ok := longest(f.outputs); ok {
+		return out, nil
 	}
 	return "", nil
 }
@@ -52,6 +66,13 @@ func firewallTestEnsurer(f *fakeFirewall) *firewallEnsurer {
 	return &firewallEnsurer{
 		run: f.run, lookPath: f.lookPath,
 		euid: func() int { return 0 }, now: time.Now,
+		// Never read the test host's real ufw.conf.
+		readFile: func(string) ([]byte, error) {
+			if f.ufwConf == nil {
+				return nil, os.ErrNotExist
+			}
+			return f.ufwConf, nil
+		},
 	}
 }
 
@@ -134,10 +155,17 @@ func TestFirewallIptablesIdempotentExactRule(t *testing.T) {
 			t.Fatalf("destructive iptables call %q:\n%s", banned, joined)
 		}
 	}
-	// Second run with the rules present adds nothing.
+	// Second run with unrestricted ACCEPTs already ahead of
+	// every blocker in -S INPUT adds nothing (round 31).
+	listing := "-P INPUT DROP\n" +
+		"-A INPUT -p tcp -m tcp --dport 853 -m comment --comment rmd-node-dot-doh -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 8443 -m comment --comment rmd-node-dot-doh -j ACCEPT\n"
 	f2 := &fakeFirewall{
-		tools:   map[string]bool{"iptables": true, "ip6tables": true},
-		outputs: map[string]string{"iptables --wait 5 -C": "", "ip6tables --wait 5 -C": ""},
+		tools: map[string]bool{"iptables": true, "ip6tables": true},
+		outputs: map[string]string{
+			"iptables --wait 5 -S INPUT":  listing,
+			"ip6tables --wait 5 -S INPUT": listing,
+		},
 	}
 	if err := firewallTestEnsurer(f2).ensure(context.Background(), cfg); err != nil {
 		t.Fatal(err)

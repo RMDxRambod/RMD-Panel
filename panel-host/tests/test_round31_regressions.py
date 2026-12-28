@@ -20,7 +20,10 @@ rejecting the heartbeat.
 import http.client
 import os
 import socket
+import sqlite3
 import sys
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -30,6 +33,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as panel  # noqa: E402
+from test_panel_host import make_client  # noqa: E402
+from test_private_dns_1069 import (  # noqa: E402
+    CERT_OK, NOW, ready_gateway)
 
 HOSTNAME = "dns.my-dns.cc.cd"
 NODE_IP = "206.1.98.26"
@@ -283,6 +289,441 @@ class HeartbeatReportTruncationTest(unittest.TestCase):
         self.assertIsNone(self.parse(
             {"config_version": "not-a-number"}))
         self.assertIsNone(self.parse(["not", "a", "dict"]))
+
+
+class BuyerStatusLeakTest(unittest.TestCase):
+    """Round 31 audit: raw probe text never reaches a buyer."""
+
+    def test_split_horizon_note_and_self_reports_admin_only(self):
+        note = ("external DoT %s:853: panel resolver returned "
+                "non-public %s for %s (split-horizon); probed "
+                "the node's verified public IP %s with SNI %s "
+                "instead; external DoH %s:8443: refused"
+                % (HOSTNAME, INTERNAL_IP, HOSTNAME, NODE_IP,
+                   HOSTNAME, HOSTNAME))
+        gw = ready_gateway(
+            acme_domain=HOSTNAME,
+            acme_status="issued:" + HOSTNAME,
+            external_dot_probe_ok=0, external_doh_probe_ok=0,
+            external_probe_error=note,
+            probe_error="DoT raw-node-secret-error",
+            firewall_error="firewall raw-node-secret-error")
+        buyer = panel.gateway_guide(gw, now=NOW, lang="fa")
+        for status in (buyer["private_dns_status"],
+                       buyer["doh_status"]):
+            self.assertNotIn(INTERNAL_IP, status)
+            self.assertNotIn(NODE_IP, status)
+            self.assertNotIn("split-horizon", status)
+            self.assertNotIn("raw-node-secret-error", status)
+            self.assertIn("تست اتصال عمومی", status)
+        self.assertIn("TCP 853", buyer["private_dns_status"])
+        self.assertIn("TCP 8443", buyer["doh_status"])
+        admin = panel.gateway_guide(
+            gw, now=NOW, lang="fa", admin_detail=True)
+        self.assertIn(INTERNAL_IP, admin["private_dns_status"])
+        self.assertIn("raw-node-secret-error",
+                      admin["private_dns_status"])
+
+    def test_cert_failure_detail_admin_only(self):
+        gw = ready_gateway(
+            acme_status="failed: raw-acme-secret-detail")
+        buyer = panel.gateway_guide(gw, now=NOW, lang="fa")
+        self.assertNotIn("raw-acme-secret-detail",
+                         buyer["cert_status"])
+        admin = panel.gateway_guide(
+            gw, now=NOW, lang="fa", admin_detail=True)
+        self.assertIn("raw-acme-secret-detail",
+                      admin["cert_status"])
+
+    def test_custom_dot_port_never_ready_hostname(self):
+        guide = panel.gateway_guide(
+            ready_gateway(dot_port=8853), now=NOW, lang="fa")
+        self.assertFalse(guide["dot_ready"])
+        self.assertEqual(guide["private_dns_hostname"], "")
+        self.assertIn("8853", guide["private_dns_status"])
+        self.assertTrue(guide["doh_ready"])
+        guide = panel.gateway_guide(
+            ready_gateway(dot_port=853), now=NOW, lang="fa")
+        self.assertTrue(guide["dot_ready"])
+        self.assertNotEqual(guide["private_dns_hostname"], "")
+
+    def test_status_names_real_doh_port(self):
+        guide = panel.gateway_guide(
+            ready_gateway(doh_port=9443,
+                          external_doh_probe_ok=0),
+            now=NOW, lang="fa")
+        self.assertIn("TCP 9443", guide["doh_status"])
+        self.assertNotIn("8443", guide["doh_status"])
+
+    def test_healthy_override_withheld_when_doh_not_ready(self):
+        base = {"guide_doh_url": OVERRIDE,
+                "doh_override_probe_ok": 1,
+                "doh_override_checked_at": NOW,
+                "doh_override_url": OVERRIDE}
+        for overrides in (
+                {"last_heartbeat_at": NOW - 100000},
+                {"cert_not_after": NOW - 1},
+                {"doh_running": 0}):
+            guide = panel.gateway_guide(
+                ready_gateway(**{**base, **overrides}),
+                now=NOW, lang="fa")
+            self.assertFalse(guide["doh_ready"], overrides)
+            self.assertEqual(guide["doh_url"], "", overrides)
+
+    def test_broken_override_keeps_derived_url(self):
+        guide = panel.gateway_guide(
+            ready_gateway(
+                guide_doh_url=OVERRIDE,
+                doh_override_probe_ok=0,
+                doh_override_checked_at=NOW,
+                doh_override_url=OVERRIDE),
+            now=NOW, lang="fa")
+        self.assertTrue(guide["doh_ready"])
+        self.assertFalse(guide["doh_url_is_override"])
+        self.assertTrue(guide["doh_url"].endswith(
+            ":8443/dns-query"), guide)
+
+
+class ProbeClassificationTest(unittest.TestCase):
+    def _probe(self, getaddrinfo, connect, **kwargs):
+        calls = []
+
+        def fake_connect(address, timeout=None):
+            calls.append(address)
+            return connect(address)
+
+        with mock.patch("socket.getaddrinfo",
+                        side_effect=getaddrinfo), \
+                mock.patch("socket.create_connection",
+                           side_effect=fake_connect):
+            out = panel._external_transport_probe(
+                HOSTNAME, kwargs.pop("doh_port", 0),
+                kwargs.pop("dot_port", 853), **kwargs)
+        return out, calls
+
+    def test_control_gaierror_not_inconclusive(self):
+        def gai(name, *args, **kw):
+            if name == "dns.google":
+                raise socket.gaierror(-2, "Name or service "
+                                           "not known")
+            return _addrinfo(NODE_IP)
+
+        def connect(address):
+            raise ConnectionRefusedError(111, "refused")
+
+        out, calls = self._probe(gai, connect)
+        self.assertFalse(out["dot_ok"])
+        self.assertTrue(out["dot_network"], out)
+        self.assertFalse(out["dot_inconclusive"], out)
+
+    def test_node_gaierror_network_not_inconclusive(self):
+        def gai(name, *args, **kw):
+            raise socket.gaierror(-2, "Name or service "
+                                       "not known")
+
+        out, calls = self._probe(gai, lambda a: None,
+                                 doh_port=8443)
+        self.assertTrue(out["dot_network"], out)
+        self.assertTrue(out["doh_network"], out)
+        self.assertFalse(out["dot_inconclusive"], out)
+        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertEqual(calls, [])
+
+    def test_fallback_only_standard_ports(self):
+        def gai(name, *args, **kw):
+            return _addrinfo(INTERNAL_IP)
+
+        for doh_port, dot_port in ((9443, 8853), (443, 0)):
+            out, calls = self._probe(
+                gai, lambda a: None, doh_port=doh_port,
+                dot_port=dot_port, fallback_ip=NODE_IP)
+            self.assertEqual(calls, [], (doh_port, dot_port))
+            self.assertNotIn(NODE_IP, [c[0] for c in calls])
+            if dot_port:
+                self.assertIn("refusing non-public",
+                              out["dot_error"])
+            self.assertIn("refusing non-public",
+                          out["doh_error"])
+
+
+class VerdictDbTest(unittest.TestCase):
+    def setUp(self):
+        self.client = make_client(
+            self, now_fn=lambda: NOW)
+
+    def conn(self):
+        conn = sqlite3.connect(self.client.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def execute(self, sql, params=()):
+        conn = self.conn()
+        try:
+            conn.execute(sql, params)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def row(self):
+        conn = self.conn()
+        try:
+            return dict(conn.execute(
+                "SELECT * FROM gateways WHERE id='gw1'"
+            ).fetchone())
+        finally:
+            conn.close()
+
+    def seed(self, **overrides):
+        values = {
+            "name": "gw1", "server_ip": NODE_IP,
+            "owner_reseller_id": "",
+            "acme_domain": HOSTNAME,
+            "acme_status": "issued:" + HOSTNAME,
+            "cert_not_after": CERT_OK,
+            "doh_enabled": 1, "dot_enabled": 1,
+            "doh_running": 1, "dot_running": 1,
+            "transports_hostname": HOSTNAME,
+            "doh_port": 8443, "dot_port": 853,
+            "external_doh_probe_ok": 1,
+            "external_dot_probe_ok": 1,
+            "external_probe_checked_at": NOW,
+            "enabled": 1, "approval_status": "approved",
+        }
+        values.update(overrides)
+        cols = ",".join(values)
+        marks = ",".join("?" for _ in values)
+        self.execute(
+            "INSERT INTO gateways(id,%s,created_at,updated_at) "
+            "VALUES(?,%s,?,?)" % (cols, marks),
+            ("gw1", *values.values(), NOW, NOW))
+
+    def snapshot(self, **overrides):
+        snap = {
+            "host": HOSTNAME, "doh_port": 8443, "dot_port": 853,
+            "doh_enabled": 1, "dot_enabled": 1,
+            "cert_not_after": CERT_OK, "enabled": 1,
+            "approval_status": "approved",
+            "acme_domain": HOSTNAME, "override_url": "",
+            "transports_due": True, "fallback_ip": NODE_IP,
+        }
+        snap.update(overrides)
+        return snap
+
+    def write(self, result, snap=None, started=NOW + 100000):
+        conn = self.conn()
+        try:
+            panel._write_external_probe_verdict(
+                conn, "gw1", snap or self.snapshot(), result,
+                started)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def network_result(self, **overrides):
+        result = {
+            "dot_ok": False, "doh_ok": False,
+            "dot_error": "external DoT refused",
+            "doh_error": "external DoH refused",
+            "dot_inconclusive": False,
+            "doh_inconclusive": False,
+            "dot_network": True, "doh_network": True,
+            "dot_skipped": False, "doh_skipped": False,
+            "override_skipped": True}
+        result.update(overrides)
+        return result
+
+    def test_inconclusive_preserves_streak_until_drop(self):
+        self.seed()
+        self.write(self.network_result())
+        self.assertEqual(
+            self.row()["external_dot_fail_streak"], 1)
+        self.write(self.network_result(dot_inconclusive=True,
+                                       doh_inconclusive=True))
+        row = self.row()
+        self.assertEqual(row["external_dot_inconclusive"], 1)
+        self.assertEqual(row["external_dot_fail_streak"], 1, row)
+        self.write(self.network_result())
+        self.assertEqual(
+            self.row()["external_dot_fail_streak"], 2)
+        self.write(self.network_result(dot_inconclusive=True,
+                                       doh_inconclusive=True))
+        self.assertEqual(
+            self.row()["external_dot_fail_streak"], 2)
+        # Third network failure finally drops the verdict.
+        self.write(self.network_result())
+        row = self.row()
+        self.assertEqual(row["external_dot_probe_ok"], 0, row)
+        self.assertEqual(row["external_dot_inconclusive"], 0, row)
+
+    def test_override_hysteresis(self):
+        self.seed(guide_doh_url=OVERRIDE,
+                  doh_override_probe_ok=1,
+                  doh_override_checked_at=NOW,
+                  doh_override_url=OVERRIDE)
+        snap = self.snapshot(override_url=OVERRIDE,
+                             transports_due=False,
+                             doh_port=0, dot_port=0)
+        result = self.network_result(
+            dot_skipped=True, doh_skipped=True,
+            override_skipped=False, override_ok=False,
+            override_network=True,
+            override_error="manual DoH refused")
+        for streak in (1, 2):
+            self.write(result, snap)
+            row = self.row()
+            self.assertEqual(row["doh_override_probe_ok"], 1, row)
+            self.assertEqual(
+                row["doh_override_fail_streak"], streak, row)
+        self.write(result, snap)
+        row = self.row()
+        self.assertEqual(row["doh_override_probe_ok"], 0, row)
+        self.assertEqual(row["doh_override_fail_streak"], 0, row)
+        # Definite failure drops at once; success resets.
+        self.execute(
+            "UPDATE gateways SET doh_override_probe_ok=1,"
+            "doh_override_fail_streak=2 WHERE id='gw1'")
+        self.write(dict(result, override_network=False), snap)
+        self.assertEqual(self.row()["doh_override_probe_ok"], 0)
+        self.execute(
+            "UPDATE gateways SET doh_override_probe_ok=1,"
+            "doh_override_fail_streak=2 WHERE id='gw1'")
+        self.write(dict(result, override_ok=True,
+                        override_network=False), snap)
+        row = self.row()
+        self.assertEqual(row["doh_override_probe_ok"], 1, row)
+        self.assertEqual(row["doh_override_fail_streak"], 0, row)
+
+    def _fields(self, server_ip):
+        return {
+            "domain": "", "server_ip": server_ip,
+            "secondary_public_ip": "", "version": "1.0.81",
+            "arch": "amd64", "client_count": 0,
+            "usage_bytes": 0, "reported_status": "",
+            "health_status": "serving", "health_message": "",
+            "cpu_percent": None, "memory_percent": None,
+            "disk_percent": None, "disk_free_mb": None,
+            "update_status": None, "uptime_seconds": 10,
+            "applied_config_version": None, "stats": {},
+            "error": "", "recent_queries": None,
+            "doh_port": 0, "dot_port": 0,
+            "transports": {
+                "doh_running": True, "dot_running": True,
+                "available": True, "error": "",
+                "cert_not_after": CERT_OK,
+                "acme_status": "issued:" + HOSTNAME,
+                "hostname": HOSTNAME, "shared": False,
+                "doh_probe_ok": True, "dot_probe_ok": True,
+                "probe_checked_at": NOW, "probe_error": "",
+                "firewall_ok": True, "firewall_error": ""}}
+
+    def test_server_ip_change_resets_private_bind_keeps(self):
+        self.seed(external_probe_error="old verdict")
+        # Private bind_ip: stored public IP and the external
+        # verdict both survive.
+        conn = self.conn()
+        try:
+            panel._record_gateway_report(
+                conn, self.row(), self._fields(INTERNAL_IP), NOW)
+            conn.commit()
+        finally:
+            conn.close()
+        row = self.row()
+        self.assertEqual(row["server_ip"], NODE_IP, row)
+        self.assertEqual(row["external_dot_probe_ok"], 1, row)
+        self.assertEqual(
+            row["external_probe_checked_at"], NOW, row)
+        # A real move resets the external verdict at once.
+        conn = self.conn()
+        try:
+            panel._record_gateway_report(
+                conn, row, self._fields("206.1.98.27"), NOW)
+            conn.commit()
+        finally:
+            conn.close()
+        row = self.row()
+        self.assertEqual(row["server_ip"], "206.1.98.27", row)
+        self.assertEqual(row["external_dot_probe_ok"], 0, row)
+        self.assertEqual(row["external_doh_probe_ok"], 0, row)
+        self.assertEqual(row["external_probe_checked_at"], 0, row)
+        self.assertEqual(row["external_probe_error"], "", row)
+
+    def test_future_timestamps_self_heal(self):
+        self.seed(external_probe_checked_at=NOW + 100000,
+                  external_probe_claim_until=int(time.time())
+                  + 100000)
+        # The claim is granted despite the future-dated
+        # checked_at and the implausible claim lease.
+        token = panel._claim_external_probe(
+            self.client.db_path, "gw1", self.snapshot(), NOW)
+        self.assertIsNotNone(token)
+        panel._release_external_probe_claim(
+            self.client.db_path, "gw1", token)
+        # A live (merely future) lease still blocks a claim.
+        self.execute(
+            "UPDATE gateways SET external_probe_claim_until=?,"
+            "external_probe_checked_at=0 WHERE id='gw1'",
+            (int(time.time()) + 600,))
+        self.assertIsNone(panel._claim_external_probe(
+            self.client.db_path, "gw1", self.snapshot(), NOW))
+        # The verdict write lands over a future checked_at.
+        self.execute(
+            "UPDATE gateways SET external_probe_claim_until=0,"
+            "external_probe_checked_at=? WHERE id='gw1'",
+            (NOW + 100000,))
+        self.write(self.network_result(dot_ok=True, doh_ok=True,
+                                       dot_error="",
+                                       doh_error="",
+                                       dot_network=False,
+                                       doh_network=False),
+                   started=NOW)
+        row = self.row()
+        self.assertLess(row["external_probe_checked_at"],
+                        NOW + 100000, row)
+        self.assertEqual(row["external_dot_probe_ok"], 1, row)
+
+    def test_maybe_probe_private_bind_uses_stored_public(self):
+        captured = {}
+        done = threading.Event()
+
+        def fake_probe(host, doh_port, dot_port,
+                       override_url="", fallback_ip=""):
+            captured["fallback_ip"] = fallback_ip
+            captured["ports"] = (doh_port, dot_port)
+            done.set()
+            return {"dot_ok": True, "doh_ok": True,
+                    "dot_error": "", "doh_error": "",
+                    "dot_inconclusive": False,
+                    "doh_inconclusive": False,
+                    "dot_network": False, "doh_network": False,
+                    "dot_skipped": False, "doh_skipped": False,
+                    "override_ok": False, "override_error": "",
+                    "override_network": False,
+                    "override_skipped": True}
+
+        gateway = {
+            "id": "gw1", "approval_status": "approved",
+            "enabled": 1, "dot_enabled": 1, "doh_enabled": 1,
+            "guide_doh_url": "", "cert_not_after": CERT_OK,
+            "doh_port": 8443, "dot_port": 853,
+            "external_probe_checked_at": NOW,
+            "transports_hostname": HOSTNAME,
+            "server_ip": NODE_IP, "acme_domain": HOSTNAME}
+        fields = {"transports": {"hostname": HOSTNAME,
+                                 "cert_not_after": CERT_OK},
+                  "server_ip": INTERNAL_IP,
+                  "doh_port": 0, "dot_port": 0}
+        app = types.SimpleNamespace(
+            cfg={"db_path": ":memory:"})
+        with mock.patch.object(
+                panel, "_external_transport_probe", fake_probe):
+            # checked_at is fresh, but a server_ip move makes
+            # it due at once; here the private bind is no
+            # move, so age the verdict past the 60s gate.
+            gateway["external_probe_checked_at"] = NOW - 61
+            panel._maybe_external_transport_probe(
+                app, gateway, fields, NOW)
+            self.assertTrue(done.wait(5))
+        self.assertEqual(captured["fallback_ip"], NODE_IP)
 
 
 if __name__ == "__main__":

@@ -302,11 +302,29 @@ class ConnectionGuideTest(Round13Base):
               "doh_override_checked_at": int(time.time()),
               "doh_override_url":
                   "https://dns.example.org/dns-query",
-              "guide_public_ip": "203.0.113.99"}
+              "guide_public_ip": "203.0.113.99",
+              # Round 31: a healthy override delivers only
+              # while DoH itself is ready, so seed a ready
+              # node (valid cert, serving, fresh probes).
+              "acme_domain": "dns.node.example.com",
+              "acme_status": "issued:dns.node.example.com",
+              "cert_not_after": int(time.time()) + 86400,
+              "doh_enabled": 1, "dot_enabled": 1,
+              "doh_running": 1, "dot_running": 1,
+              "doh_probe_ok": 1, "dot_probe_ok": 1,
+              "probe_checked_at": int(time.time()),
+              "external_doh_probe_ok": 1,
+              "external_dot_probe_ok": 1,
+              "external_probe_checked_at": int(time.time()),
+              "enabled": 1, "approval_status": "approved",
+              "last_heartbeat_at": int(time.time()),
+              "last_health_status": "serving",
+              "last_error": ""}
         # Round 22: typed guide primary/secondary are not
         # proof; only this node's proven addresses deliver.
+        # Round 31: single DNS everywhere, second empty.
         self.assertEqual(master.gateway_dns_pair(gw),
-                         ("203.0.113.5", "198.51.100.7"))
+                         ("203.0.113.5", ""))
         guide = master.gateway_guide(gw)
         self.assertEqual(guide["doh_url"],
                          "https://dns.example.org/dns-query")
@@ -348,17 +366,27 @@ class ConnectionGuideTest(Round13Base):
         resp = self.client.post_form(
             "/admin/advanced/guide/gw1", {
                 "guide_primary": "203.0.113.5",
-                "guide_secondary": "203.0.113.6",
+                "guide_secondary": "",
                 "guide_doh_url":
                     "https://dns.example.org/dns-query",
                 "guide_public_ip": "203.0.113.5"})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         # Round 29: simulate the fresh successful override probe.
+        # Round 31: the override delivers only while DoH is
+        # ready, so seed the ready node state too.
         self.execute(
             "UPDATE gateways SET doh_override_probe_ok=1,"
-            "doh_override_checked_at=?,doh_override_url=? "
-            "WHERE id='gw1'",
-            (NOW, "https://dns.example.org/dns-query"))
+            "doh_override_checked_at=?,doh_override_url=?,"
+            "acme_domain='dns.node.example.com',"
+            "acme_status='issued:dns.node.example.com',"
+            "cert_not_after=?,doh_enabled=1,dot_enabled=1,"
+            "doh_running=1,dot_running=1,doh_probe_ok=1,"
+            "dot_probe_ok=1,probe_checked_at=?,"
+            "external_doh_probe_ok=1,external_dot_probe_ok=1,"
+            "external_probe_checked_at=?,last_heartbeat_at=?,"
+            "last_health_status='serving' WHERE id='gw1'",
+            (NOW, "https://dns.example.org/dns-query",
+             NOW + 86400, NOW, NOW, NOW))
         conn = self.panel.db()
         try:
             user = conn.execute(
@@ -368,23 +396,23 @@ class ConnectionGuideTest(Round13Base):
             values = master.subscription_values(
                 conn, user, None, req, now=NOW)
             self.assertEqual(values["dns_servers"],
-                             "203.0.113.5\n203.0.113.6")
-            self.assertEqual(values["dns_pair_status"], "pair")
+                             "203.0.113.5")
+            self.assertEqual(values["dns_pair_status"], "single")
             self.assertEqual(values["doh_url"],
                              "https://dns.example.org/dns-query")
             self.assertEqual(values["public_ip"], "203.0.113.5")
             delivery = master._reg_password_note(
                 self.panel, conn, user, "en")
-            for expected in ("203.0.113.5", "203.0.113.6",
+            for expected in ("203.0.113.5",
                              "https://dns.example.org/dns-query"):
                 self.assertIn(expected, delivery)
+            self.assertNotIn("203.0.113.6", delivery)
             fields = master._rest_delivery_fields(
                 self.panel, conn, user)
             self.assertEqual(fields["dns_primary"],
                              "203.0.113.5")
-            self.assertEqual(fields["dns_secondary"],
-                             "203.0.113.6")
-            self.assertEqual(fields["dns_pair_status"], "pair")
+            self.assertEqual(fields["dns_secondary"], "")
+            self.assertEqual(fields["dns_pair_status"], "single")
             self.assertEqual(fields["doh_url"],
                              "https://dns.example.org/dns-query")
             self.assertEqual(fields["public_ip"], "203.0.113.5")
@@ -397,8 +425,8 @@ class ConnectionGuideTest(Round13Base):
         self.assertEqual(resp["status"], 200, resp["body"][:200])
         dns = json.loads(resp["body"])["dns"]
         self.assertEqual(dns["primary"], "203.0.113.5")
-        self.assertEqual(dns["secondary"], "203.0.113.6")
-        self.assertEqual(dns["dns_pair_status"], "pair")
+        self.assertEqual(dns["secondary"], "")
+        self.assertEqual(dns["dns_pair_status"], "single")
         self.assertEqual(dns["doh_url"],
                          "https://dns.example.org/dns-query")
         self.assertEqual(dns["public_ip"], "203.0.113.5")
@@ -416,9 +444,13 @@ class ConnectionGuideTest(Round13Base):
         self.assertEqual(dns["primary"], "203.0.113.5")
         self.assertEqual(dns["secondary"], "")
         self.assertEqual(dns["dns_pair_status"], "single")
-        self.assertEqual(dns["doh_url"], "")
-        self.assertEqual(dns["private_dns_hostname"], "")
-        self.assertFalse(dns["doh_ready"])
+        # The ready node now delivers its derived values.
+        self.assertEqual(
+            dns["doh_url"],
+            "https://dns.node.example.com:8443/dns-query")
+        self.assertEqual(dns["private_dns_hostname"],
+                         "dns.node.example.com")
+        self.assertTrue(dns["doh_ready"])
 
 
 class PrimaryRenameSessionTest(Round13Base):

@@ -8,8 +8,9 @@ import (
 	"whiteprivatedns/internal/database"
 )
 
-// Round 18 Go2: API deliveryFields follows the same Secondary
-// rule + owner filter + public/private resolver removal as web.
+// Round 18 Go2 + round 31: API deliveryFields follows the
+// single-DNS rule (secondary always empty) + owner filter +
+// public/private resolver removal as web.
 func TestRound18DeliveryFields(t *testing.T) {
 	apiInst, db, settings, cleanup := setupTestAPI(t)
 	defer cleanup()
@@ -49,7 +50,7 @@ func TestRound18DeliveryFields(t *testing.T) {
 		client       *database.Client
 		wantP, wantS string
 	}{
-		{"own alternate", cl(own.ID, "n-own"), "203.0.113.10", "203.0.113.11"},
+		{"own single, alternate not delivered", cl(own.ID, "n-own"), "203.0.113.10", ""},
 		{"own no node no leak", cl(own.ID, ""), "", ""},
 		{"own on master node", cl(own.ID, "n-master"), "", ""},
 		{"private gateway IP", cl(own.ID, "n-priv"), "", ""},

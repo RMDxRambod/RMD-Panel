@@ -91,6 +91,11 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "node config OK: mode=%s bind_ip=%s public_ip=%s domain=%q dns=%d http=%d https=%d data_dir=%s log_file=%s\n",
 			cfg.Mode, cfg.BindIP, cfg.PublicIP, cfg.Domain, cfg.DNSPort, cfg.HTTPPort, cfg.HTTPSPort, cfg.DataDir, cfg.LogFile)
+		if cfg.TLSCertError != "" {
+			// Round 31: check passes (plain DNS + repair paths
+			// work) but the deferred transports are named.
+			fmt.Fprintf(stdout, "  warning: %s\n", cfg.TLSCertError)
+		}
 		for _, panel := range cfg.Panels {
 			fmt.Fprintf(stdout, "  panel %s: panel_url=%s data_dir=%s join_code_file=%s\n",
 				panel.Name, panel.PanelURL, panel.DataDir, panel.JoinCodeFile)

@@ -467,11 +467,9 @@ func (ws *WebServer) settingsView() serverSettingsView {
 	s := ws.settings.Snapshot()
 	status := "none"
 	if usableNodeIP(s.PublicIP) != "" {
+		// Round 31 (operator rule): single DNS everywhere,
+		// the second field always stays empty.
 		status = "single"
-		if s.SecondaryServing && usableNodeIP(s.SecondaryPublicIP) != "" &&
-			usableNodeIP(s.SecondaryPublicIP) != usableNodeIP(s.PublicIP) {
-			status = "pair"
-		}
 	}
 	return serverSettingsView{
 		PublicIP:           s.PublicIP,

@@ -329,9 +329,10 @@ class SecondaryResolverTest(Round18Base):
                          heartbeat=int(time.time()),
                          created=self.clock[0] + 2)
         self.assertEqual(self.pair(), ("203.0.113.5", ""))
+        # Round 31: single DNS everywhere, second empty.
         self.assertEqual(
             self.pair(last_reported_secondary_ip="203.0.113.9"),
-            ("203.0.113.5", "203.0.113.9"))
+            ("203.0.113.5", ""))
 
     def test_serving_preferred_over_heartbeat_only(self):
         # Round 22: serving/heartbeat state of OTHER nodes is

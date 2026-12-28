@@ -313,11 +313,11 @@ func TestSecondaryDNSNeverPublicResolver(t *testing.T) {
 	if g.GuideDoHURL != "" || isPublicResolver(g.GuidePublicIP) {
 		t.Fatalf("guide doh/public ip not repaired: %q %q", g.GuideDoHURL, g.GuidePublicIP)
 	}
-	// Round 22: a stored secondary is kept only when it is the
-	// serving node's distinct alternate address; a duplicate
-	// or any other node's address becomes empty.
-	if got := sanitizeSecondaryDNS("203.0.113.10", "198.51.100.7", "198.51.100.7"); got != "198.51.100.7" {
-		t.Fatalf("serving-node alternate secondary replaced: %q", got)
+	// Round 31: no stored secondary is ever kept/delivered.
+	// Even the serving node's distinct alternate address,
+	// a duplicate or any other node's address becomes empty.
+	if got := sanitizeSecondaryDNS("203.0.113.10", "198.51.100.7", "198.51.100.7"); got != "" {
+		t.Fatalf("alternate secondary delivered: %q", got)
 	}
 	if got := sanitizeSecondaryDNS("203.0.113.10", "198.51.100.7", ""); got != "" {
 		t.Fatalf("foreign secondary not cleared: %q", got)
@@ -325,8 +325,8 @@ func TestSecondaryDNSNeverPublicResolver(t *testing.T) {
 	if got := sanitizeSecondaryDNS("203.0.113.10", "203.0.113.10", ""); got != "" {
 		t.Fatalf("duplicate secondary not cleared: %q", got)
 	}
-	if got := sanitizeSecondaryDNS("203.0.113.10", "8.8.4.4", "198.51.100.7"); got != "198.51.100.7" {
-		t.Fatalf("public secondary not replaced by alternate: %q", got)
+	if got := sanitizeSecondaryDNS("203.0.113.10", "8.8.4.4", "198.51.100.7"); got != "" {
+		t.Fatalf("public secondary not cleared: %q", got)
 	}
 }
 

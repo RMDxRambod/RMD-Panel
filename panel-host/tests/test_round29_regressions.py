@@ -272,10 +272,16 @@ class GuideTest(unittest.TestCase):
         self.assertNotIn("فایروال", guide["private_dns_status"])
 
     def test_override_only_when_fresh_probe_ok(self):
-        # Untested: empty URL, honest status.
+        derived = "https://%s:8443/dns-query" % HOSTNAME
+        # Untested override: withheld, and (round 31) it does
+        # not suppress the healthy derived URL; the admin
+        # status still says the manual address is untested.
         guide = self.guide(guide_doh_url=OVERRIDE)
-        self.assertEqual(guide["doh_url"], "")
+        self.assertEqual(guide["doh_url"], derived)
         self.assertFalse(guide["doh_url_is_override"])
+        guide = panel.gateway_guide(
+            ready_gateway(guide_doh_url=OVERRIDE),
+            now=NOW, lang="fa", admin_detail=True)
         self.assertIn("تست نشده", guide["doh_status"])
         # Fresh successful probe of exactly this URL: given.
         guide = self.guide(
@@ -284,7 +290,8 @@ class GuideTest(unittest.TestCase):
             doh_override_url=OVERRIDE)
         self.assertEqual(guide["doh_url"], OVERRIDE)
         self.assertTrue(guide["doh_url_is_override"])
-        # Stale probe / different URL / failed probe: withheld.
+        # Stale probe / different URL / failed probe: the
+        # override is withheld, the derived URL delivers.
         for overrides in (
                 {"doh_override_checked_at": NOW - 421},
                 {"doh_override_url": OVERRIDE + "x"},
@@ -295,11 +302,15 @@ class GuideTest(unittest.TestCase):
                     "doh_override_url": OVERRIDE}
             base.update(overrides)
             guide = self.guide(**base)
-            self.assertEqual(guide["doh_url"], "", overrides)
-        guide = self.guide(
-            guide_doh_url=OVERRIDE, doh_override_probe_ok=0,
-            doh_override_checked_at=NOW,
-            doh_override_url=OVERRIDE)
+            self.assertEqual(guide["doh_url"], derived, overrides)
+            self.assertFalse(guide["doh_url_is_override"],
+                             overrides)
+        guide = panel.gateway_guide(
+            ready_gateway(
+                guide_doh_url=OVERRIDE, doh_override_probe_ok=0,
+                doh_override_checked_at=NOW,
+                doh_override_url=OVERRIDE),
+            now=NOW, lang="fa", admin_detail=True)
         self.assertIn("ناموفق", guide["doh_status"])
         # Suppressed: override removed outright.
         guide = panel.gateway_guide(
@@ -453,7 +464,7 @@ class Round29PanelTest(unittest.TestCase):
         self.assertEqual(row["external_dot_probe_ok"], 0, row)
         self.assertEqual(row["external_dot_fail_streak"], 0, row)
 
-    def test_hysteresis_definite_drops_and_inc_resets(self):
+    def test_hysteresis_definite_drops_and_inc_preserves(self):
         self.seed_gateway(external_dot_fail_streak=2,
                           external_doh_fail_streak=2,
                           external_probe_checked_at=0)
@@ -467,7 +478,8 @@ class Round29PanelTest(unittest.TestCase):
         self.assertEqual(row["external_dot_probe_ok"], 0, row)
         self.assertEqual(row["external_doh_probe_ok"], 1, row)
         self.assertEqual(row["external_doh_fail_streak"], 0, row)
-        # Inconclusive is positive and resets the streak.
+        # Round 31: inconclusive preserves the streak, so
+        # alternating failure/inconclusive still drops it.
         self.execute(
             "UPDATE gateways SET external_dot_probe_ok=0,"
             "external_dot_inconclusive=1,"
@@ -477,7 +489,7 @@ class Round29PanelTest(unittest.TestCase):
         self.write_verdict(result)
         row = self.row()
         self.assertEqual(row["external_dot_inconclusive"], 1, row)
-        self.assertEqual(row["external_dot_fail_streak"], 0, row)
+        self.assertEqual(row["external_dot_fail_streak"], 2, row)
         # A skipped transport keeps its verdict untouched.
         result = self.network_result()
         result["dot_skipped"] = True

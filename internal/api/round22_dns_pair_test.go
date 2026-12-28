@@ -6,8 +6,9 @@ import (
 	"whiteprivatedns/internal/database"
 )
 
-// Round 22: API delivery pair is the distinct reported second
-// address of the same gateway, else honest single-address.
+// Round 22 + round 31: API delivery is single-DNS — only the
+// Primary, dns_secondary always empty, even when the node
+// reports a distinct second address.
 func TestRound22APIDeliveryPair(t *testing.T) {
 	mk := func(sec string) *deliveryResolver {
 		g := &database.Gateway{ID: "gw", Enabled: true,
@@ -24,7 +25,7 @@ func TestRound22APIDeliveryPair(t *testing.T) {
 		}
 	}
 	c := &database.Client{NodeID: "n"}
-	if p, s := mk("203.0.113.11").pair(c); p != "203.0.113.10" || s != "203.0.113.11" {
+	if p, s := mk("203.0.113.11").pair(c); p != "203.0.113.10" || s != "" {
 		t.Fatalf("pair = %q/%q", p, s)
 	}
 	if p, s := mk("").pair(c); p != "203.0.113.10" || s != "" {

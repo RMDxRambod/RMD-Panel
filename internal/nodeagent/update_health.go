@@ -78,24 +78,29 @@ func (a *stagedUpdateApplier) realLocalHealth(ctx context.Context, st *Status) e
 	// Fresh internal probe verdict from the status file
 	// (same two-sided window as the panel: 420s, +300 skew).
 	probeFresh := rep.ProbeCheckedAt > now-420 && rep.ProbeCheckedAt <= now+300
-	if rep.DoTEnabled {
-		if !rep.DoTRunning {
-			return fmt.Errorf("DoT enabled with a valid certificate but not running")
-		}
-		if !(probeFresh && rep.DoTProbeOK) {
-			if err := a.localDoTHandshake(ctx, host, dotPort); err != nil {
-				return fmt.Errorf("local DoT handshake: %w", err)
-			}
+	// Gate order (round 31): the LOCAL handshake decides, the
+	// public probe verdict never vetoes it. TransportsState
+	// folds the fresh public probe into DoT/DoHRunning, so a
+	// node whose public 853/8443 is refused by a provider
+	// firewall (or whose own public dial cannot hairpin)
+	// reported Running=false while its listener answered
+	// perfectly on BindIP with a valid certificate — and the
+	// old gate returned "not running" before ever trying the
+	// local handshake, rolling back a healthy binary. Public
+	// reachability is the panel external probe's verdict, not
+	// the update health gate's. A fresh public probe success
+	// still satisfies the gate without a handshake; otherwise
+	// the local handshake must pass, Running flag or not.
+	if rep.DoTEnabled && !(probeFresh && rep.DoTProbeOK) {
+		if err := a.localDoTHandshake(ctx, host, dotPort); err != nil {
+			return fmt.Errorf("local DoT handshake (running=%v, public probe ok=%v): %w",
+				rep.DoTRunning, rep.DoTProbeOK, err)
 		}
 	}
-	if rep.DoHEnabled {
-		if !rep.DoHRunning {
-			return fmt.Errorf("DoH enabled with a valid certificate but not running")
-		}
-		if !(probeFresh && rep.DoHProbeOK) {
-			if err := a.localDoHHandshake(ctx, host, dohPort); err != nil {
-				return fmt.Errorf("local DoH handshake: %w", err)
-			}
+	if rep.DoHEnabled && !(probeFresh && rep.DoHProbeOK) {
+		if err := a.localDoHHandshake(ctx, host, dohPort); err != nil {
+			return fmt.Errorf("local DoH handshake (running=%v, public probe ok=%v): %w",
+				rep.DoHRunning, rep.DoHProbeOK, err)
 		}
 	}
 	return nil

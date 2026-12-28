@@ -162,6 +162,11 @@ type Server struct {
 	probe       TransportProbe
 	probeCancel context.CancelFunc
 	probeRunMu  sync.Mutex
+	// ensureCancel stops the periodic listener self-heal loop
+	// (round 31); probeRootCAs is a test seam for the local
+	// NAT/hairpin probe leg (nil = system roots).
+	ensureCancel context.CancelFunc
+	probeRootCAs *x509.CertPool
 	// probeGen (round 26) invalidates an in-flight probe result
 	// when the listener lifecycle moves (Stop/Start, toggle,
 	// rebind, hostname/cert change): a probe that started
@@ -308,6 +313,7 @@ func (s *Server) start(strict bool) error {
 			return fail(err)
 		}
 		s.startTransportProbeLoop()
+		s.startTransportEnsureLoop()
 		return nil
 	}
 	s.tlsMu.Lock()
@@ -315,6 +321,7 @@ func (s *Server) start(strict bool) error {
 	s.startHTTPS()
 	s.tlsMu.Unlock()
 	s.startTransportProbeLoop()
+	s.startTransportEnsureLoop()
 	return nil
 }
 
@@ -549,19 +556,23 @@ func (s *Server) EnsureTLSListeners() error {
 	// that actually (re)starts invalidates its verdict.
 	var errs []error
 	restartedDoT, restartedDoH := false, false
-	if s.dotWanted && (s.dotServer == nil || !s.dotIsServing()) {
-		restartedDoT = true
+	if s.dotWanted && s.dotPort > 0 && (s.dotServer == nil || !s.dotIsServing()) {
 		s.closeDoTLocked() // dead serve loop: free our own socket first
 		if err := s.startDoT(); err != nil {
 			errs = append(errs, err)
 		}
+		// Round 31: only a listener that actually came back
+		// invalidates its verdict. A cert-deferred start
+		// (startDoT no-op) used to invalidate + kick a probe
+		// on every 30s ensure tick forever.
+		restartedDoT = s.dotServer != nil && s.dotIsServing()
 	}
-	if s.dohWanted && (s.dohServer == nil || !s.dohIsServing()) {
-		restartedDoH = true
+	if s.dohWanted && s.dohPort > 0 && (s.dohServer == nil || !s.dohIsServing()) {
 		s.closeDoHLocked()
 		if err := s.startHTTPS(); err != nil {
 			errs = append(errs, err)
 		}
+		restartedDoH = s.dohServer != nil && s.dohIsServing()
 	}
 	if restartedDoT || restartedDoH {
 		// Only the restarted transport loses its verdict; the
@@ -582,7 +593,7 @@ func (s *Server) EnsureTLSListeners() error {
 // Start discards the return; RebindTLS propagates it, because a rebind that
 // leaves the listener down must not read as success.
 func (s *Server) startDoT() error {
-	if s.tlsConfig == nil || !s.dotWanted {
+	if s.tlsConfig == nil || !s.dotWanted || s.dotPort <= 0 {
 		return nil
 	}
 	if !s.certBindableLocked() {
@@ -687,7 +698,7 @@ func (s *Server) RebindTLS() error {
 // lives. Optional in the same way DoT is; the error return follows the same
 // rule as startDoT's — Start discards it, RebindTLS propagates it.
 func (s *Server) startHTTPS() error {
-	if s.tlsConfig == nil || s.webMux == nil || !s.dohWanted {
+	if s.tlsConfig == nil || s.webMux == nil || !s.dohWanted || s.dohPort <= 0 {
 		return nil
 	}
 	if !s.certBindableLocked() {
@@ -811,6 +822,12 @@ func (s *Server) SetDoTEnabled(want bool) error { return s.setTransport(false, w
 func (s *Server) setTransport(doh bool, want bool) error {
 	s.tlsMu.Lock()
 	defer s.tlsMu.Unlock()
+	// Round 31: transports_disabled (negative port at
+	// construction) wins over any later enable directive —
+	// the listener must never bind 853/8443.
+	if want && ((doh && s.dohPort <= 0) || (!doh && s.dotPort <= 0)) {
+		want = false
+	}
 	changed := false
 	if doh {
 		changed = s.dohWanted != want
@@ -858,6 +875,7 @@ func (s *Server) setTransport(doh bool, want bool) error {
 // so a restart binds fresh sockets instead of reusing shut-down ones.
 func (s *Server) Stop() {
 	s.stopTransportProbeLoop()
+	s.stopTransportEnsureLoop()
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
 
@@ -916,5 +934,59 @@ func (s *Server) Stop() {
 		if err := dohServer.Shutdown(ctx); err != nil {
 			_ = dohServer.Close()
 		}
+	}
+}
+
+// transportEnsureInterval is the listener self-heal cadence
+// (round 31). A var-shaped atomicDuration so tests can shrink
+// it, like transportProbeLegTimeout.
+var transportEnsureInterval = atomicDuration{ns: int64(30 * time.Second)}
+
+// startTransportEnsureLoop is the periodic EnsureTLSListeners
+// tick. The node agent already reconciles every 30s, but the
+// panel server's internal node had NO periodic ensure: a DoT/
+// DoH listener that died (or never bound at boot because the
+// certificate landed later without a publish) stayed down
+// until a settings save or restart, while plain DNS kept
+// serving and ready stayed off. The loop lives with the DNS
+// server itself so every embedding (panel internal node,
+// node agent) self-heals; Ensure is a no-op for healthy
+// listeners and only a real restart invalidates a verdict.
+func (s *Server) startTransportEnsureLoop() {
+	s.probeMu.Lock()
+	if s.ensureCancel != nil {
+		s.probeMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.ensureCancel = cancel
+	s.probeMu.Unlock()
+	go func() {
+		for {
+			interval := transportEnsureInterval.get()
+			if interval <= 0 {
+				interval = 30 * time.Second
+			}
+			timer := time.NewTimer(interval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if err := s.EnsureTLSListeners(); err != nil {
+				log.Printf("[DNS] DoT/DoH listener self-heal failed: %v", err)
+			}
+		}
+	}()
+}
+
+func (s *Server) stopTransportEnsureLoop() {
+	s.probeMu.Lock()
+	cancel := s.ensureCancel
+	s.ensureCancel = nil
+	s.probeMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }

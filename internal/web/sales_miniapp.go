@@ -1014,6 +1014,21 @@ func tgUserShim(u *miniAppUser) tgUser {
 func (rt *salesBotRuntime) miniAppOrderResult(
 	writeJSON func(int, map[string]any), lang string,
 	order *salesBotOrder, payURL, note string, err error) {
+	if order == nil {
+		// Round 31: create*Order may fail before an order exists
+		// (panel/topup/plan alike). Never dereference it for the
+		// error payload — answer a clean failure, no panic, and
+		// never a false success when err is nil either.
+		code := "settle_failed"
+		if ce, ok := err.(*checkoutError); ok {
+			code = ce.code
+		}
+		writeJSON(http.StatusOK, map[string]any{
+			"ok": false, "error": code,
+			"message": checkoutErrText(lang, code),
+		})
+		return
+	}
 	if err != nil {
 		if ce, ok := err.(*checkoutError); ok {
 			writeJSON(http.StatusOK, map[string]any{

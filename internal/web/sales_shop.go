@@ -782,6 +782,8 @@ func couponReasonText(lang, reason string) string {
 		return shopText(lang, "سقف استفاده از این کد پر شده است.", "This code has reached its use limit.")
 	case "rate_limited":
 		return shopText(lang, "تلاش‌های ناموفق زیاد شده؛ یک ساعت دیگر دوباره امتحان کنید.", "Too many failed attempts; try again in an hour.")
+	case "wallet_failed":
+		return shopText(lang, "شارژ کیف پول انجام نشد و کد هدیه مصرف نشده است؛ بعداً دوباره تلاش کنید یا به پشتیبانی پیام دهید.", "The wallet could not be credited and the gift code was not consumed; try again later or message support.")
 	case "min_amount":
 		return shopText(lang, "مبلغ سفارش برای این کد کم است.", "The order amount is too low for this code.")
 	}
@@ -970,9 +972,15 @@ func (rt *salesBotRuntime) redeemGift(u *salesBotUser, code string) (int64, stri
 	if c.UsedBy == nil {
 		c.UsedBy = map[string]int{}
 	}
+	// Round 31: credit first and check it. A refused walletMove
+	// (balance overflow) must not consume the code or report a
+	// success that never landed in the wallet.
+	if _, ok := rt.walletMove(u.ID, c.Value, "gift",
+		"gift:"+normalizeCouponCode(code)+":"+strconv.Itoa(c.UsedCount+1)); !ok {
+		return 0, "wallet_failed"
+	}
 	c.UsedCount++
 	c.UsedBy[strconv.FormatInt(u.ID, 10)]++
-	rt.walletMove(u.ID, c.Value, "gift", "gift:"+normalizeCouponCode(code)+":"+strconv.Itoa(c.UsedCount))
 	if err := rt.saveState(); err != nil {
 		return 0, "save_failed"
 	}
@@ -1059,9 +1067,14 @@ func (rt *salesBotRuntime) applyReferralCommission(order *salesBotOrder) {
 	if amount > order.Price {
 		amount = order.Price
 	}
+	// Round 31: only mark credited (and notify) when the money
+	// actually moved; a refused credit stays retryable instead
+	// of a false "commission added" with nothing in the wallet.
+	if _, ok := rt.walletMove(buyer.ReferrerID, amount, "commission", order.ID); !ok {
+		return
+	}
 	order.CommissionAmount = amount
 	order.CommissionCredited = true
-	rt.walletMove(buyer.ReferrerID, amount, "commission", order.ID)
 	lang := rt.langOf(buyer.ReferrerID)
 	_ = rt.sendHTML(buyer.ReferrerID, fmt.Sprintf("%s\n\n%s: <b>%s</b>",
 		shopText(lang, "👥 <b>پورسانت زیرمجموعه به کیف پول شما اضافه شد.</b>",

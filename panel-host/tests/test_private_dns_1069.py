@@ -133,12 +133,16 @@ class GatewayGuideTest(unittest.TestCase):
         self.assertIn("راستی‌آزمایی خارجی", guide["doh_status"])
         # Round 26: each transport status quotes only its own
         # probe error (live bug: DoH status quoted the DoT EOF
-        # while DoH answered real queries).
-        guide = self.guide(
-            external_dot_probe_ok=0, external_doh_probe_ok=0,
-            external_probe_error=(
-                "external DoT %s:853: EOF; "
-                "external DoH %s:8443: refused" % (HOSTNAME, HOSTNAME)))
+        # while DoH answered real queries). Round 31: that raw
+        # detail is admin-only; the buyer status is generic.
+        guide = panel.gateway_guide(
+            ready_gateway(
+                external_dot_probe_ok=0, external_doh_probe_ok=0,
+                external_probe_error=(
+                    "external DoT %s:853: EOF; "
+                    "external DoH %s:8443: refused"
+                    % (HOSTNAME, HOSTNAME))),
+            now=NOW, lang="fa", admin_detail=True)
         self.assertIn("853: EOF", guide["private_dns_status"])
         self.assertNotIn("8443", guide["private_dns_status"])
         self.assertIn("8443: refused", guide["doh_status"])
@@ -162,8 +166,19 @@ class GatewayGuideTest(unittest.TestCase):
             guide_doh_url="https://doh.manual.example.net/query")
         self.assertEqual(guide["doh_url"], "")
         self.assertFalse(guide["doh_ready"])
+        # Round 31: a healthy override is still withheld
+        # while DoH itself is not ready (node transport down).
         guide = self.guide(
             doh_running=0,
+            guide_doh_url="https://doh.manual.example.net/query",
+            doh_override_probe_ok=1,
+            doh_override_checked_at=NOW,
+            doh_override_url="https://doh.manual.example.net/query")
+        self.assertEqual(guide["doh_url"], "")
+        self.assertFalse(guide["doh_url_is_override"])
+        self.assertFalse(guide["doh_ready"])
+        # With DoH ready, the fresh-probed override delivers.
+        guide = self.guide(
             guide_doh_url="https://doh.manual.example.net/query",
             doh_override_probe_ok=1,
             doh_override_checked_at=NOW,
@@ -172,7 +187,7 @@ class GatewayGuideTest(unittest.TestCase):
             guide["doh_url"],
             "https://doh.manual.example.net/query")
         self.assertTrue(guide["doh_url_is_override"])
-        self.assertFalse(guide["doh_ready"])
+        self.assertTrue(guide["doh_ready"])
         # Public-resolver / private / non-https overrides drop.
         for bad in ("https://dns.google/dns-query",
                     "https://192.168.1.1/dns-query",

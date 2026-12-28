@@ -208,7 +208,12 @@ func (db *DB) registerIPTx(id string, secret string, checkSecret bool, newIP str
 				return nil
 			}
 			if other.OwnerResellerID != "" {
-				if _, active := ownerState(other.OwnerResellerID); !active {
+				// Round 31: only a present-but-inactive owner
+				// suspends (no conflict). An orphan owner id
+				// serves as a master client (see above), so its
+				// bound IP still conflicts — ignoring it let a
+				// second account claim the same address.
+				if exists, active := ownerState(other.OwnerResellerID); exists && !active {
 					return nil
 				}
 			}

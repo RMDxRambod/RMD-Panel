@@ -14,9 +14,11 @@ import (
 // The rule everywhere a Primary/Secondary pair is shown or stored
 // (delivery card, portal + themes, bot, mini-app, API, node /
 // reseller guide settings, install defaults and stored data read
-// back), round 22: Secondary is a DIFFERENT proven address of
-// the SAME node that serves this client, else empty (single-
-// address delivery, honestly labelled on every network). It is never a
+// back), round 31 (Rambod's rule): single-DNS everywhere —
+// only the Primary is handed out and the second field always
+// stays empty, on phones and every other device/network. A
+// Secondary is never delivered at all (round 22's same-node
+// second address is retired), so it can never be a
 // repeat of the Primary (devices/networks reject the duplicate),
 // never another node's address (that node does not serve this
 // client), never the master panel's address handed to a reseller
@@ -149,28 +151,26 @@ func gatewayAdvertisable(g *database.Gateway) bool {
 	return g.ApprovalStatus == database.GatewayApproved
 }
 
-// gatewayDNSPair is the Primary/Secondary pair for ONE serving
-// gateway: its first usable address, then a different alternate
-// usable address of the same gateway, else an empty secondary.
-// ("", "") when the gateway may not be advertised or has no
-// usable address.
+// gatewayDNSPair is the delivery pair for ONE serving gateway:
+// its first usable address as Primary and ALWAYS an empty
+// Secondary (round 31 single-DNS rule), however many addresses
+// the node reports. ("", "") when the gateway may not be
+// advertised or has no usable address. The protections stay:
+// the Primary is a usable node address only, never a public
+// resolver/private/hostname value.
 func gatewayDNSPair(g *database.Gateway) (primary, secondary string) {
 	if !gatewayAdvertisable(g) {
 		return "", ""
 	}
 	serverIP := usableNodeIP(g.ServerIP)
 	reportedIP := usableNodeIP(g.LastReportedIP)
-	reportedSecondary := usableNodeIP(g.LastReportedSecondaryIP)
-	if reportedSecondary != "" {
-		// The node is serving plain DNS on two addresses right
-		// now: the current reported primary + the reported
-		// secondary of the SAME gateway.
+	if usableNodeIP(g.LastReportedSecondaryIP) != "" {
+		// The node reports a second serving address: keep the
+		// same Primary choice as before (the reported primary),
+		// but the second address is no longer handed out.
 		primary = reportedIP
-		if primary == "" || primary == reportedSecondary {
+		if primary == "" || primary == usableNodeIP(g.LastReportedSecondaryIP) {
 			primary = serverIP
-		}
-		if primary != "" && primary != reportedSecondary {
-			return primary, reportedSecondary
 		}
 		return primary, ""
 	}
@@ -178,42 +178,22 @@ func gatewayDNSPair(g *database.Gateway) (primary, secondary string) {
 	if primary == "" {
 		primary = reportedIP
 	}
-	if primary == "" {
-		return "", ""
-	}
-	// Legacy alternate: the other proven address of this same
-	// gateway (configured vs last reported), never a duplicate.
-	for _, cand := range []string{reportedIP, serverIP} {
-		if cand != "" && cand != primary {
-			return primary, cand
-		}
-	}
 	return primary, ""
 }
 
-// sanitizeSecondaryDNS resolves one stored Secondary value
-// against the primary and the serving node's proven alternate
-// address (round 22): only that distinct alternate survives.
-// A duplicate of the primary, a public resolver, another
-// node's address, a hostname or junk becomes the alternate
-// when one exists, else "" (single-address delivery).
+// sanitizeSecondaryDNS clears one stored Secondary value
+// (round 31): single-DNS delivery means no stored secondary —
+// same-node alternate, duplicate of the Primary, public
+// resolver or anything else — is ever handed out again.
 func sanitizeSecondaryDNS(primary, secondary, alternateIP string) string {
-	p := usableNodeIP(primary)
-	alt := usableNodeIP(alternateIP)
-	if s := usableNodeIP(secondary); s != "" && s != p && alt != "" && s == alt {
-		return s
-	}
-	if alt != "" && alt != p {
-		return alt
-	}
 	return ""
 }
 
 // Honest single-address copy (round 22), shared by the bot
 // delivery card and any surface without its own bundle.
 const (
-	singleDNSNoteFA = "این اشتراک فعلاً فقط یک آدرس DNS دارد (تک‌آدرس، نه جفت کامل). در همهٔ دستگاه‌ها و شبکه‌ها فقط Primary را وارد کنید و خانهٔ دوم را خالی بگذارید؛ Primary را تکرار نکنید و DNS عمومی یا آدرس دیگری نگذارید. اگر دستگاه یا شبکه‌ای خانهٔ دوم خالی را قبول نمی‌کند، فروشنده/مدیر باید آدرس دوم همان سرور را فعال کند."
-	singleDNSNoteEN = "This subscription currently has only one DNS address (single-address, not a full pair). On every device and network enter only the Primary and leave the second field blank; do not repeat the Primary and do not enter a public DNS or any other address. If a device or network will not accept a blank second field, the seller/admin must enable a second address on the same server."
+	singleDNSNoteFA = "این اشتراک فقط یک آدرس DNS دارد (تک‌آدرس). در همهٔ دستگاه‌ها و شبکه‌ها فقط Primary را وارد کنید و خانهٔ دوم را همیشه خالی بگذارید؛ Primary را تکرار نکنید و DNS عمومی یا آدرس دیگری نگذارید."
+	singleDNSNoteEN = "This subscription has only one DNS address (single-address). On every device and network enter only the Primary and always leave the second field blank; do not repeat the Primary and do not enter a public DNS or any other address."
 )
 
 func singleDNSNote(lang string) string {
@@ -250,9 +230,6 @@ type dnsPairResolver struct {
 	// an own-node shop (round 18, Go1/Go4).
 	modes    map[string]string
 	fallback string // master public IP, master-owned/no client only
-	// fallbackSecondary is the built-in node's second address,
-	// only while it really serves (round 22).
-	fallbackSecondary string
 }
 
 func (ws *WebServer) newDNSPairResolver(fallbackPrimary string) *dnsPairResolver {
@@ -261,9 +238,6 @@ func (ws *WebServer) newDNSPairResolver(fallbackPrimary string) *dnsPairResolver
 		nodes:    map[string]*database.LogicalNode{},
 		modes:    map[string]string{},
 		fallback: fallbackPrimary,
-	}
-	if ws != nil && ws.settings != nil {
-		r.fallbackSecondary = usableNodeIP(ws.settings.AdvertisedSecondaryIP())
 	}
 	if ws != nil && ws.db != nil {
 		if gateways, err := ws.db.ListGateways(); err == nil {
@@ -333,9 +307,7 @@ func (r *dnsPairResolver) pair(client *database.Client) (string, string) {
 		return "", ""
 	}
 	if p := usableNodeIP(r.fallback); p != "" {
-		if sec := usableNodeIP(r.fallbackSecondary); sec != "" && sec != p {
-			return p, sec
-		}
+		// Round 31: single-DNS — no fallback Secondary either.
 		return p, ""
 	}
 	return "", ""
@@ -349,9 +321,6 @@ func (ws *WebServer) dnsPairForClient(client *database.Client, fallbackPrimary s
 	if client == nil || client.NodeID == "" {
 		// No node lookup needed for the fallback path.
 		r := &dnsPairResolver{fallback: fallbackPrimary}
-		if ws != nil && ws.settings != nil {
-			r.fallbackSecondary = usableNodeIP(ws.settings.AdvertisedSecondaryIP())
-		}
 		return r.pair(client)
 	}
 	return ws.newDNSPairResolver(fallbackPrimary).pair(client)
