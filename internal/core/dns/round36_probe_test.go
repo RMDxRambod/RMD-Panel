@@ -39,7 +39,6 @@ func TestRound36ExternalRefusedWithHealthyControlNotReady(t *testing.T) {
 		}
 	}
 
-
 	// Control also failing: the panel cannot verify, so
 	// inconclusive (ready on the node's internal probe with
 	// a warning) remains the honest verdict.
