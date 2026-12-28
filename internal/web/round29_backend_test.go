@@ -183,8 +183,8 @@ func TestRound29InconclusiveWarningSurfaces(t *testing.T) {
 	if err := db.SaveGateway(gw); err != nil {
 		t.Fatal(err)
 	}
-	if !ws.gatewayDotReady(&gw, now) {
-		t.Fatal("inconclusive gateway not ready")
+	if ws.gatewayDotReady(&gw, now) {
+		t.Fatal("inconclusive gateway ready")
 	}
 	guide := ws.dotGuideText(&gw, now)
 	for _, want := range []string{"از بیرون تأیید نشده", "not verified from outside"} {

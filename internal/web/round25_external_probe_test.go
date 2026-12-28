@@ -52,8 +52,8 @@ func TestRound26InconclusiveExternalProbeReady(t *testing.T) {
 		CertNotAfter: now + 86400, LastHeartbeatAt: now,
 		ExternalDoTInconclusive: true, ExternalProbeCheckedAt: now,
 	}
-	if !ws.gatewayDotReady(gw, now) {
-		t.Fatal("not ready with inconclusive external probe")
+	if ws.gatewayDotReady(gw, now) {
+		t.Fatal("ready with inconclusive external probe")
 	}
 	gw.DoTEnabled = &off
 	if ws.gatewayDotReady(gw, now) {

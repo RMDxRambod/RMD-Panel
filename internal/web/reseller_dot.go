@@ -71,7 +71,7 @@ func (ws *WebServer) gatewayDotReady(g *database.Gateway, now int64) bool {
 	if !gatewayHeartbeatFresh(g, now) {
 		return false
 	}
-	return g.Enabled && gatewayDoTOnStandardPort(g) && boolOrDefault(g.DoTEnabled, true) && g.TransportsAvail && g.DoTRunning && g.DoTProbeOK && probeFreshAt(g.ProbeCheckedAt, now) && (g.ExternalDoTProbeOK || g.ExternalDoTInconclusive) && externalProbeFresh(g, now) && g.CertNotAfter > now
+	return g.Enabled && gatewayDoTOnStandardPort(g) && boolOrDefault(g.DoTEnabled, true) && g.TransportsAvail && g.DoTRunning && g.DoTProbeOK && probeFreshAt(g.ProbeCheckedAt, now) && g.ExternalDoTProbeOK && externalProbeFresh(g, now) && g.CertNotAfter > now
 }
 
 func (ws *WebServer) gatewayDotCertStatus(g *database.Gateway, now int64) string {

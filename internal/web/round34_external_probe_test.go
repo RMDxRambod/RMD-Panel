@@ -135,8 +135,8 @@ func TestRound34ReadyOnFreshInternalProbeWithWarning(t *testing.T) {
 		CertNotAfter: now + 86400, LastHeartbeatAt: now,
 		ExternalDoTInconclusive: true, ExternalProbeCheckedAt: now,
 	}
-	if !ws.gatewayDotReady(gw, now) {
-		t.Fatal("not ready on fresh internal probe + inconclusive external")
+	if ws.gatewayDotReady(gw, now) {
+		t.Fatal("ready on fresh internal probe + inconclusive external")
 	}
 	verification, warning := gatewayExternalVerification(gw, true)
 	if verification != "inconclusive" {

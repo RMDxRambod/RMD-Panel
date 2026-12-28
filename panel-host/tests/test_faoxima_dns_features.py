@@ -201,21 +201,17 @@ class FaoximaDnsFeaturesTest(unittest.TestCase):
         self.assertNotIn("renew_cashback_percent", cfg)
         conn = self.conn()
         offer = dns_sales.get_offer(conn, offer_id)
-        order = dns_sales.create_order(
-            conn, "main", offer, 111, "buyer",
-            receipt_kind="photo", receipt_file_id="r1",
-            renew_user_id="missing-but-renew", now=self.clock[0],
-            payment_method="card")
-        # Point renewal at a real subscription so approval succeeds.
         conn.execute(
             "INSERT INTO node_users(id,node_id,username,plan,"
             "telegram_user_id,reseller_id,enabled,expires_at,"
             "created_at,updated_at) VALUES('u1','node1','dns1',"
             "'gaming','111','',1,?,?,?)",
             (self.clock[0] + 86400, self.clock[0], self.clock[0]))
-        conn.execute(
-            "UPDATE sales_orders SET renew_user_id='u1' WHERE id=?",
-            (order["id"],))
+        order = dns_sales.create_order(
+            conn, "main", offer, 111, "buyer",
+            receipt_kind="photo", receipt_file_id="r1",
+            renew_user_id="u1", now=self.clock[0],
+            payment_method="card")
         conn.commit()
         _order, delivery = dns_sales.approve_order(
             self.panel_app, conn, order["id"], "admin")
