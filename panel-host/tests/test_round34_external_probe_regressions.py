@@ -446,7 +446,17 @@ class ReadyOnInternalProbeTest(unittest.TestCase):
             else:
                 self.assertFalse(guide["dot_ready"], overrides)
                 self.assertEqual(
-                    guide["private_dns_hostname"], "", overrides)
+                    guide["private_dns_hostname"], "",
+                    overrides)
+                if "external_probe_checked_at" in overrides:
+                    # Round 37: configured hostname is shown
+                    # unverified, never as ready.
+                    self.assertNotEqual(
+                        guide["private_dns_hostname_configured"],
+                        "", overrides)
+                    self.assertTrue(
+                        guide["private_dns_hostname_unverified"],
+                        overrides)
 
 
 class FallbackSourceTest(unittest.TestCase):

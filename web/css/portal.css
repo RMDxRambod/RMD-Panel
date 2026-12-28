@@ -1145,7 +1145,16 @@
 /* 320px phones: secret + manual IP + button in one row crushes
    every field. Stack them; each input gets the full width and
    the button its own line. */
+html,
+body {
+  overflow-x: clip;
+  max-width: 100%;
+}
+
 @media (max-width: 480px) {
+  .portal {
+    padding-bottom: calc(2rem + env(safe-area-inset-bottom));
+  }
   .reg-row {
     flex-direction: column;
   }

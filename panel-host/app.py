@@ -3662,13 +3662,20 @@ def _secret_material(app, create=False):
     auto-created on first use). Raises SecretError when no material is
     available, so a secret is never silently stored in plaintext.
     """
-    env_key = (app.cfg.get("bot_secret_key") or "").strip()
+    cfg = getattr(app, "cfg", None)
+    if not isinstance(cfg, dict):
+        raise SecretError(
+            "secret material unavailable: app config is missing")
+    env_key = (cfg.get("bot_secret_key") or "").strip()
     if env_key:
         return hashlib.sha256(
             ("rambod-panel-secret:" + env_key).encode("utf-8")).digest()
-    path = (app.cfg.get("bot_secret_key_file") or "").strip()
+    path = (cfg.get("bot_secret_key_file") or "").strip()
     if not path:
-        db_dir = os.path.dirname(os.path.abspath(app.cfg["db_path"]))
+        if not cfg.get("db_path"):
+            raise SecretError(
+                "secret material unavailable: no key or db_path")
+        db_dir = os.path.dirname(os.path.abspath(cfg["db_path"]))
         path = os.path.join(db_dir, "bot-secret.key")
     # Cached per app (key file stat checked): gateway_config
     # decrypts two secrets per user per heartbeat and used to
@@ -10071,7 +10078,7 @@ def page(req, title, body, authed=False, csrf="", brand=None):
         '<input class="nav-toggle" type="checkbox" id="nav-toggle" '
         'tabindex="-1" aria-hidden="true">'
         '<label class="scrim" for="nav-toggle" aria-hidden="true"></label>'
-        '<aside class="sidebar">'
+        '<aside class="sidebar" id="app-sidebar">'
         '<a class="side-brand" href="/admin/dashboard">'
         '<img src="%s" alt="RMD PANEL" '
         'onerror="this.style.display=\'none\'">'
@@ -18752,7 +18759,38 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                      and serving and not suppressed
                      and probe_fresh and doh_probe_ok
                      and ext_fresh and (ext_doh_ok or ext_doh_inc))
+    # Round 37: live proof (direct IP+SNI test) showed the
+    # node answering DoT/DoH from outside while this panel's
+    # egress path to the node was filtered, and the buyer saw
+    # only "—". A fresh internal probe + valid cert + serving
+    # node publishes the hostname with an explicit
+    # panel-to-node warning in the status; dot_ready itself
+    # still requires the external verdict, so no outside
+    # success is claimed.
+    internal_dot_healthy = bool(
+        cert_valid and dot_enabled and dot_running and serving
+        and not suppressed and dot_port == 853
+        and probe_fresh and dot_probe_ok)
+    internal_doh_healthy = bool(
+        cert_valid and doh_enabled and doh_running and serving
+        and not suppressed and probe_fresh and doh_probe_ok)
+    # Verified hostname only when ready; the configured name
+    # on an internally-healthy node rides in separate
+    # *_configured/*_unverified fields (AI patch, round 37)
+    # so no consumer can mistake it for ready.
     private_dns_hostname = acme_domain if dot_ready else ""
+    private_dns_hostname_configured = (
+        acme_domain if internal_dot_healthy else "")
+    doh_url_configured = (
+        "https://%s:%d/dns-query" % (acme_domain, doh_port)
+        if internal_doh_healthy and acme_domain else "")
+    _ext_err_low = ext_error.lower()
+    panel_egress_blocked = bool(
+        not suppressed and ext_fresh
+        and (internal_dot_healthy or internal_doh_healthy)
+        and any(tok in _ext_err_low for tok in (
+            "local egress block", "outbound tcp",
+            "split-horizon", "panel-to-node")))
 
     def _transport_status(label, ready, enabled, running):
         if ready:
@@ -18857,6 +18895,28 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                          "test." % label) if en else
                         ("%s در انتظار تست اتصال است." % label))
             port = dot_port if "DoT" in label else doh_port
+            if not admin_detail and (
+                    internal_dot_healthy if "DoT" in label
+                    else internal_doh_healthy):
+                # Round 37 buyer-safe exact fault: the node
+                # itself reports healthy, this panel's path
+                # to it failed; the hostname above may still
+                # work from the customer's network.
+                return ((("The node reports %s healthy and the "
+                          "hostname is configured, but this "
+                          "panel's connection test to the node "
+                          "(TCP %d) failed, so readiness is not "
+                          "verified from here. It may still work "
+                          "from your network; if it does not, "
+                          "message support.") % (label, port))
+                        if en else
+                        ("نود %s را سالم گزارش می‌دهد و نام "
+                         "میزبان تنظیم شده است، ولی تست "
+                         "اتصال این پنل به نود (TCP %d) ناموفق "
+                         "بود و آماده‌بودن از اینجا تأیید نشده "
+                         "است. ممکن است از شبکهٔ شما کار کند؛ "
+                         "اگر نکرد به پشتیبانی پیام بدهید.")
+                        % (label, port))
             if not admin_detail:
                 # Buyer-safe: generic, the real port, and no
                 # raw probe/firewall text -- the split-horizon
@@ -18986,6 +19046,15 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                 else ""),
             "doh_url": doh_url, "public_ip": public_ip,
             "private_dns_hostname": private_dns_hostname,
+            "private_dns_hostname_configured":
+                private_dns_hostname_configured,
+            "private_dns_hostname_unverified": bool(
+                private_dns_hostname_configured
+                and not dot_ready),
+            "doh_url_configured": doh_url_configured,
+            "doh_url_unverified": bool(
+                doh_url_configured and not doh_ready),
+            "panel_egress_blocked": panel_egress_blocked,
             "private_dns_ready": dot_ready,
             "private_dns_status": private_dns_status,
             "dot_ready": dot_ready, "doh_ready": doh_ready,
@@ -20606,8 +20675,39 @@ def _transports_panel_html(lang, gateway, now, csrf, action_base,
             "Private DNS hostname" if en
             else "نام میزبان Private DNS",
             guide["private_dns_hostname"])
+    elif guide.get("private_dns_hostname_configured"):
+        copy_html += _copy_row(
+            "Private DNS hostname (unverified from this "
+            "panel — not ready)" if en else
+            "نام میزبان Private DNS (از این پنل تأیید بیرونی "
+            "نشد — ready نیست)",
+            guide["private_dns_hostname_configured"])
     if guide["doh_url"]:
         copy_html += _copy_row("DoH URL", guide["doh_url"])
+    elif guide.get("doh_url_configured"):
+        copy_html += _copy_row(
+            "DoH URL (unverified from this panel — not ready)"
+            if en else
+            "آدرس DoH (از این پنل تأیید بیرونی نشد — ready نیست)",
+            guide["doh_url_configured"])
+    if guide.get("panel_egress_blocked") and (
+            guide.get("private_dns_hostname_unverified")
+            or guide.get("doh_url_unverified")):
+        copy_html += alert_html(
+            "warn",
+            ("Node internal DoT/DoH probe is healthy with a "
+             "valid certificate, but this panel host's "
+             "outbound path to the node could not verify it "
+             "(check panel-host outbound firewall such as "
+             "CSF/Imunify360/provider egress ACL for TCP "
+             "853/8443). Ready stays off until external "
+             "verification succeeds." if en else
+             "تست داخلی DoT/DoH روی نود سالم و گواهی معتبر "
+             "است، ولی مسیر خروجی همین هاست پنل نتوانست آن "
+             "را بیرونی تأیید کند (فایروال خروجی هاست مثل "
+             "CSF/Imunify360 یا ACL ارائه‌دهنده برای TCP "
+             "853/8443 را بررسی کنید). تا تأیید بیرونی موفق "
+             "نشود ready دروغین نمایش داده نمی‌شود."))
     node_ip = _gateway_node_ip(gateway) or (
         "the node IP" if en else "IP نود")
     acme_domain = _gateway_field(gateway, "acme_domain")
@@ -22203,7 +22303,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.91"
+PANEL_VERSION = "1.0.92"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22218,11 +22318,12 @@ def _version_tuple(value):
     return tuple(parts) or (0,)
 
 
-def _update_opener(opener=None):
+def _update_opener(opener=None, timeout=6):
     return opener or (lambda url: urllib.request.urlopen(
         urllib.request.Request(url, headers={
             "User-Agent": "RMD-PANEL",
-            "Accept": "application/vnd.github+json"}), timeout=6))
+            "Accept": "application/vnd.github+json"}),
+        timeout=timeout))
 
 
 def _safe_update_url(url):
@@ -22230,8 +22331,332 @@ def _safe_update_url(url):
         parsed = urllib.parse.urlparse(url or "")
     except Exception:
         return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    # Round 39: credentials or a non-443 port on an allowlisted
+    # host are never an official release URL.
     return parsed.scheme == "https" and \
-        parsed.hostname in _UPDATE_HOSTS
+        parsed.hostname in _UPDATE_HOSTS and \
+        not parsed.username and not parsed.password and \
+        port in (None, 443)
+
+
+class _UpdateDownloadError(OSError):
+    """Structured update download failure carrying exact diagnostics."""
+
+    def __init__(self, message, cause=None, received=0, total=None,
+                 attempts=0, url="", sha_mismatch=False):
+        super().__init__(message)
+        self.cause = cause
+        self.received = int(received or 0)
+        self.total = total
+        self.attempts = int(attempts or 0)
+        self.url = str(url or "")
+        self.sha_mismatch = bool(sha_mismatch)
+
+
+def _is_transient_download_error(exc):
+    import http.client as _http
+    import urllib.error as _urlerr
+    if isinstance(exc, _urlerr.HTTPError):
+        return exc.code in (408, 425, 429, 500, 502, 503, 504)
+    if isinstance(exc, (
+            _http.IncompleteRead, _http.RemoteDisconnected,
+            _http.BadStatusLine, ConnectionError, TimeoutError,
+            EOFError)):
+        return True
+    if isinstance(exc, _urlerr.URLError):
+        reason = getattr(exc, "reason", None)
+        if reason is not None and reason is not exc:
+            return _is_transient_download_error(reason)
+        return True
+    if isinstance(exc, OSError):
+        text = str(exc).lower()
+        return any(tok in text for tok in (
+            "eof", "reset", "timed out", "timeout", "broken pipe",
+            "connection aborted", "remote end closed",
+            "remotedisconnected", "incompleteread",
+            "temporarily unavailable"))
+    return False
+
+
+def _parse_content_range(value):
+    """Parse HTTP Content-Range header -> (start, end, total) or None."""
+    m = re.match(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$",
+                 str(value or ""), re.I)
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2))
+    total = None if m.group(3) == "*" else int(m.group(3))
+    if end < start:
+        return None
+    if total is not None and end >= total:
+        return None
+    return start, end, total
+
+
+def _resp_header(resp, name):
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return ""
+    try:
+        return str(headers.get(name) or "").strip()
+    except Exception:
+        return ""
+
+
+def _resp_status(resp):
+    for attr in ("status", "code"):
+        val = getattr(resp, attr, None)
+        if isinstance(val, int):
+            return val
+    getcode = getattr(resp, "getcode", None)
+    if callable(getcode):
+        try:
+            val = getcode()
+            if isinstance(val, int):
+                return val
+        except Exception:
+            pass
+    return 200
+
+
+def _update_zip_candidate_urls(status):
+    """Primary GitHub release zip URL plus canonical tagged URL.
+
+    Both are pinned to _UPDATE_HOSTS (HTTPS) and strictly verified
+    against the exact expected SHA-256."""
+    urls = []
+    primary = str((status or {}).get("zip_url") or "")
+    if primary and _safe_update_url(primary):
+        urls.append(primary)
+    version = str((status or {}).get("version") or "").lstrip("v").strip()
+    if version and re.fullmatch(r"[0-9A-Za-z._-]+", version):
+        canonical = (
+            "https://github.com/%s/releases/download/v%s/%s"
+            % (UPDATE_REPO, version, PANEL_ZIP_ASSET))
+        if _safe_update_url(canonical) and canonical not in urls:
+            urls.append(canonical)
+    # Official latest/download mirror of the same asset; the
+    # caller's SHA256 pin means a newer latest can never slip in.
+    mirror = ("https://github.com/%s/releases/latest/download/%s"
+              % (UPDATE_REPO, PANEL_ZIP_ASSET))
+    if mirror not in urls:
+        urls.append(mirror)
+    return urls
+
+
+def _download_update_bytes(url, max_bytes, opener=None,
+                           expected_sha256="", max_attempts=4,
+                           backoff_seconds=0.5, chunk_size=65536,
+                           timeout=15, sleep_fn=time.sleep):
+    """Download an official GitHub update asset with retries,
+    validated HTTP Range resume, chunked progress leases, and
+    optional SHA-256 verification.
+
+    Strictly rejects URLs/redirects outside _UPDATE_HOSTS and
+    truncated bodies whose Content-Length/Content-Range does not
+    match. Backward-compatible with test openers taking (url)."""
+    if not _safe_update_url(url):
+        raise _UpdateDownloadError(
+            "unsafe update download URL: %s" % (url,), url=url)
+    expected_sha = str(expected_sha256 or "").strip().lower()
+    if expected_sha and not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        raise _UpdateDownloadError(
+            "invalid expected sha256", url=url, sha_mismatch=True)
+    import http.client as _http
+    import urllib.error as _urlerr
+
+    def _open_with_range(offset):
+        req_headers = {
+            "User-Agent": "RMD-PANEL",
+            "Accept": "application/vnd.github+json",
+            "Connection": "close",
+        }
+        if offset > 0:
+            req_headers["Range"] = "bytes=%d-" % offset
+        if opener is None:
+            req = urllib.request.Request(url, headers=req_headers)
+            return urllib.request.urlopen(req, timeout=timeout)
+        try:
+            return opener(url, req_headers)
+        except TypeError:
+            return opener(url)
+
+    buf = bytearray()
+    total_size = None
+    last_exc = None
+    attempts = 0
+    for attempt in range(1, max(1, int(max_attempts)) + 1):
+        attempts = attempt
+        _touch_update_lock()
+        offset = len(buf)
+        try:
+            with _open_with_range(offset) as resp:
+                geturl = getattr(resp, "geturl", None)
+                if callable(geturl):
+                    final_url = str(geturl() or "")
+                    if final_url and not _safe_update_url(final_url):
+                        raise _UpdateDownloadError(
+                            "unsafe update redirect host: %s" % final_url,
+                            url=final_url, attempts=attempt)
+                code = _resp_status(resp)
+                if offset > 0:
+                    if code == 206:
+                        cr = _parse_content_range(
+                            _resp_header(resp, "Content-Range"))
+                        if cr is None or cr[0] != offset:
+                            buf.clear()
+                            total_size = None
+                            raise _http.IncompleteRead(b"")
+                        if cr[2] is not None:
+                            if cr[2] > max_bytes:
+                                raise _UpdateDownloadError(
+                                    "update payload exceeds max size",
+                                    received=len(buf), total=cr[2],
+                                    attempts=attempt, url=url)
+                            total_size = cr[2]
+                    elif code == 200:
+                        buf.clear()
+                        total_size = None
+                        offset = 0
+                    elif code == 416:
+                        if expected_sha and hashlib.sha256(
+                                buf).hexdigest() == expected_sha:
+                            return bytes(buf)
+                        buf.clear()
+                        total_size = None
+                        raise _http.IncompleteRead(b"")
+                    else:
+                        raise _urlerr.HTTPError(
+                            url, code, "unexpected resume status",
+                            None, None)
+                if offset == 0:
+                    cl_raw = _resp_header(resp, "Content-Length")
+                    if cl_raw.isdigit():
+                        cl_val = int(cl_raw)
+                        if cl_val > max_bytes:
+                            raise _UpdateDownloadError(
+                                "update payload exceeds max size",
+                                received=0, total=cl_val,
+                                attempts=attempt, url=url)
+                        total_size = cl_val
+                single_shot = (
+                    opener is not None
+                    and code != 206
+                    and total_size is None
+                    and not isinstance(
+                        resp, (io.IOBase, _http.HTTPResponse)))
+                while True:
+                    remaining = max_bytes + 1 - len(buf)
+                    if remaining <= 0:
+                        raise _UpdateDownloadError(
+                            "update payload exceeds max size",
+                            received=len(buf), total=total_size,
+                            attempts=attempt, url=url)
+                    read_size = remaining if single_shot else min(
+                        chunk_size, remaining)
+                    try:
+                        chunk = resp.read(read_size)
+                    except _http.IncompleteRead as inc:
+                        partial = getattr(inc, "partial", b"") or b""
+                        if partial:
+                            buf.extend(partial[:remaining])
+                        raise
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise _UpdateDownloadError(
+                            "update payload exceeds max size",
+                            received=len(buf), total=total_size,
+                            attempts=attempt, url=url)
+                    _touch_update_lock()
+                    if single_shot:
+                        break
+            if total_size is not None and len(buf) < total_size:
+                raise _http.IncompleteRead(
+                    bytes(), total_size - len(buf))
+            payload = bytes(buf)
+            if expected_sha:
+                actual = hashlib.sha256(payload).hexdigest()
+                if actual != expected_sha:
+                    if offset > 0 and attempt < max_attempts:
+                        buf.clear()
+                        total_size = None
+                        last_exc = _UpdateDownloadError(
+                            "sha256 mismatch after resume",
+                            received=len(payload), total=total_size,
+                            attempts=attempt, url=url, sha_mismatch=True)
+                        continue
+                    raise _UpdateDownloadError(
+                        "sha256 mismatch: expected %s got %s"
+                        % (expected_sha, actual),
+                        received=len(payload), total=total_size,
+                        attempts=attempt, url=url, sha_mismatch=True)
+            return payload
+        except _UpdateDownloadError:
+            raise
+        except _urlerr.HTTPError as exc:
+            if exc.code == 416 and offset > 0:
+                if expected_sha and hashlib.sha256(
+                        buf).hexdigest() == expected_sha:
+                    return bytes(buf)
+                buf.clear()
+                total_size = None
+                last_exc = exc
+                if attempt < max_attempts:
+                    continue
+            last_exc = exc
+            if not _is_transient_download_error(exc) or \
+                    attempt >= max_attempts:
+                break
+        except Exception as exc:
+            last_exc = exc
+            if not _is_transient_download_error(exc) or \
+                    attempt >= max_attempts:
+                break
+        if backoff_seconds > 0 and sleep_fn is not None:
+            delay = min(8.0, backoff_seconds * (2 ** (attempt - 1)))
+            sleep_fn(delay)
+    err_name = type(last_exc).__name__ if last_exc else "DownloadError"
+    err_detail = str(last_exc) if last_exc else "unknown error"
+    raise _UpdateDownloadError(
+        "%s: %s (attempts=%d, received=%d, total=%s)"
+        % (err_name, err_detail, attempts, len(buf),
+           total_size if total_size is not None else "?"),
+        cause=last_exc, received=len(buf), total=total_size,
+        attempts=attempts, url=url)
+
+
+
+def _fetch_update_bytes(url, limit, opener=None, attempts=3):
+    """GET an update asset with bounded retries (round 37)."""
+    return _download_update_bytes(
+        url, limit, opener=opener, max_attempts=attempts,
+        backoff_seconds=0.3, timeout=8)
+
+
+def _download_update_zip(status, opener=None):
+    """Download the official zip via candidate URLs, pinned
+    by the expected SHA256 when known (round 37)."""
+    last = None
+    for url in _update_zip_candidate_urls(status):
+        try:
+            return _download_update_bytes(
+                url, 50 * 1024 * 1024, opener=opener,
+                expected_sha256=(status or {}).get("sha256") or "",
+                max_attempts=4, backoff_seconds=0.5, timeout=20)
+        except _UpdateDownloadError as exc:
+            last = exc
+            if exc.sha_mismatch or \
+                    "exceeds max size" in str(exc):
+                raise
+    raise last or _UpdateDownloadError(
+        "no usable update zip URL")
 
 
 def fetch_panel_update(opener=None, error_out=None):
@@ -22240,12 +22665,11 @@ def fetch_panel_update(opener=None, error_out=None):
     When ``error_out`` (a list) is given, the failure detail is
     appended to it so the dashboard can show WHY the check
     failed instead of a bare check_failed flag (round 34)."""
-    open_url = _update_opener(opener)
     try:
-        with open_url("https://api.github.com/repos/%s/"
-                      "releases/latest" % UPDATE_REPO) as resp:
-            release = json.loads(_read_limited(
-                    resp, 2 * 1024 * 1024).decode("utf-8"))
+        release = json.loads(_fetch_update_bytes(
+            "https://api.github.com/repos/%s/releases/latest"
+            % UPDATE_REPO, 2 * 1024 * 1024,
+            opener=opener).decode("utf-8"))
         _touch_update_lock()
         assets = {a.get("name"): a.get("browser_download_url")
                   for a in release.get("assets") or []
@@ -22253,18 +22677,16 @@ def fetch_panel_update(opener=None, error_out=None):
         version = str(release.get("tag_name") or "").lstrip("v")
         version_url = assets.get("panel-version.json") or ""
         if _safe_update_url(version_url):
-            with open_url(version_url) as resp:
-                info = json.loads(_read_limited(
-                    resp, 64 * 1024).decode("utf-8"))
+            info = json.loads(_fetch_update_bytes(version_url,
+                64 * 1024, opener=opener).decode("utf-8"))
             version = str(info.get("version") or version)
         _touch_update_lock()
         zip_url = assets.get(PANEL_ZIP_ASSET) or ""
         sums_url = assets.get("SHA256SUMS.txt") or ""
         sha = ""
         if _safe_update_url(sums_url):
-            with open_url(sums_url) as resp:
-                sums = _read_limited(
-                    resp, 256 * 1024).decode("utf-8", "replace")
+            sums = _fetch_update_bytes(sums_url,
+                256 * 1024, opener=opener).decode("utf-8", "replace")
             for line in sums.splitlines():
                 bits = line.split()
                 if len(bits) >= 2 and \
@@ -22300,18 +22722,35 @@ def fetch_panel_update(opener=None, error_out=None):
     # the discovery fallback (version only -- applying still
     # needs the zip + checksum from a full API answer).
     try:
-        with open_url(
-                "https://github.com/%s/releases/latest/download/"
-                "panel-version.json" % UPDATE_REPO) as resp:
-            info = json.loads(_read_limited(
-                resp, 64 * 1024).decode("utf-8"))
-        version = str(info.get("version") or "")
-        if version:
+        base = ("https://github.com/%s/releases/latest/download/"
+                % UPDATE_REPO)
+        info = json.loads(_fetch_update_bytes(base + "panel-version.json",
+            64 * 1024, opener=opener).decode("utf-8"))
+        version = str(info.get("version") or "").strip()
+        if re.fullmatch(r"\d+\.\d+\.\d+", version):
+            # Round 37: the mirror is apply-usable too -- fetch
+            # the official checksum from the same latest
+            # release; the caller pins the zip bytes to it, so
+            # an API outage no longer strands the update.
+            sha = ""
+            try:
+                sums = _fetch_update_bytes(base + "SHA256SUMS.txt",
+                    256 * 1024, opener=opener).decode("utf-8", "replace")
+                for line in sums.splitlines():
+                    bits = line.split()
+                    if len(bits) >= 2 and \
+                            bits[-1].lstrip("*") == \
+                            PANEL_ZIP_ASSET and re.fullmatch(
+                                r"[0-9a-fA-F]{64}", bits[0]):
+                        sha = bits[0].lower()
+            except Exception:
+                sha = ""
             return {"version": version,
                     "current": PANEL_VERSION,
                     "available": _version_tuple(version) >
                     _version_tuple(PANEL_VERSION),
-                    "zip_url": "", "sha256": "",
+                    "zip_url": base + PANEL_ZIP_ASSET if sha
+                    else "", "sha256": sha,
                     "release_url":
                     "https://github.com/%s/releases/latest"
                     % UPDATE_REPO,
@@ -22438,6 +22877,13 @@ def panel_update_status(app, conn, force=False, opener=None,
         attempt = now
         set_setting(conn, "panel_update_last_attempt_at", now)
         if found:
+            # Round 39: a discovery-only answer for the same
+            # version must not erase a previously cached
+            # apply-usable zip URL/checksum.
+            if cached.get("version") == found.get("version"):
+                for _key in ("zip_url", "sha256"):
+                    if not found.get(_key) and cached.get(_key):
+                        found[_key] = cached[_key]
             cached = found
             checked = now
             check_failed = False
@@ -23387,13 +23833,15 @@ class _update_takeover_mutex:
                         self.path + ".excl")
                 except OSError:
                     age = 0
-                if age > 30 or time.monotonic() > deadline:
+                if time.monotonic() > deadline:
+                    # Round 39: never delete another holder's
+                    # mutex and continue unlocked.
+                    raise _UpdateBusy()
+                if age > 30:
                     try:
                         os.remove(self.path + ".excl")
                     except OSError:
                         pass
-                    if time.monotonic() > deadline:
-                        return self
                     continue
                 time.sleep(0.05)
 
@@ -24399,13 +24847,28 @@ def _apply_panel_update_locked(app, conn, opener=None,
         return False, ("پوشه پنل قابل نوشتن نیست؛ آپدیت خودکار "
                        "روی این هاست ممکن نیست. از راهنمای "
                        "دستی استفاده کنید.")
-    open_url = _update_opener(opener)
     _touch_update_lock()
     try:
-        with open_url(status["zip_url"]) as resp:
-            payload = resp.read(50 * 1024 * 1024 + 1)
-    except Exception:
-        return False, "دانلود زیپ رسمی ناموفق بود؛ دوباره تلاش کنید."
+        payload = _download_update_zip(status, opener=opener)
+    except _UpdateDownloadError as exc:
+        if exc.sha_mismatch:
+            return False, ("SHA256 زیپ با چک‌سام رسمی یکی نیست؛ "
+                           "آپدیت متوقف شد و چیزی تغییر نکرد.")
+        if "exceeds max size" in str(exc):
+            return False, "حجم زیپ غیرعادی است؛ آپدیت متوقف شد."
+        cause = (type(exc.cause).__name__ if exc.cause
+                 else type(exc).__name__)
+        return False, (
+            "دانلود زیپ رسمی بعد از %d تلاش ناموفق بود "
+            "(علت: %s، دریافت‌شده: %d از %s بایت)؛ چیزی "
+            "تغییر نکرد. کمی بعد دوباره تلاش کنید یا آپدیت "
+            "را دستی انجام دهید."
+            % (exc.attempts, cause, exc.received,
+               exc.total if exc.total is not None else "نامشخص"))
+    except Exception as exc:
+        return False, ("دانلود زیپ رسمی ناموفق بود (%s: %s)؛ "
+                       "چیزی تغییر نکرد."
+                       % (type(exc).__name__, exc))
     _touch_update_lock()
     if len(payload) > 50 * 1024 * 1024:
         return False, "حجم زیپ غیرعادی است؛ آپدیت متوقف شد."
@@ -24747,6 +25210,76 @@ def _kick_panel_update(app, probe_host=""):
                   "سلامت نسخهٔ جدید تأیید می‌شود.")
 
 
+def _kick_panel_rollback(app):
+    """Round 39: manual rollback off the request path, sharing
+    the update single-flight flag so apply/rollback never race
+    and LiteSpeed cannot 503 the POST mid-restore."""
+    if app.cfg.get("periodic_sync"):
+        conn = app.db()
+        try:
+            ok, message = rollback_panel_update(app, conn)
+            _store_update_result(app, conn, ok, message)
+            return ok, message
+        finally:
+            conn.close()
+    lock = getattr(app, "_panel_update_kick_lock", None)
+    if lock is None:
+        lock = app._panel_update_kick_lock = threading.Lock()
+        app._panel_update_running = False
+    run_token = object()
+    with lock:
+        if getattr(app, "_panel_update_running", False):
+            return False, ("آپدیت یا برگشت دیگری همین حالا در "
+                           "حال انجام است؛ چند لحظه بعد دوباره "
+                           "تلاش کنید.")
+        app._panel_update_running = True
+        app._panel_update_run_token = run_token
+        app._panel_update_started_at = time.monotonic()
+
+    def _thread():
+        conn = None
+        try:
+            conn = app.db()
+            ok, message = rollback_panel_update(app, conn)
+            _store_update_result(app, conn, ok, message)
+        except Exception as exc:
+            logger.exception("background panel rollback failed")
+            try:
+                if conn is None:
+                    conn = app.db()
+                _store_update_result(
+                    app, conn, False,
+                    "برگشت ناموفق بود (%s)؛ چیزی به‌عنوان موفقیت "
+                    "ثبت نشد و می‌توانید دوباره تلاش کنید." % exc)
+            except Exception:
+                logger.exception(
+                    "storing background rollback result failed")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            with lock:
+                if getattr(app, "_panel_update_run_token",
+                           None) is run_token:
+                    app._panel_update_running = False
+
+    try:
+        threading.Thread(target=_thread, daemon=True).start()
+    except Exception:
+        logger.exception("background panel rollback start failed")
+        with lock:
+            if getattr(app, "_panel_update_run_token",
+                       None) is run_token:
+                app._panel_update_running = False
+        return False, ("شروع برگشت در پس‌زمینه ناموفق بود؛ "
+                       "دوباره تلاش کنید.")
+    return True, ("⏳ برگشت به بکاپ قبلی در پس‌زمینه شروع شد؛ "
+                  "نیازی به Restart دستی در cPanel نیست. نتیجه "
+                  "در همین صفحه نمایش داده می‌شود.")
+
+
 def _store_update_result(app, conn, ok, message):
     try:
         set_setting(conn, "panel_update_last_result",
@@ -24813,7 +25346,7 @@ def handle_panel_update(app, req, conn):
                 message = ("Auto-update disabled." if en
                            else "آپدیت خودکار خاموش شد.")
         elif action == "rollback":
-            message_ok, message = rollback_panel_update(app, conn)
+            message_ok, message = _kick_panel_rollback(app)
     status = panel_update_status(app, conn)
     csrf = req.csrf_token()
     avail = bool(status.get("available"))
@@ -29431,7 +29964,7 @@ def reseller_page(req, reseller, title, body, csrf=""):
         '<input class="nav-toggle" type="checkbox" id="nav-toggle" '
         'tabindex="-1" aria-hidden="true">'
         '<label class="scrim" for="nav-toggle" aria-hidden="true"></label>'
-        '<aside class="sidebar">'
+        '<aside class="sidebar" id="app-sidebar">'
         '<a class="side-brand" href="/reseller">%s'
         '<span class="brand-text"><span class="name" title="%s">%s</span><br>'
         '<span class="sub" title="%s">%s</span></span>'
@@ -32788,10 +33321,15 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
                        "Copy" if en else "کپی"))
         return ('<div class="dns-row"><span>%s</span>'
                 '<code dir="ltr">—</code></div>' % esc(label))
-    dns_rows = _dns_row(
-        "Private DNS hostname" if en
-        else "نام میزبان Private DNS",
-        guide_data["private_dns_hostname"])
+    _pdns_value = guide_data["private_dns_hostname"] or \
+        guide_data.get("private_dns_hostname_configured") or ""
+    _pdns_label = ("Private DNS hostname" if en
+                   else "نام میزبان Private DNS")
+    if guide_data.get("private_dns_hostname_unverified"):
+        _pdns_label += (" (not externally verified yet)"
+                        if en else
+                        " (هنوز تأیید بیرونی نشده)")
+    dns_rows = _dns_row(_pdns_label, _pdns_value)
     dns_rows += ('<p class="device-dns">%s<br>%s</p>'
                  % (esc(guide_data["private_dns_status"]),
                     esc(guide_data["cert_status"])))
@@ -32800,8 +33338,16 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
         for label, item in (("Primary" if en else "DNS اصلی", primary),
                             ("Secondary" if en else "DNS فرعی",
                              secondary),
-                            ("DoH URL" if en else "آدرس DoH",
-                             guide_data["doh_url"]),
+                            (("DoH URL" if en else "آدرس DoH")
+                             + ((" (not externally verified yet)"
+                                 if en else
+                                 " (هنوز تأیید بیرونی نشده)")
+                                if guide_data.get(
+                                    "doh_url_unverified")
+                                else ""),
+                             guide_data["doh_url"] or
+                             guide_data.get(
+                                 "doh_url_configured") or ""),
                             ("Public IP" if en else "IP عمومی",
                              guide_data["public_ip"]))
         if item and item != "—")
@@ -33591,7 +34137,10 @@ def _clean_theme_css(css, inline=False):
         if kind not in ("ws", "comment"):
             prev_sig = raw
         i += 1
-    return "".join(out)
+    # Round 37: <style> is raw text in HTML; "</style>"
+    # inside a CSS string/comment breaks out. Escape every
+    # remaining '<' in the final output.
+    return "".join(out).replace("<", "\\3c ")
 
 
 # Tags whose whole subtree is dropped: active/embedding
@@ -34153,6 +34702,16 @@ def backfill_user_reg_passwords(app, conn, commit=True):
         "reg_password_enc FROM node_users WHERE "
         "(reg_password_hash='' AND reg_password_enc='') OR "
         "(sub_token_hash='' AND sub_token_enc='')").fetchall()
+    if not isinstance(getattr(app, "cfg", None), dict):
+        # No app => no secret material (the key lives in app.cfg);
+        # minting here would need an invented/divergent key. Skip
+        # cleanly instead of an AttributeError traceback per user;
+        # the next real-app boot backfills them.
+        if rows:
+            logger.warning(
+                "reg-password backfill skipped for %d user(s): "
+                "no app/secret material", len(rows))
+        return 0
     fixed = 0
     for row in rows:
         try:
@@ -42469,6 +43028,20 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                     req, 503, "unavailable",
                     "no bot token configured for this scope; "
                     "the reply was not sent")
+            # Round 37: claim first (open only) so a closed/
+            # answered ticket is never re-sent or resurrected
+            # and concurrent replies send once.
+            claim = conn.execute(
+                "UPDATE sales_tickets SET status='answered',"
+                "answered_at=?,answered_by=?,reply_text=? "
+                "WHERE id=? AND status='open'",
+                (now, "api:%s" % identity["id"], text,
+                 ticket["id"]))
+            conn.commit()
+            if claim.rowcount == 0:
+                return _rest_fail(
+                    req, 409, "conflict",
+                    "ticket is not open; reply not sent")
             try:
                 send_telegram_text(
                     token, ticket["telegram_user_id"],
@@ -42476,15 +43049,14 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                     transport=app.telegram_transport(),
                     parse_mode="HTML")
             except Exception:
+                conn.execute(
+                    "UPDATE sales_tickets SET status='open',"
+                    "answered_at=NULL,answered_by='' WHERE id=? "
+                    "AND status='answered'", (ticket["id"],))
+                conn.commit()
                 return _rest_fail(req, 502, "delivery_failed",
                                   "telegram delivery failed; "
                                   "ticket left open")
-            conn.execute(
-                "UPDATE sales_tickets SET status='answered',"
-                "answered_at=?,answered_by=?,reply_text=? "
-                "WHERE id=?",
-                (now, "api:%s" % identity["id"], text,
-                 ticket["id"]))
             fresh = conn.execute(
                 "SELECT * FROM sales_tickets WHERE id=?",
                 (ticket["id"],)).fetchone()

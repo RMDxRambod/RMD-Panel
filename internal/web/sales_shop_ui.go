@@ -526,7 +526,7 @@ func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUs
 		rt.presentHTML(chatID, fmt.Sprintf(shopText(lang,
 			"✅ انتقال انجام شد. موجودی: <b>%s</b>", "✅ Transfer done. Balance: <b>%s</b>"),
 			sbFormatPrice(u.WalletBalance, lang)), inlineKeyboard(sbMainRow(lang)))
-	case strings.HasPrefix(data, "autorenew:"):
+	case strings.HasPrefix(data, "autorenew:") && !strings.HasPrefix(data, "autorenew:confirm:"):
 		answer()
 		clientID := strings.TrimPrefix(data, "autorenew:")
 		sub, client := rt.ownSubClient(u, clientID)

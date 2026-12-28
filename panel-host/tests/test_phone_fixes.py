@@ -73,7 +73,7 @@ class PhoneFixesTest(MiniAppTest):
         self.assertIn("tree-settings", page["body"])
         # Categories live inside the hamburger/sidebar drawer,
         # not stacked on the page itself.
-        aside = page["body"].split('<aside class="sidebar">')[1] \
+        aside = page["body"].split('<aside class="sidebar" id="app-sidebar">')[1] \
             .split("</aside>")[0]
         self.assertIn("sales-tree", aside)
         self.assertIn("مدیریت", aside)

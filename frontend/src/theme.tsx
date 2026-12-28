@@ -242,7 +242,7 @@ export function ThemeModeProvider({ children }: { children: ReactNode }) {
     // (focus rings) both follow the custom colour's luminance.
     document.documentElement.style.setProperty('--on-neon', onAccentText(neon))
     document.documentElement.style.setProperty('--neon-text', linkColorFor(mode, neon))
-    document.body.style.background = mode === 'light' ? '#f5f5f5' : mode === 'ultra' ? '#000' : '#141414'
+    document.body.style.background = mode === 'light' ? '#f6f7f9' : mode === 'ultra' ? '#000' : '#0b0d10'
   }, [mode, neon])
   const value = useMemo(() => ({ mode, setMode, neon, slogan, applyBrand }), [mode, neon, slogan, applyBrand])
   return <ThemeCtx.Provider value={value}>{children}</ThemeCtx.Provider>

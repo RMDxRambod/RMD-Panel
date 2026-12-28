@@ -287,8 +287,15 @@ class UpdateAlertKindTest(Round13Base):
                 master, "rollback_panel_update",
                 return_value=(False, "rollback-boom")):
             resp = self.post_update("rollback")
-        self.assertIn('class="alert err"', resp["body"])
-        self.assertIn("rollback-boom", resp["body"])
+            self.assertEqual(resp["status"], 200)
+            body = ""
+            for _ in range(100):
+                body = self.client.get("/admin/update")["body"]
+                if "rollback-boom" in body:
+                    break
+                _time.sleep(0.05)
+        self.assertIn('class="alert err"', body)
+        self.assertIn("rollback-boom", body)
 
     def test_apply_success_still_shows_ok(self):
         import time as _time

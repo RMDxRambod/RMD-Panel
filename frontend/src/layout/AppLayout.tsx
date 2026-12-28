@@ -87,11 +87,22 @@ export default function AppLayout() {
       : pathname.startsWith('/sales')
         ? 'sales'
         : ''
-  const [openKeys, setOpenKeys] = useState<string[]>(section ? [section] : [])
-  const [wasSection, setWasSection] = useState(section)
-  if (section !== wasSection) {
-    setWasSection(section)
-    if (section) setOpenKeys((k) => (k.includes(section) ? k : [...k, section]))
+  const salesGroupKey = pathname.startsWith('/sales')
+    ? (() => {
+        const cur = salesKeyFromSearch(search)
+        const g = SALES_TREE.find((gr) => gr.items.some((it) => it.key === cur))
+        return g ? `sales-group:${g.groupEn.toLowerCase()}` : ''
+      })()
+    : ''
+  const [openKeys, setOpenKeys] = useState<string[]>(
+    [section, salesGroupKey].filter(Boolean),
+  )
+  const [wasSection, setWasSection] = useState(`${section}|${salesGroupKey}`)
+  const sectionSig = `${section}|${salesGroupKey}`
+  if (sectionSig !== wasSection) {
+    setWasSection(sectionSig)
+    const add = [section, salesGroupKey].filter(Boolean)
+    if (add.length) setOpenKeys((k) => Array.from(new Set([...k, ...add])))
   }
 
   // Nav links follow the backend role gates (lib/panel.ts
@@ -215,7 +226,7 @@ export default function AppLayout() {
           icon: <ShopOutlined />,
           label: t('nav.botWebPanel'),
           children: SALES_TREE.map((g) => ({
-            type: 'group' as const,
+            key: `sales-group:${g.groupEn.toLowerCase()}`,
             label: fa ? g.groupFa : g.groupEn,
             children: g.items.map((it) => ({
               key: salesHref(it.key),
@@ -503,9 +514,7 @@ export default function AppLayout() {
             icon={mobile || collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
             onClick={() => (mobile ? setDrawer(true) : setCollapsed((c) => !c))}
           />
-          {mobile && (
-            <img src="/brand/rmd-panel-mark.svg" alt="RMD PANEL" width={30} height={30} style={{ width: 30, height: 30, flex: 'none', display: 'block' }} />
-          )}
+          {/* Logo sits inside the mobile drawer so the 320px header gives Search room. */}
           <Input
             type="search"
             allowClear

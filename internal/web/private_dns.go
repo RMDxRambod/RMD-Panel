@@ -41,6 +41,14 @@ type privateDNSContract struct {
 	DoTReady      bool   `json:"dot_ready"`
 	DoHReady      bool   `json:"doh_ready"`
 	DoHURL        string `json:"doh_url"`
+	// Round 37: configured-but-unverified values ride in
+	// separate fields; Hostname/DoHURL stay empty until
+	// ready so no consumer mistakes them for ready.
+	HostnameConfigured string `json:"private_dns_hostname_configured,omitempty"`
+	HostnameUnverified bool   `json:"private_dns_hostname_unverified,omitempty"`
+	DoHURLConfigured   string `json:"doh_url_configured,omitempty"`
+	DoHURLUnverified   bool   `json:"doh_url_unverified,omitempty"`
+	PanelEgressBlocked bool   `json:"panel_egress_blocked,omitempty"`
 	// Round 29: how readiness was verified, said out loud.
 	// "verified" = the panel's external probe proved it;
 	// "inconclusive" = ready rests on an inconclusive
@@ -295,9 +303,30 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 		if certValid && !out.DoTReady && !out.DoHReady {
 			out.CertStatus = service.CertStatusListenerDown
 		}
+		// Round 37 (host parity): a fresh internal probe +
+		// valid cert exposes the configured hostname (separate
+		// unverified field) even when this
+		// panel's egress path to the node is filtered (live:
+		// the node answered DoT/DoH from outside while the
+		// buyer saw only "—"). Ready still requires the
+		// external verdict; the warning names the exact
+		// panel-to-node fault instead of claiming success.
+		internalDoT := certValid && gatewayDoTOnStandardPort(g) && boolOrDefault(g.DoTEnabled, true) && g.DoTRunning && g.DoTProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix())
+		internalDoH := certValid && boolOrDefault(g.DoHEnabled, true) && g.DoHRunning && g.DoHProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix())
+		if internalDoT {
+			out.HostnameConfigured = host
+			out.HostnameUnverified = !out.DoTReady
+		}
 		if out.DoTReady {
 			out.Hostname = host
 			out.Ready = true
+		}
+		if (internalDoT && !out.DoTReady) || (internalDoH && !out.DoHReady) {
+			if out.ExternalVerification == "" {
+				out.ExternalVerification = "panel_to_node_failed"
+			}
+			out.PanelEgressBlocked = externalProbeFresh(g, time.Now().Unix())
+			out.Warning = "هشدار: نود سالم گزارش می‌دهد و نام میزبان تنظیم شده است، ولی تست اتصال این پنل به نود ناموفق بود و آماده‌بودن از اینجا تأیید نشده است؛ ممکن است از شبکهٔ مشتری کار کند. Warning: the node reports healthy and the hostname is set, but this panel's connection test to the node failed, so readiness is not verified from here; it may still work from the customer's network."
 		}
 		// Round 27: unprobed override never replaces a
 		// probe-proven direct DoH URL.
@@ -305,12 +334,16 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 			!(resellerOwned && isMasterDomainHost(master, mustHostname(override))) &&
 			!(resellerOwned && mustHostname(override) == ws.rawResellerSubDomain(client)) {
 			out.DoHURL = override
-		} else if out.DoHReady {
+		} else if internalDoH {
 			dohPort := g.DoHPort
 			if dohPort < 1 || dohPort > 65535 {
 				dohPort = 8443
 			}
-			out.DoHURL = dohURLForHost(host, dohPort)
+			out.DoHURLConfigured = dohURLForHost(host, dohPort)
+			out.DoHURLUnverified = !out.DoHReady
+			if out.DoHReady {
+				out.DoHURL = out.DoHURLConfigured
+			}
 		}
 		return out
 	}

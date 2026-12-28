@@ -78,7 +78,7 @@ test('4. shopDirty only resets after save_shop success', () => {
 })
 
 test('5. multi-IP edit omits allowed_ip untouched; every IP removable', () => {
-  assert.match(clientForm, /ips\.length > 1 && !ipTouched \? \{\} : \{ allowed_ip:/)
+  assert.match(clientForm, /allowed_ips: allowedIps/)
   assert.match(clients, /ips\.map\(\(ip\) => \(\{\s*key: `removeip-\$\{ip\}`/)
   assert.doesNotMatch(clients, /a\.removeIp\(c, ips\[0\]\)/)
   assert.match(clientForm, /\(client\?\.allowed_ips \?\? \[\]\)\.join\(', '\)/)

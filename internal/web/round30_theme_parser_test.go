@@ -63,6 +63,16 @@ func TestRound30SanitizeThemeCSSParserBypasses(t *testing.T) {
 	}
 	// No '<' outside strings/comments: the CSS can never break
 	// out of the <style> element it lands in.
+	// Round 37: </style> inside a CSS string/comment token
+	// is raw text to the HTML parser and must not survive.
+	for _, in := range []string{
+		`a{content:"</style><script>alert(1)</script>"}`,
+		"/* </style><script>alert(1)</script> */a{color:red}",
+	} {
+		if out := SanitizeThemeCSS(in); strings.Contains(out, "<") {
+			t.Errorf("string/comment breakout survived: %q -> %q", in, out)
+		}
+	}
 	out := SanitizeThemeCSS(`</style><script>alert(1)</script>a{color:red}`)
 	if strings.Contains(out, "<") {
 		t.Errorf("breakout survived: %q", out)

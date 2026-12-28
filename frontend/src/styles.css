@@ -107,6 +107,10 @@ body {
   font-size: 24px;
   font-weight: 700;
   line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+.ant-table-cell {
+  font-variant-numeric: tabular-nums;
 }
 
 /* Progress: thin and quiet. */
@@ -594,4 +598,5 @@ html:not([data-theme='light']) .rmd-side-brand-sub { --rmd-brand-sub: rgba(226, 
 .node-mobile-summary{display:none}
 @media (max-width: 767px){
   .node-mobile-summary{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  .ant-drawer .ant-drawer-body{padding-bottom:calc(12px + env(safe-area-inset-bottom))}
 }

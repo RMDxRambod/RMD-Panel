@@ -156,9 +156,16 @@ class Round36Base(unittest.TestCase):
         class Resp:
             def __init__(self, data):
                 self.data = data
+                self.pos = 0
 
             def read(self, n=-1):
-                return self.data
+                if n is None or n < 0:
+                    chunk = self.data[self.pos:]
+                    self.pos = len(self.data)
+                    return chunk
+                chunk = self.data[self.pos:self.pos + n]
+                self.pos += len(chunk)
+                return chunk
 
             def __enter__(self):
                 return self
@@ -830,8 +837,15 @@ class ExternalProbeClassificationTest(Round36Base):
             gateway, now=NOW, lang="en")
         self.assertFalse(guide["dot_ready"], guide)
         self.assertFalse(guide["doh_ready"], guide)
+        # Round 37: verified fields stay empty; configured
+        # hostname/URL ride unverified fields, ready False.
         self.assertEqual(guide["private_dns_hostname"], "")
         self.assertEqual(guide["doh_url"], "")
+        self.assertEqual(
+            guide["private_dns_hostname_configured"], HOSTNAME)
+        self.assertIn(HOSTNAME, guide["doh_url_configured"])
+        self.assertTrue(guide["private_dns_hostname_unverified"])
+        self.assertTrue(guide["doh_url_unverified"])
         self.assertFalse(guide["dot_inconclusive"], guide)
         self.assertFalse(guide["doh_inconclusive"], guide)
         # Buyer status stays generic: no raw diagnosis.
@@ -853,7 +867,8 @@ class ExternalProbeClassificationTest(Round36Base):
         self.assertIn("Next steps: dot",
                       admin["private_dns_status"])
         self.assertIn("Next steps: doh", admin["doh_status"])
-        self.assertNotIn(HOSTNAME, guide["doh_url"])
+        self.assertIn("not verified from here",
+                      guide["private_dns_status"])
 
 
 if __name__ == "__main__":

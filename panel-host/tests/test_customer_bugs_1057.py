@@ -177,6 +177,42 @@ class RegPasswordTest(DnsSalesTest):
                        "WHERE id='old1'")
         self.assertTrue(rows[0]["registered_ip"])
 
+    def test_backfill_without_app_skips_cleanly(self):
+        conn = self.conn()
+        for uid in ("old-none1", "old-none2"):
+            conn.execute(
+                "INSERT INTO node_users(id,node_id,customer,"
+                "username,plan,created_at,updated_at) "
+                "VALUES(?,'node1','c',?,'gaming',?,?)",
+                (uid, uid, self.clock[0], self.clock[0]))
+        conn.commit()
+        with self.assertLogs(
+                "rmd.panel_host", level="WARNING") as logs:
+            fixed = master.backfill_user_reg_passwords(None, conn)
+        self.assertEqual(fixed, 0)
+        self.assertEqual(len(logs.output), 1)
+        joined = "\n".join(logs.output)
+        self.assertIn("skipped", joined)
+        self.assertNotIn("Traceback", joined)
+        self.assertNotIn("AttributeError", joined)
+        for uid in ("old-none1", "old-none2"):
+            user = master.get_node_user(conn, uid)
+            self.assertEqual(
+                (user["sub_token_hash"], user["sub_token_enc"],
+                 user["reg_password_hash"],
+                 user["reg_password_enc"]),
+                ("", "", "", ""))
+        with self.assertRaises(master.SecretError):
+            master.encrypt_secret(None, "x")
+        self.assertEqual(
+            master.backfill_user_reg_passwords(
+                self.panel_app, conn), 2)
+        user = master.get_node_user(conn, "old-none1")
+        self.assertTrue(all(user[c] for c in (
+            "sub_token_hash", "sub_token_enc",
+            "reg_password_hash", "reg_password_enc")))
+        conn.close()
+
     def test_empty_hash_portal_message_not_wrong(self):
         conn = self.conn()
         conn.execute(

@@ -893,6 +893,10 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			req.PayMethod, req.GatewayID, req.Receipt)
 		rt.miniAppOrderResult(writeJSON, lang, order, payURL, note, err)
 	case "gift":
+		if !rt.walletEnabled() {
+			fail("plan_unavailable")
+			return
+		}
 		amount, reason := rt.redeemGift(u, req.CouponCode)
 		if reason != "" {
 			if reason == "is_discount" {
@@ -909,6 +913,10 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			"state": rt.miniAppState(u),
 		})
 	case "ticket_create":
+		if !rt.featureOn("tickets") && !rt.featureOn("support") {
+			fail("plan_unavailable")
+			return
+		}
 		text := strings.TrimSpace(req.Text)
 		if text == "" {
 			fail("receipt_required")
@@ -925,6 +933,10 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(http.StatusOK, map[string]any{"ok": true, "ticket_id": t.ID, "state": rt.miniAppState(u)})
 	case "ticket_reply":
+		if !rt.featureOn("tickets") && !rt.featureOn("support") {
+			fail("plan_unavailable")
+			return
+		}
 		t, ok := rt.state.Tickets[strconv.FormatInt(req.TicketID, 10)]
 		text := strings.TrimSpace(req.Text)
 		if !ok || t.TelegramUserID != u.ID || t.Status == "closed" || text == "" {

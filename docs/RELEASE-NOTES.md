@@ -1,3 +1,18 @@
+# RMD PANEL v1.0.92
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.92
+
+- **hostname دیگر بی‌دلیل «—» نمی‌ماند و ready دروغین هم ساخته نمی‌شود**: وقتی تست داخلی نود تازه و سالم و گواهی معتبر است ولی مسیر خروجی هاست پنل به نود (فایروال خروجی مثل CSF/Imunify360 یا ACL ارائه‌دهنده روی TCP 853/8443) تأیید بیرونی را می‌بندد، نام میزبان و آدرس DoH تنظیم‌شده با برچسب روشن «تأیید بیرونی نشده — ready نیست» به مدیر و خریدار نشان داده می‌شود و گیر دقیق گفته می‌شود؛ فیلدهای تأییدشده و وضعیت ready فقط با تأیید بیرونی پر می‌شوند. تک‌DNS با خانهٔ دوم خالی سر جایش است.
+- **دانلود آپدیت پنل هاست مقاوم شد**: قطع EOF/RemoteDisconnected وسط دانلود زیپ رسمی دیگر مشتری را روی نسخهٔ قدیمی گیر نمی‌اندازد؛ دانلود با retry و backoff، ادامه با Range معتبر (resume)، تشخیص بدن ناقص، آینه‌های رسمی GitHub (asset، آدرس tagged و latest/download) و پین SHA256 انجام می‌شود و پیام خطا تعداد تلاش، علت و حجم دریافت‌شده را دقیق می‌گوید و تصریح می‌کند چیزی تغییر نکرده است.
+- **backfill رمز ثبت IP بدون app دیگر traceback نمی‌دهد**: مسیر آفلاین/ریستور بدون زمینهٔ کلید، تمیز skip می‌شود و بوت بعدی با app واقعی آن را کامل می‌کند؛ هیچ سکرتی با کلید حدسی ساخته نمی‌شود.
+- **دور سی‌وهفتم ممیزی**: XSS ذخیره‌شدهٔ تم از راه `</style>` داخل رشته/کامنت CSS در هر دو پنل بسته شد؛ دکمهٔ مردهٔ تأیید تمدید خودکار ربات سرور زنده شد؛ نماینده دیگر نمی‌تواند به نماینده‌های دیگر پیام همگانی بفرستد؛ گیت تیکت/کیف پول در مینی‌اپ سرور اعمال شد؛ تمدید همگانی اشتراک کاربر مسدود را زنده نمی‌کند؛ پاسخ REST تیکت هاست تیکت بسته را دوباره ارسال یا زنده نمی‌کند.
+- **رابط کاربری دور ۳۸**: گروه فعال بخش ربات فروش در سایدبار سرور خودکار باز می‌شود، لوگوی هدر موبایل از سر راه جست‌وجو در گوشی ۳۲۰ پیکسلی کنار رفت، اعداد جدول و آمار tabular شدند، پس‌زمینهٔ تم روشن/تیره یکدست شد، safe-area در drawer موبایل و صفحهٔ اشتراک رعایت می‌شود و اسکرول افقی صفحهٔ اشتراک بسته شد؛ سایدبار هاست id ثابت گرفت.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.92: the Private DNS hostname no longer blanks to "—" without a reason and no fake ready is minted — when the node's fresh internal probe is healthy with a valid certificate but the panel host's outbound path (CSF/Imunify360/provider egress ACL on TCP 853/8443) blocks external verification, the configured hostname/DoH URL is shown to admin and buyer explicitly labelled unverified/not-ready with the exact fault, while verified fields and ready still require the external verdict; single DNS with an empty second field is unchanged. Host-panel update downloads survive EOF/RemoteDisconnected drops with retry/backoff, validated Range resume, truncation detection, official GitHub candidate URLs and a SHA256 pin, and exact failure diagnostics. Reg-password backfill without an app context skips cleanly instead of tracebacking per user. Round 37 audit: stored theme XSS via `</style>` in CSS strings/comments closed in both panels, dead auto-renew confirm button fixed, reseller-to-resellers broadcast leak closed, mini-app ticket/wallet feature gates enforced, bulk renewal no longer resurrects blocked buyers, and host REST ticket reply no longer re-sends or resurrects closed tickets. Round 38 UI: the active sales-bot group auto-opens in the server sidebar, the mobile header logo no longer crowds Search on 320px phones, table/statistic numerals are tabular, light/dark body backgrounds are unified, safe-area insets are respected in the mobile drawer and subscription page, horizontal scroll on the subscription page is clipped, and the host sidebar has a static id. The node install command is unchanged.
+
 # RMD PANEL v1.0.91
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

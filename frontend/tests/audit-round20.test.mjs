@@ -12,7 +12,7 @@ test('manual IP success compares bound vs detected before green pill', () => {
   assert.match(portalJs, /pill-warn/)
   assert.match(portalJs, /boundOther/)
   // Fresh DNS test after registration, not the stale snapshot.
-  assert.match(portalJs, /runDNSTest\(testBtn\)/)
+  assert.match(portalJs, /runDNSTest\(testBtn, true\)/)
 })
 
 test('dns test shows age, stale label, persistent failure, aria state', () => {

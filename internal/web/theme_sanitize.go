@@ -546,7 +546,11 @@ func SanitizeThemeCSS(css string) string {
 			i++
 		}
 	}
-	return out.String()
+	// Round 37: <style> is raw text in HTML, so a "</style>"
+	// inside a CSS string/comment token breaks out even
+	// though the CSS parser never sees a delim '<'. Escape
+	// every remaining '<' in the final output.
+	return strings.ReplaceAll(out.String(), "<", "\\3c ")
 }
 
 // themeCSSHasExternalReference reports whether the CSS pulls

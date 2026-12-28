@@ -25,7 +25,7 @@ test('client form: game-downloads switch with fa/en labels, shown for create and
 
 test('client form: switch seeds from custom_policies and the picker never carries the key', () => {
   assert.match(form, /const GAME_DOWNLOADS_POLICY = 'enable_downloads'/)
-  assert.match(form, /game_downloads: \(client\?\.custom_policies \?\? \[\]\)\.includes\(GAME_DOWNLOADS_POLICY\)/)
+  assert.match(form, /game_downloads: client \? \(client\.custom_policies \?\? \[\]\)\.includes\(GAME_DOWNLOADS_POLICY\) : true/)
   // Seeded picker policies exclude it (the switch owns it), and so do
   // Select all and the picker options.
   assert.match(form, /policies: \(client\?\.custom_policies \?\? \[\]\)\.filter\(\(k\) => !hiddenFromPicker\(k\)\)/)
@@ -37,7 +37,7 @@ test('client form: saving adds/removes only enable_downloads, other policies unt
   assert.match(form, /const selectedPolicies = \(v\.policies \?\? \[\]\)\.filter\(\(k\) => !hiddenFromPicker\(k\) && !lockedKeys\.has\(k\)\)/)
   assert.match(form, /custom_policies: v\.game_downloads \? \[\.\.\.selectedPolicies, GAME_DOWNLOADS_POLICY\] : selectedPolicies/)
   // One shared base payload: create and edit both send it.
-  assert.match(form, /post<ClientRow>\('\/api\/clients\/add', \{ \.\.\.base,/)
+  assert.match(form, /post<ClientRow>\('\/api\/clients\/add', \{\s*\.\.\.base,/)
   assert.match(form, /body: JSON\.stringify\(\{\s*\.\.\.base,/)
 })
 

@@ -327,7 +327,7 @@ class BuyerStatusLeakTest(unittest.TestCase):
             self.assertNotIn(NODE_IP, status)
             self.assertNotIn("split-horizon", status)
             self.assertNotIn("raw-node-secret-error", status)
-            self.assertIn("تست اتصال عمومی", status)
+            self.assertIn("تست اتصال این پنل", status)
         self.assertIn("TCP 853", buyer["private_dns_status"])
         self.assertIn("TCP 8443", buyer["doh_status"])
         admin = panel.gateway_guide(

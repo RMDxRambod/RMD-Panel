@@ -128,7 +128,7 @@ func (a *Agent) adoptStoredACMEDomain(leaf *x509.Certificate) string {
 			}
 			a.acmeDomain = name
 			a.acmeStatus = "issued:" + name
-			go a.saveACMEState()
+			a.saveACMEStateLocked()
 			return name
 		}
 	}
@@ -199,7 +199,7 @@ func (a *Agent) loadACMETransportCert() (*tls.Config, int64) {
 		// transport hostname, and the panel's issued gate
 		// needs the status after a restart (round 35).
 		a.acmeDomain = known
-		go a.saveACMEState()
+		a.saveACMEStateLocked()
 	}
 	if a.acmeDomain != "" && !strings.HasPrefix(a.acmeStatus, "issued:") {
 		a.acmeStatus = "issued:" + a.acmeDomain
@@ -267,9 +267,17 @@ func (a *Agent) loadACMEStateLocked() {
 // saveACMEState persists the issuance record atomically.
 func (a *Agent) saveACMEState() {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.saveACMEStateLocked()
+}
+
+// saveACMEStateLocked is saveACMEState for callers already
+// holding mu. It writes synchronously: the old `go` shape
+// raced TempDir cleanup in tests and could lose the record
+// on a fast restart (round 37).
+func (a *Agent) saveACMEStateLocked() {
 	st := acmeState{Seq: a.acmeSeqApplied, Domain: a.acmeDomain,
 		Owner: a.transportDomainOwner, UpdatedAt: time.Now().Unix()}
-	a.mu.Unlock()
 	gate := acmeGateFor(a)
 	gate.mu.Lock()
 	st.Failures = gate.failures
@@ -402,7 +410,7 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 		a.transportDomainOwner == conn.name || !a.multiPanel() {
 		if a.transportDomainOwner != conn.name {
 			a.transportDomainOwner = conn.name
-			go a.saveACMEState()
+			a.saveACMEStateLocked()
 		}
 	}
 	if a.acmeDomain == "" {
@@ -410,7 +418,7 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 		// asking for a different hostname during issuance
 		// already sees the conflict instead of racing it.
 		a.acmeDomain = domain
-		go a.saveACMEState()
+		a.saveACMEStateLocked()
 	}
 	// Round 35 reconcile: the accepted hostname may already
 	// have a valid stored pair (issued before a restart, by
@@ -431,7 +439,7 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 			!a.multiPanel()) {
 		if a.acmeDomain != domain {
 			a.acmeDomain = domain
-			go a.saveACMEState()
+			a.saveACMEStateLocked()
 		}
 		a.dnsServer.SetTransportHostname(domain)
 		if !strings.HasPrefix(a.acmeStatus, "issued:") {
@@ -488,7 +496,7 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 		}
 		domainMismatch = false
 		explicit = false
-		go a.saveACMEState()
+		a.saveACMEStateLocked()
 	}
 	if !explicit && !renewDue && !domainMismatch {
 		return
@@ -661,8 +669,12 @@ func (a *Agent) issueACME(domain, email string, seq int64) {
 	// every domain change.
 	a.mu.Lock()
 	a.acmeDomain = domain
-	a.mu.Unlock()
+	// loadACMETransportCert writes acmeDomain/acmeStatus/
+	// acmeCertErr; every other caller holds mu, and the
+	// race detector caught this one writing unlocked
+	// against heartbeat/test reads (round 37).
 	cfg, notAfter := a.loadACMETransportCert()
+	a.mu.Unlock()
 	if cfg == nil {
 		a.setACMEError(fmt.Errorf("issued pair did not load"))
 		return

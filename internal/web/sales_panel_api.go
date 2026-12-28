@@ -1116,7 +1116,10 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			seenSub := map[string]bool{}
 			var subIDs []string
 			for _, sub := range st.Subscriptions {
-				if sub.PanelClientID == "" || seenSub[sub.PanelClientID] || doneSubs[sub.PanelClientID] {
+				// Round 37: bulk renewal must not resurrect a
+				// blocked buyer's disabled subscription.
+				if sub.PanelClientID == "" || seenSub[sub.PanelClientID] || doneSubs[sub.PanelClientID] ||
+					st.BlockedUsers[strconv.FormatInt(sub.TelegramUserID, 10)] {
 					continue
 				}
 				seenSub[sub.PanelClientID] = true
@@ -1306,6 +1309,10 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if strings.TrimSpace(in.Text) == "" {
 			return nil, fmt.Errorf("message text is empty")
 		}
+		if ws.salesScope != "" && in.Audience == "resellers" {
+			return nil, panelErr(http.StatusForbidden,
+				"نماینده نمی‌تواند به نماینده‌های دیگر پیام همگانی بفرستد")
+		}
 		queued, dropped := rt.doBroadcastAudience(in.Audience, strings.TrimSpace(in.Text))
 		// "sent" kept for panel compatibility = queued count;
 		// delivery itself is the worker's, per recipient.
@@ -1322,6 +1329,10 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}
 		if strings.TrimSpace(in.Text) == "" || in.DelayHours < 0 {
 			return nil, fmt.Errorf("text and delay are required")
+		}
+		if ws.salesScope != "" && in.Audience == "resellers" {
+			return nil, panelErr(http.StatusForbidden,
+				"نماینده نمی‌تواند به نماینده‌های دیگر پیام همگانی بفرستد")
 		}
 		item := salesScheduledBroadcast{
 			ID: sbRandomHex(6), Audience: in.Audience,

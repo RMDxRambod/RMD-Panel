@@ -101,9 +101,16 @@ class Round4Test(unittest.TestCase):
         class Resp:
             def __init__(self, data):
                 self.data = data
+                self.pos = 0
 
             def read(self, n=-1):
-                return self.data
+                if n is None or n < 0:
+                    chunk = self.data[self.pos:]
+                    self.pos = len(self.data)
+                    return chunk
+                chunk = self.data[self.pos:self.pos + n]
+                self.pos += len(chunk)
+                return chunk
 
             def __enter__(self):
                 return self

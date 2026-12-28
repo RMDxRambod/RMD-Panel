@@ -114,7 +114,13 @@ class GatewayGuideTest(unittest.TestCase):
         # panel-side external probe must be fresh and successful.
         guide = self.guide(external_dot_probe_ok=0)
         self.assertFalse(guide["dot_ready"])
+        # Round 37: verified hostname stays empty until
+        # ready; configured name rides unverified field.
         self.assertEqual(guide["private_dns_hostname"], "")
+        self.assertEqual(
+            guide["private_dns_hostname_configured"], HOSTNAME)
+        self.assertTrue(
+            guide["private_dns_hostname_unverified"])
         guide = self.guide(external_probe_checked_at=NOW - 421)
         self.assertFalse(guide["dot_ready"])
         self.assertFalse(guide["doh_ready"])

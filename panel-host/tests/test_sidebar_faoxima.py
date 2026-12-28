@@ -28,7 +28,7 @@ class SidebarFaoximaTest(unittest.TestCase):
         self.assertIn("sales-tree", html)
         self.assertIn("فروش و حالت فروش", html)
         # tree lives inside the sidebar, after the sales summary
-        aside = html[html.index('<aside class="sidebar">'):]
+        aside = html[html.index('<aside class="sidebar" id="app-sidebar">'):]
         self.assertLess(aside.index("پنل تحت وب ربات"),
                         aside.index("sales-tree"))
 
@@ -37,7 +37,7 @@ class SidebarFaoximaTest(unittest.TestCase):
         # accordion (not a link into the page), with مدیریت /
         # پیکربندی / تنظیمات underneath, each expandable itself.
         html = render()
-        aside = html[html.index('<aside class="sidebar">'):
+        aside = html[html.index('<aside class="sidebar" id="app-sidebar">'):
                      html.index("</aside>")]
         self.assertNotIn('href="/admin/sales"', aside)
         self.assertGreater(aside.index("پنل تحت وب ربات"),
