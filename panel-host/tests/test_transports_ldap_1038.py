@@ -83,13 +83,16 @@ class Transports1038Test(NodeModeTest):
         self.assertEqual(transports["acme_seq"], 1)
 
     def test_malformed_recent_queries_rejected(self):
+        # Round 31: recent_queries is a report field; an
+        # over-long entry or over-long list is truncated, not
+        # a 400 that fail-closes the node (unknown_status).
         _gateway_id, final, _data = self.joined_gateway()
         resp = self.heartbeat(
             final, recent_queries=[{"domain": "x" * 300}])
-        self.assertEqual(resp["status"], 400, resp["body"])
+        self.assertEqual(resp["status"], 200, resp["body"])
         resp = self.heartbeat(
             final, recent_queries=[{"domain": "ok.com"}] * 51)
-        self.assertEqual(resp["status"], 400, resp["body"])
+        self.assertEqual(resp["status"], 200, resp["body"])
 
 
 # --- fake LDAP directory (raw BER, independent of the client) -------

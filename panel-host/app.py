@@ -3699,7 +3699,20 @@ def _secret_material(app, create=False):
                 "deliberately" % path)
         return hashlib.sha256(content).digest()
 
-    material = read_existing()
+    # A concurrent worker minting the key can make the path
+    # briefly lexist while open() still reports ENOENT on some
+    # filesystems; retry briefly before declaring a broken
+    # link, so concurrent first use never spuriously fails.
+    material = None
+    for _attempt in range(50):
+        try:
+            material = read_existing()
+            break
+        except SecretError:
+            if _attempt == 49 or not os.path.lexists(path) \
+                    or os.path.exists(path):
+                raise
+            time.sleep(0.02)
     if material is not None:
         if stamp is not None:
             app._secret_material_cache = (stamp, material)
