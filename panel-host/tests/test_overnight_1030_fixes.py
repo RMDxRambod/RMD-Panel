@@ -277,7 +277,7 @@ class Fixes1030Test(unittest.TestCase):
         self.assertIn(
             "Primary DNS: <code>198.51.100.7</code>", text)
         self.assertNotIn("Secondary DNS:", text)
-        self.assertIn("تک‌آدرس", text)
+        self.assertIn("تک‌DNS", text)
 
     def test_rich_page_and_values_use_same_dns_pair(self):
         # Seeded gateway: domain gw.example.com, IP 203.0.113.5.
@@ -305,7 +305,7 @@ class Fixes1030Test(unittest.TestCase):
         # a public resolver; single-address is labelled.
         self.assertIn('value="203.0.113.5"', note)
         self.assertNotIn('aria-label="Secondary DNS"', note)
-        self.assertIn("تک‌آدرس", note)
+        self.assertIn("تک‌DNS", note)
         self.assertNotIn("1.1.1.1", note)
         page = self.client.get("/sub/" + token)
         self.assertEqual(page["status"], 200)

@@ -479,7 +479,7 @@ class SecondaryDnsTest(TwoSectionBase):
             "Primary DNS: <code>203.0.113.5</code>", text)
         self.assertNotIn("Secondary DNS:", text)
         self.assertNotIn("203.0.113.6", text)
-        self.assertIn("تک‌آدرس", text)
+        self.assertIn("تک‌DNS", text)
         values = master.subscription_values(
             conn, user, None,
             types.SimpleNamespace(lang="fa", ip="198.51.100.1"))

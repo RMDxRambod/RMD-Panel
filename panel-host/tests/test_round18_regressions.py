@@ -610,7 +610,7 @@ class FrontEndTest(Round18Base):
         self.assertNotIn('data-copy="gw.example.com"', html)
         self.assertIn('data-copy="203.0.113.5"', html)
         self.assertNotIn('aria-label="Secondary DNS"', html)
-        self.assertIn("تک‌آدرس", html)
+        self.assertIn("تک‌DNS", html)
 
     def test_search_enter_and_select_labels_in_shell(self):
         body = self.client.get("/admin/sales?tab=texts")["body"]
