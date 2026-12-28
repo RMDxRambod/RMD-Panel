@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import sqlite3
+import time
 import subprocess
 import sys
 import tempfile
@@ -295,6 +296,12 @@ class ConnectionGuideTest(Round13Base):
               "guide_primary": "dns1.example.org",
               "guide_secondary": "203.0.113.6",
               "guide_doh_url": "https://dns.example.org/dns-query",
+              # Round 29: override delivers only after a fresh
+              # successful probe of that exact URL.
+              "doh_override_probe_ok": 1,
+              "doh_override_checked_at": int(time.time()),
+              "doh_override_url":
+                  "https://dns.example.org/dns-query",
               "guide_public_ip": "203.0.113.99"}
         # Round 22: typed guide primary/secondary are not
         # proof; only this node's proven addresses deliver.
@@ -346,6 +353,12 @@ class ConnectionGuideTest(Round13Base):
                     "https://dns.example.org/dns-query",
                 "guide_public_ip": "203.0.113.5"})
         self.assertEqual(resp["status"], 302, resp["body"][:300])
+        # Round 29: simulate the fresh successful override probe.
+        self.execute(
+            "UPDATE gateways SET doh_override_probe_ok=1,"
+            "doh_override_checked_at=?,doh_override_url=? "
+            "WHERE id='gw1'",
+            (NOW, "https://dns.example.org/dns-query"))
         conn = self.panel.db()
         try:
             user = conn.execute(

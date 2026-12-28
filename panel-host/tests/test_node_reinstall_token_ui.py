@@ -159,8 +159,9 @@ class NodeReinstallTokenUiTest(unittest.TestCase):
         # Initial install command unchanged on the join page, and
         # both reinstall modes are shown there too.
         self.assertIn(
-            "install-rmd-node.sh -o install-rmd-node.sh "
-            "&amp;&amp; sudo bash install-rmd-node.sh install",
+            "curl -fsSL https://github.com/RMDxRambod/RMD-Panel/"
+            "releases/latest/download/install-rmd-node.sh | "
+            "sudo bash -s -- install",
             resp["body"])
         self.assert_both_modes(resp["body"], "own-gw")
         gw = self.db("SELECT * FROM gateways WHERE name='own-gw'")[0]
