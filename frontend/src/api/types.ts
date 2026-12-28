@@ -131,6 +131,8 @@ export interface ClientRow {
   id: string
   uuid: string
   name: string
+  customer?: string
+  download_enabled?: boolean
   token: string
   allowed_ips: string[] | null
   traffic_limit_gb: number

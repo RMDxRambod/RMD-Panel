@@ -1252,49 +1252,49 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 			// answer on THIS host (bind 0.0.0.0, so no public
 			// fallback to dial) proves nothing about the local
 			// listener. Consult the local leg before failing
-			// the internal verdict forever; TLS/certificate/
-			// invalid-answer failures stay hard and never
-			// reach here.
-			if isTransportProbeError(err) || isResolveProbeError(err) ||
-				isInternalDeadlineProbeError(err) {
-				var localIP net.IP
-				var localErr error
-				_ = leg(func(c context.Context) error {
-					localIP, localErr = s.probeLocalTransport(c, host, bindHost, port, doh)
-					return nil
-				})
-				if localErr == nil {
-					notes = append(notes, fmt.Sprintf(
-						"%s %s:%d: public check failed (%v); local listener at %s answered with SNI %s and a real DNS answer — internal verdict ok (NAT without hairpin, or this host's resolver/split DNS, possible); public reachability is proven by the panel external probe, not this internal check",
-						name, host, port, err,
-						net.JoinHostPort(localIP.String(), strconv.Itoa(port)), host))
-					if note != "" {
-						notes = append(notes, fmt.Sprintf("%s %s:%d: %s", name, host, port, note))
-					}
-					return true, false
-				}
-				msg := fmt.Sprintf("%s %s:%d: %v (local listener check also failed: %v)",
-					name, host, port, err, localErr)
+			// the internal verdict forever.
+			//
+			// Round 35: the same holds for a TLS/certificate or
+			// invalid-answer failure on the PUBLIC path. What
+			// answered there may be a provider interceptor or
+			// another service on the public address, not this
+			// listener; the local leg dials the listener itself
+			// with the same SNI and certificate verification,
+			// so a genuinely expired/non-covering pair or a
+			// broken handler fails locally too and stays a
+			// definite verdict below. Only a local success
+			// turns the public failure into a path note.
+			var localIP net.IP
+			var localErr error
+			_ = leg(func(c context.Context) error {
+				localIP, localErr = s.probeLocalTransport(c, host, bindHost, port, doh)
+				return nil
+			})
+			if localErr == nil {
+				notes = append(notes, fmt.Sprintf(
+					"%s %s:%d: public check failed (%v); local listener at %s answered with SNI %s and a real DNS answer — internal verdict ok (NAT without hairpin, this host's resolver/split DNS, or a public-path interceptor/firewall, possible); public reachability is proven by the panel external probe, not this internal check",
+					name, host, port, err,
+					net.JoinHostPort(localIP.String(), strconv.Itoa(port)), host))
 				if note != "" {
-					msg += " (" + note + ")"
+					notes = append(notes, fmt.Sprintf("%s %s:%d: %s", name, host, port, note))
 				}
-				errs = append(errs, msg)
-				// Round 29/34: transport, resolver and
-				// deadline failures are the hysteresis-eligible
-				// network kind; a split-horizon answer with
-				// a dead local listener is definite (the
-				// internal verdict has no inconclusive: the
-				// listener itself just failed locally).
-				return false, isTransportProbeError(err) ||
-					isResolverFailureProbeError(err) ||
-					isInternalDeadlineProbeError(err)
+				return true, false
 			}
-			msg := fmt.Sprintf("%s %s:%d: %v", name, host, port, err)
+			msg := fmt.Sprintf("%s %s:%d: %v (local listener check also failed: %v)",
+				name, host, port, err, localErr)
 			if note != "" {
 				msg += " (" + note + ")"
 			}
 			errs = append(errs, msg)
-			return false, false
+			// Round 29/34: transport, resolver and
+			// deadline failures are the hysteresis-eligible
+			// network kind; a split-horizon answer with
+			// a dead local listener is definite (the
+			// internal verdict has no inconclusive: the
+			// listener itself just failed locally).
+			return false, isTransportProbeError(err) ||
+				isResolverFailureProbeError(err) ||
+				isInternalDeadlineProbeError(err)
 		}
 		if dotWanted && dotPort > 0 && !probePortAllowed(dotPort) {
 			errs = append(errs, fmt.Sprintf("DoT %s:%d: refusing to probe a sensitive/non-transport port", host, dotPort))

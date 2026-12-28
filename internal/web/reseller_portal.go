@@ -190,7 +190,11 @@ tickets:'تیکت‌ها',noTickets:'تیکتی نیست.',ticketReply:'پاسخ
 broadcast:'پیام همگانی',broadcastText:'متن پیام',broadcastSend:'ارسال همگانی',broadcastDelay:'زمان‌بندی (ساعت بعد؛ خالی یعنی ارسال فوری)',broadcastCancel:'لغو زمان‌بندی',broadcastQueued:'پیام همگانی در صف ارسال قرار گرفت.',scheduled:'زمان‌بندی‌شده‌ها',recipients:'گیرنده',
 coupons:'کوپن‌ها',couponCode:'کد کوپن',couponKind:'نوع',couponPercent:'درصدی',couponFixed:'مبلغ ثابت',couponGift:'هدیه (شارژ کیف پول)',couponValue:'مقدار',couponMaxUses:'حداکثر استفاده (۰ یعنی نامحدود)',couponSave:'ذخیرهٔ کوپن',noCoupons:'کوپنی نیست.',usedCount:'استفاده‌شده',
 botUsers:'کاربران ربات',block:'مسدود',unblock:'رفع مسدودی',blockedTag:'مسدود',walletAdjust:'تعدیل کیف پول خریدار (تومان؛ منفی یعنی کسر)',apply:'اعمال',spent:'خرید',subs:'اشتراک',
-stats:'آمار فروش',revenue:'درآمد',openTickets:'تیکت باز'},
+stats:'آمار فروش',revenue:'درآمد',openTickets:'تیکت باز',
+bulkPrice:'تغییر همگانی قیمت پلن‌ها',bulkPercent:'درصد تغییر (مثلاً ۱۰ یا ‎-۱۰)',bulkEnabledOnly:'فقط پلن‌های فعال',bulkPriceQ:'قیمت پلن‌ها به همین درصد تغییر کند؟ اگر پلن‌ها ارثی باشند، با این کار فهرست پلن خودتان ساخته می‌شود.',bulkPriceDone:'قیمت پلن‌ها به‌روز شد',
+bulkUsers:'شارژ/تمدید همگانی کاربران ربات',bulkAmount:'مبلغ هر کاربر (تومان)',bulkDays:'تمدید اشتراک‌ها (روز)',bulkUsersQ:'روی همهٔ کاربران غیرمسدود ربات شما اعمال شود؟ کیف پول ربات هرکدام شارژ و اشتراک‌هایشان تمدید می‌شود.',bulkUsersDone:'عملیات همگانی انجام شد',
+gwTest:'تست درگاه (لینک ۱٬۰۰۰ تومانی)',gwTestNoLink:'تست درگاه لینک پرداختی برنگرداند',joinChannels:'کانال‌های عضویت اجباری',joinNone:'کانال عضویت اجباری تنظیم نشده است.',joinTest:'تست کانال‌ها',joinOk:'سالم',joinFail:'ناموفق',
+callbackReset:'بازنشانی تلاش کال‌بک',callbackAttempts:'تلاش کال‌بک',customer:'مشتری',months:'ماه',expiryExact:'انقضای دقیق (اختیاری؛ خالی یعنی مدت بالا)',cycle:'چرخهٔ ریست حجم',cycleNone:'بدون ریست خودکار',cycleDaily:'روزانه',cycleWeekly:'هفتگی',cycleMonthly:'ماهانه',download:'دانلود و آپدیت بازی',downloadOpen:'باز — از مسیر سرویس رد شود',downloadClosed:'بسته — مستقیم برود',categories:'دسته‌های گیمینگ این کاربر',categoriesHint:'هیچ‌کدام تیک نخورد یعنی ارث‌بری از دسته‌های سراسری؛ تیک‌ها یعنی فقط همان دسته‌ها.',enabledField:'فعال'},
 en:{login:'Panel sign-in',username:'Username',password:'Password',enter:'Sign in',badLogin:'Wrong username or password.',netErr:'Connection failed; try again.',panel:'Your panel',refresh:'Refresh',logout:'Sign out',lang:'فارسی',
 dash:'Dashboard',users:'Users',nodes:'Servers',wallet:'Wallet',settings:'Settings',sales:'Sales & bot',
 servers:'Servers',online:'Online',offline:'Offline',noServer:'No server registered yet',service:'Service status',active:'Active',paused:'Paused',
@@ -245,11 +249,15 @@ tickets:'Tickets',noTickets:'No tickets.',ticketReply:'Reply',ticketClose:'Close
 broadcast:'Broadcast message',broadcastText:'Message text',broadcastSend:'Send broadcast',broadcastDelay:'Schedule (hours later; empty = send now)',broadcastCancel:'Cancel schedule',broadcastQueued:'Broadcast queued for delivery.',scheduled:'Scheduled',recipients:'recipients',
 coupons:'Coupons',couponCode:'Coupon code',couponKind:'Kind',couponPercent:'Percent',couponFixed:'Fixed amount',couponGift:'Gift (wallet credit)',couponValue:'Value',couponMaxUses:'Max uses (0 = unlimited)',couponSave:'Save coupon',noCoupons:'No coupons.',usedCount:'used',
 botUsers:'Bot users',block:'Block',unblock:'Unblock',blockedTag:'Blocked',walletAdjust:'Adjust buyer wallet (Toman; negative deducts)',apply:'Apply',spent:'Spent',subs:'Subscriptions',
-stats:'Sales stats',revenue:'Revenue',openTickets:'Open tickets'}
+stats:'Sales stats',revenue:'Revenue',openTickets:'Open tickets',
+bulkPrice:'Bulk plan price change',bulkPercent:'Percent change (e.g. 10 or -10)',bulkEnabledOnly:'Enabled plans only',bulkPriceQ:'Change plan prices by this percent? If plans are inherited, this creates your own plan list.',bulkPriceDone:'Plan prices updated',
+bulkUsers:'Bulk charge/extend bot users',bulkAmount:'Amount per user (Toman)',bulkDays:'Extend subscriptions (days)',bulkUsersQ:'Apply to all non-blocked users of your bot? Each bot wallet is charged and subscriptions extended.',bulkUsersDone:'Bulk action done',
+gwTest:'Test gateway (1,000 Toman link)',gwTestNoLink:'Gateway test returned no payment link',joinChannels:'Mandatory join channels',joinNone:'No mandatory join channel is configured.',joinTest:'Test channels',joinOk:'OK',joinFail:'failed',
+callbackReset:'Reset callback attempts',callbackAttempts:'callback attempts',customer:'Customer',months:'Months',expiryExact:'Exact expiry (optional; empty uses the duration above)',cycle:'Traffic reset cycle',cycleNone:'No automatic reset',cycleDaily:'Daily',cycleWeekly:'Weekly',cycleMonthly:'Monthly',download:'Game downloads and updates',downloadOpen:'Open — through the service',downloadClosed:'Closed — direct',categories:'Gaming categories for this user',categoriesHint:'None ticked inherits the global categories; ticked means only those categories.',enabledField:'Enabled'}
 };
 var THEMES=[['',''],['liquid-glass-dark','Liquid Glass'],['dashboard-tabs','Dashboard tabs'],['gaming-neon','Gaming neon'],['minimal-white','Minimal white'],['terminal','Terminal'],['live-clock','Live clock'],['big-status','Big status'],['sidebar-pro','Sidebar pro'],['ocean-wave','Ocean wave'],['royal-gold','Royal gold'],['rose-neon','Rose neon'],['liquid-glass-light','Liquid Glass light']];
 var INSTALL_CMD='curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install';
-var S={lang:localStorage.getItem('reseller_lang')==='en'?'en':'fa',token:localStorage.getItem('reseller_token')||'',tab:'dash',me:null,wallet:null,clients:null,nodes:null,settings:null,sales:null,themes:null,panel:null,logoData:undefined,logoRemove:false,planDraft:null,err:'',msg:'',created:null,join:null,editClient:'',editGw:'',editLogical:'',search:'',busy:false};
+var S={lang:localStorage.getItem('reseller_lang')==='en'?'en':'fa',token:localStorage.getItem('reseller_token')||'',tab:'dash',me:null,wallet:null,clients:null,nodes:null,settings:null,sales:null,themes:null,panel:null,logoData:undefined,logoRemove:false,planDraft:null,bulkKey:null,joinTest:null,err:'',msg:'',created:null,join:null,editClient:'',editGw:'',editLogical:'',search:'',busy:false};
 function t(k){return (L[S.lang]&&L[S.lang][k])||L.fa[k]||k;}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function num(n){return Number(String(n==null?0:n).replace(/,/g,'')).toLocaleString(S.lang==='fa'?'fa-IR':'en-US');}
@@ -260,8 +268,8 @@ function api(path,opts){opts=opts||{};opts.headers={'Content-Type':'application/
   return fetch('/reseller/api/'+path,opts).then(function(r){return r.json().catch(function(){return {};}).then(function(d){return {ok:r.ok,status:r.status,data:d};});});}
 function errText(r){return (r&&r.data&&(r.data.error||r.data.message))||t('failed');}
 function panelAction(action,data,msg){return api('sales-panel',{method:'POST',body:JSON.stringify({action:action,data:data})}).then(function(r){
-  if(r.ok){if(r.data.panel)S.panel=r.data.panel;say(msg||t('done'));return loadAll();}
-  say(errText(r),true);render(true);});}
+  if(r.ok){if(r.data.panel)S.panel=r.data.panel;say(msg||t('done'));return loadAll().then(function(){return r;});}
+  say(errText(r),true);render(true);return r;});}
 function readFileDataURL(file){return new Promise(function(res,rej){var fr=new FileReader();fr.onload=function(){res(fr.result);};fr.onerror=rej;fr.readAsDataURL(file);});}
 function downloadAuthed(path,filename){fetch('/reseller/api/'+path,{headers:{'Authorization':'Bearer '+S.token}}).then(function(r){
   if(!r.ok)throw new Error('bad');return r.blob();}).then(function(b){var a=document.createElement('a');a.href=URL.createObjectURL(b);
@@ -363,19 +371,39 @@ function clientCard(c){var link=subLink(c);var exp=c.expires_at?new Date(c.expir
     '<span><label for="e-dev">'+t('devices')+'</label><select id="e-dev">'+deviceOptions(Math.min(5,Math.max(1,c.max_clients||1)))+'</select></span>'+
     '<span><label for="e-plan">'+t('plan')+'</label><select id="e-plan">'+planOptions(c.profile_plan||'gaming')+'</select></span>'+
     '<span><label for="e-node">'+t('node')+'</label><select id="e-node">'+nodeOptions(c.node_id||'')+'</select></span>'+
-    '<span><label for="e-note">'+t('note')+'</label><input id="e-note" value="'+esc(c.note||'')+'"></span></div>'+
+    '<span><label for="e-note">'+t('note')+'</label><input id="e-note" maxlength="500" value="'+esc(c.note||'')+'"></span></div><div class="row">'+
+    '<span><label for="e-customer">'+t('customer')+'</label><input id="e-customer" maxlength="80" value="'+esc(c.customer||'')+'"></span>'+
+    '<span><label for="e-cycle">'+t('cycle')+'</label><select id="e-cycle">'+cycleOptions(c.traffic_reset_cycle||'')+'</select></span>'+
+    '<span><label for="e-download">'+t('download')+'</label><select id="e-download">'+downloadOptions((c.custom_policies||[]).indexOf('enable_downloads')>=0)+'</select></span></div>'+
+    '<label for="e-expiry">'+t('expiryExact')+'</label><input id="e-expiry" type="datetime-local" dir="ltr">'+
+    policyChecks('e',(c.custom_policies||[]).filter(function(k){return k!=='enable_downloads';}))+
     '<label for="e-ips">'+t('regIps')+'</label><input id="e-ips" dir="ltr" value="'+esc((c.allowed_ips||[]).join(', '))+'" placeholder="203.0.113.10">'+
     '<button type="submit">'+t('save')+'</button> <button type="button" class="ghost" data-act="edit-client" data-id="">'+t('cancel')+'</button></form>';}
   return h+'</div>';}
+function cycleOptions(sel){return [['',t('cycleNone')],['daily',t('cycleDaily')],['weekly',t('cycleWeekly')],['monthly',t('cycleMonthly')]].map(function(x){return '<option value="'+x[0]+'"'+(x[0]===(sel||'')?' selected':'')+'>'+x[1]+'</option>';}).join('');}
+function downloadOptions(open){return '<option value="1"'+(open?' selected':'')+'>'+t('downloadOpen')+'</option><option value="0"'+(open?'':' selected')+'>'+t('downloadClosed')+'</option>';}
+function policyChecks(prefix,selected){var cat=S.policyCatalog||[];if(!cat.length)return '';
+  var sel=selected||[];
+  return '<div><span class="muted">'+t('categories')+'</span><div class="row">'+cat.map(function(e){
+    return '<label style="flex:1 1 150px"><input type="checkbox" style="width:auto" data-pol="'+prefix+'" value="'+esc(e.key)+'"'+(sel.indexOf(e.key)>=0?' checked':'')+'> '+esc(e.label||e.key)+'</label>';}).join('')+
+  '</div><div class="muted">'+t('categoriesHint')+'</div></div>';}
+function checkedPolicies(prefix){var out=[];document.querySelectorAll('[data-pol="'+prefix+'"]:checked').forEach(function(el){out.push(el.value);});return out;}
 function usersHtml(){var cs=(S.clients||[]).filter(function(c){return !S.search||String(c.name||'').toLowerCase().indexOf(S.search.toLowerCase())>=0;});
   var h='<div class="card"><h2>'+t('createUser')+'</h2><form data-form="create-client"><div class="row">'+
-  '<span><label for="c-name">'+t('name')+'</label><input id="c-name" required></span>'+
+  '<span><label for="c-name">'+t('name')+'</label><input id="c-name" required maxlength="80"></span>'+
+  '<span><label for="c-customer">'+t('customer')+'</label><input id="c-customer" maxlength="80"></span>'+
   '<span><label for="c-days">'+t('days')+'</label><input id="c-days" type="number" min="0" value="30"></span>'+
+  '<span><label for="c-months">'+t('months')+'</label><input id="c-months" type="number" min="0" max="120" value="0"></span>'+
   '<span><label for="c-gb">'+t('gb')+'</label><input id="c-gb" type="number" min="0" step="any" value="0"></span></div><div class="row">'+
   '<span><label for="c-dev">'+t('devices')+'</label><select id="c-dev">'+deviceOptions(1)+'</select></span>'+
   '<span><label for="c-plan">'+t('plan')+'</label><select id="c-plan">'+planOptions('gaming')+'</select></span>'+
   '<span><label for="c-node">'+t('node')+'</label><select id="c-node">'+nodeOptions('')+'</select></span>'+
-  '<span><label for="c-note">'+t('note')+'</label><input id="c-note"></span></div>'+
+  '<span><label for="c-cycle">'+t('cycle')+'</label><select id="c-cycle">'+cycleOptions('')+'</select></span>'+
+  '<span><label for="c-download">'+t('download')+'</label><select id="c-download">'+downloadOptions(true)+'</select></span>'+
+  '<span><label for="c-enabled">'+t('enabledField')+'</label><select id="c-enabled"><option value="1" selected>'+t('active')+'</option><option value="0">'+t('paused')+'</option></select></span>'+
+  '<span><label for="c-note">'+t('note')+'</label><input id="c-note" maxlength="500"></span></div>'+
+  '<label for="c-expiry">'+t('expiryExact')+'</label><input id="c-expiry" type="datetime-local" dir="ltr">'+
+  policyChecks('c',[])+
   '<label for="c-ips">'+t('regIpsCreate')+'</label><input id="c-ips" dir="ltr" autocomplete="off" placeholder="203.0.113.10">'+
   '<div class="muted">'+t('regIpsHint')+'</div>'+
   '<button type="submit" '+(S.busy?'disabled':'')+'>'+t('create')+'</button></form>'+
@@ -670,7 +698,11 @@ function plansHtml(){var plans=planDraft();
     '<span><label for="pl-en-'+i+'">'+t('planEnabled')+'</label><select id="pl-en-'+i+'"><option value="1"'+(pl.enabled?' selected':'')+'>'+t('active')+'</option><option value="0"'+(!pl.enabled?' selected':'')+'>'+t('paused')+'</option></select></span>'+
     '<span class="shrink"><button type="button" class="ghost danger" data-act="plan-remove" data-id="'+i+'">'+t('planRemove')+'</button></span></div>';});
   h+='<button type="button" class="ghost" data-act="plan-add">'+t('planAdd')+'</button> '+
-  '<button type="submit">'+t('plansSave')+'</button></form></div>';
+  '<button type="submit">'+t('plansSave')+'</button></form>'+
+  '<form data-form="bulk-price"><h3>'+t('bulkPrice')+'</h3><div class="row">'+
+  '<span><label for="bp-percent">'+t('bulkPercent')+'</label><input id="bp-percent" type="number" min="-90" max="500" step="1" required></span>'+
+  '<span><label for="bp-enabled">'+t('bulkEnabledOnly')+'</label><select id="bp-enabled"><option value="1">'+t('active')+'</option><option value="0">'+t('paused')+'</option></select></span>'+
+  '<span class="shrink"><button type="submit" class="ghost">'+t('apply')+'</button></span></div></form></div>';
   return h;}
 function paySettingsHtml(){var shop=(S.panel&&S.panel.shop)||{};
   var on=function(v){return v!==false;};
@@ -691,8 +723,16 @@ function paySettingsHtml(){var shop=(S.panel&&S.panel.shop)||{};
       h+='<span><label for="gw-'+esc(g.id)+'-'+esc(f.name)+'">'+esc(S.lang==='fa'?(f.label_fa||f.name):(f.label_en||f.name))+(f.has_value?' ✓':'')+'</label>'+
       '<input id="gw-'+esc(g.id)+'-'+esc(f.name)+'" dir="ltr" autocomplete="off" '+(f.secret?'type="password"':'')+' value="'+esc(f.value||'')+'"></span>';});
     h+='</div>'+(g.webhook_url?'<div class="muted">'+t('webhookUrl')+':</div><code>'+esc(g.webhook_url)+'</code>':'')+
-    '<button type="submit" class="ghost">'+t('gwSave')+'</button></form>';});
-  return h+'</div>';}
+    '<button type="submit" class="ghost">'+t('gwSave')+'</button> '+
+    (g.configured?'<button type="button" class="ghost" data-act="gateway-test" data-id="'+esc(g.id)+'">'+t('gwTest')+'</button>':'')+
+    '</form>';});
+  h+='</div>';
+  var joins=shop.join_channels||[];
+  h+='<div class="card"><h2>'+t('joinChannels')+'</h2>'+
+  (joins.length?joins.map(function(ch){return '<div dir="ltr">'+esc(ch.chat||'')+'</div>';}).join(''):'<div class="muted">'+t('joinNone')+'</div>')+
+  (S.joinTest?S.joinTest.map(function(r){return '<div class="'+(r.ok?'ok':'err')+'" dir="ltr">'+esc(r.chat||'')+': '+esc(r.detail||(r.ok?t('joinOk'):t('joinFail')))+'</div>';}).join(''):'')+
+  (joins.length?'<button type="button" class="ghost" data-act="join-test">'+t('joinTest')+'</button>':'')+'</div>';
+  return h;}
 function panelOrdersHtml(){var orders=(S.panel&&S.panel.orders)||[];
   var h='<div class="card"><h2>'+t('orders')+'</h2>'+
   '<button type="button" class="ghost" data-act="export-csv">'+t('exportCsv')+'</button>';
@@ -704,6 +744,7 @@ function panelOrdersHtml(){var orders=(S.panel&&S.panel.orders)||[];
     (o.has_receipt?'<button type="button" class="ghost" data-act="receipt" data-id="'+esc(o.id)+'">'+t('receipt')+'</button>':'')+
     (pend?'<button type="button" class="ghost" data-act="order-decide" data-id="'+esc(o.id)+'" data-v="approve">'+t('approveOrder')+'</button>'+
     '<button type="button" class="ghost danger" data-act="order-decide" data-id="'+esc(o.id)+'" data-v="reject">'+t('rejectOrder')+'</button>':'')+
+    (o.callback_attempts?'<span class="muted">'+num(o.callback_attempts)+' '+t('callbackAttempts')+'</span> <button type="button" class="ghost" data-act="callback-reset" data-id="'+esc(o.id)+'">'+t('callbackReset')+'</button>':'')+
     '</td></tr>';}).join('')+'</tbody></table></div></div>';
   return h;}
 function ticketsHtml(){var tickets=(S.panel&&S.panel.tickets)||[];
@@ -748,6 +789,10 @@ function couponsHtml(){var coupons=(S.panel&&S.panel.coupons)||[];
   return h;}
 function botUsersHtml(){var users=(S.panel&&S.panel.users)||[];
   var h='<div class="card"><h2>'+t('botUsers')+' ('+num(users.length)+')</h2>';
+  if(users.length)h+='<form data-form="bulk-users"><h3>'+t('bulkUsers')+'</h3><div class="row">'+
+  '<span><label for="bu-amount">'+t('bulkAmount')+'</label><input id="bu-amount" type="number" min="0" step="1" value="0"></span>'+
+  '<span><label for="bu-days">'+t('bulkDays')+'</label><input id="bu-days" type="number" min="0" step="1" value="0"></span>'+
+  '<span class="shrink"><button type="submit" class="ghost">'+t('apply')+'</button></span></div></form>';
   if(!users.length)return h+'<div class="muted">'+t('noUsers')+'</div></div>';
   h+='<div class="scroll"><table><thead><tr><th>'+t('buyer')+'</th><th>'+t('balance')+'</th><th>'+t('subs')+'</th><th>'+t('spent')+'</th><th></th></tr></thead><tbody>'+
   users.slice(0,100).map(function(u){
@@ -772,7 +817,7 @@ function salesHtml(){var s=S.sales||{};var orders=s.orders||[];
 function loadAll(){if(!S.token){render();return Promise.resolve();}
   return Promise.all([api('me'),api('wallet'),api('clients'),api('nodes'),api('settings'),api('sales'),api('themes'),api('sales-panel')]).then(function(rs){
     if(!rs[0].ok){S.token='';localStorage.removeItem('reseller_token');S.me=null;say(t('badLogin'),true);render();return;}
-    S.me=rs[0].data;S.wallet=rs[1].ok?rs[1].data:null;S.clients=rs[2].ok?(rs[2].data.clients||[]):[];S.ipNoPassword=!!(rs[2].ok&&rs[2].data.ip_register_no_password);
+    S.me=rs[0].data;S.wallet=rs[1].ok?rs[1].data:null;S.clients=rs[2].ok?(rs[2].data.clients||[]):[];S.policyCatalog=rs[2].ok?(rs[2].data.policy_catalog||[]):[];S.ipNoPassword=!!(rs[2].ok&&rs[2].data.ip_register_no_password);
     S.nodes=rs[3].ok?rs[3].data:null;S.settings=rs[4].ok?rs[4].data:null;S.sales=rs[5].ok?rs[5].data:null;S.themes=rs[6].ok?rs[6].data:null;S.panel=rs[7].ok?rs[7].data:null;S.planDraft=null;
     if(rs.some(function(r){return !r.ok;}))say(t('loadFail'),true);
     render(true);
@@ -810,13 +855,20 @@ document.addEventListener('submit',function(e){var f=e.target;if(!f.getAttribute
   if(kind==='login'){done(api('login',{method:'POST',body:JSON.stringify({username:val('u'),password:document.getElementById('pw').value})}).then(function(r){
     if(!r.ok||!r.data.token){say(t('badLogin'),true);render(true);return;}
     S.token=r.data.token;localStorage.setItem('reseller_token',S.token);say('');return loadAll();}));}
-  else if(kind==='create-client'){done(api('clients',{method:'POST',body:JSON.stringify({name:val('c-name'),days:numVal('c-days'),traffic_limit_gb:numVal('c-gb'),
+  else if(kind==='create-client'){var cbody={name:val('c-name'),customer:val('c-customer'),days:numVal('c-days'),months:numVal('c-months'),traffic_limit_gb:numVal('c-gb'),
     max_clients:Math.min(5,Math.max(1,numVal('c-dev')||1)),profile_plan:val('c-plan')||'gaming',node_id:val('c-node'),note:val('c-note'),
-    allowed_ips:val('c-ips').split(/[,;\s]+/).filter(Boolean)})}).then(function(r){
+    traffic_reset_cycle:val('c-cycle'),download_enabled:val('c-download')==='1',enabled:val('c-enabled')==='1',
+    custom_policies:checkedPolicies('c'),
+    allowed_ips:val('c-ips').split(/[,;\s]+/).filter(Boolean)};
+    if(val('c-expiry'))cbody.expires_at=new Date(val('c-expiry')).toISOString();
+    done(api('clients',{method:'POST',body:JSON.stringify(cbody)}).then(function(r){
     if(r.ok){S.created=r.data;say(t(S.ipNoPassword?'createdNoPassword':'created'));return loadAll();}say(errText(r),true);render(true);}));}
-  else if(kind==='edit-client'){var body={name:val('e-name'),traffic_limit_gb:numVal('e-gb'),max_clients:Math.min(5,Math.max(1,numVal('e-dev')||1)),
+  else if(kind==='edit-client'){var body={name:val('e-name'),customer:val('e-customer'),traffic_limit_gb:numVal('e-gb'),max_clients:Math.min(5,Math.max(1,numVal('e-dev')||1)),
     profile_plan:val('e-plan')||'gaming',node_id:val('e-node'),note:val('e-note'),
+    traffic_reset_cycle:val('e-cycle'),download_enabled:val('e-download')==='1',
     allowed_ips:val('e-ips').split(/[,;\s]+/).filter(Boolean)};var d=numVal('e-days');if(d>0)body.days=d;
+    if((S.policyCatalog||[]).length)body.custom_policies=checkedPolicies('e');
+    if(val('e-expiry'))body.expires_at=new Date(val('e-expiry')).toISOString();
     done(api('clients/'+encodeURIComponent(id),{method:'PUT',body:JSON.stringify(body)}).then(function(r){if(r.ok)S.editClient='';return after(r);}));}
   else if(kind==='create-gw'){done(api('nodes/gateways',{method:'POST',body:JSON.stringify({name:val('ng-name'),domain:val('ng-domain'),server_ip:val('ng-ip')})}).then(function(r){
     if(r.ok){S.join={code:r.data.join_code||'',expires:r.data.join_code_expires_at||0};say(t('done'));return loadAll();}say(errText(r),true);render(true);}));}
@@ -890,6 +942,14 @@ document.addEventListener('submit',function(e){var f=e.target;if(!f.getAttribute
   else if(kind==='broadcast'){var delay=val('bc-delay');
     if(delay==='')done(panelAction('broadcast_send',{audience:'all',text:val('bc-text')},t('broadcastQueued')));
     else done(panelAction('broadcast_schedule',{audience:'all',text:val('bc-text'),delay_hours:Number(delay)||0}));}
+  else if(kind==='bulk-price'){var pct=numVal('bp-percent');
+    if(!pct||pct<-90||pct>500){say(t('bulkPercent'),true);render(true);}
+    else if(confirm(t('bulkPriceQ')))done(panelAction('bulk_price',{percent:pct,enabled_only:val('bp-enabled')==='1'},t('bulkPriceDone')));}
+  else if(kind==='bulk-users'){var amt=numVal('bu-amount'),dys=numVal('bu-days');
+    if(amt<=0&&dys<=0){say(t('bulkUsers'),true);render(true);}
+    else if(confirm(t('bulkUsersQ'))){var fp=amt+'|'+dys;
+      if(!S.bulkKey||S.bulkKey.fp!==fp)S.bulkKey={fp:fp,key:'portal-'+Date.now()+'-'+Math.random().toString(36).slice(2,10)};
+      done(panelAction('bulk_users',{mode:'bot',amount:amt,days:dys,confirm:true,idempotency_key:S.bulkKey.key},t('bulkUsersDone')).then(function(r){if(r&&r.ok)S.bulkKey=null;return r;}));}}
   else if(kind==='coupon'){done(panelAction('coupon_save',{code:val('cp-code'),kind:val('cp-kind'),
     value:numVal('cp-value'),max_uses:numVal('cp-max'),enabled:true}));}
 
@@ -939,6 +999,14 @@ document.addEventListener('click',function(e){var b=e.target.closest?e.target.cl
   else if(act==='plan-add'){var plans=planDraft();plans.push({id:'',name:'',days:30,months:0,traffic_gb:0,price:0,enabled:true,profile_plan:'gaming'});render(true);}
   else if(act==='plan-remove'){var plans2=planDraft();plans2.splice(Number(id),1);render(true);}
   else if(act==='order-decide'){panelAction('order_decide',{id:id,action:v});}
+  else if(act==='callback-reset'){panelAction('callback_reset',{id:id});}
+  else if(act==='join-test'){panelAction('join_test',{}).then(function(r){
+    if(r&&r.ok){S.joinTest=(r.data.result&&r.data.result.results)||[];render(true);}});}
+  else if(act==='gateway-test'){var win=window.open('','_blank');if(win)win.opener=null;
+    panelAction('gateway_test',{id:id}).then(function(r){
+      var url=r&&r.ok&&r.data.result&&r.data.result.pay_url;
+      if(url&&win)win.location.href=url;
+      else{if(win)win.close();if(url)say(url);else if(r&&r.ok)say(t('gwTestNoLink'),true);render(true);}});}
   else if(act==='receipt'){downloadAuthed('sales-panel/receipt?order='+encodeURIComponent(id),'');}
   else if(act==='export-csv'){downloadAuthed('sales-panel/export.csv','sales-orders.csv');}
   else if(act==='ticket-close'){panelAction('ticket_close',{id:Number(id)});}

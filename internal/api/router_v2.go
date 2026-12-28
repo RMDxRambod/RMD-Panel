@@ -77,6 +77,8 @@ func decodeStrict(w http.ResponseWriter, r *http.Request, dst any) bool {
 type v2ClientDTO struct {
 	ID               string   `json:"id"`
 	DisplayName      string   `json:"display_name"`
+	Customer         string   `json:"customer,omitempty"`
+	DownloadEnabled  bool     `json:"download_enabled"`
 	Token            string   `json:"token"`
 	AllowedIPs       []string `json:"allowed_ips"`
 	ExpiresAt        string   `json:"expires_at,omitempty"` // RFC 3339 UTC; absent = lifetime
@@ -234,11 +236,16 @@ func (a *API) handleV2ClientsCreate(w http.ResponseWriter, r *http.Request) {
 		DisplayName     string   `json:"display_name"`
 		Username        string   `json:"username"` // host-panel alias
 		Name            string   `json:"name"`     // v1 alias
+		Customer        string   `json:"customer"`
 		ValidityDays    int      `json:"validity_days"`
-		Days            int      `json:"days"`         // host-panel alias
+		Days            int      `json:"days"` // host-panel alias
+		Months          int      `json:"months"`
 		ClientLimit     int      `json:"client_limit"` // host-panel IP cap
 		MaxClients      int      `json:"max_clients"`
 		AllowedIPs      []string `json:"allowed_ips"`
+		Enabled         *bool    `json:"enabled"`
+		DownloadEnabled *bool    `json:"download_enabled"`
+		NodeID          string   `json:"node_id"`
 		QuotaLimitGB    float64  `json:"quota_limit_gb"`
 		QuotaResetCycle string   `json:"quota_reset_cycle"`
 		PolicyIDs       []string `json:"policy_ids"`
@@ -264,23 +271,15 @@ func (a *API) handleV2ClientsCreate(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusBadRequest, "invalid_request", "display_name (or username) is required")
 		return
 	}
-	nonEmptyIPs := 0
-	for _, ip := range req.AllowedIPs {
-		if strings.TrimSpace(ip) != "" {
-			nonEmptyIPs++
-		}
-	}
-	if nonEmptyIPs > 1 {
-		writeProblem(w, http.StatusBadRequest, "invalid_request", "allowed_ips accepts at most one address per client")
-		return
-	}
 	client, err := a.clients.ProvisionClient(service.CreateClientRequest{
-		Name: req.DisplayName,
-		Days: req.ValidityDays,
-		// v1 accepted one `ip`; v2 takes the plural list and uses the first,
-		// because the storage model is still 1-IP-bound per account and a
-		// silent multi-IP create would be a lie.
-		IP:                firstNonEmpty(req.AllowedIPs),
+		Name:              req.DisplayName,
+		Customer:          req.Customer,
+		Days:              req.ValidityDays,
+		Months:            req.Months,
+		IPs:               req.AllowedIPs,
+		Enabled:           req.Enabled,
+		DownloadEnabled:   req.DownloadEnabled,
+		NodeID:            req.NodeID,
 		TrafficLimitGB:    req.QuotaLimitGB,
 		TrafficResetCycle: req.QuotaResetCycle,
 		Note:              req.Note,
@@ -330,10 +329,8 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 		if !decodeStrict(w, r, &req) {
 			return
 		}
-		if req.AllowedIPs != nil && len(*req.AllowedIPs) > 1 {
-			writeProblem(w, http.StatusBadRequest, "invalid_request", "allowed_ips accepts at most one address per client")
-			return
-		}
+		// allowed_ips is the full list (host parity), bounded by
+		// the client cap in the service layer.
 		before, _ := a.clients.GetClient(id)
 		if req.Enabled != nil || req.ValidityDaysAdd != nil {
 			if err := a.settleClientBilling(id); err != nil {
@@ -385,6 +382,8 @@ func (a *API) handleV2ClientItem(w http.ResponseWriter, r *http.Request) {
 // difference between leaving a note alone and clearing it.
 type v2PatchRequest struct {
 	DisplayName     *string   `json:"display_name"`
+	Customer        *string   `json:"customer"`
+	DownloadEnabled *bool     `json:"download_enabled"`
 	AllowedIPs      *[]string `json:"allowed_ips"`
 	QuotaLimitGB    *float64  `json:"quota_limit_gb"`
 	QuotaResetCycle *string   `json:"quota_reset_cycle"`
@@ -402,14 +401,15 @@ func (p v2PatchRequest) toService() service.UpdateClientRequest {
 	if p.DisplayName != nil {
 		req.Name = p.DisplayName
 	}
+	if p.Customer != nil {
+		req.Customer = p.Customer
+	}
+	if p.DownloadEnabled != nil {
+		req.DownloadEnabled = p.DownloadEnabled
+	}
 	if p.AllowedIPs != nil {
-		// Sent-empty clears the binding; the pointer is what makes
-		// "clear" distinguishable from "not sent".
-		ip := ""
-		if len(*p.AllowedIPs) > 0 {
-			ip = (*p.AllowedIPs)[0]
-		}
-		req.AllowedIP = &ip
+		// Full list (host parity); sent-empty clears the binding.
+		req.AllowedIPs = p.AllowedIPs
 	}
 	if p.PolicyIDs != nil {
 		req.CustomPolicies = p.PolicyIDs
@@ -617,6 +617,8 @@ func (a *API) v2ViewToDTOWith(r *http.Request, c service.ClientView, res *delive
 	dto := v2ClientDTO{
 		ID:               c.ID,
 		DisplayName:      c.Name,
+		Customer:         c.Customer,
+		DownloadEnabled:  c.DownloadEnabled,
 		Token:            c.Token,
 		AllowedIPs:       c.AllowedIPs,
 		QuotaLimitBytes:  c.TrafficLimitGB,

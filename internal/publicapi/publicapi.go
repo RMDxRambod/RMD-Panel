@@ -123,6 +123,7 @@ func RequiredScope(method, path string) string {
 		"orders":    ScopeOrdersWrite,
 		"tickets":   ScopeTicketsWrite,
 		"nodes":     ScopeNodesWrite,
+		"gateways":  ScopeNodesWrite,
 		"webhooks":  ScopeWebhooksWrite,
 		"cache":     ScopeCacheWrite,
 		"policies":  ScopePoliciesWrite,

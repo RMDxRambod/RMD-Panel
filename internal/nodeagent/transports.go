@@ -87,10 +87,43 @@ func (a *Agent) knownTransportDomain() string {
 	return ""
 }
 
+// adoptStoredACMEDomainLocked records the transport hostname a
+// stored valid pair actually covers (round 35). The persisted
+// ACME state can be missing/empty (older install, lost state
+// file, fresh panel against an existing node) while the pair on
+// disk is valid for e.g. dns.<domain>: knownTransportDomain
+// then fell back to the gateway cfg.Domain, the pair read
+// "not_covering", and BOTH listeners stayed deferred forever —
+// plain DNS serving, certificate valid on the panel, 853/8443
+// connection-refused. The leaf's own first non-wildcard SAN is
+// the truth about which name this gateway serves; adopt it
+// only when no panel-claimed domain exists, so an owner panel's
+// hostname is never overridden by a stale pair.
+func (a *Agent) adoptStoredACMEDomain(leaf *x509.Certificate) string {
+	if leaf == nil || a.acmeDomain != "" {
+		return ""
+	}
+	for _, san := range leaf.DNSNames {
+		name := strings.ToLower(strings.TrimSpace(san))
+		if name == "" || strings.HasPrefix(name, "*.") {
+			continue
+		}
+		if transportCertStatus(leaf, name) == "valid" {
+			a.acmeDomain = name
+			a.acmeStatus = "issued:" + name
+			go a.saveACMEState()
+			return name
+		}
+	}
+	return ""
+}
+
 // loadACMETransportCert returns the stored ACME pair only when it
 // is valid for the known domain. An expired/non-covering pair
 // returns (nil, notAfter) so expiry still reports honestly and
-// the listeners stay deferred until renewal lands.
+// the listeners stay deferred until renewal lands. The reason
+// is recorded in a.acmeCertErr (round 35) so the panel shows
+// why both listeners are down instead of a generic not-running.
 func (a *Agent) loadACMETransportCert() (*tls.Config, int64) {
 	crt, key := a.acmeCertPaths()
 	cert, err := tls.LoadX509KeyPair(crt, key)
@@ -108,10 +141,14 @@ func (a *Agent) loadACMETransportCert() (*tls.Config, int64) {
 			for _, path := range []string{crt, genCrt} {
 				if raw, rerr := readStateFileBounded(path, 1<<20); rerr == nil {
 					if leaf := parseCertPEMLeaf(raw); leaf != nil {
+						a.acmeCertErr = fmt.Sprintf("گواهی ذخیره‌شدهٔ DoH/DoT خوانده نمی‌شود (%v)؛ هر دو listener متوقف‌اند و DNS ساده ادامه دارد؛ از پنل صدور دوبارهٔ گواهی را بزنید / stored DoH/DoT certificate cannot be loaded (%v); both listeners are deferred, re-issue from the panel", err, err)
 						return nil, leaf.NotAfter.Unix()
 					}
 				}
 			}
+			// No pair on disk at all is the normal pre-issuance
+			// shape, not an error to report.
+			a.acmeCertErr = ""
 			return nil, 0
 		}
 	}
@@ -120,9 +157,35 @@ func (a *Agent) loadACMETransportCert() (*tls.Config, int64) {
 	if leaf != nil {
 		notAfter = leaf.NotAfter.Unix()
 	}
-	if status := transportCertStatus(leaf, a.knownTransportDomain()); status != "valid" {
+	known := a.knownTransportDomain()
+	if status := transportCertStatus(leaf, known); status != "valid" {
+		// Round 35 self-heal: no panel-claimed domain, but the
+		// stored pair is valid for its own SAN — that SAN is
+		// this gateway's transport hostname (see
+		// adoptStoredACMEDomain).
+		if adopted := a.adoptStoredACMEDomain(leaf); adopted != "" &&
+			transportCertStatus(leaf, adopted) == "valid" {
+			a.acmeCertErr = ""
+			return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, notAfter
+		}
+		sans := ""
+		if leaf != nil && len(leaf.DNSNames) > 0 {
+			sans = strings.Join(leaf.DNSNames, ", ")
+		}
+		a.acmeCertErr = fmt.Sprintf("گواهی ذخیره‌شده برای hostname فعلی «%s» معتبر نیست (%s؛ نام‌های گواهی: %s)؛ DoT/DoH هر دو متوقف‌اند تا گواهی برای همین hostname صادر شود؛ در پنل همان hostname را ثبت و صدور را بزنید / stored certificate is not valid for the current hostname %q (%s; certificate names: %s); both DoT/DoH listeners are deferred until a certificate for this hostname is issued", known, status, sans, known, status, sans)
 		log.Printf("[Node] Stored ACME certificate is not valid (%s) — DoT/DoH deferred until renewal", status)
 		return nil, notAfter
+	}
+	a.acmeCertErr = ""
+	if a.acmeDomain == "" && known != "" {
+		// The pair covers the configured domain: that is the
+		// transport hostname, and the panel's issued gate
+		// needs the status after a restart (round 35).
+		a.acmeDomain = known
+		go a.saveACMEState()
+	}
+	if a.acmeDomain != "" && !strings.HasPrefix(a.acmeStatus, "issued:") {
+		a.acmeStatus = "issued:" + a.acmeDomain
 	}
 	return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, notAfter
 }
@@ -276,7 +339,7 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 				dotOn = true
 			}
 		}
-		if a.cfg != nil && a.cfg.TransportsDisabled {
+		if a.transportsDisabled || (a.cfg != nil && a.cfg.TransportsDisabled) {
 			// Round 31: --disable-extra-ports wins over every
 			// panel directive; 853/8443 must never bind.
 			dohOn, dotOn = false, false
@@ -295,7 +358,7 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 		// unprivileged). Only on an actual enable transition is
 		// not enough — a reboot/firewall reset needs the request
 		// re-issued, and the helper side is idempotent.
-		if !a.cfg.TransportsDisabled {
+		if !a.transportsDisabled && (a.cfg == nil || !a.cfg.TransportsDisabled) {
 			a.persistTransportsDesired(dohOn, dotOn)
 		}
 	}
@@ -331,6 +394,46 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 		// already sees the conflict instead of racing it.
 		a.acmeDomain = domain
 		go a.saveACMEState()
+	}
+	// Round 35 reconcile: the accepted hostname may already
+	// have a valid stored pair (issued before a restart, by
+	// another panel, or before this panel registered the name
+	// without an issuance seq bump). The old shape claimed the
+	// domain above and then returned on !explicit && !renewDue
+	// without ever pointing the listeners at it: prepare had
+	// deferred both listeners against the previous known name
+	// (cfg.Domain / empty), so 853/8443 stayed connection-
+	// refused while plain DNS served and the panel showed a
+	// valid certificate. Point the transport hostname at the
+	// accepted name, load the stored pair when the listeners
+	// do not carry a valid one yet, and bind any deferred
+	// listener now — issuance below still runs when due.
+	if a.dnsServer != nil && a.acmeCertCovers(domain) &&
+		(domain == a.acmeDomain ||
+			a.transportDomainOwner == conn.name ||
+			!a.multiPanel()) {
+		if a.acmeDomain != domain {
+			a.acmeDomain = domain
+			go a.saveACMEState()
+		}
+		a.dnsServer.SetTransportHostname(domain)
+		if !strings.HasPrefix(a.acmeStatus, "issued:") {
+			a.acmeStatus = "issued:" + domain
+		}
+		if a.dnsServer.TransportCertStatus() != "valid" {
+			if cfg, notAfter := a.loadACMETransportCert(); cfg != nil {
+				if notAfter > 0 {
+					a.certNotAfter = notAfter
+				}
+				if err := a.dnsServer.SetTLSConfig(cfg,
+					&dohHandler{gateway: a.gateway}); err != nil {
+					log.Printf("[Node] stored ACME pair installed but TLS rebind failed: %v", err)
+				}
+			}
+		}
+		if err := a.dnsServer.EnsureTLSListeners(); err != nil {
+			log.Printf("[Node] DoT/DoH listener bind after hostname reconcile failed: %v", err)
+		}
 	}
 	// ACME: a new seq is an explicit issuance request; a known
 	// domain with a certificate expiring inside 30 days renews
@@ -786,6 +889,18 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 		// until a valid (ACME) pair actually lands.
 		errText = a.cfg.TLSCertError
 	}
+	if errText == "" && a.acmeCertErr != "" {
+		// Round 35: the stored-pair defer reason survives the
+		// per-heartbeat transportsErr clearing in
+		// applyTransports, until a valid pair loads.
+		errText = a.acmeCertErr
+	}
+	if a.transportsDisabled || (a.cfg != nil && a.cfg.TransportsDisabled) {
+		// Round 35: name the real reason both listeners are
+		// unbound; a panel toggle cannot override the node's
+		// --disable-extra-ports install shape.
+		errText = "DoT/DoH روی این نود با --disable-extra-ports خاموش است و پورت‌های 853/8443 اصلاً bind نمی‌شوند؛ برای فعال‌شدن، نود را بدون این گزینه نصب/نصب مجدد کنید / DoT/DoH are disabled on this node by --disable-extra-ports and TCP 853/8443 are not bound at all; reinstall the node without that flag to enable them"
+	}
 	rep := TransportReport{Error: errText, CertExpiry: a.certNotAfter,
 		ACMEStatus: a.acmeStatus, Hostname: a.acmeDomain, Shared: a.multiPanel()}
 	// Desired union across panels; before the first panel
@@ -794,7 +909,7 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 	if a.transportsKnown {
 		rep.DoHEnabled, rep.DoTEnabled = a.transportsDoH, a.transportsDoT
 	}
-	if a.cfg != nil && a.cfg.TransportsDisabled {
+	if a.transportsDisabled || (a.cfg != nil && a.cfg.TransportsDisabled) {
 		rep.DoHEnabled, rep.DoTEnabled = false, false
 	}
 	if a.dnsServer != nil {

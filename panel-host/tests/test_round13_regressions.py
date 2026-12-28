@@ -263,14 +263,26 @@ class UpdateAlertKindTest(Round13Base):
                 "/admin/update", {"action": action})
 
     def test_apply_and_rollback_failure_show_error(self):
+        # Round 35: apply runs in the background (the POST used
+        # to 503 under LiteSpeed's backend timeout); the POST
+        # answers "started" at once and the failure result is
+        # shown on the update page, never hidden.
+        import time as _time
         with mock.patch.object(
                 master, "apply_panel_update",
                 return_value=(False, "apply-boom")):
             resp = self.post_update("apply")
-        self.assertIn('class="alert err"', resp["body"])
-        self.assertIn("apply-boom", resp["body"])
+            self.assertEqual(resp["status"], 200)
+            body = ""
+            for _ in range(100):
+                body = self.client.get("/admin/update")["body"]
+                if "apply-boom" in body:
+                    break
+                _time.sleep(0.05)
+        self.assertIn('class="alert err"', body)
+        self.assertIn("apply-boom", body)
         self.assertNotIn(
-            '<div class="alert ok">apply-boom</div>', resp["body"])
+            '<div class="alert ok">apply-boom</div>', body)
         with mock.patch.object(
                 master, "rollback_panel_update",
                 return_value=(False, "rollback-boom")):
@@ -279,13 +291,20 @@ class UpdateAlertKindTest(Round13Base):
         self.assertIn("rollback-boom", resp["body"])
 
     def test_apply_success_still_shows_ok(self):
+        import time as _time
         with mock.patch.object(
                 master, "apply_panel_update",
                 return_value=(True, "updated-fine")):
             resp = self.post_update("apply")
-        self.assertIn(
-            '<div class="alert ok">updated-fine</div>',
-            resp["body"])
+            self.assertEqual(resp["status"], 200)
+            body = ""
+            for _ in range(100):
+                body = self.client.get("/admin/update")["body"]
+                if "updated-fine" in body:
+                    break
+                _time.sleep(0.05)
+        self.assertIn("updated-fine", body)
+        self.assertIn('class="alert ok"', body)
 
 
 class ConnectionGuideTest(Round13Base):

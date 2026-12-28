@@ -1266,16 +1266,26 @@ func (ws *WebServer) resellerClientViewsFor(resellerID string, hideSecret bool) 
 // --- reseller user creation with caps -------------------------------------------
 
 type resellerClientInput struct {
-	Name           string   `json:"name"`
-	Days           int      `json:"days"`
-	IP             string   `json:"ip"`
-	NodeID         string   `json:"node_id"`
-	ProfilePlan    string   `json:"profile_plan"`
-	TrafficLimitGB float64  `json:"traffic_limit_gb"`
-	MaxClients     int      `json:"max_clients"`
-	CustomPolicies []string `json:"custom_policies"`
-	AllowedIPs     []string `json:"allowed_ips"`
-	Note           string   `json:"note"`
+	Name     string `json:"name"`
+	Username string `json:"username"`
+	Customer string `json:"customer"`
+	Days     int    `json:"days"`
+	Months   int    `json:"months"`
+	// ExpiresAt is the exact expiry (RFC 3339 from the portal
+	// picker, or unix seconds); set, it wins over Days/Months.
+	ExpiresAt         *time.Time `json:"expires_at"`
+	ExpiresAtUnix     *int64     `json:"expires_at_unix"`
+	TrafficResetCycle string     `json:"traffic_reset_cycle"`
+	Enabled           *bool      `json:"enabled"`
+	DownloadEnabled   *bool      `json:"download_enabled"`
+	IP                string     `json:"ip"`
+	NodeID            string     `json:"node_id"`
+	ProfilePlan       string     `json:"profile_plan"`
+	TrafficLimitGB    float64    `json:"traffic_limit_gb"`
+	MaxClients        int        `json:"max_clients"`
+	CustomPolicies    []string   `json:"custom_policies"`
+	AllowedIPs        []string   `json:"allowed_ips"`
+	Note              string     `json:"note"`
 	// MaxClientsSet distinguishes an explicit max_clients (must
 	// be 1..5; explicit 0 is refused, never unlimited) from an
 	// omitted one (default 1).
@@ -1415,9 +1425,24 @@ func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in res
 		if !grandfathered {
 			return fmt.Errorf("این پلن برای شما مجاز نیست")
 		}
-		if in.Days > 0 && !existing.ExpiresAt.IsZero() &&
-			now+int64(in.Days)*86400 > existing.ExpiresAt.Unix() {
-			return fmt.Errorf("این پلن برای شما مجاز نیست؛ تمدید با پلن حذف‌شده ممکن نیست")
+		// Round 35: months and an exact expiry extend just as
+		// surely as days do -- checking Days alone let a
+		// grandfathered user be renewed for a year under the
+		// removed plan through the new fields.
+		if !existing.ExpiresAt.IsZero() {
+			var requested int64
+			switch {
+			case in.ExpiresAt != nil && !in.ExpiresAt.IsZero():
+				requested = in.ExpiresAt.Unix()
+			case in.ExpiresAtUnix != nil && *in.ExpiresAtUnix > 0:
+				requested = *in.ExpiresAtUnix
+			case in.Days > 0 || in.Months > 0:
+				requested = service.AddCalendarDuration(
+					time.Unix(now, 0), in.Months, in.Days).Unix()
+			}
+			if requested > existing.ExpiresAt.Unix() {
+				return fmt.Errorf("این پلن برای شما مجاز نیست؛ تمدید با پلن حذف‌شده ممکن نیست")
+			}
 		}
 	}
 	if in.MaxClients > 5 || in.MaxClients < 0 ||
@@ -1429,6 +1454,21 @@ func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in res
 	}
 	if err := checkDaysCap(in.Days); err != nil {
 		return err
+	}
+	if in.Months < 0 || in.Months > 120 {
+		return fmt.Errorf("حجم یا مدت کاربر نامعتبر است")
+	}
+	// Round 35: the edit path mutates the stored row directly,
+	// bypassing ProvisionClient's length validation; enforce
+	// the same bounds here so create and edit agree.
+	if len([]rune(strings.TrimSpace(in.Name))) > 80 ||
+		len([]rune(strings.TrimSpace(in.Username))) > 80 ||
+		len([]rune(strings.TrimSpace(in.Customer))) > 80 ||
+		len([]rune(in.Note)) > 500 {
+		return fmt.Errorf("نام، مشتری یا یادداشت بیش از حد طولانی است")
+	}
+	if _, ok := service.NormalizeTrafficCycle(in.TrafficResetCycle); !ok {
+		return fmt.Errorf("چرخهٔ ریست حجم معتبر نیست")
 	}
 	wallet, active := ws.resellerWalletState(reseller, now, true)
 	mode := database.BillingLegacy
@@ -1487,6 +1527,9 @@ func (ws *WebServer) checkResellerClientCaps(reseller *database.Reseller, in res
 
 func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resellerClientInput, now int64) (*database.Client, error) {
 	if strings.TrimSpace(in.Name) == "" {
+		in.Name = in.Username
+	}
+	if strings.TrimSpace(in.Name) == "" {
 		return nil, fmt.Errorf("نام کاربر لازم است")
 	}
 	// Cap check and the create it guards are one critical section
@@ -1541,9 +1584,18 @@ func (ws *WebServer) createResellerClient(reseller *database.Reseller, in resell
 	if plan == "" {
 		plan = "gaming"
 	}
+	var expiresAt time.Time
+	if in.ExpiresAt != nil && !in.ExpiresAt.IsZero() {
+		expiresAt = *in.ExpiresAt
+	} else if in.ExpiresAtUnix != nil && *in.ExpiresAtUnix > 0 {
+		expiresAt = time.Unix(*in.ExpiresAtUnix, 0)
+	}
 	client, err := ws.clients.ProvisionClient(service.CreateClientRequest{
-		Name: strings.TrimSpace(in.Name), Days: in.Days,
+		Name: strings.TrimSpace(in.Name), Customer: in.Customer,
+		Days: in.Days, Months: in.Months, ExpiresAt: expiresAt,
 		TrafficLimitGB: in.TrafficLimitGB, CustomPolicies: in.CustomPolicies,
+		TrafficResetCycle: in.TrafficResetCycle,
+		Enabled:           in.Enabled, DownloadEnabled: in.DownloadEnabled,
 		ProfilePlan: plan, Note: in.Note,
 	})
 	if err != nil {
@@ -1699,9 +1751,24 @@ func (ws *WebServer) handleResellerClients(w http.ResponseWriter, r *http.Reques
 	noPassword := ws.ipRegisterNoPassword()
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
+		// Gaming category catalog for the create/edit form (host
+		// parity): unlocked categories only; downloads is its own
+		// switch, never a checkbox here.
+		catalog := []map[string]any{}
+		if ws.matcher != nil {
+			for _, e := range ws.matcher.PolicyCatalog() {
+				if e.Locked || e.Key == "enable_downloads" {
+					continue
+				}
+				catalog = append(catalog, map[string]any{
+					"key": e.Key, "label": e.Label,
+				})
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"clients":                 ws.resellerClientViewsFor(reseller.ID, noPassword),
 			"ip_register_no_password": noPassword,
+			"policy_catalog":          catalog,
 		})
 	case http.MethodPost:
 		var in resellerClientInput
@@ -2314,12 +2381,49 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			if present("name") && in.Name != "" {
 				c.Name = in.Name
 			}
+			if present("customer") {
+				c.Customer = strings.TrimSpace(in.Customer)
+			}
+			if present("traffic_reset_cycle") {
+				cycle, _ := service.NormalizeTrafficCycle(in.TrafficResetCycle)
+				if cycle != service.TrafficCycleNone && c.TrafficResetCycle != cycle {
+					c.TrafficResetAnchor = time.Unix(now, 0)
+					c.TrafficResetCount = 0
+				}
+				c.TrafficResetCycle = cycle
+			}
+			if in.Enabled != nil {
+				c.Enabled = *in.Enabled
+				c.ServiceSuspended = false
+				c.StoredEnabled = *in.Enabled
+			}
 			c.NodeID = in.NodeID
 			c.ProfilePlan = in.ProfilePlan
 			c.TrafficLimitGB = in.TrafficLimitGB
 			c.MaxClients = in.effectiveMaxClients()
 			if present("custom_policies") && in.CustomPolicies != nil {
-				c.CustomPolicies = in.CustomPolicies
+				// Filtered exactly like create: a reseller edit
+				// must not store locked/non-gaming policies the
+				// create path would have stripped.
+				c.CustomPolicies = ws.clients.FilterPoliciesForPlan(c.ProfilePlan, in.CustomPolicies)
+				if c.CustomPolicies == nil {
+					c.CustomPolicies = []string{}
+				}
+			}
+			if in.DownloadEnabled != nil {
+				kept := c.CustomPolicies[:0]
+				for _, p := range c.CustomPolicies {
+					if p != "enable_downloads" {
+						kept = append(kept, p)
+					}
+				}
+				c.CustomPolicies = kept
+				if *in.DownloadEnabled {
+					c.CustomPolicies = append(c.CustomPolicies, "enable_downloads")
+				}
+				if c.CustomPolicies == nil {
+					c.CustomPolicies = []string{}
+				}
 			}
 			if present("note") {
 				c.Note = in.Note
@@ -2341,8 +2445,14 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 				c.AllowedIPs = append([]string(nil),
 					c.AllowedIPs[len(c.AllowedIPs)-c.MaxClients:]...)
 			}
-			if in.Days > 0 {
-				expiry := now + int64(in.Days)*86400
+			if in.ExpiresAt != nil && !in.ExpiresAt.IsZero() {
+				expiry := in.ExpiresAt.Unix()
+				if capAt > 0 && expiry > capAt {
+					expiry = capAt
+				}
+				c.ExpiresAt = time.Unix(expiry, 0)
+			} else if in.Days > 0 || in.Months > 0 {
+				expiry := service.AddCalendarDuration(time.Unix(now, 0), in.Months, in.Days).Unix()
 				// Expiry cap, exactly like create/renew.
 				if capAt > 0 && expiry > capAt {
 					expiry = capAt

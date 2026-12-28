@@ -77,7 +77,14 @@ func TestRound31InternalProbeLocalFallbackOK(t *testing.T) {
 	}
 }
 
-func TestRound31InternalProbeHardFailureSkipsLocal(t *testing.T) {
+// Round 35 supersedes the round-31 contract: a TLS/DNS hard
+// failure on the PUBLIC path now consults the local leg too
+// (a provider interceptor or wrong service on the public
+// address is not this listener). Rescue requires the local
+// listener itself to answer with the same SNI and certificate
+// verification; the definite verdict when it cannot is pinned
+// in round35_dot_test.go.
+func TestRound31InternalProbeHardFailureLocalLeg(t *testing.T) {
 	oldDoT, oldDoH := getProbeDoT(), getProbeDoH()
 	oldLocalDoT, oldLocalDoH := getProbeLocalLeg(false), getProbeLocalLeg(true)
 	t.Cleanup(func() {
@@ -104,8 +111,11 @@ func TestRound31InternalProbeHardFailureSkipsLocal(t *testing.T) {
 	s := &Server{dohWanted: true, dotWanted: true, running: true,
 		certHostname: "dns.node.example", dohPort: 8443, dotPort: 853}
 	p := s.ProbeTransports(context.Background())
-	if p.DoTOK || p.DoHOK || localCalled {
-		t.Fatalf("hard failure rescued by local leg: %+v localCalled=%v", p, localCalled)
+	if !p.DoTOK || !p.DoHOK || !localCalled {
+		t.Fatalf("healthy local listener behind public hard failure not rescued: %+v localCalled=%v", p, localCalled)
+	}
+	if !strings.Contains(p.Error, "public check failed") {
+		t.Fatalf("note does not name the public failure: %q", p.Error)
 	}
 }
 

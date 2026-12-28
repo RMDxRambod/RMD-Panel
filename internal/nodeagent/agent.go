@@ -150,7 +150,18 @@ type Agent struct {
 	blockedState      string
 
 	// Panel-managed DoH/DoT + node-side ACME (1.0.38).
-	transportsErr  string
+	transportsErr string
+	// transportsDisabled is the EFFECTIVE --disable-extra-ports
+	// state prepare computed (explicit field or the legacy
+	// inference); the report must name it instead of a generic
+	// "not running" while both listeners stay unbound.
+	transportsDisabled bool
+	// acmeCertErr is why a stored ACME pair could not be used
+	// (round 35: pair present and unexpired, but not covering
+	// the known transport hostname — both listeners deferred
+	// with only a log line while the panel showed a valid
+	// certificate). Cleared when a valid pair loads.
+	acmeCertErr    string
 	acmeStatus     string
 	acmeSeqApplied int64
 	acmeDomain     string
@@ -283,9 +294,27 @@ func (a *Agent) ports() map[string]int {
 	ports := map[string]int{
 		"dns": a.cfg.DNSPort, "http": a.cfg.HTTPPort, "https": a.cfg.HTTPSPort,
 	}
+	// Round 35: report the transport ports the listeners
+	// really carry. An ACME-only node has no tls block, so the
+	// old shape reported no dot/doh ports at all and every
+	// panel guessed 853/8443 — right by luck on standard
+	// installs, wrong (and probe-misdirecting) on any other.
+	if a.dnsServer != nil {
+		dot, doh := a.dnsServer.TransportPorts()
+		if dot > 0 {
+			ports["dot"] = dot
+		}
+		if doh > 0 {
+			ports["doh"] = doh
+		}
+		return ports
+	}
 	if a.cfg.TLS != nil {
 		ports["dot"] = a.cfg.TLS.DoTPort
 		ports["doh"] = a.cfg.TLS.DoHPort
+	} else if !a.transportsDisabled && !a.cfg.TransportsDisabled {
+		ports["dot"] = StandardDoTPort
+		ports["doh"] = StandardDoHPort
 	}
 	return ports
 }
@@ -347,6 +376,7 @@ func (a *Agent) prepare() error {
 	if transportsDisabled {
 		dotPort, dohPort = -1, -1
 	}
+	a.transportsDisabled = transportsDisabled
 	a.loadACMEStateLocked()
 	acmeCfg, acmeNotAfter := a.loadACMETransportCert()
 	if acmeNotAfter > 0 {
@@ -405,8 +435,23 @@ func (a *Agent) prepare() error {
 				log.Printf("[Node] Manual DoT/DoH certificate is not valid (%s) — transports deferred", status)
 			} else {
 				tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+				// Round 35: a valid manual pair is an issued
+				// certificate for the known hostname; without
+				// this the host panel's issued gate kept both
+				// transports not-ready forever on manual-cert
+				// nodes (and after every restart).
+				if known := a.knownTransportDomain(); known != "" &&
+					!strings.HasPrefix(a.acmeStatus, "issued:") {
+					a.acmeStatus = "issued:" + known
+				}
 			}
 		}
+	}
+	if tlsCfg == nil && a.acmeCertErr != "" && a.transportsErr == "" {
+		// Round 35: name the real defer reason in the report
+		// (stored pair not covering the hostname / unloadable)
+		// instead of a generic not-running on both transports.
+		a.transportsErr = a.acmeCertErr
 	}
 	// Even with no valid pair yet, hand the DNS server an empty
 	// TLS config so a later ACME issuance can bind 853/8443 via

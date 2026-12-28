@@ -34,6 +34,10 @@ type ClientView struct {
 	// at it. A limit of zero is unlimited, so this is false for every account created
 	// before quotas existed.
 	QuotaExceeded bool `json:"quota_exceeded"`
+
+	// DownloadEnabled mirrors the host panel field: the
+	// enable_downloads custom policy as a plain boolean.
+	DownloadEnabled bool `json:"download_enabled"`
 }
 
 // ViewClient decorates one record, folding in the bytes the ledger has counted since
@@ -58,6 +62,7 @@ func (s *ClientService) ViewClient(c *database.Client) ClientView {
 	}
 	// Legacy social/combined records display as gaming (migrated).
 	s.migrateStoredProfile(&view.Client)
+	view.DownloadEnabled = hasGameDownloads(view.CustomPolicies)
 	view.TrafficUsedBytes = s.TrafficUsed(c)
 	view.QuotaExceeded = quotaExceededFor(view.TrafficUsedBytes, view.TrafficLimitGB)
 	if next, ok := NextTrafficReset(c); ok {
@@ -86,6 +91,7 @@ func (s *ClientService) ListClientViews() ([]ClientView, error) {
 			}
 		}
 		s.migrateStoredProfile(&view.Client)
+		view.DownloadEnabled = hasGameDownloads(view.CustomPolicies)
 		view.QuotaExceeded = quotaExceededFor(view.TrafficUsedBytes, view.TrafficLimitGB)
 		if next, ok := NextTrafficReset(&clients[i]); ok {
 			view.NextTrafficReset = &next

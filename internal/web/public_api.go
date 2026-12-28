@@ -298,9 +298,17 @@ func (ws *WebServer) dispatchPublic(w http.ResponseWriter, r *http.Request, iden
 	parts := strings.Split(rest, "/")
 	switch parts[0] {
 	case "nodes":
-		ws.pubNodes(w, r, parts)
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			ws.pubNodes(w, r, parts)
+		} else {
+			ws.pubNodesWrite(w, r, parts)
+		}
 	case "gateways":
-		ws.pubGateways(w, r, parts)
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			ws.pubGateways(w, r, parts)
+		} else {
+			ws.pubGatewaysWrite(w, r, parts)
+		}
 	case "wallets":
 		ws.pubWallets(w, r, ident, parts)
 	case "resellers":

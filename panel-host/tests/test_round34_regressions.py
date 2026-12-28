@@ -129,16 +129,31 @@ class TouchRestartTest(Round34Base):
         master._touch_restart(self.panel, install)
         self.assertTrue(os.path.exists(
             os.path.join(install, "tmp", "restart.txt")))
-        for name in ("app.py", "passenger_wsgi.py"):
-            path = os.path.join(install, name)
-            # mtime strictly newer than the zip-preserved one
-            # and at real wall-clock now, content untouched.
-            self.assertGreater(os.stat(path).st_mtime,
-                               NOW - 86400)
-            self.assertGreater(os.stat(path).st_mtime,
-                               time.time() - 60)
-            with open(path) as fh:
-                self.assertEqual(fh.read(), before[name])
+        # Startup script touched: mtime strictly newer than the
+        # zip-preserved one and at real wall-clock now, content
+        # untouched.
+        path = os.path.join(install, "passenger_wsgi.py")
+        self.assertGreater(os.stat(path).st_mtime, NOW - 86400)
+        self.assertGreater(os.stat(path).st_mtime,
+                           time.time() - 60)
+        with open(path) as fh:
+            self.assertEqual(fh.read(), before["passenger_wsgi.py"])
+        # Round 35: app.py is NOT touched while the hot-reload
+        # wrapper is present -- its signature is the wrapper's
+        # reload trigger and touching it would re-import the
+        # panel on every watcher round.
+        self.assertEqual(
+            os.stat(os.path.join(install, "app.py")).st_mtime,
+            NOW - 86400)
+        with open(os.path.join(install, "app.py")) as fh:
+            self.assertEqual(fh.read(), before["app.py"])
+        # Without the wrapper (app.py is the startup file) it
+        # is the trigger and does get touched.
+        os.remove(path)
+        master._touch_restart(self.panel, install)
+        self.assertGreater(
+            os.stat(os.path.join(install, "app.py")).st_mtime,
+            time.time() - 60)
 
     def test_no_manual_restart_instruction_anywhere(self):
         with open(os.path.join(HERE, "app.py"),
@@ -336,18 +351,20 @@ class PendingHealthAutoRestartTest(Round34Base):
         finally:
             conn.close()
 
-    def test_watcher_recycles_own_worker_as_last_resort(self):
-        # LiteSpeed builds that honour neither trigger: after
-        # several unproven probes the watcher recycles its own
-        # worker instead of leaving a manual cPanel Restart.
+    def test_watcher_never_kills_own_worker(self):
+        # Round 35 live failure: SIGTERM-ing the lswsgi worker
+        # earned 503s and left the backend needing a manual
+        # cPanel Restart. The watcher must never kill its own
+        # worker; the passenger_wsgi hot-reload wrapper swaps
+        # the code in-process and the probe proves it.
         install, backup = self.install_tree()
         self.journal({
             "state": "pending_health", "version": "9.9.9",
             "backup_path": backup, "install_dir": install,
             "deadline": NOW + 600})
         # Old worker keeps answering: version never proves.
-        self.panel.cfg["restart_probe_opener"] = \
-            self.healthz_opener("1.0.0", self.fingerprint())
+        opener = self.healthz_opener("1.0.0", self.fingerprint())
+        self.panel.cfg["restart_probe_opener"] = opener
         self.panel.cfg["restart_self_recycle_after"] = 3
         killed = threading.Event()
         self.panel.cfg["restart_self_recycle_kill"] = \
@@ -355,8 +372,14 @@ class PendingHealthAutoRestartTest(Round34Base):
         self.assertTrue(master._kick_restart_watcher(
             self.panel, install, target_version="9.9.9",
             deadline=NOW + 600))
-        self.assertTrue(killed.wait(5),
-                        "watcher never recycled its worker")
+        # Several probe rounds pass with no kill.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and \
+                len(opener.calls) < 6:
+            time.sleep(0.05)
+        self.assertGreaterEqual(len(opener.calls), 6)
+        self.assertFalse(killed.is_set(),
+                         "watcher killed its own worker")
 
 
 class CheckFailedBannerTest(Round34Base):

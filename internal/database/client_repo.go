@@ -67,9 +67,12 @@ const lastSeenWriteInterval = time.Minute
 // so a database written by an older build keeps working, and is still written
 // when no master key is loaded, because refusing to save is worse.
 type encClient struct {
-	ID                string    `json:"id"`
-	UUID              string    `json:"uuid"`
-	NameEnc           string    `json:"name_enc"`
+	ID      string `json:"id"`
+	UUID    string `json:"uuid"`
+	NameEnc string `json:"name_enc"`
+	// CustomerEnc seals the customer display name like Name
+	// (round 35 host parity); absent on legacy records.
+	CustomerEnc       string    `json:"customer_enc,omitempty"`
 	Token             string    `json:"token,omitempty"`
 	TokenEnc          string    `json:"token_enc,omitempty"`
 	TokenMAC          string    `json:"token_mac,omitempty"`
@@ -178,6 +181,13 @@ func (db *DB) packClient(c Client) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	var customerEnc string
+	if c.Customer != "" {
+		customerEnc, err = db.cipher.EncryptString(c.Customer)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	ipData, err := json.Marshal(c.AllowedIPs)
 	if err != nil {
@@ -210,6 +220,7 @@ func (db *DB) packClient(c Client) ([]byte, error) {
 		ID:                c.ID,
 		UUID:              c.UUID,
 		NameEnc:           nameEnc,
+		CustomerEnc:       customerEnc,
 		TokenEnc:          tokenEnc,
 		TokenMAC:          db.cipher.BlindIndex(c.Token),
 		RegisterSecretEnc: secretEnc,
@@ -250,6 +261,12 @@ func (db *DB) unpackClient(data []byte) (*Client, error) {
 	name, err := db.cipher.DecryptString(enc.NameEnc)
 	if err != nil {
 		name = "Decryption Failed"
+	}
+	customer := ""
+	if enc.CustomerEnc != "" {
+		if plain, err := db.cipher.DecryptString(enc.CustomerEnc); err == nil {
+			customer = plain
+		}
 	}
 
 	token, err := db.plainToken(&enc)
@@ -293,6 +310,7 @@ func (db *DB) unpackClient(data []byte) (*Client, error) {
 		ID:               enc.ID,
 		UUID:             uuid,
 		Name:             name,
+		Customer:         customer,
 		Token:            token,
 		AllowedIPs:       ips,
 		RegisterSecret:   registerSecret,

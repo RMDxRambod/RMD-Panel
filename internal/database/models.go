@@ -7,9 +7,13 @@ import (
 
 // Client represents a subscriber account with UUID, strict 1-IP binding, traffic limit and expiration.
 type Client struct {
-	ID             string   `json:"id"`
-	UUID           string   `json:"uuid"`
-	Name           string   `json:"name"`
+	ID   string `json:"id"`
+	UUID string `json:"uuid"`
+	Name string `json:"name"`
+	// Customer is the display/customer name (host panel parity):
+	// Name stays the username-like account name, Customer is who
+	// it was sold to. Empty on records written before this field.
+	Customer       string   `json:"customer,omitempty"`
 	Token          string   `json:"token"`
 	AllowedIPs     []string `json:"allowed_ips"`
 	TrafficLimitGB float64  `json:"traffic_limit_gb"` // 0 = Unlimited

@@ -154,6 +154,7 @@ curl -X POST https://panel.example.com/ADMIN_PATH/api/v2/resellers/RESELLER_ID/w
 ### نودها
 - `GET /api/v1/nodes` — فهرست نودها با آنلاین/آفلاین و مصرف
 - `GET /api/v1/nodes/{id}`
+- نوشتن گیت‌وی/نود (اسکوپ `nodes:write`): ساخت `POST /api/v1/gateways` (کد اتصال `join_code` فقط همان یک بار برگردانده می‌شود)، ویرایش/حذف `PATCH|DELETE /api/v1/gateways/{id}` و اکشن `POST /api/v1/gateways/{id}/action` (`enable|disable|approve|reject|join-code|revoke-join-code|rotate-credential|revoke-credential|cache-flush|doh-enable|doh-disable|dot-enable|dot-disable|acme-set`)؛ ساخت نود منطقی `POST /api/v1/nodes`، ویرایش/حذف `PATCH|DELETE /api/v1/nodes/{id}` و اکشن `enable|disable`. نصب مجدد و دستور آپدیت نود فقط از پنل است و از API رد می‌شود. ساخت کلاینت هم `customer`، `months`، `expires_at` (یونیکس)، `allowed_ips` (لیست)، `enabled`، `download_enabled`، `traffic_reset_cycle`، `note` و `node_id` می‌گیرد.
 
 ### نماینده‌ها و کیف پول پنل
 - `GET /api/v1/resellers` / `GET /api/v1/resellers/{id}`

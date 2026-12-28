@@ -498,17 +498,27 @@ func (a *API) handleClients(w http.ResponseWriter, r *http.Request) {
 func (a *API) handleClientsCreate(w http.ResponseWriter, r *http.Request) {
 	{
 		var req struct {
-			Name           string   `json:"name"`
-			Username       string   `json:"username"` // host-panel alias of name
-			Days           int      `json:"days"`
-			ValidityDays   int      `json:"validity_days"` // host-panel alias of days
-			ClientLimit    int      `json:"client_limit"`  // host-panel IP cap
-			MaxClients     int      `json:"max_clients"`
-			IP             string   `json:"ip"`
-			TrafficLimitGB float64  `json:"traffic_limit_gb"`
-			CustomPolicies []string `json:"custom_policies"`
-			ProfilePlan    string   `json:"profile_plan"`
-			Note           string   `json:"note"`
+			Name            string   `json:"name"`
+			Username        string   `json:"username"` // host-panel alias of name
+			Customer        string   `json:"customer"`
+			Days            int      `json:"days"`
+			Months          int      `json:"months"`
+			ValidityDays    int      `json:"validity_days"` // host-panel alias of days
+			ExpiresDays     int      `json:"expires_days"`
+			ExpiresAt       *int64   `json:"expires_at"`   // unix seconds, host form
+			ClientLimit     int      `json:"client_limit"` // host-panel IP cap
+			MaxClients      int      `json:"max_clients"`
+			IP              string   `json:"ip"`
+			AllowedIPs      []string `json:"allowed_ips"`
+			RegisteredIPs   []string `json:"registered_ips"`
+			RegisteredIP    string   `json:"registered_ip"`
+			Enabled         *bool    `json:"enabled"`
+			DownloadEnabled *bool    `json:"download_enabled"`
+			NodeID          string   `json:"node_id"`
+			TrafficLimitGB  float64  `json:"traffic_limit_gb"`
+			CustomPolicies  []string `json:"custom_policies"`
+			ProfilePlan     string   `json:"profile_plan"`
+			Note            string   `json:"note"`
 
 			// "", "daily", "weekly" or "monthly": the period after which the quota
 			// above comes back on its own. Omitting it keeps the pre-v1.5.0 behaviour,
@@ -529,6 +539,9 @@ func (a *API) handleClientsCreate(w http.ResponseWriter, r *http.Request) {
 		if req.Days == 0 {
 			req.Days = req.ValidityDays
 		}
+		if req.Days == 0 {
+			req.Days = req.ExpiresDays
+		}
 		if req.ClientLimit == 0 {
 			req.ClientLimit = req.MaxClients
 		}
@@ -542,10 +555,26 @@ func (a *API) handleClientsCreate(w http.ResponseWriter, r *http.Request) {
 		// that provisioned a 50 GB monthly plan and lost that write got back a live
 		// account with no limit at all. ProvisionClient also refuses an unsupported
 		// cycle, and refuses it before anything is stored.
+		var expiresAt time.Time
+		if req.ExpiresAt != nil && *req.ExpiresAt > 0 {
+			expiresAt = time.Unix(*req.ExpiresAt, 0)
+		}
+		ips := append([]string(nil), req.AllowedIPs...)
+		ips = append(ips, req.RegisteredIPs...)
+		if req.RegisteredIP != "" {
+			ips = append(ips, req.RegisteredIP)
+		}
 		client, err := a.clients.ProvisionClient(service.CreateClientRequest{
-			Name: req.Name,
-			Days: req.Days,
-			IP:   req.IP,
+			Name:            req.Name,
+			Customer:        req.Customer,
+			Days:            req.Days,
+			Months:          req.Months,
+			ExpiresAt:       expiresAt,
+			IP:              req.IP,
+			IPs:             ips,
+			Enabled:         req.Enabled,
+			DownloadEnabled: req.DownloadEnabled,
+			NodeID:          req.NodeID,
 
 			TrafficLimitGB:    req.TrafficLimitGB,
 			TrafficResetCycle: req.TrafficResetCycle,

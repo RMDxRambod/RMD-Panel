@@ -153,16 +153,22 @@ func normalizeAllowedIP(raw string) (string, error) {
 }
 
 type UpdateClientRequest struct {
-	Name           *string    `json:"name"`
-	UUID           *string    `json:"uuid"`
-	AllowedIP      *string    `json:"allowed_ip"`
-	TrafficLimitGB *float64   `json:"traffic_limit_gb"`
-	ExpiresAt      *time.Time `json:"expires_at"`
-	DaysToAdd      *int       `json:"days_to_add"`
-	Enabled        *bool      `json:"enabled"`
-	Note           *string    `json:"note"`
-	CustomPolicies *[]string  `json:"custom_policies"`
-	NodeID         *string    `json:"node_id"`
+	Name     *string `json:"name"`
+	Customer *string `json:"customer"`
+	// AllowedIPs is the full registered-IP list (host parity);
+	// AllowedIP stays the single-address legacy form. Both sent
+	// must agree after normalisation.
+	AllowedIPs      *[]string  `json:"allowed_ips"`
+	DownloadEnabled *bool      `json:"download_enabled"`
+	UUID            *string    `json:"uuid"`
+	AllowedIP       *string    `json:"allowed_ip"`
+	TrafficLimitGB  *float64   `json:"traffic_limit_gb"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+	DaysToAdd       *int       `json:"days_to_add"`
+	Enabled         *bool      `json:"enabled"`
+	Note            *string    `json:"note"`
+	CustomPolicies  *[]string  `json:"custom_policies"`
+	NodeID          *string    `json:"node_id"`
 	// ProfilePlan is gaming-only; legacy social/combined values are
 	// rejected here and migrated to gaming on stored records instead.
 	ProfilePlan *string `json:"profile_plan"`
@@ -795,10 +801,22 @@ func (s *ClientService) SetAllowAll(allow bool) error {
 // having been told the create failed. One write cannot half-succeed.
 type CreateClientRequest struct {
 	Name string
-	Days int
+	// Customer is the display/customer name (host parity).
+	Customer string
+	Days     int
 	// Months is calendar months (Tehran, clamped) added before Days.
 	Months int
 	IP     string
+	// IPs is the full initial registered-IP list (host parity);
+	// IP is merged into it. Bounded by MaxClients when set.
+	IPs []string
+	// Enabled nil keeps the enabled default; explicit false
+	// creates a disabled account (host API parity).
+	Enabled *bool
+	// DownloadEnabled nil leaves the policy list as sent (bot
+	// buyers still get the host default); explicit true/false
+	// adds/removes the enable_downloads policy.
+	DownloadEnabled *bool
 
 	// ExpiresAt is the absolute moment the plan ends. Set, it wins over Days —
 	// the panel's picker answers an exact date, and rounding it into whole days
@@ -883,6 +901,13 @@ func (s *ClientService) filterPolicies(in []string) []string {
 		return s.policyFilter(in)
 	}
 	return matcher.FilterClientPolicies(in)
+}
+
+// FilterPoliciesForPlan is the exported form for the reseller edit
+// path, which must strip locked/non-gaming policies exactly like
+// create does.
+func (s *ClientService) FilterPoliciesForPlan(profile string, in []string) []string {
+	return s.filterPoliciesForProfile(profile, in)
 }
 
 func (s *ClientService) filterPoliciesForProfile(profile string, in []string) []string {
@@ -1008,6 +1033,15 @@ func (s *ClientService) checkDuplicateIPs(excludeID string, ips []string) error 
 func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Client, error) {
 	s.createMu.Lock()
 	defer s.createMu.Unlock()
+	if strings.TrimSpace(req.Name) == "" || len([]rune(strings.TrimSpace(req.Name))) > 80 {
+		return nil, fmt.Errorf("name is required (max 80 characters)")
+	}
+	if len([]rune(strings.TrimSpace(req.Customer))) > 80 {
+		return nil, fmt.Errorf("customer is too long (max 80 characters)")
+	}
+	if len([]rune(req.Note)) > 500 {
+		return nil, fmt.Errorf("note is too long (max 500 characters)")
+	}
 	// Negative values read as their opposite here: a limit below zero failed
 	// every comparison and behaved as unlimited, a negative validity ran
 	// lifetime. A typo'd "-50" must not silently invert the plan's meaning.
@@ -1078,12 +1112,22 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 	// subscriber created without an IP used to arrive as "allowed_ips": null. Every
 	// clearing path below already writes []string{} for exactly that reason.
 	ips := []string{}
-	normalized, err := normalizeAllowedIP(req.IP)
-	if err != nil {
-		return nil, err
+	seenIP := map[string]bool{}
+	for _, raw := range append([]string{req.IP}, req.IPs...) {
+		normalized, err := normalizeAllowedIP(raw)
+		if err != nil {
+			return nil, err
+		}
+		if normalized != "" && !seenIP[normalized] {
+			seenIP[normalized] = true
+			ips = append(ips, normalized)
+		}
 	}
-	if normalized != "" {
-		ips = []string{normalized}
+	if len(ips) > 100 {
+		return nil, fmt.Errorf("too many initial IPs (max 100)")
+	}
+	if req.MaxClients > 0 && len(ips) > req.MaxClients {
+		return nil, fmt.Errorf("registered IPs exceed the client cap")
 	}
 	if err := s.checkDuplicateIPs("", ips); err != nil {
 		return nil, err
@@ -1102,23 +1146,41 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 		return nil, err
 	}
 	policies := s.filterPoliciesForProfile(profile, req.CustomPolicies)
-	// Sales-bot buyers get game downloads open by default, like the
-	// host panel; admin-created clients keep their switch choice.
-	policies = withBotGameDownloadsDefault(req.Note, policies)
+	if req.DownloadEnabled != nil {
+		kept := policies[:0]
+		for _, p := range policies {
+			if p != gameDownloadsPolicy {
+				kept = append(kept, p)
+			}
+		}
+		policies = kept
+		if *req.DownloadEnabled {
+			policies = append(policies, gameDownloadsPolicy)
+		}
+	} else {
+		// Sales-bot buyers get game downloads open by default, like
+		// the host panel; admin-created clients keep their choice.
+		policies = withBotGameDownloadsDefault(req.Note, policies)
+	}
 	if policies == nil {
 		policies = []string{}
 	}
 
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
 	client := database.Client{
 		ID:             id,
 		UUID:           database.GenerateUUID(),
 		Name:           req.Name,
+		Customer:       strings.TrimSpace(req.Customer),
 		Token:          token,
 		AllowedIPs:     ips,
 		TrafficLimitGB: req.TrafficLimitGB,
 		ExpiresAt:      expiresAt,
 		CreatedAt:      now,
-		Enabled:        true,
+		Enabled:        enabled,
 		Note:           req.Note,
 		CustomPolicies: policies,
 		ProfilePlan:    profile,
@@ -1174,8 +1236,20 @@ func (s *ClientService) UpdateClient(id string, req UpdateClientRequest) (*datab
 	// Any write migrates a legacy social/combined record to gaming.
 	s.migrateStoredProfile(client)
 
-	if req.Name != nil && *req.Name != "" {
-		client.Name = *req.Name
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+		if len([]rune(strings.TrimSpace(*req.Name))) > 80 {
+			return nil, fmt.Errorf("name is too long (max 80 characters)")
+		}
+		client.Name = strings.TrimSpace(*req.Name)
+	}
+	if req.Customer != nil {
+		if len([]rune(strings.TrimSpace(*req.Customer))) > 80 {
+			return nil, fmt.Errorf("customer is too long (max 80 characters)")
+		}
+		client.Customer = strings.TrimSpace(*req.Customer)
+	}
+	if req.Note != nil && len([]rune(*req.Note)) > 500 {
+		return nil, fmt.Errorf("note is too long (max 500 characters)")
 	}
 	if req.UUID != nil && *req.UUID != "" && *req.UUID != client.UUID {
 		// UUID is a lookup credential (uuidMap): two accounts sharing
@@ -1185,7 +1259,43 @@ func (s *ClientService) UpdateClient(id string, req UpdateClientRequest) (*datab
 		}
 		client.UUID = *req.UUID
 	}
-	if req.AllowedIP != nil {
+	if req.AllowedIPs != nil {
+		ips := []string{}
+		seen := map[string]bool{}
+		for _, raw := range *req.AllowedIPs {
+			normalized, err := normalizeAllowedIP(raw)
+			if err != nil {
+				return nil, err
+			}
+			if normalized != "" && !seen[normalized] {
+				seen[normalized] = true
+				ips = append(ips, normalized)
+			}
+		}
+		if len(ips) > 100 {
+			return nil, fmt.Errorf("too many IPs (max 100)")
+		}
+		effectiveCap := client.MaxClients
+		if maxClients != nil {
+			effectiveCap = *maxClients
+		}
+		if effectiveCap > 0 && len(ips) > effectiveCap {
+			return nil, fmt.Errorf("registered IPs exceed the client cap")
+		}
+		if err := s.checkDuplicateIPs(client.ID, ips); err != nil {
+			return nil, err
+		}
+		if req.AllowedIP != nil {
+			single, err := normalizeAllowedIP(*req.AllowedIP)
+			if err != nil {
+				return nil, err
+			}
+			if single != "" && !seen[single] {
+				return nil, fmt.Errorf("allowed_ip and allowed_ips disagree")
+			}
+		}
+		client.AllowedIPs = ips
+	} else if req.AllowedIP != nil {
 		normalized, err := normalizeAllowedIP(*req.AllowedIP)
 		if err != nil {
 			return nil, err
@@ -1272,6 +1382,22 @@ func (s *ClientService) UpdateClient(id string, req UpdateClientRequest) (*datab
 		if hadDownloads && !hasGameDownloads(client.CustomPolicies) &&
 			req.Name == nil && req.UUID == nil && req.Note == nil &&
 			botProvisionedNote(client.Note) {
+			client.CustomPolicies = append(client.CustomPolicies, gameDownloadsPolicy)
+		}
+		if client.CustomPolicies == nil {
+			client.CustomPolicies = []string{}
+		}
+	}
+
+	if req.DownloadEnabled != nil {
+		kept := client.CustomPolicies[:0]
+		for _, p := range client.CustomPolicies {
+			if p != gameDownloadsPolicy {
+				kept = append(kept, p)
+			}
+		}
+		client.CustomPolicies = kept
+		if *req.DownloadEnabled {
 			client.CustomPolicies = append(client.CustomPolicies, gameDownloadsPolicy)
 		}
 		if client.CustomPolicies == nil {

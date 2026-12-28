@@ -102,6 +102,7 @@ curl -X POST https://panel.example.com/ADMIN_PATH/api/v2/resellers/RESELLER_ID/w
   stays blank on every device/network — never repeat the
   Primary) and the IP-registration password.
 - Nodes: `GET /nodes`, `GET /nodes/{id}` (online state, usage)
+- Gateways/nodes write (`nodes:write`): `POST /gateways` (returns the one-time `join_code`), `PATCH|DELETE /gateways/{id}`, `POST /gateways/{id}/action` (`enable|disable|approve|reject|join-code|revoke-join-code|rotate-credential|revoke-credential|cache-flush|doh-enable|doh-disable|dot-enable|dot-disable|acme-set`); `POST /nodes`, `PATCH|DELETE /nodes/{id}`, `POST /nodes/{id}/action` (`enable|disable`). Reinstall and node update directives stay panel-only and are refused through the API. Client create also accepts `customer`, `months`, `expires_at` (unix), `allowed_ips` (list), `enabled`, `download_enabled`, `traffic_reset_cycle`, `note` and `node_id`.
 - Resellers: `GET|POST /resellers`, `GET|PUT /resellers/{id}` (incl. assigned theme
   and `max_users`, the per-panel user cap — a non-negative integer, **0 =
   unlimited**, enforced for Pay-as-you-go panels too; reseller sale offers

@@ -2317,11 +2317,19 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPost:
 		var req struct {
-			Name        string `json:"name"`
-			Days        int    `json:"days"`
-			ExpiresDays int    `json:"expires_days"`
-			IP          string `json:"ip"`
-			InitialIP   string `json:"initial_ip"`
+			Name        string   `json:"name"`
+			Username    string   `json:"username"`
+			Customer    string   `json:"customer"`
+			Days        int      `json:"days"`
+			Months      int      `json:"months"`
+			ExpiresDays int      `json:"expires_days"`
+			IP          string   `json:"ip"`
+			InitialIP   string   `json:"initial_ip"`
+			AllowedIPs  []string `json:"allowed_ips"`
+			Enabled     *bool    `json:"enabled"`
+			// DownloadEnabled is the host field; nil leaves the
+			// policy list (and its game_downloads switch) as sent.
+			DownloadEnabled *bool `json:"download_enabled"`
 
 			// The absolute expiry the panel's picker answers. A pointer, so an omitted
 			// field means "not chosen" rather than the zero time; RFC 3339, which is
@@ -2343,7 +2351,7 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 			MaxClients  *int `json:"max_clients"`
 			ClientLimit *int `json:"client_limit"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil || (req.Name == "" && req.Username == "") {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 			return
 		}
@@ -2386,11 +2394,20 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 			ws.ensureDefaultNode(time.Now().Unix())
 			nodeID = database.DefaultInternalNodeID
 		}
+		name := req.Name
+		if name == "" {
+			name = req.Username
+		}
 		client, err := ws.clients.ProvisionClient(service.CreateClientRequest{
-			NodeID: nodeID,
-			Name:   req.Name,
-			Days:   days,
-			IP:     ip,
+			NodeID:          nodeID,
+			Name:            name,
+			Customer:        req.Customer,
+			Days:            days,
+			Months:          req.Months,
+			IP:              ip,
+			IPs:             req.AllowedIPs,
+			Enabled:         req.Enabled,
+			DownloadEnabled: req.DownloadEnabled,
 
 			ExpiresAt: expiresAt,
 

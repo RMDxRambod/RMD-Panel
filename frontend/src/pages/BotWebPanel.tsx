@@ -588,8 +588,19 @@ function OrdersTable({ ctx }: { ctx: Ctx }) {
           },
           {
             title: '',
-            render: (_: any, o: any) =>
-              ['pending', 'awaiting_payment', 'provisioning'].includes(o.status) ? (
+            render: (_: any, o: any) => (
+              <Space wrap>
+                {o.callback_attempts ? (
+                  <Space wrap>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {fmt(ctx.fa, o.callback_attempts)} {L('callback attempts', 'تلاش کال‌بک')}
+                    </Typography.Text>
+                    <Button size="small" loading={ctx.busy} disabled={ctx.busy} aria-label={`${L('Reset callback attempts for order', 'بازنشانی تلاش کال‌بک سفارش')} ${String(o.id).slice(0, 8)}`} onClick={() => ctx.doAct('callback_reset', { id: o.id })}>
+                      {L('Reset callback attempts', 'بازنشانی تلاش کال‌بک')}
+                    </Button>
+                  </Space>
+                ) : null}
+              {['pending', 'awaiting_payment', 'provisioning'].includes(o.status) ? (
                 <Space wrap>
                   <Button size="small" type="primary" loading={ctx.busy} disabled={ctx.busy} aria-label={`${L('Approve order', 'تأیید سفارش')} ${String(o.id).slice(0, 8)}`} onClick={() => ctx.doAct('order_decide', { id: o.id, action: 'approve' })}>
                     {L('Approve', 'تأیید')}
@@ -615,7 +626,9 @@ function OrdersTable({ ctx }: { ctx: Ctx }) {
                   </Popconfirm>
                   )}
                 </Space>
-              ) : null,
+              ) : null}
+              </Space>
+            ),
           },
         ]}
       />

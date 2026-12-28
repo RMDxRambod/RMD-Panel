@@ -12,6 +12,7 @@ import { copyText, fromLocalInput, isProbablyIP, toLocalInput } from './helpers'
 
 interface FormValues {
   name: string
+  customer: string
   duration: string // '7' | '30' | '90' | '180' | '365' | 'unlimited' | 'manual'
   manualDays: number | null
   expiry: string
@@ -111,16 +112,18 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
     form.resetFields()
     form.setFieldsValue({
       name: client?.name ?? '',
+      customer: client?.customer ?? '',
       duration: client ? 'manual' : '30',
       manualDays: client?.expires_at && !client.expires_at.startsWith('0001-')
         ? Math.max(1, Math.ceil((new Date(client.expires_at).getTime() - Date.now()) / 86400000))
         : 30,
       expiry: client ? toLocalInput(client.expires_at) : expiryForDays(30),
-      ip: client?.allowed_ips?.[0] ?? '',
+      ip: (client?.allowed_ips ?? []).join(', '),
       traffic: client?.traffic_limit_gb || null,
       cycle: ['daily', 'weekly', 'monthly'].includes(client?.traffic_reset_cycle ?? '') ? client?.traffic_reset_cycle : '',
       policies: (client?.custom_policies ?? []).filter((k) => !hiddenFromPicker(k)),
-      game_downloads: (client?.custom_policies ?? []).includes(GAME_DOWNLOADS_POLICY),
+      // Host parity: game downloads default OPEN on create.
+      game_downloads: client ? (client.custom_policies ?? []).includes(GAME_DOWNLOADS_POLICY) : true,
       // Legacy social/combined records edit as gaming.
       profile_plan: 'gaming',
       note: client?.note ?? '',
@@ -157,21 +160,29 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
         max_clients: Math.min(100, Math.max(1, Math.round(v.max_clients || 1))),
       }
       const exp = fromLocalInput(v.expiry)
+      // Host parity: the full registered-IP list at creation and
+      // on edit (comma-separated, bounded by the device cap).
+      const allowedIps = (v.ip ?? '').split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean)
       if (!client) {
-        return post<ClientRow>('/api/clients/add', { ...base, name: v.name.trim(), initial_ip: (v.ip ?? '').trim(), expires_at: exp || undefined, node_id: v.node_id || defaultNodeID })
+        return post<ClientRow>('/api/clients/add', {
+          ...base,
+          name: v.name.trim(),
+          customer: (v.customer ?? '').trim(),
+          allowed_ips: allowedIps,
+          expires_at: exp || undefined,
+          enabled: v.enabled,
+          note: (v.note ?? '').trim(),
+          node_id: v.node_id || defaultNodeID,
+        })
       }
-      // With several registered IPs the single IP field only shows the
-      // first; sending it back untouched would delete the rest. Omit
-      // allowed_ip entirely unless the field was actually changed.
-      const ips = client.allowed_ips ?? []
-      const ipTouched = (v.ip ?? '').trim() !== (ips[0] ?? '')
       return request<ClientRow>(`/api/clients/${client.id}`, {
         method: 'PUT',
         body: JSON.stringify({
           ...base,
           name: v.name.trim(),
+          customer: (v.customer ?? '').trim(),
           uuid: v.uuid.trim(),
-          ...(ips.length > 1 && !ipTouched ? {} : { allowed_ip: (v.ip ?? '').trim() }),
+          allowed_ips: allowedIps,
           expires_at: exp || '0001-01-01T00:00:00Z',
           enabled: v.enabled,
           note: (v.note ?? '').trim(),
@@ -239,9 +250,14 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
       width="min(520px, calc(100vw - 24px))"
     >
       <Form form={form} layout="vertical" onFinish={(v) => save.mutate(v)} style={{ marginTop: 16 }}>
-        <Form.Item name="name" label={t('clients.fName')} rules={[{ required: true, whitespace: true, message: t('clients.required') }]}>
-          <Input maxLength={80} autoFocus />
-        </Form.Item>
+        <Space align="start" style={{ display: 'flex', flexWrap: 'wrap' }} styles={{ item: { flex: '1 1 200px' } }}>
+          <Form.Item name="name" label={t('clients.fName')} rules={[{ required: true, whitespace: true, message: t('clients.required') }]}>
+            <Input maxLength={80} autoFocus />
+          </Form.Item>
+          <Form.Item name="customer" label={i18n.language === 'fa' ? 'مشتری' : 'Customer'}>
+            <Input maxLength={80} />
+          </Form.Item>
+        </Space>
 
         <Form.Item name="duration" label={t('clients.fDuration')} extra={expiryHint}>
           <Radio.Group
@@ -270,7 +286,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
 
         <Space align="start" style={{ display: 'flex', flexWrap: 'wrap' }} styles={{ item: { flex: '1 1 160px' } }}>
           <Form.Item name="traffic" label={t('clients.fTrafficShort')} extra={t('clients.fTrafficShortHint')}>
-            <InputNumber {...localeNumberParserProps} min={0} step={1} style={{ width: '100%' }} placeholder={t('clients.unlimited')} />
+            <InputNumber {...localeNumberParserProps} min={0} step={0.5} style={{ width: '100%' }} placeholder={t('clients.unlimited')} />
           </Form.Item>
           <Form.Item
             name="max_clients"
@@ -329,23 +345,15 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                   <Form.Item
                     name="ip"
                     label={editing ? t('clients.colIp') : t('clients.fIpOptional')}
-                    extra={
-                      editing && (client?.allowed_ips?.length ?? 0) > 1
-                        ? `${i18n.language === 'fa' ? 'همهٔ IPهای ثبت‌شده' : 'All registered IPs'}: ${(client?.allowed_ips ?? []).join(', ')} — ${i18n.language === 'fa' ? 'اگر این فیلد را دست نزنید همه می‌مانند' : 'leave untouched to keep them all'}`
-                        : editing
-                          ? undefined
-                          : t('clients.fIpHint')
-                    }
-                    rules={[{ validator: (_, v: string) => (!v || isProbablyIP(v.trim()) ? Promise.resolve() : Promise.reject(new Error(t('clients.ipInvalid')))) }]}
+                    extra={i18n.language === 'fa' ? 'IPهای عمومی مشتری؛ با کاما جدا کنید (تا سقف تعداد دستگاه). خالی یعنی مشتری خودش از لینک اشتراک ثبت کند.' : 'Buyer public IPs, comma-separated (up to the device cap). Empty = the buyer registers from the subscription link.'}
+                    rules={[{ validator: (_, v: string) => (!v || v.split(/[,;\s]+/).filter(Boolean).every((x) => isProbablyIP(x.trim())) ? Promise.resolve() : Promise.reject(new Error(t('clients.ipInvalid')))) }]}
                   >
                     <Input dir="ltr" placeholder="2.189.86.32" />
                   </Form.Item>
 
-                  {editing && (
-                    <Form.Item name="enabled" label={t('clients.fEnabled')} valuePropName="checked">
-                      <Switch />
-                    </Form.Item>
-                  )}
+                  <Form.Item name="enabled" label={t('clients.fEnabled')} valuePropName="checked">
+                    <Switch />
+                  </Form.Item>
 
                   <Form.Item name="expiry" label={t('clients.fExpiry')} extra={t('clients.fExpiryHint')}>
                     <Input
@@ -407,11 +415,11 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
                       />
                     </Form.Item>
                   </Form.Item>
+                  <Form.Item name="note" label={t('clients.fNote')}>
+                    <Input.TextArea rows={2} maxLength={500} />
+                  </Form.Item>
                   {editing && (
                     <>
-                      <Form.Item name="note" label={t('clients.fNote')}>
-                        <Input.TextArea rows={2} maxLength={500} />
-                      </Form.Item>
                       <Form.Item label={t('clients.fUuid')}>
                         <Space.Compact style={{ width: '100%' }}>
                           <Form.Item

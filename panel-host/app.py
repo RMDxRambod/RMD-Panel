@@ -432,12 +432,23 @@ def valid_ip(value):
 
 
 def normalize_ip(value):
-    """Canonical IP text (compressed IPv6) or the stripped input."""
+    """Canonical IP text (compressed IPv6) or the stripped input.
+
+    Round 35: an IPv4-mapped IPv6 address (::ffff:1.2.3.4,
+    which a dual-stack LiteSpeed/Passenger REMOTE_ADDR can
+    present) canonicalises to the dotted IPv4 form. The node
+    routes on the dotted form, so storing/comparing the mapped
+    hex form (::ffff:102:304) made the DNS test report the
+    buyer's registered IP as a different address and let the
+    same address register twice under two spellings.
+    """
     value = normalize_digits(value).strip()
     try:
-        return ipaddress.ip_address(value).compressed
+        addr = ipaddress.ip_address(value)
     except Exception:
         return value
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return str(mapped) if mapped is not None else addr.compressed
 
 
 def valid_neon_color(value):
@@ -17646,6 +17657,7 @@ def handle_dashboard(app, req, conn):
             "آپدیتی هست یا نه." + (
                 " آخرین خطا: %s" % _err if _err else "")
             + " برای تلاش دوباره به صفحهٔ آپدیت بروید."))
+    _remember_probe_host(app, conn, getattr(req, "host", ""))
     _pending = _pending_health_journal(app)
     if _pending and _is_admin_role(req):
         # An installed update is still proving health: keep
@@ -18477,8 +18489,24 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         cert_not_after = None
     if cert_not_after is not None and cert_not_after <= 0:
         cert_not_after = None
+    # Round 35: the node's own transports_available report is
+    # issuance proof too (server-panel parity: TransportsAvail
+    # gates there). A node that restarted, or a fresh panel
+    # against an existing node, can carry a valid pair while
+    # acme_status is still empty in this panel; requiring
+    # issued_same alone kept both transports not-ready with a
+    # valid certificate and healthy listeners. The reported
+    # hostname must be this guide's hostname.
+    _transports_available = _transport_flag(
+        _gateway_raw_field(gateway, "transports_available"))
+    _reported_host = normalize_domain(
+        _gateway_field(gateway, "transports_hostname"))
+    _available_proves_cert = bool(
+        _transports_available and acme_valid
+        and _reported_host == acme_domain)
     cert_valid = bool(acme_valid and not domain_conflict
-                      and kind == "issued_same"
+                      and (kind == "issued_same"
+                           or _available_proves_cert)
                       and cert_not_after
                       and cert_not_after > now)
     if domain_conflict and not suppressed:
@@ -18631,7 +18659,7 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
     # Expiry is only meaningful for this domain's certificate.
     shown_cert_not_after = cert_not_after if (
         not suppressed and not domain_conflict and acme_valid
-        and kind == "issued_same"
+        and (kind == "issued_same" or _available_proves_cert)
     ) else None
 
     dot_enabled = _transport_enabled(gateway, "dot_enabled")
@@ -18777,9 +18805,19 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         if not cert_valid:
             return cert_status
         if not running:
-            return ("%s is not running on the node yet." % label
-                    if en else
-                    "%s هنوز روی نود در حال اجرا نیست." % label)
+            # Round 35: the admin sees the node's own reason
+            # both listeners are unbound (disabled install
+            # shape, stored pair not covering the hostname);
+            # a buyer still gets only the generic line.
+            _reason = str(_gateway_field(
+                gateway, "transports_error") or "").strip()
+            _text = ("%s is not running on the node yet." % label
+                     if en else
+                     "%s هنوز روی نود در حال اجرا نیست." % label)
+            if admin_detail and _reason:
+                _text += ((" Diagnosis: " if en else " تشخیص: ")
+                          + _reason)
+            return _text
         # Round 29: serving is checked before the probe -- an
         # offline node must not be blamed on firewall/probe.
         if not serving:
@@ -19128,9 +19166,14 @@ def parse_registered_ips(raw):
                 network = ipaddress.ip_network(part, strict=False)
                 if network.num_addresses != 1:
                     continue
-                value = network.network_address.compressed
+                value = normalize_ip(
+                    str(network.network_address))
             else:
-                value = ipaddress.ip_address(part).compressed
+                # Round 35: unmap ::ffff:a.b.c.d (normalize_ip)
+                # so a stored mapped form matches the dotted
+                # form the node routes and reports.
+                value = normalize_ip(part)
+                ipaddress.ip_address(value)
         except Exception:
             continue
         if value not in out:
@@ -22142,7 +22185,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.89"
+PANEL_VERSION = "1.0.90"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23290,11 +23333,18 @@ def _touch_restart(app, install_dir):
     never proven and the customer was told to press Restart in
     cPanel by hand. Touch every trigger both servers honour:
     tmp/restart.txt (Passenger) and the startup script mtime
-    (LiteSpeed/lswsgi; app.py too, for installs whose startup
-    file is app.py). Content is never modified. The mtime is
-    real wall-clock now (never the app clock, which tests and
-    skewed hosts can move) and strictly newer than the file's
-    current mtime, so the change is always visible."""
+    (LiteSpeed/lswsgi). Round 35: app.py is touched ONLY when
+    there is no passenger_wsgi.py (installs whose startup file
+    is app.py itself). With the wrapper present, app.py's
+    signature is its hot-reload trigger -- touching it here
+    would make the wrapper re-import the panel on every watcher
+    round, and the live host ignored both host triggers anyway,
+    which is why the wrapper reloads in-process instead of
+    waiting for a recycle that may never come. Content is never
+    modified. The mtime is real wall-clock now (never the app
+    clock, which tests and skewed hosts can move) and strictly
+    newer than the file's current mtime, so the change is
+    always visible."""
     try:
         os.makedirs(os.path.join(install_dir, "tmp"),
                     exist_ok=True)
@@ -23303,7 +23353,10 @@ def _touch_restart(app, install_dir):
             fh.write(str(app.now()))
     except OSError:
         pass
-    for name in ("passenger_wsgi.py", "app.py"):
+    names = ("passenger_wsgi.py",) if os.path.isfile(
+        os.path.join(install_dir, "passenger_wsgi.py")) \
+        else ("app.py",)
+    for name in names:
         path = os.path.join(install_dir, name)
         try:
             if not os.path.isfile(path) or os.path.islink(path):
@@ -23340,16 +23393,56 @@ _PLACEHOLDER_PROBE_SUFFIXES = (".example.com", ".example",
                                ".invalid", ".test", ".local")
 
 
-def _panel_probe_url(app):
-    """Public /healthz URL of this panel, or "" when probing is
-    not honestly possible (central_url unset / placeholder).
-    Probing a placeholder would hit a stranger's site and could
-    fake a health proof, so it is refused outright."""
-    host = normalize_host_domain(app.cfg.get("central_url"))
+def _valid_probe_host(host):
+    host = normalize_host_domain(host)
     if not host or host == "localhost" or \
             host.endswith(_PLACEHOLDER_PROBE_SUFFIXES):
         return ""
-    return "https://" + host + "/healthz"
+    return host
+
+
+def _remember_probe_host(app, conn, host):
+    """Persist the host the admin actually reaches this panel
+    on, so the restart probe can find the panel even when
+    central_url is the placeholder or stale. Only a real,
+    validated hostname is stored; the install fingerprint on
+    the probe answer still binds proof to this panel."""
+    host = _valid_probe_host(host)
+    if not host or conn is None:
+        return ""
+    try:
+        if get_setting(conn, "panel_probe_host", "") != host:
+            set_setting(conn, "panel_probe_host", host)
+            conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    return host
+
+
+def _panel_probe_host(app, conn=None):
+    host = _valid_probe_host(app.cfg.get("central_url"))
+    if host:
+        return host
+    if conn is not None:
+        try:
+            return _valid_probe_host(
+                get_setting(conn, "panel_probe_host", ""))
+        except Exception:
+            return ""
+    return ""
+
+
+def _panel_probe_url(app, conn=None):
+    """Public /healthz URL of this panel, or "" when probing is
+    not honestly possible (central_url unset / placeholder and
+    no remembered admin host). Probing a placeholder would hit
+    a stranger's site and could fake a health proof, so it is
+    refused outright."""
+    host = _panel_probe_host(app, conn=conn)
+    return "https://" + host + "/healthz" if host else ""
 
 
 def _probe_panel_version(app, conn=None, opener=None,
@@ -23364,9 +23457,17 @@ def _probe_panel_version(app, conn=None, opener=None,
     panel, or any network failure reads as None -- unproven,
     never as success. HTTPS first, plain HTTP as the fallback
     when HTTPS cannot even connect (broken cert on a fresh
-    subdomain still routes to the same app on shared hosts)."""
-    url = _panel_probe_url(app)
-    if not url:
+    subdomain still routes to the same app on shared hosts),
+    then loopback HTTP with the panel Host header: shared-host
+    hairpin routing (the server requesting its own public
+    domain) is commonly blocked by DNS/WAF/egress rules, and a
+    probe that can never reach the panel must not be the only
+    health proof. The fingerprint check makes a wrong vhost
+    answering on loopback read as unproven, never as success.
+    An unproven answer from one candidate never stops the
+    remaining candidates from proving health."""
+    host = _panel_probe_host(app, conn=conn)
+    if not host:
         return None
     expected = ""
     if conn is not None:
@@ -23376,12 +23477,19 @@ def _probe_panel_version(app, conn=None, opener=None,
         except Exception:
             expected = ""
     open_url = opener or app.cfg.get("restart_probe_opener")
-    urls = [url, "http://" + url[len("https://"):]]
-    for index, candidate in enumerate(urls):
+    candidates = [
+        ("https://" + host + "/healthz", None),
+        ("http://" + host + "/healthz", None),
+        ("http://127.0.0.1/healthz", host),
+    ]
+    for candidate, host_header in candidates:
+        headers = {"User-Agent": "RMD-PANEL-restart-probe",
+                   "Cache-Control": "no-cache"}
+        if host_header:
+            headers["Host"] = host_header
         request = urllib.request.Request(
             candidate + "?rmd_probe=%d" % int(time.time()),
-            headers={"User-Agent": "RMD-PANEL-restart-probe",
-                     "Cache-Control": "no-cache"})
+            headers=headers)
         try:
             if open_url is not None:
                 resp = open_url(request, timeout=timeout)
@@ -23392,16 +23500,15 @@ def _probe_panel_version(app, conn=None, opener=None,
                 payload = json.loads(
                     resp.read(64 * 1024).decode("utf-8"))
         except Exception:
-            if index + 1 < len(urls):
-                continue
-            return None
+            continue
         if not isinstance(payload, dict) or \
                 payload.get("status") != "ok":
-            return None
+            continue
         if expected and payload.get("install") != expected:
-            return None
+            continue
         version = str(payload.get("version") or "")
-        return version or None
+        if version:
+            return version
     return None
 
 
@@ -23429,17 +23536,28 @@ def _kick_restart_watcher(app, install_dir, target_version="",
     arrives and (before round 34) did nothing inside the
     pending window, so a LiteSpeed panel sat on the old worker
     until the deadline rolled the update back. The watcher
-    re-touches every restart trigger and probes /healthz every
-    few seconds; on proof of the target version it confirms
-    health under _update_lock (the new worker's own boot
-    confirmation may have deferred on that lock). With
-    expect_change (rollback), any different serving version
-    proves the worker recycled. The loop is bounded by the
-    journal deadline (real seconds, capped at 15 minutes) and
-    single-flight per (install, target); if this worker is
-    recycled first, the new code's boot settles the journal
-    and the watcher dies with the old worker -- either way no
-    human presses Restart. Returns True when a watcher runs."""
+    probes /healthz every few seconds (the probe request itself
+    makes the passenger_wsgi hot-reload wrapper swap in the new
+    code, and makes a host that does honour the triggers spawn
+    the fresh worker) and re-touches the host triggers at most
+    once a minute -- touching the startup script every round
+    on a host that DOES honour it recycles workers into 503
+    churn. On proof of the target version it confirms health
+    under _update_lock (the new code's own boot confirmation
+    may have deferred on that lock). With expect_change
+    (rollback), any different serving version proves the code
+    swapped. The loop is bounded by the journal deadline (real
+    seconds, capped at 15 minutes) and single-flight per
+    (install, target); at the deadline the watcher itself
+    enforces the journal (one last probe, then the safe
+    rollback) instead of leaving that to a periodic run that
+    may be claimed by another worker minutes later. Round 35:
+    the watcher NEVER kills its own worker -- on LiteSpeed a
+    SIGTERM'd lswsgi worker earns 503s and can leave the
+    backend marked down until a human presses Restart, which
+    is the failure this loop exists to prevent; the wrapper's
+    in-process reload is the recycle that always works.
+    Returns True when a watcher runs."""
     if app.cfg.get("disable_restart_watcher"):
         return False
     try:
@@ -23473,7 +23591,12 @@ def _kick_restart_watcher(app, install_dir, target_version="",
                 rounds += 1
                 if not os.path.isdir(install_dir):
                     return
-                _touch_restart(app, install_dir)
+                # Host triggers at most ~once a minute (round 1
+                # included); probing is the per-round action.
+                if rounds == 1 or \
+                        (rounds - 1) * interval >= 60:
+                    _touch_restart(app, install_dir)
+                    rounds = 1 if rounds > 1 else rounds
                 conn = None
                 try:
                     conn = app.db()
@@ -23522,42 +23645,26 @@ def _kick_restart_watcher(app, install_dir, target_version="",
                         _version_tuple(probed) != \
                         _version_tuple(PANEL_VERSION):
                     return
-                # Last resort, still automatic: some LiteSpeed
-                # builds honour neither restart.txt nor the
-                # startup-script mtime, so touch+probe alone
-                # would sit on the old worker until the deadline
-                # rollback -- and the customer would be back to
-                # pressing Restart in cPanel. After several
-                # unproven rounds on a shared-host layout
-                # (passenger_wsgi.py present), recycle THIS
-                # worker: Passenger/lswsgi respawn it on the
-                # next request, now importing the new code,
-                # whose boot confirms the journal. Never in
-                # dev/test layouts (no startup script) and
-                # never when explicitly disabled.
-                try:
-                    recycle_after = int(app.cfg.get(
-                        "restart_self_recycle_after") or 6)
-                except (TypeError, ValueError):
-                    recycle_after = 6
-                if rounds >= max(1, recycle_after) and \
-                        _panel_probe_url(app) and \
-                        not app.cfg.get(
-                            "disable_restart_self_recycle") and \
-                        os.path.isfile(os.path.join(
-                            install_dir, "passenger_wsgi.py")):
-                    kill = app.cfg.get(
-                        "restart_self_recycle_kill")
-                    logger.warning(
-                        "restart triggers unproven after %d "
-                        "rounds; recycling own worker", rounds)
-                    if kill is not None:
-                        kill()
-                    else:
-                        import signal
-                        os.kill(os.getpid(), signal.SIGTERM)
-                    return
                 if time.monotonic() >= end:
+                    if target_version and not expect_change:
+                        # Deadline reached unproven: enforce the
+                        # journal now (final probe inside, then
+                        # rollback + blacklist) rather than
+                        # waiting for periodic to notice. If the
+                        # new code is in fact serving, recovery
+                        # confirms instead of rolling back.
+                        try:
+                            conn = app.db()
+                            try:
+                                _recover_update_journal(
+                                    app, install_dir, conn=conn,
+                                    startup=True)
+                            finally:
+                                conn.close()
+                        except Exception:
+                            logger.exception(
+                                "restart watcher deadline "
+                                "enforcement failed")
                     return
                 time.sleep(min(
                     interval,
@@ -23574,6 +23681,65 @@ def _kick_restart_watcher(app, install_dir, target_version="",
             app._restart_watchers.discard(key)
         return False
     return True
+
+
+def _service_pending_update_health(app, conn):
+    """Settle a pending-health journal from the request path.
+
+    Round 35: health confirmation used to depend on exactly one
+    moment -- the new worker's PanelApp boot (which defers when
+    the apply still holds _update_lock and then never retries)
+    -- or on a hairpin /healthz probe reaching that worker.
+    Either could miss while the new code was in fact serving,
+    and the deadline then rolled a healthy update back. Now any
+    request served by the target version confirms health (under
+    the lock, deferring while busy), and any request served by
+    the old version keeps the watcher alive; past the deadline
+    the journal is enforced here too. Throttled per app object
+    and never allowed to break the request it rides on."""
+    if not os.path.exists(_update_journal_path(app)):
+        return
+    now_mono = time.monotonic()
+    if now_mono - getattr(app, "_pending_health_serviced_at",
+                          0) < 2:
+        return
+    app._pending_health_serviced_at = now_mono
+    try:
+        journal = _pending_health_journal(app)
+        if not journal:
+            return
+        install_dir = os.path.dirname(os.path.abspath(__file__))
+        if not _journal_matches_install(journal, install_dir):
+            return
+        target = str(journal.get("version") or "")
+        deadline = int(journal.get("deadline") or 0)
+        if target and _version_tuple(PANEL_VERSION) == \
+                _version_tuple(target):
+            try:
+                with _update_lock(app):
+                    fresh, _corrupt = _read_update_journal(app)
+                    if fresh and fresh.get("state") == \
+                            "pending_health" and \
+                            str(fresh.get("version") or "") == \
+                            target:
+                        _confirm_pending_health_locked(
+                            app, conn, fresh, install_dir, target)
+            except _UpdateBusy:
+                pass  # apply still finishing; next request wins
+            return
+        if deadline and app.now() > deadline:
+            _recover_update_journal(app, install_dir, conn=conn,
+                                    startup=True)
+            return
+        _kick_restart_watcher(app, install_dir,
+                              target_version=target,
+                              deadline=deadline)
+    except Exception:
+        logger.exception("pending update health service failed")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
 
 
 def _tree_size_bytes(root, app=None, install_dir=None):
@@ -23665,7 +23831,8 @@ def _update_disk_shortfall(app, install_dir, payload):
     return ""
 
 
-def apply_panel_update(app, conn, opener=None, install_dir=None):
+def apply_panel_update(app, conn, opener=None, install_dir=None,
+                       probe_host=""):
     """Download, verify, back up, install, rollback on failure.
 
     Only code files from the official zip are replaced; panel-data
@@ -23682,19 +23849,22 @@ def apply_panel_update(app, conn, opener=None, install_dir=None):
     try:
         with _update_lock(app):
             return _apply_panel_update_locked(
-                app, conn, opener=opener, install_dir=install_dir)
+                app, conn, opener=opener, install_dir=install_dir,
+                probe_host=probe_host)
     except _UpdateBusy:
         return False, ("آپدیت یا برگشت دیگری همین حالا در حال "
                        "انجام است؛ چند لحظه بعد دوباره تلاش کنید.")
 
 
 def _apply_panel_update_locked(app, conn, opener=None,
-                               install_dir=None):
+                               install_dir=None, probe_host=""):
     import hashlib
     import shutil
     import tempfile
     install_dir0 = install_dir or os.path.dirname(
         os.path.abspath(__file__))
+    if probe_host:
+        _remember_probe_host(app, conn, probe_host)
     # Already under _update_lock: recovery must run here, not
     # busy-defer past a pending journal into a second update.
     recover_error = _recover_update_journal_locked(
@@ -23944,11 +24114,110 @@ def _rollback_panel_update_locked(app, conn, install_dir=None):
                      os.path.basename(snapshot_path)))
 
 
+def _kick_panel_update(app, probe_host=""):
+    """Run a manual update off the request path. Returns
+    (started, message).
+
+    Round 35 live failure: apply ran synchronously inside the
+    admin's POST -- GitHub fetch + zip download + staged
+    import/migration subprocess + backup + fsync sync on a slow
+    shared host outlasts LiteSpeed's backend timeout, so the
+    admin got 503 (twice) and the worker could be killed
+    mid-apply, before the restart watcher was ever kicked.
+    The update now runs on a daemon thread with its own DB
+    connection; the POST answers at once, progress/result land
+    in the panel_update_last_result setting (shown on the
+    update page), and the pending-health journal + watcher +
+    hot-reload wrapper finish the restart automatically.
+    Single-flight per app; the cross-worker _update_lock still
+    refuses a second apply/rollback. cfg['periodic_sync']
+    (tests / tiny installs) keeps the old inline behaviour."""
+    if app.cfg.get("periodic_sync"):
+        conn = app.db()
+        try:
+            ok, message = apply_panel_update(
+                app, conn, probe_host=probe_host)
+            _store_update_result(app, conn, ok, message)
+            return ok, message
+        finally:
+            conn.close()
+    lock = getattr(app, "_panel_update_kick_lock", None)
+    if lock is None:
+        lock = app._panel_update_kick_lock = threading.Lock()
+        app._panel_update_running = False
+    with lock:
+        if app._panel_update_running:
+            return False, ("آپدیت یا برگشت دیگری همین حالا در "
+                           "حال انجام است؛ چند لحظه بعد دوباره "
+                           "تلاش کنید.")
+        app._panel_update_running = True
+
+    def _thread():
+        conn = None
+        try:
+            conn = app.db()
+            ok, message = apply_panel_update(
+                app, conn, probe_host=probe_host)
+            _store_update_result(app, conn, ok, message)
+        except Exception as exc:
+            logger.exception("background panel update failed")
+            try:
+                if conn is None:
+                    conn = app.db()
+                _store_update_result(
+                    app, conn, False,
+                    "آپدیت ناموفق بود (%s)؛ چیزی به‌عنوان موفقیت "
+                    "ثبت نشد و می‌توانید دوباره تلاش کنید."
+                    % exc)
+            except Exception:
+                logger.exception(
+                    "storing background update result failed")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            with lock:
+                app._panel_update_running = False
+
+    try:
+        threading.Thread(target=_thread, daemon=True).start()
+    except Exception:
+        logger.exception("background panel update start failed")
+        with lock:
+            app._panel_update_running = False
+        return False, ("شروع آپدیت در پس‌زمینه ناموفق بود؛ "
+                       "دوباره تلاش کنید.")
+    return True, ("⏳ آپدیت در پس‌زمینه شروع شد؛ دانلود، بررسی "
+                  "و نصب خودکار انجام می‌شود و نیازی به Restart "
+                  "دستی در cPanel نیست. نتیجه در همین صفحه "
+                  "نمایش داده می‌شود و موفقیت فقط پس از اثبات "
+                  "سلامت نسخهٔ جدید تأیید می‌شود.")
+
+
+def _store_update_result(app, conn, ok, message):
+    try:
+        set_setting(conn, "panel_update_last_result",
+                    ("ok: " if ok else "failed: ")
+                    + str(message)[:500])
+        set_setting(conn, "panel_update_last_result_at",
+                    app.now())
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+
+
 def handle_panel_update(app, req, conn):
     lang = getattr(req, "lang", "fa")
     en = lang == "en"
     message = ""
     message_ok = True
+    _remember_probe_host(app, conn, getattr(req, "host", ""))
     if req.method == "POST":
         action = (req.form.get("action") or "").strip()
         if action == "check":
@@ -23970,7 +24239,8 @@ def handle_panel_update(app, req, conn):
                 message = ("Version check done." if en
                            else "بررسی نسخه انجام شد.")
         elif action == "apply":
-            message_ok, message = apply_panel_update(app, conn)
+            message_ok, message = _kick_panel_update(
+                app, probe_host=getattr(req, "host", ""))
         elif action == "unblacklist":
             set_setting(conn, "panel_update_blacklist", "[]")
             conn.commit()
@@ -24124,6 +24394,22 @@ def handle_panel_update(app, req, conn):
             "Restart دستی در cPanel نیست." %
             fa_digits(str(_pending.get("version") or "?"),
                       lang)))
+    # Background apply result (round 35): the POST answers at
+    # once, so the outcome is shown here on the next visit --
+    # a failure is never hidden behind the "started" message.
+    last_result_html = ""
+    _last_result = get_setting(
+        conn, "panel_update_last_result", "")
+    if _last_result and not message:
+        _ok = _last_result.startswith("ok: ")
+        _text = _last_result[4:] if _ok else \
+            _last_result[len("failed: "):] \
+            if _last_result.startswith("failed: ") else \
+            _last_result
+        last_result_html = alert_html(
+            "ok" if _ok else "err",
+            ("Last update result: " if en else
+             "نتیجهٔ آخرین آپدیت: ") + _text)
     check_error_html = ""
     if status.get("check_failed") and status.get("check_error"):
         check_error_html = (
@@ -24136,6 +24422,7 @@ def handle_panel_update(app, req, conn):
         % ("Master panel update" if en else "آپدیت پنل مستر")
         + (alert_html("ok" if message_ok else "err", message)
            if message else "")
+        + last_result_html
         + pending_html
         + '<div class="card"><h2>%s</h2>'
           '<p>%s: <b title="%s">%s</b> · %s: '
@@ -34131,7 +34418,9 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
         addr = ipaddress.ip_address(manual_ip or req.ip)
         if manual_ip and not addr.is_global:
             raise ValueError("not public")
-        current_ip = str(addr)
+        # Round 35: canonical dotted form for a v4-mapped
+        # REMOTE_ADDR/manual entry (see normalize_ip).
+        current_ip = normalize_ip(str(addr))
     except ValueError:
         return subscription_page(
             req, conn, user, reseller, now=app.now(), sub_token=token,
@@ -34193,12 +34482,23 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
             % current_ip),
         "replaced": (
             "✅ Your new IP (%s) is registered and replaced "
-            "your oldest IP." % current_ip if en else
+            "your oldest IP. Wait about 30 seconds for it to "
+            "reach the node, then connect with the DNS "
+            "Changer / Private DNS guide on this page."
+            % current_ip if en else
             "✅ IP تازهٔ شما (%s) ثبت شد و جایگزین "
-            "قدیمی‌ترین IP شد." % current_ip),
+            "قدیمی‌ترین IP شد. حدود ۳۰ ثانیه صبر کن تا روی "
+            "نود اعمال شود، بعد با راهنمای DNS Changer / "
+            "Private DNS همین صفحه وصل شو." % current_ip),
     }.get(outcome, (
-        "✅ Your IP (%s) is registered." % current_ip if en
-        else "✅ IP شما (%s) ثبت شد." % current_ip))
+        "✅ Your IP (%s) is registered. Wait about 30 "
+        "seconds for it to reach the node, then connect "
+        "with the DNS Changer / Private DNS guide on this "
+        "page." % current_ip if en
+        else "✅ IP شما (%s) ثبت شد. حدود ۳۰ ثانیه صبر کن "
+        "تا روی نود اعمال شود، بعد با راهنمای DNS "
+        "Changer / Private DNS همین صفحه وصل شو."
+        % current_ip))
     node = get_logical_node(conn, user["node_id"])
     if node is not None and outcome != "already":
         bump_gateway_config(conn, node["gateway_id"], app.now())
@@ -40289,6 +40589,543 @@ def _rest_resellers_page(conn, rows, now):
         theme=active_theme_id(conn, r)) for r in rows]
 
 
+# ---- gateway / logical-node WRITE API (round 35 parity) ----
+# Writes run under nodes:write (see _rest_required_scope) and
+# mirror the server panel contract. Deliberately NOT exposed to a
+# scoped key: reinstall, update-latest, update-directive,
+# benchmark -- those push code/directives onto a node server and
+# stay panel-admin operations.
+_REST_GATEWAY_ACTIONS = {
+    "enable", "disable", "approve", "reject", "join-code",
+    "revoke-join-code", "rotate-credential", "revoke-credential",
+    "cache-flush", "doh-enable", "doh-disable", "dot-enable",
+    "dot-disable", "acme-set",
+}
+
+
+def _rest_bool(value, default=None):
+    if isinstance(value, bool):
+        return value
+    if value in (1, "1", "true"):
+        return True
+    if value in (0, "0", "false"):
+        return False
+    return default
+
+
+def _rest_gateway_fields(data, existing=None):
+    """Validated partial gateway fields, or (None, error)."""
+    out = {}
+    if "name" in data:
+        name = str(data.get("name") or "").strip()
+        if not name or len(name) > 80:
+            return None, "name is required (max 80 characters)"
+        out["name"] = name
+    if "enabled" in data:
+        enabled = _rest_bool(data.get("enabled"))
+        if enabled is None:
+            return None, "enabled must be a boolean"
+        out["enabled"] = 1 if enabled else 0
+    if "domain" in data:
+        domain = normalize_domain(str(data.get("domain") or ""))
+        if domain and not valid_domain(domain):
+            return None, "domain is not a valid hostname"
+        out["domain"] = domain
+    if "server_ip" in data:
+        ip = str(data.get("server_ip") or "").strip()
+        if ip and (not valid_ip(ip) or is_private_ip(ip)
+                   or is_public_resolver(ip)):
+            return None, "server_ip is not a valid public IP"
+        out["server_ip"] = normalize_ip(ip) if ip else ""
+    for field in ("guide_primary", "guide_secondary"):
+        if field in data:
+            value = str(data.get(field) or "").strip()
+            if value and (is_public_resolver(value)
+                          or is_private_ip(value)
+                          or not _own_dns_value(value)):
+                return None, "%s must be this node's own DNS" % field
+            out[field] = _own_dns_value(value) if value else ""
+    if "guide_doh_url" in data:
+        doh = str(data.get("guide_doh_url") or "").strip()
+        if doh:
+            try:
+                parsed = urllib.parse.urlparse(doh)
+                port = parsed.port
+            except ValueError:
+                parsed, port = None, None
+            if parsed is None or parsed.scheme != "https" \
+                    or not parsed.hostname or parsed.username \
+                    or parsed.password \
+                    or (port is not None and not 1 <= port <= 65535) \
+                    or is_public_resolver(doh) \
+                    or is_private_ip(doh):
+                return None, "guide_doh_url must be a public https URL"
+        out["guide_doh_url"] = doh
+    if "guide_public_ip" in data:
+        ip = str(data.get("guide_public_ip") or "").strip()
+        if ip and (not valid_ip(ip) or is_private_ip(ip)
+                   or is_public_resolver(ip)):
+            return None, "guide_public_ip is not a valid public IP"
+        out["guide_public_ip"] = normalize_ip(ip) if ip else ""
+    return out, ""
+
+
+def _rest_gateway_write(app, req, conn, rest, method, data, now):
+    if rest == "gateways":
+        if method != "POST":
+            return _rest_fail(req, 405, "method_not_allowed",
+                              "GET or POST")
+        fields, error = _rest_gateway_fields(data)
+        if error or "name" not in fields:
+            return _rest_fail(req, 400, "bad_request",
+                              error or "name is required")
+        owner = str(data.get("owner_reseller_id") or "").strip()
+        if owner and get_reseller(conn, owner) is None:
+            return _rest_fail(req, 400, "bad_request",
+                              "reseller not found")
+        gateway_id = str(uuid.uuid4())
+        columns = ["id", "name", "owner_reseller_id",
+                   "created_at", "updated_at"]
+        values = [gateway_id, fields.pop("name"), owner, now, now]
+        for key, value in fields.items():
+            columns.append(key)
+            values.append(value)
+        conn.execute(
+            "INSERT INTO gateways(%s) VALUES(%s)"
+            % (",".join(columns), ",".join("?" * len(values))),
+            values)
+        raw_code = issue_gateway_join_code(app, conn, gateway_id)
+        log_node_event(conn, gateway_id, "gateway_created",
+                       values[1], req.ip, now)
+        log_node_event(conn, gateway_id, "join_code_issued", "",
+                       req.ip, now)
+        conn.commit()
+        # Join code shown exactly once; no idempotency replay is
+        # stored for a response carrying a one-time secret.
+        return _rest_ok(req, 201, {
+            "gateway": _rest_gateway_json(
+                conn, get_gateway(conn, gateway_id), now),
+            "join_code": raw_code,
+            "join_code_expires_at":
+                now + NODE_JOIN_CODE_TTL_SECONDS})
+    match = re.match(r"^gateways/([A-Za-z0-9-]+)(/action)?$", rest)
+    if not match:
+        return _rest_fail(req, 404, "not_found",
+                          "unknown sub-resource")
+    gateway_id = match.group(1)
+    gateway = get_gateway(conn, gateway_id)
+    if gateway is None:
+        return _rest_fail(req, 404, "not_found",
+                          "gateway not found")
+    if match.group(2):
+        if method != "POST":
+            return _rest_fail(req, 405, "method_not_allowed",
+                              "POST")
+        action = str(data.get("action") or "")
+        if action not in _REST_GATEWAY_ACTIONS:
+            return _rest_fail(
+                req, 403, "forbidden",
+                "action is not available through the API; "
+                "use the panel")
+        return _rest_gateway_action(
+            app, req, conn, gateway, action, data, now)
+    if method in ("PUT", "PATCH"):
+        fields, error = _rest_gateway_fields(data, gateway)
+        if error:
+            return _rest_fail(req, 400, "bad_request", error)
+        if "enabled" in fields and \
+                fields["enabled"] != int(gateway["enabled"] or 0):
+            _settle_gateway_billing(conn, gateway_id, now)
+        if fields:
+            conn.execute(
+                "UPDATE gateways SET %s,updated_at=? WHERE id=?"
+                % ",".join("%s=?" % k for k in fields),
+                list(fields.values()) + [now, gateway_id])
+            bump_gateway_config(conn, gateway_id, now)
+            log_node_event(conn, gateway_id, "gateway_edited",
+                           "api", req.ip, now)
+        conn.commit()
+        return _rest_ok(req, 200, {"gateway": _rest_gateway_json(
+            conn, get_gateway(conn, gateway_id), now)})
+    if method == "DELETE":
+        _settle_gateway_billing(conn, gateway_id, now)
+        log_node_event(conn, gateway_id, "gateway_deleted",
+                       gateway["name"], req.ip, now)
+        for row in conn.execute(
+                "SELECT id FROM node_users WHERE node_id IN "
+                "(SELECT id FROM nodes WHERE gateway_id=?)",
+                (gateway_id,)).fetchall():
+            end_reseller_user_billing(conn, row[0], now)
+        conn.execute(
+            "DELETE FROM node_users WHERE node_id IN "
+            "(SELECT id FROM nodes WHERE gateway_id=?)",
+            (gateway_id,))
+        conn.execute(
+            "DELETE FROM reseller_nodes WHERE node_id IN "
+            "(SELECT id FROM nodes WHERE gateway_id=?)",
+            (gateway_id,))
+        conn.execute("DELETE FROM nodes WHERE gateway_id=?",
+                     (gateway_id,))
+        conn.execute(
+            "DELETE FROM gateway_join_codes WHERE gateway_id=?",
+            (gateway_id,))
+        conn.execute("DELETE FROM gateways WHERE id=?",
+                     (gateway_id,))
+        conn.commit()
+        return _rest_ok(req, 200, {"deleted": True,
+                                   "id": gateway_id})
+    return _rest_fail(req, 405, "method_not_allowed",
+                      "GET, PUT, PATCH or DELETE")
+
+
+def _rest_gateway_action(app, req, conn, gateway, action, data,
+                         now):
+    gateway_id = gateway["id"]
+    extra = {}
+    if action == "join-code":
+        raw = issue_gateway_join_code(app, conn, gateway_id)
+        log_node_event(conn, gateway_id, "join_code_issued", "",
+                       req.ip, now)
+        extra = {"join_code": raw,
+                 "join_code_expires_at":
+                     now + NODE_JOIN_CODE_TTL_SECONDS}
+    elif action == "revoke-join-code":
+        conn.execute(
+            "UPDATE gateway_join_codes SET revoked_at=? WHERE "
+            "gateway_id=? AND used_at IS NULL "
+            "AND revoked_at IS NULL", (now, gateway_id))
+        log_node_event(conn, gateway_id, "join_code_revoked", "",
+                       req.ip, now)
+    elif action in ("approve", "reject"):
+        if gateway["approval_status"] != "pending_approval":
+            conn.rollback()
+            return _rest_fail(
+                req, 400, "bad_request",
+                "gateway is not pending approval")
+        _settle_gateway_billing(conn, gateway_id, now)
+        if action == "approve":
+            final = new_gateway_credential()
+            conn.execute(
+                "UPDATE gateways SET "
+                "approval_status='approved',approved_at=?,"
+                "rejected_at=NULL,credential_hash=?,"
+                "prev_credential_hash='',prev_expires_at=NULL,"
+                "provisional_expires_at=?,"
+                "pending_credential_enc=? WHERE id=?",
+                (now, node_secret_hash(final),
+                 now + NODE_STALE_CREDENTIAL_TTL_SECONDS,
+                 encrypt_secret(app, final), gateway_id))
+            ensure_gateway_logical_node(conn, gateway, now)
+        else:
+            conn.execute(
+                "UPDATE gateways SET "
+                "approval_status='rejected',"
+                + _REINSTALL_CLEAR_SQL +
+                "rejected_at=?,credential_hash='',"
+                "prev_credential_hash='',prev_expires_at=NULL,"
+                "pending_credential_enc='',"
+                "provisional_credential_enc='',"
+                "provisional_expires_at=? WHERE id=?",
+                (now, now + NODE_STALE_CREDENTIAL_TTL_SECONDS,
+                 gateway_id))
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id,
+                       "approved" if action == "approve"
+                       else "rejected", "api", req.ip, now)
+    elif action == "rotate-credential":
+        if gateway["approval_status"] != "approved" or \
+                not gateway["credential_hash"]:
+            conn.rollback()
+            return _rest_fail(
+                req, 400, "bad_request",
+                "only an approved gateway credential can rotate")
+        if gateway["pending_credential_enc"]:
+            conn.rollback()
+            return _rest_fail(
+                req, 409, "conflict",
+                "previous rotation not delivered yet")
+        fresh = new_gateway_credential()
+        conn.execute(
+            "UPDATE gateways SET "
+            "prev_credential_hash=credential_hash,"
+            "prev_expires_at=?,credential_hash=?,"
+            "pending_credential_enc=?,"
+            "credential_rotated_at=? WHERE id=?",
+            (now + NODE_STALE_CREDENTIAL_TTL_SECONDS,
+             node_secret_hash(fresh),
+             encrypt_secret(app, fresh), now, gateway_id))
+        log_node_event(conn, gateway_id,
+                       "credential_rotation_started", "api",
+                       req.ip, now)
+    elif action == "revoke-credential":
+        _settle_gateway_billing(conn, gateway_id, now)
+        conn.execute(
+            "UPDATE gateways SET credential_hash='',"
+            "prev_credential_hash='',prev_expires_at=NULL,"
+            "provisional_credential_hash='',"
+            "provisional_credential_enc='',"
+            "provisional_expires_at=NULL,"
+            "pending_credential_enc='',"
+            + _REINSTALL_CLEAR_SQL +
+            "approval_status='awaiting_join' WHERE id=?",
+            (gateway_id,))
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id, "credential_revoked",
+                       "api", req.ip, now)
+    elif action == "cache-flush":
+        conn.execute(
+            "UPDATE gateways SET cache_flush_seq="
+            "cache_flush_seq+1 WHERE id=?", (gateway_id,))
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id, "cache_clear_requested",
+                       "api; applies on next heartbeat",
+                       req.ip, now)
+    elif action in ("doh-enable", "doh-disable",
+                    "dot-enable", "dot-disable"):
+        column = "doh_enabled" if action.startswith("doh") \
+            else "dot_enabled"
+        new_value = 1 if action.endswith("enable") else 0
+        reset = _external_probe_reset_clause(
+            _transport_enabled(gateway, column)
+            != bool(new_value))
+        conn.execute(
+            "UPDATE gateways SET %s=?%s WHERE id=?"
+            % (column, reset), (new_value, gateway_id))
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id, action, "api",
+                       req.ip, now)
+    elif action == "acme-set":
+        import types as _types
+        fake = _types.SimpleNamespace(form={
+            "acme_domain": str(data.get("acme_domain") or ""),
+            "acme_email": str(data.get("acme_email") or "")})
+        domain, email, error = _parse_acme_form(fake, True)
+        if error:
+            conn.rollback()
+            return _rest_fail(req, 400, "bad_request", error)
+        conflict = _acme_domain_conflict(
+            app, conn, domain,
+            gateway["owner_reseller_id"] or "", "en")
+        if conflict:
+            conn.rollback()
+            return _rest_fail(req, 400, "bad_request", conflict)
+        reset = _external_probe_reset_clause(
+            domain != normalize_domain(
+                _gateway_field(gateway, "acme_domain")))
+        conn.execute(
+            "UPDATE gateways SET acme_domain=?,acme_email=?,"
+            "acme_seq=acme_seq+1,acme_status='requested',"
+            "acme_requested_at=?%s WHERE id=?" % reset,
+            (domain, email, now, gateway_id))
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id, "acme_requested",
+                       domain, req.ip, now)
+    elif action in ("enable", "disable"):
+        _settle_billing_for_users(conn, conn.execute(
+            "SELECT DISTINCT u.reseller_id FROM node_users u "
+            "JOIN nodes n ON n.id=u.node_id WHERE n.gateway_id=? "
+            "AND u.reseller_id<>''", (gateway_id,)).fetchall(),
+            now)
+        conn.execute(
+            "UPDATE gateways SET enabled=? WHERE id=?",
+            (1 if action == "enable" else 0, gateway_id))
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id,
+                       "gateway_" + action + "d", "api",
+                       req.ip, now)
+    conn.commit()
+    out = {"gateway": _rest_gateway_json(
+        conn, get_gateway(conn, gateway_id), now)}
+    out.update(extra)
+    return _rest_ok(req, 200, out)
+
+
+def _rest_node_form(data, existing=None):
+    """JSON body -> the panel form dict parse_logical_node_form
+    validates, merged over the existing row for partial edits."""
+    def _list_text(value):
+        if isinstance(value, (list, tuple)):
+            return ",".join(str(v) for v in value)
+        return str(value or "")
+    form = {}
+    if existing is not None:
+        form = {
+            "name": existing["name"],
+            "tenant_id": existing["tenant_id"],
+            "plan": existing["plan"],
+            "sni_domains": ",".join(
+                _json_list(existing["sni_domains"])),
+            "registered_user_ips": ",".join(
+                _json_list(existing["registered_user_ips"])),
+        }
+    for key in ("name", "tenant_id", "plan"):
+        if key in data:
+            form[key] = str(data.get(key) or "")
+    for key in ("sni_domains", "registered_user_ips"):
+        if key in data:
+            form[key] = _list_text(data.get(key))
+    import types as _types
+    return _types.SimpleNamespace(form=form, lang="en")
+
+
+def _rest_node_write(app, req, conn, rest, method, data, now):
+    if rest == "nodes":
+        if method != "POST":
+            return _rest_fail(req, 405, "method_not_allowed",
+                              "GET or POST")
+        gateway_id = str(data.get("gateway_id") or "").strip()
+        gateway = get_gateway(conn, gateway_id)
+        if gateway is None:
+            return _rest_fail(req, 404, "not_found",
+                              "gateway not found")
+        values, error = parse_logical_node_form(
+            _rest_node_form(data))
+        if error:
+            return _rest_fail(req, 400, "bad_request", error)
+        if not values["tenant_id"]:
+            slug = re.sub(r"[^a-z0-9]+", "-",
+                          values["name"].lower()).strip("-")
+            values["tenant_id"] = slug[:48] or \
+                ("tenant-" + secrets.token_hex(4))
+        if _tenant_id_taken(conn, values["tenant_id"]):
+            return _rest_fail(
+                req, 409, "conflict",
+                "tenant_id already used by another node")
+        enabled = _rest_bool(data.get("enabled"), True)
+        if enabled is None:
+            return _rest_fail(req, 400, "bad_request",
+                              "enabled must be a boolean")
+        node_id = str(uuid.uuid4())
+        try:
+            conn.execute(
+                "INSERT INTO nodes(id,gateway_id,tenant_id,name,"
+                "enabled,plan,sni_domains,registered_user_ips,"
+                "created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (node_id, gateway_id, values["tenant_id"],
+                 values["name"], 1 if enabled else 0,
+                 values["plan"],
+                 json.dumps(values["sni_domains"]),
+                 json.dumps(values["registered_user_ips"]),
+                 now, now))
+            conn.execute(
+                "UPDATE gateways SET default_node_done=1 "
+                "WHERE id=?", (gateway_id,))
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            return _rest_fail(
+                req, 409, "conflict",
+                "tenant_id already used by another node")
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id, "logical_node_created",
+                       "api tenant=%s" % values["tenant_id"],
+                       req.ip, now)
+        conn.commit()
+        return _rest_ok(req, 201, {"node": _rest_node_json(
+            conn, get_logical_node(conn, node_id), now)})
+    match = re.match(r"^nodes/([A-Za-z0-9-]+)(/action)?$", rest)
+    if not match:
+        return _rest_fail(req, 404, "not_found",
+                          "unknown sub-resource")
+    node = get_logical_node(conn, match.group(1))
+    if node is None:
+        return _rest_fail(req, 404, "not_found",
+                          "node not found")
+    node_id, gateway_id = node["id"], node["gateway_id"]
+    if match.group(2):
+        if method != "POST":
+            return _rest_fail(req, 405, "method_not_allowed",
+                              "POST")
+        action = str(data.get("action") or "")
+        if action not in ("enable", "disable"):
+            return _rest_fail(
+                req, 403, "forbidden",
+                "action is not available through the API; "
+                "use the panel")
+        _settle_billing_for_users(conn, conn.execute(
+            "SELECT DISTINCT reseller_id FROM node_users "
+            "WHERE node_id=? AND reseller_id<>''",
+            (node_id,)).fetchall(), now)
+        conn.execute(
+            "UPDATE nodes SET enabled=?,updated_at=? WHERE id=?",
+            (1 if action == "enable" else 0, now, node_id))
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id,
+                       "logical_node_" + action + "d", "api",
+                       req.ip, now, node_id=node_id)
+        conn.commit()
+        return _rest_ok(req, 200, {"node": _rest_node_json(
+            conn, get_logical_node(conn, node_id), now)})
+    if method in ("PUT", "PATCH"):
+        values, error = parse_logical_node_form(
+            _rest_node_form(data, node), existing=node)
+        if error:
+            return _rest_fail(req, 400, "bad_request", error)
+        if _tenant_id_taken(conn, values["tenant_id"],
+                            exclude_node_id=node_id):
+            return _rest_fail(
+                req, 409, "conflict",
+                "tenant_id already used by another node")
+        enabled = None
+        if "enabled" in data:
+            enabled = _rest_bool(data.get("enabled"))
+            if enabled is None:
+                return _rest_fail(req, 400, "bad_request",
+                                  "enabled must be a boolean")
+            if (1 if enabled else 0) != int(node["enabled"] or 0):
+                _settle_billing_for_users(conn, conn.execute(
+                    "SELECT DISTINCT reseller_id FROM node_users "
+                    "WHERE node_id=? AND reseller_id<>''",
+                    (node_id,)).fetchall(), now)
+        try:
+            conn.execute(
+                "UPDATE nodes SET name=?,tenant_id=?,plan=?,"
+                "sni_domains=?,registered_user_ips=?,"
+                "enabled=COALESCE(?,enabled),updated_at=? "
+                "WHERE id=?",
+                (values["name"], values["tenant_id"],
+                 values["plan"],
+                 json.dumps(values["sni_domains"]),
+                 json.dumps(values["registered_user_ips"]),
+                 None if enabled is None
+                 else (1 if enabled else 0),
+                 now, node_id))
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            return _rest_fail(
+                req, 409, "conflict",
+                "tenant_id already used by another node")
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id, "logical_node_edited",
+                       "api tenant=%s" % values["tenant_id"],
+                       req.ip, now, node_id=node_id)
+        conn.commit()
+        return _rest_ok(req, 200, {"node": _rest_node_json(
+            conn, get_logical_node(conn, node_id), now)})
+    if method == "DELETE":
+        for row in conn.execute(
+                "SELECT id FROM node_users WHERE node_id=?",
+                (node_id,)).fetchall():
+            end_reseller_user_billing(conn, row[0], now)
+        conn.execute("DELETE FROM node_users WHERE node_id=?",
+                     (node_id,))
+        conn.execute(
+            "DELETE FROM reseller_nodes WHERE node_id=?",
+            (node_id,))
+        conn.execute("DELETE FROM nodes WHERE id=?", (node_id,))
+        conn.execute(
+            "UPDATE gateways SET default_node_done=1 WHERE id=?",
+            (gateway_id,))
+        bump_gateway_config(conn, gateway_id, now)
+        log_node_event(conn, gateway_id, "logical_node_deleted",
+                       "api", req.ip, now, node_id=node_id)
+        conn.commit()
+        return _rest_ok(req, 200, {"deleted": True,
+                                   "id": node_id})
+    return _rest_fail(req, 405, "method_not_allowed",
+                      "GET, PUT, PATCH or DELETE")
+
+
 def _handle_rest_new(app, req, conn, version, rest, identity):
     """New resources. Returns a response, or None to fall through
     to the legacy handler (status/clients CRUD/policies/...)."""
@@ -40629,7 +41466,15 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             app, identity)
         return _rest_ok(req, 200, dict(client, client=client))
 
-    # ---- nodes / gateways (read) ----
+    # ---- nodes / gateways (read + write, round 35) ----
+    if method not in ("GET", "HEAD") and (
+            rest in ("nodes", "gateways")
+            or rest.startswith(("nodes/", "gateways/"))):
+        if rest == "gateways" or rest.startswith("gateways/"):
+            return _rest_gateway_write(
+                app, req, conn, rest, method, data, now)
+        return _rest_node_write(
+            app, req, conn, rest, method, data, now)
     if rest in ("nodes", "gateways") and method == "GET":
         if rest == "gateways":
             rows, total = _rest_sql_page(
@@ -42357,6 +43202,10 @@ def _dispatch_inner(app, req):
             conn.execute(
                 "PRAGMA busy_timeout=%d"
                 % min(2000, DB_BUSY_TIMEOUT_MS))
+        # An installed update proves health from the first
+        # request the new code serves (incl. the watcher's own
+        # /healthz probe); the old code keeps the watcher alive.
+        _service_pending_update_health(app, conn)
         # One batched settings read for the whole request shell
         # (was four separate SELECTs before routing even
         # started, on every request incl. login/status/heartbeat).

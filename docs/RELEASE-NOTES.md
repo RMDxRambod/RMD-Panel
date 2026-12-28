@@ -1,3 +1,17 @@
+# RMD PANEL v1.0.90
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.90
+
+- **آپدیت پنل هاست بدون Restart دستی کامل می‌شود**: wrapper هات‌ریلود نسخهٔ تازه را داخل همان worker بالا می‌آورد حتی اگر هاست تریگر ری‌استارت را نادیده بگیرد؛ apply در پس‌زمینه اجرا می‌شود و زیر تایم‌اوت هاست 503 نمی‌دهد؛ سلامت با سرو نسخهٔ هدف یا پروب fingerprint‌دار اثبات می‌شود و در غیر این صورت برگشت امن انجام می‌شود. نکته: هاپ اول از نسخه‌های قدیمی ممکن است هنوز یک Restart دستی بخواهد؛ از وقتی نسخهٔ تازه بالا بیاید آپدیت‌های بعدی خودکارند.
+- **DoT/DoH واقعاً بالا می‌آیند**: ثبت hostname بدون seq صدور، گم‌شدن acmeDomain و خالی‌بودن acme_status دیگر listenerهای 853/8443 را برای همیشه deferred نمی‌گذارند؛ دلیل دقیق آماده‌نبودن به مدیر گزارش می‌شود و هندشیک کند DoT روی شبکهٔ پرتلفات بریده نمی‌شود.
+- **اتصال راحت‌تر کاربر**: پیام ثبت IP قدم بعدی و زمان اعمال روی نود را می‌گوید و IPهای IPv4-mapped درست شناخته می‌شوند؛ تک‌DNS با خانهٔ دوم خالی سر جایش است.
+- **یکدست‌سازی هاست و سرور**: دکمه‌های گمشدهٔ پنل ربات، فیلدهای کامل ساخت کلاینت در سرور و نوشتن gateway/node در API عمومی هر دو پنل با اسکوپ nodes:write آمد؛ چند راه دور زدن اعتبارسنجی نماینده بسته شد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.90: host panel updates complete without a manual cPanel Restart (hot-reload wrapper, background apply, health proof by serving the target version or a fingerprinted probe, safe rollback; the first hop from old versions may still need one manual Restart). DoT/DoH listeners self-heal from hostname-without-issuance-seq, lost acmeDomain and empty acme_status states, report the exact not-ready reason to the admin, and tolerate slow DoT handshakes. Easier user connection: IP-register message states the next step and node apply time, IPv4-mapped addresses are canonicalized, single DNS with an empty second field is unchanged. Host/server parity: missing sales-bot panel buttons, full client-create fields on the server, and gateway/node writes in both public APIs under nodes:write. The node install command is unchanged.
+
 # RMD PANEL v1.0.89
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

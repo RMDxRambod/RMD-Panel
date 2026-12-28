@@ -52,6 +52,21 @@ const (
 	maxHTTPSConns = 512
 )
 
+// streamReadTimeout/streamWriteTimeout bound the FIRST read on a
+// stream connection (round 35) and each answer write. The DNS
+// library defaults both to 2 seconds, and on DoT that first read
+// includes the whole TLS handshake: a phone on a lossy mobile
+// path (one retransmit is ~1s of RTO) or a panel probe crossing
+// a filtered egress was cut off mid-handshake, before its first
+// query, and read as "853 refuses / short answer" while the
+// listener was healthy. Ten seconds is the order known DoT
+// servers allow a handshake; the connection caps above bound
+// what a slow-loris peer can hold with it.
+const (
+	streamReadTimeout  = 10 * time.Second
+	streamWriteTimeout = 10 * time.Second
+)
+
 // The HTTPS listener carries the same handler as the plaintext one in
 // internal/web, so its timeouts are deliberately identical — a dashboard that
 // behaves differently on 8443 than on 8080 is a trap for whoever debugs it next.
@@ -290,6 +305,8 @@ func (s *Server) start(strict bool) error {
 		Listener:      netutil.LimitListener(tcpLn, maxTCPConns),
 		Handler:       s.handler,
 		IdleTimeout:   idle(tcpIdleTimeout),
+		ReadTimeout:   streamReadTimeout,
+		WriteTimeout:  streamWriteTimeout,
 		MaxTCPQueries: -1,
 	}
 	tcpSrv := s.tcpServer
@@ -388,6 +405,8 @@ func (s *Server) startExtraBindHosts() {
 			Listener:      netutil.LimitListener(ln, maxTCPConns),
 			Handler:       s.handler,
 			IdleTimeout:   idle(tcpIdleTimeout),
+			ReadTimeout:   streamReadTimeout,
+			WriteTimeout:  streamWriteTimeout,
 			MaxTCPQueries: -1,
 		}
 		s.extraMu.Lock()
@@ -624,6 +643,8 @@ func (s *Server) startDoT() error {
 		TLSConfig:     dotCfg,
 		Handler:       s.handler.ServeWithProto("DoT"),
 		IdleTimeout:   idle(dotIdleTimeout),
+		ReadTimeout:   streamReadTimeout,
+		WriteTimeout:  streamWriteTimeout,
 		MaxTCPQueries: -1,
 	}
 	dotSrv := s.dotServer
@@ -789,6 +810,16 @@ func (s *Server) TransportsState() (bool, bool, bool) {
 	available := valid && s.certHostname != "" && (s.dohWanted || s.dotWanted)
 	return s.dohServer != nil && s.dohIsServing() && available && s.probeFreshOK(true),
 		s.dotServer != nil && s.dotIsServing() && available && s.probeFreshOK(false), available
+}
+
+// TransportPorts reports the configured DoT/DoH ports as the
+// listeners really carry them (round 35): a negative port is a
+// disabled transport, never the standard port a panel would
+// otherwise guess for an ACME-only node with no tls block.
+func (s *Server) TransportPorts() (dotPort, dohPort int) {
+	s.tlsMu.Lock()
+	defer s.tlsMu.Unlock()
+	return s.dotPort, s.dohPort
 }
 
 // SetTLSConfig installs (or replaces) the DoT/DoH certificate and
