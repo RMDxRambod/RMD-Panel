@@ -18021,6 +18021,21 @@ def _transport_enabled(gateway, key):
     return _transport_flag(value)
 
 
+# Round 28: the panel-side external probe verdict describes one
+# exact hostname + DoH/DoT port pair + enable state. Any change
+# to those zeroes the previous verdict (checked_at=0 also lets
+# the next heartbeat re-probe immediately instead of waiting out
+# the 60s gate on a verdict for the old setup).
+_EXTERNAL_PROBE_RESET_SQL = (
+    "external_dot_probe_ok=0,external_doh_probe_ok=0,"
+    "external_dot_inconclusive=0,external_doh_inconclusive=0,"
+    "external_probe_checked_at=0,external_probe_error=''")
+
+
+def _external_probe_reset_clause(changed):
+    return "," + _EXTERNAL_PROBE_RESET_SQL if changed else ""
+
+
 def _acme_issued_domain(status):
     """Domain an ACME status proves issuance for, else ''.
 
@@ -21740,7 +21755,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.77"
+PANEL_VERSION = "1.0.78"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23750,9 +23765,16 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
                   "dot-enable", "dot-disable"):
         column = "doh_enabled" if action.startswith("doh") \
             else "dot_enabled"
+        new_value = 1 if action.endswith("enable") else 0
+        # Round 28: an effective toggle change (NULL counts as
+        # on) zeroes the previous external probe verdict.
+        reset = _external_probe_reset_clause(
+            _transport_enabled(gateway, column)
+            != bool(new_value))
         conn.execute(
-            "UPDATE gateways SET %s=? WHERE id=?" % column,
-            (1 if action.endswith("enable") else 0, gateway_id))
+            "UPDATE gateways SET %s=?%s WHERE id=?"
+            % (column, reset),
+            (new_value, gateway_id))
         bump_gateway_config(conn, gateway_id, now)
         log_node_event(conn, gateway_id, action, "", req.ip, now)
         conn.commit()
@@ -23766,10 +23788,15 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
             gateway["owner_reseller_id"] or "", lang)
         if conflict:
             return _nodes_error(req, conflict)
+        # Round 28: a hostname change zeroes the previous
+        # external probe verdict (it probed the old name).
+        reset = _external_probe_reset_clause(
+            domain != normalize_domain(
+                _gateway_field(gateway, "acme_domain")))
         conn.execute(
             "UPDATE gateways SET acme_domain=?,acme_email=?,"
             "acme_seq=acme_seq+1,acme_status='requested',"
-            "acme_requested_at=? WHERE id=?",
+            "acme_requested_at=?%s WHERE id=?" % reset,
             (domain, email, now, gateway_id))
         bump_gateway_config(conn, gateway_id, now)
         log_node_event(conn, gateway_id, "acme_requested", domain,
@@ -28191,11 +28218,16 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
                   "dot-enable", "dot-disable"):
         column = "doh_enabled" if action.startswith("doh") \
             else "dot_enabled"
+        new_value = 1 if action.endswith("enable") else 0
+        # Round 28: an effective toggle change (NULL counts as
+        # on) zeroes the previous external probe verdict.
+        reset = _external_probe_reset_clause(
+            _transport_enabled(gateway, column)
+            != bool(new_value))
         cur = conn.execute(
-            "UPDATE gateways SET %s=?,updated_at=? WHERE id=? "
-            "AND owner_reseller_id=?" % column,
-            (1 if action.endswith("enable") else 0, now,
-             gateway_id, reseller["id"]))
+            "UPDATE gateways SET %s=?,updated_at=?%s WHERE id=? "
+            "AND owner_reseller_id=?" % (column, reset),
+            (new_value, now, gateway_id, reseller["id"]))
         if cur.rowcount == 0:
             return _lost()
         bump_gateway_config(conn, gateway_id, now)
@@ -28212,11 +28244,17 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
             app, conn, domain, reseller["id"], lang)
         if conflict:
             return _reseller_nodes_error(req, reseller, conflict)
+        # Round 28: a hostname change zeroes the previous
+        # external probe verdict (it probed the old name).
+        reset = _external_probe_reset_clause(
+            domain != normalize_domain(
+                _gateway_field(gateway, "acme_domain")))
         cur = conn.execute(
             "UPDATE gateways SET acme_domain=?,acme_email=?,"
             "acme_seq=acme_seq+1,acme_status='requested',"
             "acme_requested_at=?,"
-            "updated_at=? WHERE id=? AND owner_reseller_id=?",
+            "updated_at=?%s WHERE id=? AND owner_reseller_id=?"
+            % reset,
             (domain, email, now, now, gateway_id, reseller["id"]))
         if cur.rowcount == 0:
             return _lost()
@@ -30393,7 +30431,15 @@ def _sub_device_guide_html(en, primary="", secondary="",
          "نمی‌تواند گوشی تو را مجبور کند از این DNS استفاده کند؛ "
          "VPN، مرورگر با Secure DNS داخلی، برنامه‌های دارای DNS "
          "داخلی و IPv6 اپراتور یا روتر می‌توانند بعضی درخواست‌ها "
-         "را از مسیر دیگری ببرند (نشت DNS).",
+         "را از مسیر دیگری ببرند (نشت DNS). "
+         "مهم: Private DNS روی پورت 853 کار می‌کند؛ اگر شبکه یا "
+         "اپراتور تو پورت 853 را بسته باشد، Private DNS کار "
+         "نمی‌کند و اینترنت گوشی قطع می‌شود، حتی اگر نام میزبان "
+         "درست باشد. در آن حالت Private DNS را روی «خودکار» "
+         "(Automatic) برگردان و از راه جایگزین استفاده کن: DNS "
+         "ساده (عددهای DNS اصلی/فرعی بالای همین آموزش، روی "
+         "Wi-Fi/کنسول/روتر) یا DoH (آدرس DoH بالای همین آموزش "
+         "در برنامه/مرورگری که DoH قبول می‌کند).",
          "Private DNS is a whole-phone setting and applies on "
          "mobile data and Wi-Fi; it differs from numeric Wi-Fi "
          "DNS, which changes only that one Wi-Fi network. DNS "
@@ -30403,7 +30449,15 @@ def _sub_device_guide_html(en, primary="", secondary="",
          "your phone to use this DNS; a VPN, a browser with "
          "built-in Secure DNS, apps with their own DNS, and "
          "carrier/router IPv6 can send some requests another "
-         "way (DNS leak)."),
+         "way (DNS leak). Important: Private DNS runs on port "
+         "853; if your network or carrier has blocked port 853, "
+         "Private DNS will not work and the phone loses "
+         "internet even with the correct hostname. In that case "
+         "set Private DNS back to Automatic and use the "
+         "alternative instead: plain DNS (the primary/secondary "
+         "DNS numbers above, on Wi-Fi/console/router) or DoH "
+         "(the DoH URL above, in an app/browser that accepts "
+         "DoH)."),
         ("android", "گوشی اندروید (Wi-Fi)", "Android phone (Wi-Fi)",
          ["با همان Wi-Fi که بازی می‌کنی، در همین صفحه IP را ثبت کن.",
           "تنظیمات ← شبکه و اینترنت ← اینترنت ← روی شبکهٔ Wi-Fi "
@@ -33925,6 +33979,17 @@ def _external_transport_probe(host, doh_port, dot_port=853):
     a known-healthy public DoT endpoint distinguishes "node
     unreachable" from "panel egress blocked": if the control also
     fails, the verdict is inconclusive, not a failure.
+
+    Round 28: a resolve failure is a recorded dot_error/
+    doh_error, never an exception escaping the probe (the old
+    code crashed the probe thread silently and checked_at never
+    advanced). Inconclusive is reserved for network errors
+    (timeout/refused/reset/unreachable/EOF/local egress block):
+    a certificate error, an invalid answer, an HTTP error
+    or an unresolvable hostname is a definite failure even when
+    the control probe also fails. The DoT control runs on the
+    node's real dot_port, not a hardcoded 853, so egress policy
+    is tested on the port that actually matters.
     """
     import base64 as _b64
     import errno as _errno
@@ -33980,8 +34045,14 @@ def _external_transport_probe(host, doh_port, dot_port=853):
         return body
 
     def _probe_dot(name, port):
+        # Round 28: resolve inside the guard — a gaierror here
+        # used to escape the whole probe and crash silently.
+        try:
+            ips = _resolve(name)
+        except Exception as exc:
+            return exc
         last = None
-        for ip in _resolve(name):
+        for ip in ips:
             try:
                 ctx = _ssl.create_default_context()
                 ctx.set_alpn_protocols(["dot"])
@@ -33997,8 +34068,9 @@ def _external_transport_probe(host, doh_port, dot_port=853):
                             raise OSError("short DoT answer")
                         size = _struct.unpack("!H", head)[0]
                         body = _read_full(tls, size)
-                        if len(body) != size or size < 12 \
-                                or body[0:2] != query[0:2]:
+                        if len(body) != size:
+                            raise OSError("short DoT answer")
+                        if size < 12 or body[0:2] != query[0:2]:
                             raise OSError("invalid DoT answer")
                 return None
             except Exception as exc:  # try next vetted address
@@ -34006,8 +34078,12 @@ def _external_transport_probe(host, doh_port, dot_port=853):
         return last
 
     def _probe_doh(name, port):
+        try:
+            ips = _resolve(name)
+        except Exception as exc:
+            return exc
         last = None
-        for ip in _resolve(name):
+        for ip in ips:
             try:
                 ctx = _ssl.create_default_context()
                 raw = _socket.create_connection((ip, port), timeout=_timeout())
@@ -34037,6 +34113,55 @@ def _external_transport_probe(host, doh_port, dot_port=853):
         return isinstance(exc, OSError) and exc.errno in (
             _errno.EPERM, _errno.EACCES)
 
+    def _is_network_error(exc):
+        """Round 28: only transport-level failures may become
+        inconclusive. Certificate/TLS-config errors, invalid or
+        HTTP-error answers, unresolvable hostnames and refused
+        non-public addresses are definite verdicts about the
+        node/hostname, not about this panel's egress."""
+        if exc is None:
+            return False
+        # Resolve failures (gaierror, "no addresses", non-public
+        # refusal) are definite for the probed hostname.
+        if isinstance(exc, _socket.gaierror):
+            return False
+        # TLS: EOF/reset mid-handshake is a middlebox/egress
+        # symptom; certificate verification and other TLS
+        # failures prove the far end answered and is wrong.
+        if isinstance(exc, _ssl.SSLEOFError):
+            return True
+        if isinstance(exc, _ssl.SSLError):
+            return False
+        if isinstance(exc, (TimeoutError, ConnectionError)):
+            return True
+        if isinstance(exc, _http.IncompleteRead):
+            return True
+        if isinstance(exc, OSError):
+            if exc.errno in (
+                    _errno.ETIMEDOUT, _errno.ECONNREFUSED,
+                    _errno.ECONNRESET, _errno.ECONNABORTED,
+                    _errno.EHOSTUNREACH, _errno.ENETUNREACH,
+                    _errno.EPIPE, _errno.EPERM, _errno.EACCES,
+                    _errno.EADDRNOTAVAIL):
+                return True
+            # Our own transport markers: the peer (or a
+            # middlebox) closed the connection, or the overall
+            # probe deadline ran out.
+            return str(exc) in (
+                "short DoT answer",
+                "external probe deadline exceeded")
+        return False
+
+    def _control_inconclusive(control_exc):
+        """The control proves panel egress trouble only when it
+        fails at transport level too (a resolve failure of the
+        control name also means this panel cannot verify); a
+        control that answered with a TLS/HTTP error proves
+        egress works."""
+        return control_exc is not None and (
+            _is_network_error(control_exc)
+            or isinstance(control_exc, _socket.gaierror))
+
     dot_exc = _probe_dot(host, dot_port)
     if dot_exc is None:
         out["dot_ok"] = True
@@ -34045,17 +34170,21 @@ def _external_transport_probe(host, doh_port, dot_port=853):
             host, dot_port, dot_exc)
         if _local_egress_block(dot_exc):
             out["dot_inconclusive"] = True
-        else:
-            # Control: a known-healthy public DoT endpoint on the
-            # same port. If that fails too, this panel cannot
-            # verify DoT from here (shared-host egress policy).
-            control_exc = _probe_dot("dns.google", 853)
-            if control_exc is not None:
+        elif _is_network_error(dot_exc):
+            # Control: a known-healthy public DoT endpoint on
+            # the node's REAL dot_port (round 28: a hardcoded
+            # 853 control proved nothing about egress to a
+            # custom port). If that fails at transport level
+            # too, this panel cannot verify DoT from here
+            # (shared-host egress policy).
+            control_exc = _probe_dot("dns.google", dot_port)
+            if _control_inconclusive(control_exc):
                 out["dot_inconclusive"] = True
                 out["dot_error"] += (
                     " (control DoT probe also failed: %s; panel "
-                    "outbound TCP 853 appears blocked, external "
-                    "DoT verification inconclusive)" % control_exc)
+                    "outbound TCP %d appears blocked, external "
+                    "DoT verification inconclusive)"
+                    % (control_exc, dot_port))
     doh_exc = _probe_doh(host, doh_port)
     if doh_exc is None:
         out["doh_ok"] = True
@@ -34064,7 +34193,8 @@ def _external_transport_probe(host, doh_port, dot_port=853):
             host, doh_port, doh_exc)
         if _local_egress_block(doh_exc):
             out["doh_inconclusive"] = True
-        elif doh_port in (8443, 443):
+        elif _is_network_error(doh_exc) \
+                and doh_port in (8443, 443):
             # Round 27: same egress trap as DoT — shared-host
             # panels commonly cannot dial outbound 8443 either
             # (live 1.0.76: DoH answered a phone, panel probe
@@ -34072,7 +34202,7 @@ def _external_transport_probe(host, doh_port, dot_port=853):
             # public DoH endpoint; only ports it actually
             # serves count, a custom port proves nothing.
             control_exc = _probe_doh("cloudflare-dns.com", doh_port)
-            if control_exc is not None:
+            if _control_inconclusive(control_exc):
                 out["doh_inconclusive"] = True
                 out["doh_error"] += (
                     " (control DoH probe also failed: %s; panel "
@@ -34090,17 +34220,49 @@ _EXTERNAL_PROBE_SEM = threading.BoundedSemaphore(4)
 def _maybe_external_transport_probe(app, gateway, fields, now):
     transports = fields.get("transports") or {}
     host = transports.get("hostname") or ""
+    # Round 28: only an approved AND enabled gateway is probed.
+    # Heartbeats from pending/rejected/disabled gateways are
+    # recorded, but they must not spend panel egress or earn an
+    # external verdict.
+    if (_row_value(gateway, "approval_status") or "") \
+            != "approved":
+        return
+    if not _transport_flag(_row_value(gateway, "enabled")):
+        return
     # Round 26: gate on DESIRED (panel-enabled), not running —
     # running itself needs a fresh probe, so gating on it was a
     # deadlock that left the external verdict stale forever.
-    if not host or not (_row_value(gateway, "dot_enabled")
-                        or _row_value(gateway, "doh_enabled")):
+    # Round 28: _transport_enabled, so a fresh gateway whose
+    # toggles are still NULL (the panel default: on) is probed
+    # too — the raw NULL used to read as "both off" forever.
+    if not host or not (_transport_enabled(gateway, "dot_enabled")
+                        or _transport_enabled(
+                            gateway, "doh_enabled")):
         return
     if int(transports.get("cert_not_after") or 0) <= now:
         return
+    # Real ports: the heartbeat's, else the stored ones, else
+    # the defaults (a heartbeat omitting ports must not move
+    # the probe to 8443/853 when the node runs custom ports).
+    doh_port = int(fields.get("doh_port") or 0) \
+        or int(_row_value(gateway, "doh_port") or 0) or 8443
+    dot_port = int(fields.get("dot_port") or 0) \
+        or int(_row_value(gateway, "dot_port") or 0) or 853
     try:
         checked = int(gateway["external_probe_checked_at"] or 0)
     except Exception:
+        checked = 0
+    # Round 28: this heartbeat itself changed the hostname or a
+    # port — _record_gateway_report just zeroed the verdict in
+    # the DB, but this gateway row predates that write, so its
+    # recent checked_at must not suppress the re-probe.
+    stored_host = _row_value(gateway, "transports_hostname") or ""
+    stored_doh_port = int(_row_value(gateway, "doh_port") or 0) \
+        or 8443
+    stored_dot_port = int(_row_value(gateway, "dot_port") or 0) \
+        or 853
+    if host != stored_host or doh_port != stored_doh_port \
+            or dot_port != stored_dot_port:
         checked = 0
     if checked > now - 60:
         return
@@ -34111,23 +34273,42 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
         if flight_key in _EXTERNAL_PROBE_IN_FLIGHT:
             return
         _EXTERNAL_PROBE_IN_FLIGHT.add(flight_key)
-    doh_port = int(fields.get("doh_port") or 0) or 8443
-    dot_port = int(fields.get("dot_port") or 0) or 853
     # Snapshot everything the verdict depends on; a result that
     # lands after a hostname/port/enable/cert change is stale and
-    # must not resurrect ready (round 26).
+    # must not resurrect ready (round 26). Enable state is the
+    # EFFECTIVE state (NULL = on), so a NULL->1 toggle landing
+    # mid-probe does not discard a still-valid verdict.
     snapshot = (host, doh_port, dot_port,
-                _row_value(gateway, "doh_enabled"),
-                _row_value(gateway, "dot_enabled"),
+                1 if _transport_enabled(gateway, "doh_enabled")
+                else 0,
+                1 if _transport_enabled(gateway, "dot_enabled")
+                else 0,
                 int(transports.get("cert_not_after") or 0))
 
     started_at = int(now)
 
     def _run():
         try:
-            with _EXTERNAL_PROBE_SEM:
-                result = _external_transport_probe(
-                    host, doh_port, dot_port)
+            try:
+                with _EXTERNAL_PROBE_SEM:
+                    result = _external_transport_probe(
+                        host, doh_port, dot_port)
+            except Exception as exc:
+                # Round 28: never crash silently — record the
+                # failure as dot_error/doh_error and advance
+                # checked_at like any other verdict, so the
+                # panel shows why and the 60s gate still holds.
+                logger.warning(
+                    "external transport probe failed for "
+                    "gateway %s (%s): %s", gid, host, exc)
+                result = {
+                    "dot_ok": False, "doh_ok": False,
+                    "dot_error": "external DoT %s:%d: %s"
+                    % (host, dot_port, exc),
+                    "doh_error": "external DoH %s:%d: %s"
+                    % (host, doh_port, exc),
+                    "dot_inconclusive": False,
+                    "doh_inconclusive": False}
             error = "; ".join(
                 e for e in (result["dot_error"],
                             result["doh_error"]) if e)[:1024]
@@ -34144,7 +34325,10 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
                         "AND transports_hostname=? "
                         "AND COALESCE(doh_port,0) IN (0,?) "
                         "AND COALESCE(dot_port,0) IN (0,?) "
-                        "AND doh_enabled IS ? AND dot_enabled IS ? "
+                        "AND (CASE WHEN doh_enabled IS NULL THEN 1 "
+                        "WHEN doh_enabled<>0 THEN 1 ELSE 0 END)=? "
+                        "AND (CASE WHEN dot_enabled IS NULL THEN 1 "
+                        "WHEN dot_enabled<>0 THEN 1 ELSE 0 END)=? "
                         "AND COALESCE(cert_not_after,0)=? "
                         "AND external_probe_checked_at<=?",
                         (1 if result["dot_ok"] else 0,
@@ -34159,7 +34343,9 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
                 finally:
                     conn.close()
         except Exception:
-            pass
+            logger.exception(
+                "external transport probe verdict write failed "
+                "for gateway %s", gid)
         finally:
             with _EXTERNAL_PROBE_LOCK:
                 _EXTERNAL_PROBE_IN_FLIGHT.discard(flight_key)
@@ -34319,6 +34505,26 @@ def _record_gateway_report(conn, gateway, fields, now):
             probe_checked_at = now
         else:
             probe_checked_at = prev_checked
+        # Round 28: a reported hostname/port change zeroes the
+        # previous external probe verdict in the same write —
+        # it probed the old name/port pair. An omitted port
+        # (0) keeps the stored one and is not a change; a
+        # stored 0/NULL means the default port.
+        _new_host = t.get("hostname", "") or ""
+        _old_host = _row_value(
+            gateway, "transports_hostname") or ""
+        _new_doh_port = int(fields.get("doh_port") or 0)
+        _new_dot_port = int(fields.get("dot_port") or 0)
+        _old_doh_port = int(_row_value(
+            gateway, "doh_port") or 0) or 8443
+        _old_dot_port = int(_row_value(
+            gateway, "dot_port") or 0) or 853
+        _ext_reset = _external_probe_reset_clause(
+            _new_host != _old_host
+            or (_new_doh_port
+                and _new_doh_port != _old_doh_port)
+            or (_new_dot_port
+                and _new_dot_port != _old_dot_port))
         conn.execute(
             "UPDATE gateways SET doh_running=?,dot_running=?,"
             "transports_available=?,transports_error=?,"
@@ -34329,8 +34535,8 @@ def _record_gateway_report(conn, gateway, fields, now):
             "doh_port=CASE WHEN ?>0 THEN ? ELSE doh_port END,"
             "dot_port=CASE WHEN ?>0 THEN ? ELSE dot_port END,"
             "cert_not_after=COALESCE(?,cert_not_after),"
-            "acme_status=CASE WHEN ?<>'' THEN ? ELSE acme_status END "
-            "WHERE id=?",
+            "acme_status=CASE WHEN ?<>'' THEN ? ELSE acme_status END"
+            + _ext_reset + " WHERE id=?",
             (1 if t["doh_running"] else 0,
              1 if t["dot_running"] else 0,
              1 if t["available"] else 0, t["error"],
@@ -35854,12 +36060,19 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
                 "Set Private DNS provider hostname to %s (not "
                 "an IP, not the DoH URL), toggle mobile data or "
                 "airplane mode once, open a site/game, wait "
-                "about 30 seconds and test again."
+                "about 30 seconds and test again. If your "
+                "network/carrier blocks port 853, Private DNS "
+                "will not work at all: set it back to Automatic "
+                "and use plain DNS or DoH instead."
                 % guide["private_dns_hostname"] if en else
                 "نام میزبان Private DNS را روی %s بگذار (نه IP "
                 "و نه آدرس DoH)، یک بار دیتا یا حالت پرواز را "
                 "خاموش و روشن کن، یک سایت یا بازی باز کن، حدود "
-                "۳۰ ثانیه صبر کن و دوباره تست بزن."
+                "۳۰ ثانیه صبر کن و دوباره تست بزن. اگر شبکه یا "
+                "اپراتورت پورت 853 را بسته باشد، Private DNS "
+                "اصلاً کار نمی‌کند: آن را روی «خودکار» "
+                "(Automatic) برگردان و از DNS ساده یا DoH "
+                "استفاده کن."
                 % guide["private_dns_hostname"])
         else:
             next_steps.append(

@@ -1,3 +1,16 @@
+# RMD PANEL v1.0.78
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.78
+
+- **probe خارجی DoH/DoT دقیق‌تر و صادقانه‌تر شد**: «نامشخص» فقط وقتی است که خطای نود و کنترل هر دو در سطح اتصال شبکه باشند؛ خطای گواهی، TLS، HTTP، DNS یا resolve نشدن دیگر پشت inconclusive پنهان نمی‌شود. نود تازه‌ساخته روی هاست هم از همان اول probe خارجی می‌گیرد، خطای resolve ثبت و گزارش می‌شود، و تغییر hostname، پورت یا روشن/خاموش‌کردن verdict قبلی را صفر می‌کند تا ready کهنه نماند.
+- **راهنمای Private DNS و پورت 853**: اگر شبکه یا اپراتور پورت 853 را بسته باشد Private DNS اندروید کار نمی‌کند؛ راهنما صریح می‌گوید روی Automatic برگردید و از DNS ساده یا DoH استفاده کنید. probe داخلی نود برای DoT و DoH بودجهٔ زمانی جدا دارد و تغییر hostname verdict قبلی را باطل می‌کند.
+- **دور بیست‌وهشتم ممیزی**: probe خارجی فقط برای نود تأییدشده و فعال و فقط transport روشن اجرا می‌شود، کنترل DoT روی پورت واقعی نود است، و override دستی DoH با IP خصوصی یا نام LAN رد می‌شود.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.78: external DoH/DoT probing is conclusive for TLS/HTTP/DNS/resolve failures and inconclusive only for network-connect failures on both node and control; fresh host nodes get external probes from the start, resolve errors are recorded, and hostname/port/toggle changes reset stale verdicts. The Private DNS guide now states plainly that a network blocking TCP 853 breaks Android Private DNS and to fall back to plain DNS or DoH. Round 28 audit: external probes run only for approved active nodes and enabled transports, the DoT control uses the node's real port, and manual DoH overrides with private/LAN addresses are rejected. The node install command is unchanged.
+
 # RMD PANEL v1.0.77
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

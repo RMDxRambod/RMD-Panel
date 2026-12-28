@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	coredns "whiteprivatedns/internal/core/dns"
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/service"
 )
@@ -79,7 +80,69 @@ func validDoHOverride(raw string) string {
 	if err != nil || isExampleHost(u.Hostname()) {
 		return ""
 	}
+	// Round 28: a private/LAN address is not a public edge —
+	// advertising https://192.168.x.x/dns-query (or 10/8,
+	// loopback, link-local, CGNAT, ULA, a LAN-only name, or an
+	// inet_aton-encoded form clients resolve as one) hands
+	// subscribers an address only reachable inside someone's
+	// network. Only a genuinely public IP literal passes; a
+	// public hostname is unaffected.
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if ip := net.ParseIP(host); ip != nil {
+		if !coredns.IsPublicProbeIP(ip) {
+			return ""
+		}
+	} else if isLANHostname(host) || isNumericHostForm(host) {
+		return ""
+	}
 	return raw
+}
+
+// isLANHostname: names that only resolve inside a local network.
+func isLANHostname(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	for _, suffix := range []string{".localhost", ".local", ".lan", ".home", ".internal", ".intranet", ".corp"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isNumericHostForm catches inet_aton-style literals net.ParseIP
+// rejects but browsers/clients accept as IPs (2130706433,
+// 0x7f000001, 0177.0.0.1, 127.1): every label numeric or hex.
+// A real public dotted quad already parsed above; anything else
+// numeric is not a hostname we may advertise.
+func isNumericHostForm(host string) bool {
+	if host == "" {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" {
+			return false
+		}
+		if strings.HasPrefix(label, "0x") {
+			if len(label) == 2 {
+				return false
+			}
+			label = label[2:]
+			for _, r := range label {
+				if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+					return false
+				}
+			}
+			continue
+		}
+		for _, r := range label {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (ws *WebServer) publicDoHOverride() string {

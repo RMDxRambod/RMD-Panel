@@ -414,13 +414,22 @@ func (s *Server) startExtraBindHosts() {
 // SetTransportHostname records the name the DoT/DoH certificate
 // must cover. Call before Start, or with RebindTLS after a change.
 func (s *Server) SetTransportHostname(host string) {
+	host = strings.ToLower(strings.TrimSpace(host))
 	s.tlsMu.Lock()
 	changed := s.certHostname != host
 	s.certHostname = host
 	running := s.running
 	s.tlsMu.Unlock()
-	if changed && running {
-		s.kickTransportProbe()
+	if changed {
+		// Round 28: the previous verdict proved the OLD
+		// hostname; keeping it let the new name read ready
+		// until the re-probe landed (and an in-flight probe of
+		// the old name could still publish). Drop it first,
+		// then re-probe.
+		s.invalidateTransportProbe()
+		if running {
+			s.kickTransportProbe()
+		}
 	}
 }
 

@@ -28,6 +28,27 @@ func externalProbeFresh(g *database.Gateway, now int64) bool {
 	return g != nil && g.ExternalProbeCheckedAt > now-180 && g.ExternalProbeCheckedAt <= now+300
 }
 
+// externalProbePorts resolves the ports to probe externally:
+// only the ACTIVE (enabled) transport is probed (round 28) — a
+// disabled transport gets port 0, which ProbeTransportsExternal
+// skips, so it can neither waste the budget nor store a verdict
+// (ok/inconclusive) for a listener the admin turned off.
+func externalProbePorts(g *database.Gateway) (dotPort, dohPort int) {
+	if boolOrDefault(g.DoTEnabled, true) {
+		dotPort = g.DoTPort
+		if dotPort < 1 || dotPort > 65535 {
+			dotPort = 853
+		}
+	}
+	if boolOrDefault(g.DoHEnabled, true) {
+		dohPort = g.DoHPort
+		if dohPort < 1 || dohPort > 65535 {
+			dohPort = 8443
+		}
+	}
+	return dotPort, dohPort
+}
+
 func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 	if ws == nil || ws.db == nil || g == nil || isInternalGateway(g) {
 		return
@@ -47,14 +68,8 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 	}
 	externalProbeInFlight[g.ID] = true
 	externalProbeMu.Unlock()
-	dohPort := g.DoHPort
-	if dohPort < 1 || dohPort > 65535 {
-		dohPort = 8443
-	}
-	dotPort := g.DoTPort
-	if dotPort < 1 || dotPort > 65535 {
-		dotPort = 853
-	}
+	// Round 28: probe only the active transport(s).
+	dotPort, dohPort := externalProbePorts(g)
 	go func(id, host string, dotPort, dohPort int) {
 		defer func() {
 			externalProbeMu.Lock()
@@ -72,16 +87,10 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 		}
 		// Round 26: a verdict from before a port/enable/cert
 		// change is stale; do not resurrect ready with it.
-		curDoH, curDoT := cur.DoHPort, cur.DoTPort
-		if curDoH < 1 || curDoH > 65535 {
-			curDoH = 8443
-		}
-		if curDoT < 1 || curDoT > 65535 {
-			curDoT = 853
-		}
+		// externalProbePorts encodes enable+port together, so
+		// comparing its output covers both (round 28).
+		curDoT, curDoH := externalProbePorts(cur)
 		if curDoH != dohPort || curDoT != dotPort ||
-			boolOrDefault(cur.DoHEnabled, true) != boolOrDefault(g.DoHEnabled, true) ||
-			boolOrDefault(cur.DoTEnabled, true) != boolOrDefault(g.DoTEnabled, true) ||
 			cur.CertNotAfter != g.CertNotAfter {
 			return
 		}

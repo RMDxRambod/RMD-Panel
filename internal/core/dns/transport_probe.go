@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -45,6 +46,71 @@ const (
 	transportProbeFresh    = 150 * time.Second
 	transportProbeTimeout  = 4 * time.Second
 )
+
+// transportProbeLegTimeout is each leg's own budget (round 28):
+// DoT, DoH and every control leg get a separate context, so one
+// blackholed leg cannot starve the next into a false failure (or
+// a false inconclusive). A var so tests can shrink it.
+var transportProbeLegTimeout = 6 * time.Second
+
+// Probe legs are vars so round-28 regression tests can drive the
+// verdict logic deterministically without a live network.
+var (
+	probeDoTFn = probeDoT
+	probeDoHFn = probeDoH
+)
+
+// probeStage classifies where a probe leg failed (round 28).
+// Only a dial/connect failure may ever read "inconclusive" (the
+// panel's egress may be blocked); once TCP connects, a TLS, HTTP
+// or DNS failure is a conclusive verdict about the node itself,
+// even if a control probe also fails.
+type probeStage int
+
+const (
+	probeStageResolve probeStage = iota // hostname lookup / address vetting
+	probeStageDial                      // TCP connect never completed
+	probeStageTLS                       // handshake / certificate
+	probeStageHTTP                      // DoH HTTP layer
+	probeStageDNS                       // DNS question/answer over the transport
+)
+
+type probeError struct {
+	stage probeStage
+	err   error
+}
+
+func (e *probeError) Error() string { return e.err.Error() }
+func (e *probeError) Unwrap() error { return e.err }
+
+func stageErr(stage probeStage, err error) error {
+	if err == nil {
+		return nil
+	}
+	var pe *probeError
+	if errors.As(err, &pe) {
+		return err
+	}
+	return &probeError{stage: stage, err: err}
+}
+
+// isDialProbeError reports whether err is purely a TCP
+// dial/connect failure — the only inconclusive-eligible kind.
+func isDialProbeError(err error) bool {
+	var pe *probeError
+	return errors.As(err, &pe) && pe.stage == probeStageDial
+}
+
+// aggregateProbeErr folds per-address failures: any conclusive
+// (non-dial) failure wins over dial failures, because something
+// answered on at least one address and answered wrong; only when
+// every address failed to connect is the leg dial-only.
+func aggregateProbeErr(lastDial, firstConclusive error) error {
+	if firstConclusive != nil {
+		return firstConclusive
+	}
+	return lastDial
+}
 
 func (s *Server) probeSnapshot() TransportProbe {
 	s.probeMu.Lock()
@@ -90,14 +156,17 @@ func validProbeAnswer(req *dns.Msg, raw []byte) error {
 func publicProbeIPs(ctx context.Context, host string) ([]net.IP, error) {
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
 	if err != nil {
-		return nil, err
+		// Round 28: a hostname that does not resolve (or only
+		// to non-public addresses) is a conclusive node/config
+		// failure, never panel-egress inconclusive.
+		return nil, stageErr(probeStageResolve, err)
 	}
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("no addresses for %s", host)
+		return nil, stageErr(probeStageResolve, fmt.Errorf("no addresses for %s", host))
 	}
 	for _, ip := range ips {
 		if !isPublicProbeIP(ip) {
-			return nil, fmt.Errorf("refusing non-public probe address %s for %s", ip, host)
+			return nil, stageErr(probeStageResolve, fmt.Errorf("refusing non-public probe address %s for %s", ip, host))
 		}
 	}
 	if len(ips) > 8 {
@@ -105,6 +174,11 @@ func publicProbeIPs(ctx context.Context, host string) ([]net.IP, error) {
 	}
 	return ips, nil
 }
+
+// IsPublicProbeIP is the exported form for callers vetting a
+// configured public address (round 28: a private/LAN DoH override
+// must never be advertised to subscribers).
+func IsPublicProbeIP(ip net.IP) bool { return isPublicProbeIP(ip) }
 
 // isPublicProbeIP rejects every non-routable range (round 26:
 // CGNAT, TEST-NET, benchmarking, reserved/broadcast and the
@@ -154,90 +228,117 @@ func isPublicProbeIP(ip net.IP) bool {
 func probeDoT(ctx context.Context, host string, port int) error {
 	req, raw, err := probeQuery()
 	if err != nil {
-		return err
+		return stageErr(probeStageDNS, err)
 	}
 	ips, err := publicProbeIPs(ctx, host)
 	if err != nil {
 		return err
 	}
 	// Round 26: try every vetted address; a dead first A/AAAA
-	// record must not fail a healthy hostname.
-	var lastErr error
+	// record must not fail a healthy hostname. Round 28: a
+	// conclusive failure on any address outranks dial failures.
+	var lastDial, firstConclusive error
 	for _, ip := range ips {
-		if err := probeDoTAddr(ctx, host, ip, port, req, raw); err != nil {
-			lastErr = err
-			continue
+		err := probeDoTAddr(ctx, host, ip, port, req, raw)
+		if err == nil {
+			return nil
 		}
-		return nil
+		if isDialProbeError(err) {
+			lastDial = err
+		} else if firstConclusive == nil {
+			firstConclusive = err
+		}
 	}
-	return lastErr
+	return aggregateProbeErr(lastDial, firstConclusive)
 }
 
 func probeDoTAddr(ctx context.Context, host string, ip net.IP, port int, req *dns.Msg, raw []byte) error {
-	// Round 27: honor ctx — DialWithDialer ignored it, so 8
-	// blackholed addresses blew past the caller's budget and
-	// the freshness window.
-	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: transportProbeTimeout},
-		Config:    &tls.Config{ServerName: host, NextProtos: []string{alpnDoT}, MinVersion: tls.VersionTLS12},
-	}
-	rawConn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+	// Round 28: dial TCP and handshake separately so the failure
+	// stage is known — only a connect failure may read
+	// inconclusive; a TLS failure after a successful connect is
+	// conclusive. DialContext honors ctx (round 27), so
+	// blackholed addresses cannot blow past the caller's budget.
+	rawConn, err := (&net.Dialer{Timeout: transportProbeTimeout}).DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
 	if err != nil {
-		return err
+		return stageErr(probeStageDial, err)
 	}
-	conn := rawConn
-	defer conn.Close()
 	deadline := time.Now().Add(transportProbeTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	_ = conn.SetDeadline(deadline)
+	_ = rawConn.SetDeadline(deadline)
+	conn := tls.Client(rawConn, &tls.Config{ServerName: host, NextProtos: []string{alpnDoT}, MinVersion: tls.VersionTLS12})
+	if err := conn.HandshakeContext(ctx); err != nil {
+		_ = rawConn.Close()
+		return stageErr(probeStageTLS, err)
+	}
+	defer conn.Close()
 	var lenBuf [2]byte
 	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(raw)))
 	if _, err := conn.Write(append(lenBuf[:], raw...)); err != nil {
-		return err
+		return stageErr(probeStageDNS, err)
 	}
 	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-		return err
+		return stageErr(probeStageDNS, err)
 	}
 	n := int(binary.BigEndian.Uint16(lenBuf[:]))
 	if n <= 0 || n > 65535 {
-		return fmt.Errorf("invalid DoT answer length %d", n)
+		return stageErr(probeStageDNS, fmt.Errorf("invalid DoT answer length %d", n))
 	}
 	answer := make([]byte, n)
 	if _, err := io.ReadFull(conn, answer); err != nil {
-		return err
+		return stageErr(probeStageDNS, err)
 	}
-	return validProbeAnswer(req, answer)
+	if err := validProbeAnswer(req, answer); err != nil {
+		return stageErr(probeStageDNS, err)
+	}
+	return nil
 }
 
 func probeDoH(ctx context.Context, host string, port int) error {
 	req, raw, err := probeQuery()
 	if err != nil {
-		return err
+		return stageErr(probeStageDNS, err)
 	}
 	ips, err := publicProbeIPs(ctx, host)
 	if err != nil {
 		return err
 	}
-	var lastErr error
+	var lastDial, firstConclusive error
 	for _, ip := range ips {
-		if err := probeDoHAddr(ctx, host, ip, port, req, raw); err != nil {
-			lastErr = err
-			continue
+		err := probeDoHAddr(ctx, host, ip, port, req, raw)
+		if err == nil {
+			return nil
 		}
-		return nil
+		if isDialProbeError(err) {
+			lastDial = err
+		} else if firstConclusive == nil {
+			firstConclusive = err
+		}
 	}
-	return lastErr
+	return aggregateProbeErr(lastDial, firstConclusive)
 }
 
 func probeDoHAddr(ctx context.Context, host string, ip net.IP, port int, req *dns.Msg, raw []byte) error {
 	pinned := net.JoinHostPort(ip.String(), strconv.Itoa(port))
 	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return (&net.Dialer{Timeout: transportProbeTimeout}).DialContext(ctx, network, pinned)
+		// Round 28: dial + handshake by hand so a connect
+		// failure (inconclusive-eligible) is told apart from a
+		// TLS failure (conclusive); client.Do alone wraps both
+		// in the same url.Error.
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			rawConn, err := (&net.Dialer{Timeout: transportProbeTimeout}).DialContext(ctx, network, pinned)
+			if err != nil {
+				return nil, stageErr(probeStageDial, err)
+			}
+			tlsConn := tls.Client(rawConn, &tls.Config{ServerName: host, NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12})
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				_ = rawConn.Close()
+				return nil, stageErr(probeStageTLS, err)
+			}
+			return tlsConn, nil
 		},
+		ForceAttemptHTTP2: true,
 		DisableKeepAlives: true,
 	}
 	defer transport.CloseIdleConnections()
@@ -247,17 +348,21 @@ func probeDoHAddr(ctx context.Context, host string, ip net.IP, port int, req *dn
 		base64.RawURLEncoding.EncodeToString(raw)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return stageErr(probeStageHTTP, err)
 	}
 	httpReq.Header.Set("Accept", "application/dns-message")
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return err
+		var pe *probeError
+		if errors.As(err, &pe) {
+			return pe
+		}
+		return stageErr(probeStageHTTP, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
 	if err != nil {
-		return err
+		return stageErr(probeStageHTTP, err)
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		// Operator DoH token gate: TLS + HTTP reached the real
@@ -265,35 +370,49 @@ func probeDoHAddr(ctx context.Context, host string, ip net.IP, port int, req *dn
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("DoH HTTP %d", resp.StatusCode)
+		return stageErr(probeStageHTTP, fmt.Errorf("DoH HTTP %d", resp.StatusCode))
 	}
-	return validProbeAnswer(req, body)
+	if err := validProbeAnswer(req, body); err != nil {
+		return stageErr(probeStageDNS, err)
+	}
+	return nil
 }
 
 // ProbeTransportsExternal is the panel-side external probe (round 25):
 // the node probing its own public IP can hairpin locally and bypass
 // a provider firewall, so ready also needs this check from outside.
+// A port <= 0 means that transport is disabled on the node and is
+// not probed at all (round 28: only the active transport).
 func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort int) TransportProbe {
 	probe := TransportProbe{}
 	var errs []string
-	// Round 27: each leg gets its own bounded budget inside the
-	// caller's ctx, so a blackholed node leg cannot starve the
-	// control leg into a false inconclusive (expired ctx).
+	// Round 27/28: each leg gets its own bounded budget inside
+	// the caller's ctx, so a blackholed node leg cannot starve
+	// the control leg into a false inconclusive (expired ctx).
 	leg := func(fn func(context.Context) error) error {
-		lctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		lctx, cancel := context.WithTimeout(ctx, transportProbeLegTimeout)
 		defer cancel()
 		return fn(lctx)
 	}
 	if dotPort > 0 {
-		if err := leg(func(c context.Context) error { return probeDoT(c, host, dotPort) }); err != nil {
+		if err := leg(func(c context.Context) error { return probeDoTFn(c, host, dotPort) }); err != nil {
 			msg := fmt.Sprintf("external DoT %s:%d: %v", host, dotPort, err)
 			// Round 26 control probe: shared-host panels often
 			// cannot dial outbound 853 at all. If a known-healthy
 			// public DoT endpoint fails too, this panel cannot
 			// verify DoT; inconclusive, not a node failure.
-			if cerr := leg(func(c context.Context) error { return probeDoT(c, "dns.google", 853) }); cerr != nil && ctx.Err() == nil {
-				probe.DoTInconclusive = true
-				msg += fmt.Sprintf(" (control DoT probe also failed: %v; panel outbound TCP 853 appears blocked, external DoT verification inconclusive)", cerr)
+			// Round 28: only when BOTH failures are dial/connect
+			// failures — a TLS/HTTP/DNS/resolve error from the
+			// node is conclusive even if the control also fails,
+			// and a control that connected but failed TLS proves
+			// egress works. The control leg uses the SAME port
+			// as the node (custom DoT port included): egress
+			// being open on 853 says nothing about a custom port.
+			if isDialProbeError(err) {
+				if cerr := leg(func(c context.Context) error { return probeDoTFn(c, "dns.google", dotPort) }); cerr != nil && isDialProbeError(cerr) && ctx.Err() == nil {
+					probe.DoTInconclusive = true
+					msg += fmt.Sprintf(" (control DoT probe on same port also failed to connect: %v; panel outbound TCP %d appears blocked, external DoT verification inconclusive)", cerr, dotPort)
+				}
 			}
 			errs = append(errs, msg)
 		} else {
@@ -301,7 +420,7 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 		}
 	}
 	if dohPort > 0 {
-		if err := leg(func(c context.Context) error { return probeDoH(c, host, dohPort) }); err != nil {
+		if err := leg(func(c context.Context) error { return probeDoHFn(c, host, dohPort) }); err != nil {
 			msg := fmt.Sprintf("external DoH %s:%d: %v", host, dohPort, err)
 			// Round 27: same egress trap as DoT. Shared-host
 			// panels commonly cannot dial outbound 8443 either;
@@ -310,12 +429,21 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 			// ready never lit. A same-port control probe to a
 			// known-healthy public DoH endpoint distinguishes
 			// "node unreachable" from "panel egress blocked".
-			// Only ports that endpoint actually serves count:
-			// a custom port failing there proves nothing.
-			if dohPort == 8443 || dohPort == 443 {
-				if cerr := leg(func(c context.Context) error { return probeDoH(c, "cloudflare-dns.com", dohPort) }); cerr != nil && ctx.Err() == nil {
+			// Round 28: dial/connect failures only (TLS/HTTP/DNS
+			// from the node is conclusive), and a custom DoH port
+			// has no same-port control endpoint, so a connect
+			// failure there is explicitly inconclusive /
+			// not externally verifiable instead of a silent
+			// conclusive not-ready.
+			if isDialProbeError(err) && ctx.Err() == nil {
+				if dohPort == 8443 || dohPort == 443 {
+					if cerr := leg(func(c context.Context) error { return probeDoHFn(c, "cloudflare-dns.com", dohPort) }); cerr != nil && isDialProbeError(cerr) && ctx.Err() == nil {
+						probe.DoHInconclusive = true
+						msg += fmt.Sprintf(" (control DoH probe also failed to connect: %v; panel outbound TCP %d appears blocked, external DoH verification inconclusive)", cerr, dohPort)
+					}
+				} else {
 					probe.DoHInconclusive = true
-					msg += fmt.Sprintf(" (control DoH probe also failed: %v; panel outbound TCP %d appears blocked, external DoH verification inconclusive)", cerr, dohPort)
+					msg += fmt.Sprintf(" (custom DoH port %d has no same-port control endpoint; external DoH verification inconclusive, not externally verifiable from this panel)", dohPort)
 				}
 			}
 			errs = append(errs, msg)
@@ -378,15 +506,24 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 	} else if host == "" {
 		probe.Error = "no DoH/DoT hostname is configured"
 	} else {
+		// Round 28: each leg gets its own context and budget.
+		// Sharing one ctx meant a blackholed DoT leg ate the
+		// whole budget and DoH then failed on an expired ctx
+		// without ever being tried.
+		leg := func(fn func(context.Context) error) error {
+			lctx, cancel := context.WithTimeout(ctx, transportProbeLegTimeout)
+			defer cancel()
+			return fn(lctx)
+		}
 		if dotWanted && dotPort > 0 {
-			if err := probeDoT(ctx, host, dotPort); err != nil {
+			if err := leg(func(c context.Context) error { return probeDoTFn(c, host, dotPort) }); err != nil {
 				errs = append(errs, fmt.Sprintf("DoT %s:%d: %v", host, dotPort, err))
 			} else {
 				probe.DoTOK = true
 			}
 		}
 		if dohWanted && dohPort > 0 {
-			if err := probeDoH(ctx, host, dohPort); err != nil {
+			if err := leg(func(c context.Context) error { return probeDoHFn(c, host, dohPort) }); err != nil {
 				errs = append(errs, fmt.Sprintf("DoH %s:%d: %v", host, dohPort, err))
 			} else {
 				probe.DoHOK = true
@@ -427,7 +564,8 @@ func (s *Server) startTransportProbeLoop() {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				probeCtx, probeCancel := context.WithTimeout(ctx, 12*time.Second)
+				// Round 28: parent budget covers both legs' separate budgets.
+				probeCtx, probeCancel := context.WithTimeout(ctx, 2*transportProbeLegTimeout+3*time.Second)
 				s.ProbeTransports(probeCtx)
 				probeCancel()
 				timer.Reset(transportProbeInterval)
@@ -457,7 +595,7 @@ func (s *Server) KickTransportProbe() { s.kickTransportProbe() }
 func (s *Server) kickTransportProbe() {
 	go func() {
 		time.Sleep(500 * time.Millisecond)
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*transportProbeLegTimeout+3*time.Second)
 		defer cancel()
 		s.ProbeTransports(ctx)
 	}()
