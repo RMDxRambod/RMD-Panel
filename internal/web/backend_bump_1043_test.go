@@ -174,7 +174,7 @@ func TestLogicalNodeValidation(t *testing.T) {
 		t.Errorf("invalid ip create = %d, want 400", code)
 	}
 	w := postJSON(t, h, "/api/nodes/logical",
-		`{"gateway_id":"gw-val","name":"good","sni_domains":["Example.COM.","example.com"],"registered_user_ips":["198.51.100.10/24","203.0.113.10"]}`, tok)
+		`{"gateway_id":"gw-val","name":"good","sni_domains":["Example.COM.","example.com"],"registered_user_ips":["198.51.101.10/24","203.0.114.10"]}`, tok)
 	if w.Code != http.StatusOK {
 		t.Fatalf("valid create = %d %s", w.Code, w.Body.String())
 	}
@@ -182,7 +182,7 @@ func TestLogicalNodeValidation(t *testing.T) {
 	if sni, _ := body["sni_domains"].([]any); len(sni) != 1 || sni[0] != "example.com" {
 		t.Errorf("normalised sni = %v", body["sni_domains"])
 	}
-	if ips, _ := body["registered_user_ips"].([]any); len(ips) != 2 || ips[0] != "198.51.100.0/24" {
+	if ips, _ := body["registered_user_ips"].([]any); len(ips) != 2 || ips[0] != "198.51.101.0/24" {
 		t.Errorf("normalised ips = %v", body["registered_user_ips"])
 	}
 	// Edit with invalid values is refused and keeps the old ones.

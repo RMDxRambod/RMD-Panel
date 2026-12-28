@@ -109,6 +109,13 @@ type Status struct {
 	// window, their size against the cap, and what the last
 	// sweep deleted. No tenant ids or subscriber data.
 	TenantGC *TenantGCStatus `json:"tenant_gc,omitempty"`
+	// Transports is the live DoH/DoT report (round 29): the
+	// staged-update applier gates "healthy" on it (fresh
+	// internal probe verdict or a real local handshake, plus
+	// a local DNS answer). Pointer so a status file written
+	// by an older binary (field absent) is distinguishable
+	// from a current one reporting no certificate.
+	Transports *TransportReport `json:"transports,omitempty"`
 }
 
 // TenantGCStatus is the operator-visible deleted-tenant GC

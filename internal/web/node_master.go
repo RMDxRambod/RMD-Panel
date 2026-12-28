@@ -437,13 +437,18 @@ type gatewayView struct {
 	// cert + serving listener), certificate status, the exact
 	// A record to create and the Persian guide. Computed, never
 	// stored, so it cannot drift from the reported state.
-	DotHostname      string        `json:"dot_hostname,omitempty"`
-	DotReady         bool          `json:"dot_ready"`
-	DotShared        bool          `json:"dot_shared,omitempty"`
-	DotCertStatus    string        `json:"dot_cert_status,omitempty"`
-	DotCertExpiresAt int64         `json:"dot_cert_expires_at,omitempty"`
-	DotDNSRecord     *dotDNSRecord `json:"dot_dns_record,omitempty"`
-	DotGuide         string        `json:"dot_guide,omitempty"`
+	DotHostname string `json:"dot_hostname,omitempty"`
+	DotReady    bool   `json:"dot_ready"`
+	// Round 29: verification basis of dot_ready + the
+	// bilingual not-verified-from-outside warning when ready
+	// rests on an inconclusive or internal-only check.
+	DotExternalVerification string        `json:"dot_external_verification,omitempty"`
+	DotWarning              string        `json:"dot_warning,omitempty"`
+	DotShared               bool          `json:"dot_shared,omitempty"`
+	DotCertStatus           string        `json:"dot_cert_status,omitempty"`
+	DotCertExpiresAt        int64         `json:"dot_cert_expires_at,omitempty"`
+	DotDNSRecord            *dotDNSRecord `json:"dot_dns_record,omitempty"`
+	DotGuide                string        `json:"dot_guide,omitempty"`
 	// DNS pair contract (round 22): the exact Primary/Secondary
 	// delivery would hand out for this gateway and its honest
 	// state — pair | single | none. Secondary is never a
@@ -565,6 +570,21 @@ func (ws *WebServer) viewGatewayNodes(g *database.Gateway, now int64, preloaded 
 	// "running": it requires a fresh heartbeat.
 	v.DotHostname = ws.gatewayDotHostname(g)
 	v.DotReady = ws.gatewayDotReady(g, now)
+	if isInternalGateway(g) {
+		// Round 29: the internal node's dot_ready comes from
+		// the same Private DNS contract every other surface
+		// reads (internal-probe basis, probed hostname), not
+		// from the external-gateway verdict fields it lacks.
+		contract := ws.privateDNSForClient(nil)
+		v.DotReady = contract.DoTReady
+		v.DotExternalVerification = contract.ExternalVerification
+		v.DotWarning = contract.Warning
+		if v.DotHostname == "" {
+			v.DotHostname = contract.Hostname
+		}
+	} else {
+		v.DotExternalVerification, v.DotWarning = gatewayExternalVerification(g, v.DotReady)
+	}
 	v.DotShared = g.TransportShared
 	v.DotCertStatus = ws.gatewayDotCertStatus(g, now)
 	if g.CertNotAfter > 0 {
@@ -655,9 +675,31 @@ func (ws *WebServer) nodeViewsForReseller(reseller *database.Reseller) []map[str
 			entry["domain"] = g.Domain
 			entry["dot_hostname"] = ws.gatewayDotHostname(g)
 			entry["dot_ready"] = ws.gatewayDotReady(g, now)
+			if isInternalGateway(g) {
+				// Round 29: same contract source as every
+				// other surface, resolved for THIS reseller
+				// (their hostname must be the probed one).
+				contract := ws.privateDNSForClient(&database.Client{OwnerResellerID: reseller.ID})
+				entry["dot_ready"] = contract.DoTReady
+				entry["dot_external_verification"] = contract.ExternalVerification
+				entry["dot_warning"] = contract.Warning
+				if contract.Hostname != "" {
+					entry["dot_hostname"] = contract.Hostname
+				}
+				if contract.Warning != "" && contract.DoTReady {
+					entry["dot_guide"] = "Private DNS آماده است. " + contract.Warning
+				}
+			} else if verification, warning := gatewayExternalVerification(g, ws.gatewayDotReady(g, now)); verification != "" {
+				entry["dot_external_verification"] = verification
+				entry["dot_warning"] = warning
+			}
 			entry["dot_shared"] = g.TransportShared
 			entry["dot_cert_status"] = ws.gatewayDotCertStatus(g, now)
-			entry["dot_guide"] = ws.dotGuideText(g, now)
+			if !isInternalGateway(g) {
+				entry["dot_guide"] = ws.dotGuideText(g, now)
+			} else if _, set := entry["dot_guide"]; !set {
+				entry["dot_guide"] = ""
+			}
 			if host := ws.gatewayDotHostname(g); host != "" {
 				if ip := gatewayNodeIP(g); ip != "" {
 					entry["dot_dns_record"] = dotDNSRecord{Type: "A", Name: host, Value: ip}
@@ -2736,6 +2778,11 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		} else {
 			g.DoTEnabled = &enabled
 		}
+		// Round 29: a toggle invalidates every probe verdict
+		// (internal and external, both transports) — the old
+		// listener state must not keep the toggled
+		// configuration ready until the next probe lands.
+		clearGatewayProbeVerdicts(g)
 		if err := saveBump(); err != nil {
 			return nil, err
 		}
@@ -2755,6 +2802,12 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 		cleanEmail, err := validateACMEEmail(email)
 		if err != nil {
 			return nil, err
+		}
+		// Round 29: a hostname change invalidates every probe
+		// verdict (internal and external) — they proved the
+		// OLD name. Re-registering the same name keeps them.
+		if host != ws.gatewayDotHostname(g) {
+			clearGatewayProbeVerdicts(g)
 		}
 		g.ACMEDomain = host
 		g.ACMEEmail = cleanEmail
@@ -3323,12 +3376,29 @@ func normalizeLogicalRegisteredIPs(in []string) ([]string, error) {
 			if err != nil {
 				return nil, fmt.Errorf("IP/CIDR ثبت‌شده معتبر نیست: %s", raw)
 			}
-			ones, _ := network.Mask.Size()
+			ones, bits := network.Mask.Size()
+			// Round 29: a registered range authorises every
+			// source inside it, so it is capped at /24 (IPv4)
+			// and /64 (IPv6) — a /0 or a broad prefix would
+			// authorise the whole internet for this tenant.
+			minOnes := 64
+			if bits == 32 {
+				minOnes = 24
+			}
+			if ones < minOnes {
+				return nil, fmt.Errorf("بازهٔ IP ثبت‌شده بیش از حد بزرگ است (حداکثر /%d): %s", minOnes, raw)
+			}
+			if !isGlobalIP(network.IP) {
+				return nil, fmt.Errorf("IP ثبت‌شده نباید خصوصی یا رزروشده باشد: %s", raw)
+			}
 			canonical = fmt.Sprintf("%s/%d", network.IP.String(), ones)
 		} else {
 			ip := net.ParseIP(value)
 			if ip == nil {
 				return nil, fmt.Errorf("IP/CIDR ثبت‌شده معتبر نیست: %s", raw)
+			}
+			if !isGlobalIP(ip) {
+				return nil, fmt.Errorf("IP ثبت‌شده نباید خصوصی یا رزروشده باشد: %s", raw)
 			}
 			canonical = ip.String()
 		}

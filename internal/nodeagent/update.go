@@ -125,27 +125,72 @@ func validateUpdateURL(raw, wantVersion string) error {
 	return nil
 }
 
-// parseUpdateVersion parses v1.2.3 / 1.2.3 into comparable parts.
+// parseUpdateVersion parses v1.2.3 / 1.2.3 (optionally with a
+// prerelease suffix, round 29) into comparable core parts.
 func parseUpdateVersion(v string) ([3]int, bool) {
+	core, _, ok := parseUpdateVersionFull(v)
+	return core, ok
+}
+
+// parseUpdateVersionFull parses a semver-ish release version:
+// v1.2.3, 1.2.3-beta.1, 1.2.3-rc.2+build. Build metadata is
+// accepted and ignored for precedence, as semver requires.
+func parseUpdateVersionFull(v string) ([3]int, []string, bool) {
 	var out [3]int
 	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	if i := strings.IndexByte(v, '+'); i >= 0 {
+		if i == len(v)-1 {
+			return out, nil, false
+		}
+		v = v[:i]
+	}
+	var pre []string
+	if i := strings.IndexByte(v, '-'); i >= 0 {
+		pre = strings.Split(v[i+1:], ".")
+		v = v[:i]
+		for _, id := range pre {
+			if id == "" {
+				return out, nil, false
+			}
+			for _, r := range id {
+				if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '-') {
+					return out, nil, false
+				}
+			}
+		}
+	}
 	parts := strings.Split(v, ".")
 	if len(parts) != 3 {
-		return out, false
+		return out, nil, false
 	}
 	for i, p := range parts {
+		if p == "" {
+			return out, nil, false
+		}
+		for _, r := range p {
+			if r < '0' || r > '9' {
+				return out, nil, false
+			}
+		}
 		n, err := strconv.Atoi(p)
 		if err != nil || n < 0 {
-			return out, false
+			return out, nil, false
 		}
 		out[i] = n
 	}
-	return out, true
+	return out, pre, true
 }
 
+// updateVersionNewer is strict semver precedence (round 29
+// prerelease): 1.2.3-beta.1 < 1.2.3-beta.2 < 1.2.3-rc.1 <
+// 1.2.3, so anti-downgrade refuses a prerelease over its
+// release and allows the release over its prerelease.
+// Numeric prerelease identifiers compare numerically and
+// rank below alphanumeric ones; a shorter identifier list
+// ranks below a longer one it prefixes.
 func updateVersionNewer(candidate, applied string) bool {
-	c, okC := parseUpdateVersion(candidate)
-	a, okA := parseUpdateVersion(applied)
+	c, cPre, okC := parseUpdateVersionFull(candidate)
+	a, aPre, okA := parseUpdateVersionFull(applied)
 	if !okC || !okA {
 		return false
 	}
@@ -154,7 +199,32 @@ func updateVersionNewer(candidate, applied string) bool {
 			return c[i] > a[i]
 		}
 	}
-	return false
+	switch {
+	case len(cPre) == 0 && len(aPre) == 0:
+		return false
+	case len(cPre) == 0:
+		return true // release > prerelease
+	case len(aPre) == 0:
+		return false
+	}
+	for i := 0; i < len(cPre) && i < len(aPre); i++ {
+		if cPre[i] == aPre[i] {
+			continue
+		}
+		cNum, cErr := strconv.Atoi(cPre[i])
+		aNum, aErr := strconv.Atoi(aPre[i])
+		switch {
+		case cErr == nil && aErr == nil:
+			return cNum > aNum
+		case cErr == nil:
+			return false // numeric < alphanumeric
+		case aErr == nil:
+			return true
+		default:
+			return cPre[i] > aPre[i]
+		}
+	}
+	return len(cPre) > len(aPre)
 }
 
 // updateGate is the per-agent update-staging single-flight:

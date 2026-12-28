@@ -776,6 +776,15 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 	}
 	rep := TransportReport{Error: errText, CertExpiry: a.certNotAfter,
 		ACMEStatus: a.acmeStatus, Hostname: a.acmeDomain, Shared: a.multiPanel()}
+	// Desired union across panels; before the first panel
+	// directive the default is on (round 29 health gate).
+	rep.DoHEnabled, rep.DoTEnabled = true, true
+	if a.transportsKnown {
+		rep.DoHEnabled, rep.DoTEnabled = a.transportsDoH, a.transportsDoT
+	}
+	if a.cfg != nil && a.cfg.TransportsDisabled {
+		rep.DoHEnabled, rep.DoTEnabled = false, false
+	}
 	if a.dnsServer != nil {
 		rep.DoHRunning, rep.DoTRunning, rep.Available = a.dnsServer.TransportsState()
 		probe := a.dnsServer.TransportProbeState()

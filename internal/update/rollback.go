@@ -489,6 +489,66 @@ func (c *Checker) snapshotPrevious(target string) error {
 	})
 }
 
+// snapshotPreviousTx is snapshotPrevious with rollback of the
+// snapshot itself (round 29): the prior .prev binary is
+// renamed aside and the prior state remembered, so an Apply
+// that fails before the operation really starts restores
+// exactly what was there — no phantom target version, no
+// .prev silently replaced by a snapshot of an update that
+// never ran. commit drops the renamed-aside copy once the
+// operation has really started.
+func (c *Checker) snapshotPreviousTx(target string) (cleanup func() error, commit func(), err error) {
+	priorState, err := c.loadStateStrict()
+	if err != nil {
+		return nil, nil, err
+	}
+	_, statErr := os.Stat(c.statePath())
+	priorStateExists := statErr == nil
+	backupPath := c.previousBinaryPath() + ".pre-snapshot"
+	hadPrev := false
+	if _, err := os.Stat(c.previousBinaryPath()); err == nil {
+		hadPrev = true
+		_ = os.Remove(backupPath)
+		if err := os.Rename(c.previousBinaryPath(), backupPath); err != nil {
+			return nil, nil, fmt.Errorf("set aside previous snapshot: %w", err)
+		}
+	}
+	restore := func() error {
+		var first error
+		note := func(err error) {
+			if err != nil && first == nil {
+				first = err
+			}
+		}
+		if err := os.Remove(c.previousBinaryPath()); err != nil && !os.IsNotExist(err) {
+			note(err)
+		}
+		if hadPrev {
+			note(os.Rename(backupPath, c.previousBinaryPath()))
+		}
+		if priorStateExists {
+			note(c.saveState(priorState))
+		} else if err := os.Remove(c.statePath()); err != nil && !os.IsNotExist(err) {
+			note(err)
+		}
+		note(syncDir(c.installDir()))
+		return first
+	}
+	if err := c.snapshotPrevious(target); err != nil {
+		if rerr := restore(); rerr != nil {
+			return nil, nil, fmt.Errorf("%w (also restoring prior snapshot: %v)", err, rerr)
+		}
+		return nil, nil, err
+	}
+	commit = func() {
+		if hadPrev {
+			_ = os.Remove(backupPath)
+			_ = syncDir(c.installDir())
+		}
+	}
+	return restore, commit, nil
+}
+
 // RollbackAvailable reports whether a usable previous binary is on
 // disk: present, an ELF for this architecture, and — when the
 // snapshot recorded it — byte-identical to the snapshotted binary.

@@ -166,6 +166,11 @@ type RecentQuery struct {
 }
 
 type TransportReport struct {
+	// Desired state (round 29): the update health gate must
+	// tell an active transport from a switched-off one
+	// (off = exempt). Explicit false, never omitempty.
+	DoHEnabled bool   `json:"doh_enabled"`
+	DoTEnabled bool   `json:"dot_enabled"`
 	DoHRunning bool   `json:"doh_running"`
 	DoTRunning bool   `json:"dot_running"`
 	Available  bool   `json:"available"`

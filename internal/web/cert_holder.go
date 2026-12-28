@@ -172,6 +172,21 @@ func (ws *WebServer) SetTransportHooks(state func() (dohRunning, dotRunning, ava
 	ws.transportEnsure = ensure
 }
 
+// InternalProbeState is the internal node's transport probe
+// verdict as the Private DNS contract consumes it (round 29).
+type InternalProbeState struct {
+	Hostname  string
+	DoTOK     bool
+	DoHOK     bool
+	CheckedAt int64
+}
+
+// SetTransportProbeHook wires the internal node's probe state
+// (main: dns.Server.TransportProbeState).
+func (ws *WebServer) SetTransportProbeHook(fn func() InternalProbeState) {
+	ws.transportProbe = fn
+}
+
 // publishTransportCert is called after every panel/IP/dot
 // certificate apply: hot-swap already updated live handshakes via
 // the shared holder; ensure binds any listener that was deferred

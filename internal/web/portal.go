@@ -245,6 +245,8 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 		"private_dns_cert_expires_at": contract.CertExpiresAt,
 		"dot_ready":                   contract.DoTReady,
 		"doh_ready":                   contract.DoHReady,
+		"external_verification":       contract.ExternalVerification,
+		"private_dns_warning":         contract.Warning,
 		"dns_test":                    ws.dnsTestForClient(client, clientIP, contract),
 		"traffic_used_bytes":          view.TrafficUsedBytes,
 		"traffic_limit_gb":            view.TrafficLimitGB,

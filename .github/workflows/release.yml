@@ -87,11 +87,21 @@ jobs:
 
       - name: Tag must match panel version
         run: |
+          # Round 29: the tag must agree with EVERY version source
+          # in the tree, not just PANEL_VERSION -- a bump that
+          # updated app.py but left a version.json behind used to
+          # publish a release whose own metadata disagreed.
           PANEL_VERSION="$(sed -n 's/^PANEL_VERSION = "\([^"]*\)"/\1/p' panel-host/app.py | head -1)"
           [ -n "$PANEL_VERSION" ] || { echo "PANEL_VERSION empty"; exit 1; }
           TAG="${GITHUB_REF_NAME#v}"
           BASE="${TAG%%-*}"
-          [ "$BASE" = "$PANEL_VERSION" ] || { echo "tag $GITHUB_REF_NAME != panel $PANEL_VERSION"; exit 1; }
+          [ "$BASE" = "$PANEL_VERSION" ] || { echo "tag $GITHUB_REF_NAME != PANEL_VERSION $PANEL_VERSION"; exit 1; }
+          for f in version.json offline-bundle/version.json; do
+            V="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -1)"
+            [ -n "$V" ] || { echo "$f: version empty"; exit 1; }
+            [ "$BASE" = "$V" ] || { echo "tag $GITHUB_REF_NAME != $f version $V"; exit 1; }
+          done
+          echo "tag $GITHUB_REF_NAME == PANEL_VERSION == version.json == offline-bundle/version.json == $BASE"
 
       - name: Build minimal release assets
         run: |
@@ -108,8 +118,15 @@ jobs:
           sed -i "s/^RELEASE_SHA256_AMD64=.*/RELEASE_SHA256_AMD64=\"$AMD64_SHA\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
           sed -i "s/^RELEASE_SHA256_ARM64=.*/RELEASE_SHA256_ARM64=\"$ARM64_SHA\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
           sed -i "s/^RELEASE_TAG=.*/RELEASE_TAG=\"$GITHUB_REF_NAME\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
-          grep -q "^RELEASE_TAG=\"$GITHUB_REF_NAME\"" dist/install-rmd-panel.sh
-          grep -q "^RELEASE_TAG=\"$GITHUB_REF_NAME\"" dist/install-rmd-node.sh
+          # Round 29: sed exits 0 even when the pattern matched
+          # nothing (renamed variable, reformatted line), which
+          # would ship installers with a stale/empty checksum pin.
+          # Verify every pinned line landed, in both installers.
+          for f in dist/install-rmd-panel.sh dist/install-rmd-node.sh; do
+            grep -q "^RELEASE_SHA256_AMD64=\"$AMD64_SHA\"" "$f" || { echo "$f: RELEASE_SHA256_AMD64 pin missing after sed"; exit 1; }
+            grep -q "^RELEASE_SHA256_ARM64=\"$ARM64_SHA\"" "$f" || { echo "$f: RELEASE_SHA256_ARM64 pin missing after sed"; exit 1; }
+            grep -q "^RELEASE_TAG=\"$GITHUB_REF_NAME\"" "$f" || { echo "$f: RELEASE_TAG pin missing after sed"; exit 1; }
+          done
           # cPanel host package: runtime files only, no tests/screenshots.
           zip -r dist/RMD-PANEL-Host-cPanel.zip panel-host/app.py panel-host/dns_sales.py panel-host/miniapp.py panel-host/gateways.py panel-host/passenger_wsgi.py panel-host/admin_cli.py panel-host/requirements.txt panel-host/README.fa.md panel-host/BOT-README.fa.md panel-host/assets
           cd dist

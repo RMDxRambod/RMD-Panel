@@ -3,6 +3,7 @@ package nodeagent
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -41,6 +42,12 @@ type stagedUpdateApplier struct {
 	healthWait     time.Duration
 	sleep          func(time.Duration)
 	now            func() time.Time
+	// Round 29 health gate seams: localHealthProbe replaces
+	// the real local DNS/handshake checks in tests;
+	// healthRootCAs pins the CA pool for the local TLS
+	// handshake (nil = system roots, the production path).
+	localHealthProbe func(ctx context.Context, st *Status) error
+	healthRootCAs    *x509.CertPool
 }
 
 func defaultUpdateRunner(ctx context.Context, name string, args ...string) error {
@@ -426,17 +433,13 @@ func (a *stagedUpdateApplier) currentBinaryHealthy(
 	default:
 		return false
 	}
-	if expectVersion != "" {
-		want := strings.TrimPrefix(expectVersion, "v")
-		got := strings.TrimPrefix(strings.TrimSpace(st.Version), "v")
-		if i := strings.IndexByte(got, '-'); i >= 0 {
-			got = got[:i]
-		}
-		if got != want {
-			return false
-		}
+	if expectVersion != "" && !updateVersionMatchesStatus(expectVersion, st.Version) {
+		return false
 	}
-	return true
+	// Round 29: serving must be proven locally, not just
+	// reported (local DNS answer + transport handshake or
+	// fresh internal probe verdict).
+	return a.localHealthOK(ctx, st)
 }
 
 func (a *stagedUpdateApplier) restartAndCheck(ctx context.Context, since time.Time, expectVersion string) error {
@@ -448,11 +451,24 @@ func (a *stagedUpdateApplier) restartAndCheck(ctx context.Context, since time.Ti
 	}
 	deadline := a.now().Add(a.healthWait)
 	stable := 0
+	localProven := false
 	for {
 		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		activeErr := a.run(rctx, "systemctl", "is-active", "--quiet", a.unit)
 		cancel()
-		if activeErr == nil && a.statusFresh(since, expectVersion) {
+		// Round 29: the local serving proof (DNS answer +
+		// transport handshake / fresh probe verdict) runs
+		// until it passes once inside the health window;
+		// status freshness is still re-checked every round.
+		if activeErr == nil && !localProven {
+			if st, err := LoadStatus(a.cfg); err == nil &&
+				st.UpdatedAt >= since.Unix()-2 && st.StartedAt >= since.Unix()-2 {
+				hctx, hcancel := context.WithTimeout(ctx, 15*time.Second)
+				localProven = a.localHealthOK(hctx, st)
+				hcancel()
+			}
+		}
+		if activeErr == nil && localProven && a.statusFresh(since, expectVersion) {
 			stable++
 			if stable >= 3 {
 				return nil
@@ -495,17 +511,37 @@ func (a *stagedUpdateApplier) statusFresh(since time.Time, expectVersion string)
 	}
 	// Real health: the restarted process must report the expected
 	// version, proving the NEW binary runs (not a stale status).
-	if expectVersion != "" {
-		want := strings.TrimPrefix(expectVersion, "v")
-		got := strings.TrimPrefix(strings.TrimSpace(st.Version), "v")
-		if i := strings.IndexByte(got, '-'); i >= 0 {
-			got = got[:i]
-		}
-		if got != want {
-			return false
-		}
+	if expectVersion != "" && !updateVersionMatchesStatus(expectVersion, st.Version) {
+		return false
 	}
 	return true
+}
+
+// updateVersionMatchesStatus compares the directive version
+// with the status file's display version (round 29
+// prerelease): exact core+prerelease, except a release
+// directive also matches a status display carrying only a
+// channel suffix ("v1.0.79-stable" for v1.0.79). A prerelease
+// directive never matches the plain release display.
+func updateVersionMatchesStatus(expect, statusVersion string) bool {
+	want := strings.TrimPrefix(strings.TrimSpace(expect), "v")
+	got := strings.TrimPrefix(strings.TrimSpace(statusVersion), "v")
+	if i := strings.IndexByte(want, '+'); i >= 0 {
+		want = want[:i]
+	}
+	if i := strings.IndexByte(got, '+'); i >= 0 {
+		got = got[:i]
+	}
+	if want == got {
+		return true
+	}
+	if strings.Contains(want, "-") {
+		return false
+	}
+	if i := strings.IndexByte(got, '-'); i >= 0 {
+		return got[:i] == want
+	}
+	return false
 }
 
 // recordApplied remembers the newest applied release so a later

@@ -73,8 +73,12 @@ test('update-directive modal prefills, validates, and can clear', () => {
   assert.match(src, /update_version: g\.update_version \?\? ''/)
   assert.match(src, /update_url: g\.update_url \?\? ''/)
   assert.match(src, /update_sha256: g\.update_sha256 \?\? ''/)
-  // HTTPS-only URL and 64-hex SHA-256, mirroring the server rule.
-  assert.ok(src.includes('pattern: /^https:\\/\\/\\S+$/'))
+  // Round 29: version shape + official GitHub release asset URL
+  // bound to that version (mirroring the node's
+  // validateUpdateURL) and 64-hex SHA-256.
+  assert.ok(src.includes('pattern: /^v?\\d+\\.\\d+\\.\\d+$/'))
+  assert.ok(src.includes('github\\\\.com/RMDxRambod/RMD-Panel/releases/download/v'))
+  assert.ok(src.includes('rmd-panel-linux-(amd64|arm64)'))
   assert.ok(src.includes('pattern: /^[0-9a-fA-F]{64}$/'))
   assert.match(src, /gatewayAction\(updateFor, 'update-directive', \{/)
   // Clearing sends all three fields empty.

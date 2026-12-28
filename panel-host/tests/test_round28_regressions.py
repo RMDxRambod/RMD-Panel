@@ -88,17 +88,17 @@ class ExternalProbeUnitTest(unittest.TestCase):
         return out, calls
 
     def test_inconclusive_only_network_and_control_real_port(self):
-        # Round 28 (4): network failure + network control
-        # failure on the REAL dot_port -> inconclusive, and
-        # the control dialled dot_port, not hardcoded 853.
+        # Round 29: a custom dot_port has no control endpoint
+        # (dns.google serves only 853), so a network failure is
+        # explicitly inconclusive without dialling a control.
         out, calls = self._probe_with_failures(
             ConnectionRefusedError(111, "Connection refused"),
             ConnectionRefusedError(111, "Connection refused"))
         self.assertTrue(out["dot_inconclusive"], out)
         self.assertTrue(out["doh_inconclusive"], out)
-        self.assertIn(("8.8.4.4", 8853), calls)
+        self.assertNotIn(("8.8.4.4", 8853), calls)
         self.assertNotIn(("8.8.4.4", 853), calls)
-        self.assertIn("outbound TCP 8853", out["dot_error"])
+        self.assertNotIn("outbound TCP 8853", out["dot_error"])
 
         # Certificate error is definite: even with the control
         # failing at transport level it is NOT inconclusive.
@@ -117,13 +117,15 @@ class ExternalProbeUnitTest(unittest.TestCase):
             ConnectionRefusedError(111, "Connection refused"))
         self.assertFalse(out["dot_inconclusive"], out)
 
-        # Control answering with a TLS error proves egress
-        # works: a network failure on the node stays definite.
+        # Round 29: on a custom port there is no control, so a
+        # network failure is explicitly inconclusive; DoH on
+        # 8443 still uses its control and stays definite when
+        # the control answers with a TLS error.
         out, _calls = self._probe_with_failures(
             TimeoutError("timed out"),
             ssl.SSLCertVerificationError(
                 "certificate verify failed"))
-        self.assertFalse(out["dot_inconclusive"], out)
+        self.assertTrue(out["dot_inconclusive"], out)
         self.assertFalse(out["doh_inconclusive"], out)
 
 

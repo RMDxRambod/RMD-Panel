@@ -146,6 +146,16 @@ interface GatewayRow extends NodeReinstallFields, NodeBenchmarkFields {
   transports_error?: string
   firewall_ok?: boolean
   firewall_error?: string
+  // Round 29: the backend's honest ready verdicts. dot_ready is
+  // computed server-side (fresh heartbeat + valid cert + serving
+  // listener + fresh probes); the DoH twin is not in the gateway
+  // view, so its probe fields ride along for the same verdict.
+  dot_ready?: boolean
+  doh_probe_ok?: boolean
+  probe_checked_at?: number
+  external_doh_probe_ok?: boolean
+  external_doh_inconclusive?: boolean
+  external_probe_checked_at?: number
   cert_not_after?: number
   acme_domain?: string
   acme_email?: string
@@ -197,6 +207,27 @@ const graceRemainingText = (f: boolean, deadline: number): string => {
   const mins = Math.max(1, Math.ceil(secs / 60))
   return L(f, `مهلت آفلاین: حدود ${mins} دقیقه مانده`, `Offline grace: ~${mins}m left`)
 }
+
+// The one node install command (round 29): exactly what node
+// sellers already run; it must never drift from this string.
+export const NODE_INSTALL_COMMAND =
+  'curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install'
+
+// Round 29: a green DoH/DoT label means READY, not merely
+// "listener process reported running". DoT uses the backend's
+// dot_ready verdict verbatim; DoH mirrors the backend contract
+// (private_dns.go): enabled + running + valid unexpired cert +
+// fresh node probe + fresh external probe (ok or inconclusive).
+const probeFresh = (checkedAt: number | undefined, now: number) =>
+  !!checkedAt && checkedAt > now - 180 && checkedAt <= now + 300
+export const dohReady = (g: GatewayRow, now = Math.floor(Date.now() / 1000)) =>
+  g.online && g.enabled && g.doh_enabled === true && g.doh_running === true &&
+  g.transports_available === true && !g.transports_error &&
+  !!g.cert_not_after && g.cert_not_after > now &&
+  g.doh_probe_ok === true && probeFresh(g.probe_checked_at, now) &&
+  (g.external_doh_probe_ok === true || g.external_doh_inconclusive === true) &&
+  probeFresh(g.external_probe_checked_at, now)
+export const dotReady = (g: GatewayRow) => g.dot_ready === true
 
 // Controlled ACME inputs, seeded once when the row is opened (mount);
 // heartbeat refetches never wipe what is being typed.
@@ -963,14 +994,14 @@ export function Servers() {
                         aria-label={L(f, `فعال بودن DoH نود ${g.name}`, `DoH enabled on node ${g.name}`)}
                         onChange={(v) => void gatewayAction(g, v ? 'doh-enable' : 'doh-disable')} />
                       {g.doh_enabled === undefined && <Tag color="orange">{L(f, 'وضعیت DoH نامشخص است', 'DoH state unknown')}</Tag>}
-                      <Tag color={g.online && g.enabled && g.doh_enabled && g.doh_running === true && !g.transports_error ? 'green' : 'default'}>{g.doh_running === undefined ? L(f, 'اجرا نامشخص', 'Running unknown') : g.doh_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
+                      <Tag color={dohReady(g) ? 'green' : g.doh_running ? 'orange' : 'default'}>{g.doh_running === undefined ? L(f, 'اجرا نامشخص', 'Running unknown') : dohReady(g) ? L(f, 'آماده', 'Ready') : g.doh_running ? L(f, 'در حال اجرا، آماده نیست', 'Running, not ready') : L(f, 'متوقف', 'Stopped')}</Tag>
                       <span>{L(f, 'نام میزبان Private DNS (DoT):', 'Private DNS hostname (DoT):')}</span>
                       <Switch size="small" checked={g.dot_enabled === true} disabled={readOnly || rowBusy(g.id) || g.dot_enabled === undefined}
                         aria-label={L(f, `فعال بودن DoT نود ${g.name}`, `DoT enabled on node ${g.name}`)}
                         onChange={(v) => void gatewayAction(g, v ? 'dot-enable' : 'dot-disable')} />
                       {g.dot_enabled === undefined && <Tag color="orange">{L(f, 'وضعیت DoT نامشخص است', 'DoT state unknown')}</Tag>}
-                      <Tag color={g.online && g.enabled && g.dot_enabled && g.dot_running === true && !g.transports_error ? 'green' : 'default'}>{g.dot_running === undefined ? L(f, 'اجرا نامشخص', 'Running unknown') : g.dot_running ? L(f, 'در حال اجرا', 'Running') : L(f, 'متوقف', 'Stopped')}</Tag>
-                      {g.acme_domain && g.online && g.enabled && g.dot_enabled && g.dot_running === true && g.transports_available === true && !g.transports_error && (!g.cert_not_after || g.cert_not_after > Date.now() / 1000) && <Tag color="green">{g.acme_domain}</Tag>}
+                      <Tag color={dotReady(g) ? 'green' : g.dot_running ? 'orange' : 'default'}>{g.dot_running === undefined ? L(f, 'اجرا نامشخص', 'Running unknown') : dotReady(g) ? L(f, 'آماده', 'Ready') : g.dot_running ? L(f, 'در حال اجرا، آماده نیست', 'Running, not ready') : L(f, 'متوقف', 'Stopped')}</Tag>
+                      {g.acme_domain && dotReady(g) && <Tag color="green">{g.acme_domain}</Tag>}
                       {g.transports_available === false && <Tag color="orange">{L(f, 'گواهی معتبر DoH/DoT ندارد — نام میزبان Private DNS تبلیغ نمی‌شود', 'No valid DoH/DoT certificate — Private DNS hostname is not advertised')}</Tag>}
                       {g.transports_available === undefined && <Tag color="orange">{L(f, 'آمادگی DoH/DoT نامشخص است', 'DoH/DoT readiness unknown')}</Tag>}
                       {g.cert_not_after ? <Typography.Text type="secondary">{L(f, 'انقضای گواهی', 'Cert expiry')}: {fmtDate(f, new Date(g.cert_not_after * 1000))}</Typography.Text> : null}
@@ -1174,6 +1205,13 @@ export function Servers() {
             {L(f, 'کپی آدرس', 'Copy address')}
           </Button>
         </Space>
+        <Typography.Text type="secondary" style={{ display: 'block', marginTop: 12 }}>{L(f, 'دستور نصب روی سرور نود (نصاب آدرس پنل و همین کد را می‌پرسد):', 'Install command on the node server (the installer asks for the panel address and this code):')}</Typography.Text>
+        <Space wrap>
+          <Typography.Text code dir="ltr" style={{ wordBreak: 'break-all' }}>{NODE_INSTALL_COMMAND}</Typography.Text>
+          <Button size="small" onClick={async () => void ((await copyText(NODE_INSTALL_COMMAND)) ? message.success(L(f, 'کپی شد', 'Copied')) : message.error(L(f, 'کپی نشد؛ دستی انتخاب و کپی کنید', 'Copy failed; select and copy manually')))}>
+            {L(f, 'کپی دستور نصب', 'Copy install command')}
+          </Button>
+        </Space>
       </Modal>
       <Modal open={!!updateFor} width="min(760px, calc(100vw - 32px))"
         title={L(f, `آپدیت نود «${updateFor?.name ?? ''}»`, `Update node “${updateFor?.name ?? ''}”`)}
@@ -1226,15 +1264,35 @@ export function Servers() {
               if (ok) setUpdateFor(null)
             }}>
             <Form.Item name="update_version" label={L(f, 'نسخهٔ مقصد', 'Target version')}
-              rules={[{ required: true, whitespace: true, message: L(f, 'نسخه را وارد کنید', 'Enter the version') }]}>
-              <Input dir="ltr" placeholder="1.0.43" />
+              rules={[
+                { required: true, whitespace: true, message: L(f, 'نسخه را وارد کنید', 'Enter the version') },
+                // Round 29: mirror the node's own validation
+                // (parseUpdateVersion) so a directive the node
+                // would reject never leaves this form.
+                { pattern: /^v?\d+\.\d+\.\d+$/, message: L(f, 'نسخه باید به شکل 1.0.79 باشد', 'Version must look like 1.0.79') },
+              ]}>
+              <Input dir="ltr" placeholder="1.0.79" />
             </Form.Item>
-            <Form.Item name="update_url" label={L(f, 'آدرس فایل آپدیت (HTTPS)', 'Update file URL (HTTPS)')}
+            <Form.Item name="update_url" label={L(f, 'آدرس فایل آپدیت (فقط ریلیز رسمی GitHub)', 'Update file URL (official GitHub release only)')}
+              dependencies={['update_version']}
               rules={[
                 { required: true, whitespace: true, message: L(f, 'آدرس را وارد کنید', 'Enter the URL') },
-                { pattern: /^https:\/\/\S+$/, message: L(f, 'آدرس باید با https:// شروع شود', 'URL must start with https://') },
+                {
+                  // The node only ever installs official release
+                  // assets whose tag matches the directive version
+                  // (validateUpdateURL); enforce the same here.
+                  validator: (_, v: string) => {
+                    const version = String(updateForm.getFieldValue('update_version') ?? '').trim().replace(/^v/, '')
+                    const re = new RegExp(`^https://github\\.com/RMDxRambod/RMD-Panel/releases/download/v${version.replace(/\./g, '\\.')}/rmd-panel-linux-(amd64|arm64)$`)
+                    return version && re.test((v ?? '').trim())
+                      ? Promise.resolve()
+                      : Promise.reject(new Error(L(f,
+                          `آدرس باید فایل رسمی همین نسخه باشد: https://github.com/RMDxRambod/RMD-Panel/releases/download/v${version || 'X.Y.Z'}/rmd-panel-linux-amd64 (یا arm64)`,
+                          `URL must be the official asset of this version: https://github.com/RMDxRambod/RMD-Panel/releases/download/v${version || 'X.Y.Z'}/rmd-panel-linux-amd64 (or arm64)`)))
+                  },
+                },
               ]}>
-              <Input dir="ltr" placeholder="https://example.com/rmd-node-1.0.43" />
+              <Input dir="ltr" placeholder="https://github.com/RMDxRambod/RMD-Panel/releases/download/v1.0.79/rmd-panel-linux-amd64" />
             </Form.Item>
             <Form.Item name="update_sha256" label="SHA-256"
               rules={[

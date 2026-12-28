@@ -115,7 +115,7 @@ class GatewayGuideTest(unittest.TestCase):
         guide = self.guide(external_dot_probe_ok=0)
         self.assertFalse(guide["dot_ready"])
         self.assertEqual(guide["private_dns_hostname"], "")
-        guide = self.guide(external_probe_checked_at=NOW - 181)
+        guide = self.guide(external_probe_checked_at=NOW - 421)
         self.assertFalse(guide["dot_ready"])
         self.assertFalse(guide["doh_ready"])
         # Round 26: panel egress blocked (control probe failed
@@ -155,16 +155,24 @@ class GatewayGuideTest(unittest.TestCase):
         self.assertTrue(guide["doh_ready"])
 
     def test_manual_doh_override_preserved_with_status(self):
+        # Round 29: an unprobed override is never handed to
+        # buyers; only a fresh successful probe delivers it.
         guide = self.guide(
             doh_running=0,
             guide_doh_url="https://doh.manual.example.net/query")
+        self.assertEqual(guide["doh_url"], "")
+        self.assertFalse(guide["doh_ready"])
+        guide = self.guide(
+            doh_running=0,
+            guide_doh_url="https://doh.manual.example.net/query",
+            doh_override_probe_ok=1,
+            doh_override_checked_at=NOW,
+            doh_override_url="https://doh.manual.example.net/query")
         self.assertEqual(
             guide["doh_url"],
             "https://doh.manual.example.net/query")
         self.assertTrue(guide["doh_url_is_override"])
         self.assertFalse(guide["doh_ready"])
-        self.assertIn("آدرس دستی DoH ثبت شده ولی DoH هنوز آماده "
-                      "نیست", guide["doh_status"])
         # Public-resolver / private / non-https overrides drop.
         for bad in ("https://dns.google/dns-query",
                     "https://192.168.1.1/dns-query",

@@ -3455,11 +3455,13 @@ while [ "${_dl_attempt}" -lt 3 ]; do
         sleep 2
     fi
 done
-ok "دانلود تمام شد."
+# Round 29: «دانلود تمام شد» only after the checksum verdict --
+# printing it before the comparison claimed success for a file
+# that was about to be rejected.
 if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
     die "checksum فایل دانلودشده با مقدار مورد انتظار یکی نیست؛ فایل نصب نشد. دستور نصب را دوباره اجرا کنید تا نصب‌کننده و باینری از یک ریلیز بیایند."
 fi
-ok "checksum فایل درست است."
+ok "دانلود تمام شد و checksum فایل درست است."
 
 # فایل باید باینری لینوکسی همین معماری باشد.
 ELF_MAGIC="$(od -An -N4 -tx1 "${TMP_BIN}" | tr -d ' \n')"
@@ -3924,8 +3926,17 @@ if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
     fi
     if [ "${_dropin_changed}" = "1" ]; then
         info "آزادکردن پورت ۵۳ از systemd-resolved…"
-        systemctl restart systemd-resolved || warn "ری‌استارت systemd-resolved ناموفق بود؛ اگر پنل بالا نیامد پورت ۵۳ را بررسی کنید."
-        ok "پورت ۵۳ آزاد شد."
+        # Round 29: «پورت ۵۳ آزاد شد» only when the restart
+        # actually succeeded -- and, when ss is available, only
+        # once the 127.0.0.53 stub listener is really gone.
+        if ! systemctl restart systemd-resolved; then
+            warn "ری‌استارت systemd-resolved ناموفق بود؛ پورت ۵۳ هنوز آزاد نشده است. اگر پنل بالا نیامد پورت ۵۳ را بررسی کنید."
+        elif command -v ss >/dev/null 2>&1 \
+            && ss -lntu 2>/dev/null | grep -qE '127\.0\.0\.53(%[^[:space:]]*)?:53[[:space:]]'; then
+            warn "systemd-resolved ری‌استارت شد ولی stub آن (127.0.0.53:53) هنوز گوش می‌دهد؛ پورت ۵۳ آزاد نشده است. اگر پنل بالا نیامد پورت ۵۳ را بررسی کنید."
+        else
+            ok "پورت ۵۳ آزاد شد."
+        fi
     fi
 fi
 
@@ -3940,12 +3951,30 @@ case "${UFW_STATUS}" in
 esac
 if [ "${UFW_ACTIVE}" = "1" ]; then
     info "بازکردن پورت‌های لازم در فایروال (ufw)…"
-    for port in 53 80 443 853 8443 5222 5223 2099 8393 "${PANEL_PORT}"; do
-        ufw allow "${port}" >/dev/null 2>&1 || warn "بازکردن پورت ${port} در ufw ناموفق بود."
+    # Round 29: exact protocols only -- a bare `ufw allow 853`
+    # opens UDP too, which nothing here listens on. DNS is the
+    # only dual-protocol port; everything else is TCP. Count
+    # outcomes and claim success only when every rule landed.
+    _ufw_ok=0
+    _ufw_fail=0
+    _ufw_failed=""
+    for _rule in 53/tcp 53/udp 80/tcp 443/tcp 853/tcp 8443/tcp \
+            5222/tcp 5223/tcp 2099/tcp 8393/tcp "${PANEL_PORT}/tcp"; do
+        if ufw allow "${_rule}" >/dev/null 2>&1; then
+            _ufw_ok=$((_ufw_ok + 1))
+        else
+            _ufw_fail=$((_ufw_fail + 1))
+            _ufw_failed="${_ufw_failed} ${_rule}"
+            warn "بازکردن ${_rule} در ufw ناموفق بود."
+        fi
     done
-    ok "قوانین فایروال تنظیم شد."
+    if [ "${_ufw_fail}" -eq 0 ]; then
+        ok "قوانین فایروال تنظیم شد (${_ufw_ok} قانون: 53/tcp و 53/udp، بقیه فقط TCP)."
+    else
+        warn "قوانین فایروال کامل تنظیم نشد: ${_ufw_ok} قانون موفق، ${_ufw_fail} قانون ناموفق (${_ufw_failed# }). این پورت‌ها را خودتان در فایروال باز کنید: sudo ufw allow <port>/<proto>"
+    fi
 else
-    warn "فایروال ufw فعال نیست؛ اگر فایروال دیگری دارید پورت‌های 53, 80, 443, 853, 8443 و پورت پنل (${PANEL_PORT}) را خودتان باز کنید."
+    warn "فایروال ufw فعال نیست؛ اگر فایروال دیگری دارید این پورت‌ها را خودتان باز کنید: 53/tcp و 53/udp (DNS)، و فقط TCP برای 80, 443, 853, 8443, 5222, 5223, 2099, 8393 و پورت پنل (${PANEL_PORT})."
 fi
 
 # هشدار رکورد A (فقط هشدار؛ انتشار DNS ممکن است طول بکشد)

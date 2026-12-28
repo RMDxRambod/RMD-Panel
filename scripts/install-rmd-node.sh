@@ -50,7 +50,8 @@
 # این نصب‌کننده برای سرور مشترک طراحی شده است: پنل‌های دیگر، Sanaei/3x-ui،
 # Marzban، Docker، nginx و نودهای دیگر روی همان سرور می‌مانند و این اسکریپت
 # به هیچ‌کدام دست نمی‌زند؛ هیچ سرویس دیگری stop/restart/kill نمی‌شود،
-# فایروال flush/تغییر نمی‌کند، Docker prune و تغییر سراسری کرنل ندارد و کانفیگ
+# فایروال flush نمی‌شود و جز قانون ورودی TCP پورت‌های DoT/DoH خود نود
+# تغییری نمی‌کند، Docker prune و تغییر سراسری کرنل ندارد و کانفیگ
 # یا فایل دیگران تغییر/حذف نمی‌شود. preflight و dry-run فقط‌خواندنی‌اند و
 # تعارض پورت قبل از هر تغییری و قبل از مصرف کد، نصب را متوقف می‌کند.
 #
@@ -61,7 +62,10 @@
 # نصب دوباره idempotent است و rollback فقط فایل‌های خودش را برمی‌گرداند.
 # هیچ آدرس سرور مرکزی و هیچ credential/کد خامی چاپ نمی‌شود.
 #
-# فایروال دست نمی‌خورد؛ بازکردن 53/80/443 روی همان IP با خودتان است.
+# فایروال: نصاب فقط ورودی TCP پورت‌های DoT/DoH فعال (پیش‌فرض 853 و
+# 8443) را در فایروال همین سرور باز می‌کند (بدون flush و بدون تغییر
+# سیاست)؛ اگر DoT/DoH خاموش باشد هیچ قانونی دست نمی‌خورد. بازکردن
+# 53/80/443 روی همان IP و فایروال ارائه‌دهنده با خودتان است.
 # راهنمای کامل: docs/RMD-NODE-INSTALLER-FA.md
 # ==============================================================================
 
@@ -160,6 +164,11 @@ IP_SOURCE=""
 DOMAIN_SOURCE=""
 INSTANCE_ID=""
 CERT_READY=0
+# Round 29: the honest firewall outcome of THIS run, filled by
+# the ensure-firewall step and repeated in the final summary:
+# opened | none | failed | disabled | fake | "" (never ran).
+FW_OUTCOME=""
+FW_PORTS=""
 JOIN_STATE="not-joined"
 # reinstall: همان مسیر نصب درجا روی نمونهٔ موجود، با این تفاوت‌ها که
 # نمونه خودکار پیدا می‌شود، هیچ کد/پنل تازه‌ای گرفته یا اتصال تازه‌ای
@@ -415,8 +424,9 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
 کد از پرسش مخفی، RMD_NODE_JOIN_CODE یا --join-code-file گرفته می‌شود
 (RMD_NODE_JOIN_TOKEN نام قدیمی و سازگار است)، فقط در join-code_file
 همان اتصال (0600) می‌نشیند، بعد از اتصال پاک می‌شود و هیچ‌جا چاپ
-نمی‌شود. فایروال دست نمی‌خورد؛ 53 (UDP/TCP) و 80 و 443 را فقط روی IP
-نود خودتان باز کنید. اجرای دوبارهٔ install با همان نام، آپدیت درجا و
+نمی‌شود. در فایروال همین سرور فقط ورودی TCP پورت‌های DoT/DoH فعال
+(پیش‌فرض 853 و 8443) باز می‌شود و اگر خاموش باشند قانونی دست
+نمی‌خورد؛ 53 (UDP/TCP) و 80 و 443 را فقط روی IP نود خودتان باز کنید. اجرای دوبارهٔ install با همان نام، آپدیت درجا و
 امن است و اتصال‌های دیگر را حفظ می‌کند؛ برای تعمیر نود نصب‌شده بدون
 کد و بدون دست‌خوردن زمان باقی‌مانده، reinstall همان کار را با پیدا
 کردن خودکار نمونه و بررسی صریح حفظ هویت انجام می‌دهد.
@@ -5385,13 +5395,50 @@ EOF_REINSTALL_DISK
     # persisted and reported to the panel, and the public probe
     # keeps ready honest.
     if [ "${DISABLE_EXTRA}" = "1" ]; then
-        info "DoT/DoH خاموش است؛ فایروال دست نخورد."
+        FW_OUTCOME="disabled"
+        info "پورت‌های اضافه خاموش‌اند؛ هیچ پورتی برای DoT/DoH لازم نبود و فایروال دست نخورد."
     elif [ "${FAKE_ROOT}" = "1" ]; then
-        info "fake-root: بازکردن فایروال برای TCP 853/8443 در تست اجرا نمی‌شود."
-    elif "${INST_DIR}/bin/rmd-node" node ensure-firewall -config "${INST_CONFIG}"; then
-        ok "فایروال برای DoT/DoH باز شد: ورودی TCP 853 و 8443 (فقط همین دو پورت)."
+        FW_OUTCOME="fake"
+        info "fake-root: بازکردن فایروال برای DoT/DoH در تست اجرا نمی‌شود."
     else
-        warn "بازکردن فایروال برای TCP 853/8443 ناموفق بود؛ نود نصب شد ولی DoT/DoH تا بازشدن این دو پورت در فایروال سرور/ارائه‌دهنده از بیرون وصل نمی‌شود. علت دقیق در پنل (نودها ← عملیات) دیده می‌شود."
+        # Round 29: report the ports that were ACTUALLY needed
+        # and opened, from the status the binary just persisted
+        # (firewall-status.json: ok/ports/backends/checked_at) --
+        # not a hardcoded 853/8443 claim. A run where both
+        # transports are off needs no port at all and says so.
+        _fw_started="$(date +%s)"
+        if "${INST_DIR}/bin/rmd-node" node ensure-firewall -config "${INST_CONFIG}"; then
+            _fw_rc=0
+        else
+            _fw_rc=1
+        fi
+        _fw_status_file="$(instance_data_fs_dir)/firewall-status.json"
+        _fw_json=""
+        [ -f "${_fw_status_file}" ] && _fw_json="$(cat "${_fw_status_file}" 2>/dev/null || true)"
+        _fw_checked="$(printf '%s' "${_fw_json}" | sed -n 's/.*"checked_at"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' | head -n 1)"
+        case "${_fw_checked}" in ''|*[!0-9]*) _fw_checked=0 ;; esac
+        if [ "${_fw_checked}" -lt $((_fw_started - 5)) ]; then
+            # Stale or missing status: the binary did not record
+            # this run, so claim nothing beyond its exit code.
+            _fw_json=""
+        fi
+        FW_PORTS="$(printf '%s' "${_fw_json}" | sed -n 's/.*"ports"[[:space:]]*:[[:space:]]*\[\([0-9,[:space:]]*\)\].*/\1/p' | head -n 1 | tr -d '[:space:]' | sed 's/,/ و /g')"
+        if [ "${_fw_rc}" -ne 0 ]; then
+            FW_OUTCOME="failed"
+            warn "بازکردن فایروال برای DoT/DoH${FW_PORTS:+ (TCP ${FW_PORTS})} ناموفق بود؛ نود نصب شد ولی DoT/DoH تا بازشدن پورت‌هایش در فایروال سرور/ارائه‌دهنده از بیرون وصل نمی‌شود. علت دقیق در پنل (نودها ← عملیات) دیده می‌شود."
+        elif [ -n "${_fw_json}" ] && [ -z "${FW_PORTS}" ]; then
+            FW_OUTCOME="none"
+            info "هیچ پورتی برای DoT/DoH لازم نبود (هر دو خاموش‌اند)؛ فایروال دست نخورد."
+        elif printf '%s' "${_fw_json}" | grep -q 'no input chain'; then
+            FW_OUTCOME="none"
+            info "فایروال این سرور ورودی را فیلتر نمی‌کند؛ برای DoT/DoH (TCP ${FW_PORTS}) قانونی لازم نبود و چیزی تغییر نکرد."
+        elif [ -n "${FW_PORTS}" ]; then
+            FW_OUTCOME="opened"
+            ok "فایروال برای DoT/DoH باز شد: فقط ورودی TCP ${FW_PORTS}."
+        else
+            FW_OUTCOME="opened"
+            ok "فایروال برای DoT/DoH بررسی و باز شد (پورت‌های فعال همین نود؛ جزئیات در پنل: نودها ← عملیات)."
+        fi
     fi
     local should_start=0
     if node_joined || [ "${have_code}" = "1" ] || join_code_stored; then
@@ -5674,7 +5721,7 @@ EOF_REINSTALL_DISK
     if [ "${DISABLE_EXTRA}" = "1" ]; then
         info "  پورت‌های اضافه خاموش‌اند؛ بعد از تأیید فقط 53/80/443 گرفته می‌شود."
     elif [ "${CERT_READY}" = "1" ]; then
-        info "  پورت‌های اضافهٔ همین IP بعد از تأیید: 853 (DoT)، 8443 (DoH)، 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ نصاب فقط ورودی TCP 853 و 8443 را در فایروال باز می‌کند و بقیه را فقط bind می‌کند. برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
+        info "  پورت‌های اضافهٔ همین IP بعد از تأیید: 853 (DoT)، 8443 (DoH)، 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ نصاب در فایروال فقط ورودی TCP پورت‌های DoT/DoH فعال را باز می‌کند (نتیجه‌اش پایین آمده) و بقیه را فقط bind می‌کند. برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
     else
         info "  DoT/DoH خاموش است؛ پورت‌های بازی همین IP بعد از تأیید: 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
     fi
@@ -5706,7 +5753,21 @@ EOF_REINSTALL_DISK
             print_join_state "${JOIN_STATE}" "${NAME}"
         fi
     fi
-    info "  نصب‌کننده فقط ورودی TCP 853 و 8443 را برای DoT/DoH در فایروال باز کرد (بدون flush و بدون تغییر سیاست و پورت اضافه)؛ پورت‌های 53 (UDP/TCP) و 80 و 443 روی IP ${BIND_IP} و فایروال ارائه‌دهنده با خودتان است و پورت مدیریتی ورودی وجود ندارد."
+    # Round 29: the summary repeats THIS run's real firewall
+    # outcome; it used to claim 853/8443 were opened even when
+    # extra ports were off or the opening had failed.
+    case "${FW_OUTCOME}" in
+        opened)
+            info "  نصب‌کننده فقط ورودی TCP ${FW_PORTS:-پورت‌های DoT/DoH فعال} را برای DoT/DoH در فایروال باز کرد (بدون flush و بدون تغییر سیاست و پورت اضافه)؛ پورت‌های 53 (UDP/TCP) و 80 و 443 روی IP ${BIND_IP} و فایروال ارائه‌دهنده با خودتان است و پورت مدیریتی ورودی وجود ندارد." ;;
+        none|disabled)
+            info "  برای DoT/DoH هیچ پورتی در فایروال لازم نبود و قانونی تغییر نکرد؛ پورت‌های 53 (UDP/TCP) و 80 و 443 روی IP ${BIND_IP} و فایروال ارائه‌دهنده با خودتان است و پورت مدیریتی ورودی وجود ندارد." ;;
+        failed)
+            warn "  بازکردن فایروال برای DoT/DoH${FW_PORTS:+ (TCP ${FW_PORTS})} ناموفق بود و هنوز باز نشده است؛ علت در پنل (نودها ← عملیات). پورت‌های 53 (UDP/TCP) و 80 و 443 روی IP ${BIND_IP} و فایروال ارائه‌دهنده هم با خودتان است و پورت مدیریتی ورودی وجود ندارد." ;;
+        fake)
+            info "  fake-root: فایروال در تست دست نخورد؛ پورت‌های 53 (UDP/TCP) و 80 و 443 روی IP ${BIND_IP} با خودتان است." ;;
+        *)
+            info "  وضعیت بازشدن فایروال DoT/DoH در این اجرا ثبت نشد؛ در پنل (نودها ← عملیات) بررسی کنید. پورت‌های 53 (UDP/TCP) و 80 و 443 روی IP ${BIND_IP} و فایروال ارائه‌دهنده با خودتان است." ;;
+    esac
     info "  وضعیت: bash install-rmd-node.sh status --name ${NAME} | مصرف: bash install-rmd-node.sh usage (لیست شماره‌دار) | لاگ: bash install-rmd-node.sh logs --name ${NAME}"
     info "  سرویس‌های دیگر این سرور دست‌نخورده ماندند."
 }

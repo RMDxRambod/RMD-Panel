@@ -1329,7 +1329,48 @@ for path in sys.argv[1:]:
         esac
       done || true
 }
-update_all() {
+# Round 29: numeric dotted-version comparison for the update
+# downgrade guard. Prints -1/0/1 (a<b, a=b, a>b); unparsable
+# input prints nothing so the caller can decide honestly.
+version_cmp() { # version_cmp <a> <b>
+  local a="${1#v}" b="${2#v}" i x y
+  local -a pa pb
+  IFS=. read -r -a pa <<< "$a"
+  IFS=. read -r -a pb <<< "$b"
+  [ "${#pa[@]}" -eq 3 ] && [ "${#pb[@]}" -eq 3 ] || return 0
+  for i in 0 1 2; do
+    case "${pa[$i]}" in ''|*[!0-9]*) return 0 ;; esac
+    case "${pb[$i]}" in ''|*[!0-9]*) return 0 ;; esac
+    x=$((10#${pa[$i]})); y=$((10#${pb[$i]}))
+    if [ "$x" -lt "$y" ]; then echo -1; return 0; fi
+    if [ "$x" -gt "$y" ]; then echo 1; return 0; fi
+  done
+  echo 0
+}
+# The installed panel version: the binary's own -version first
+# (authoritative), then the version.json beside it.
+current_panel_version() {
+  local v=""
+  if [ -x "$PANEL_DIR/rmd-panel" ]; then
+    v=$("$PANEL_DIR/rmd-panel" -version 2>/dev/null \
+      | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+    v="${v#v}"
+  fi
+  if [ -z "$v" ] && [ -f "$PANEL_DIR/version.json" ]; then
+    v=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][0-9.]*\)".*/\1/p' \
+      "$PANEL_DIR/version.json" | head -n 1)
+  fi
+  case "$v" in [0-9]*.[0-9]*.[0-9]*) printf '%s' "$v" ;; esac
+}
+update_all() { # update_all [--allow-downgrade]
+  local allow_downgrade=0
+  case "${1:-}" in
+    "") : ;;
+    --allow-downgrade) allow_downgrade=1 ;;
+    *)
+      echo "گزینهٔ نامعتبر برای update: $1 (فقط --allow-downgrade)" >&2
+      return 1 ;;
+  esac
   acquire_cli_lock
   local tmp rc=0
   tmp=$(mktemp -d) || return 1
@@ -1353,6 +1394,30 @@ update_all() {
       rm -rf "$tmp"
       return 1 ;;
   esac
+  # Round 29: never silently downgrade. "latest" can point
+  # below the installed build (a pulled release, a stale
+  # mirror); installing it over a newer panel loses fixes and
+  # can break the database schema. Only the explicit
+  # --allow-downgrade flag may do that.
+  local current="" cmp=""
+  current=$(current_panel_version)
+  if [ -n "$current" ]; then
+    cmp=$(version_cmp "$version" "$current")
+    if [ "$cmp" = "-1" ] && [ "$allow_downgrade" != "1" ]; then
+      echo "آپدیت متوقف شد: نسخهٔ نصب‌شده $current از آخرین ریلیز ($version) جدیدتر است و downgrade خودکار انجام نمی‌شود؛ چیزی تغییر نکرد. اگر واقعاً برگشت به $version را می‌خواهید: rmd update --allow-downgrade" >&2
+      rm -rf "$tmp"
+      return 1
+    fi
+    if [ "$cmp" = "0" ]; then
+      # Same version: a reinstall is a legitimate repair path.
+      echo "پنل روی همین نسخه است ($current)؛ نصب مجدد همان ریلیز برای تعمیر ادامه پیدا می‌کند."
+    fi
+    if [ "$cmp" = "-1" ]; then
+      echo "هشدار: با --allow-downgrade از $current به $version برمی‌گردید." >&2
+    fi
+  else
+    echo "نسخهٔ فعلی پنل خوانده نشد؛ مقایسهٔ downgrade ممکن نیست و آپدیت به $version ادامه پیدا می‌کند." >&2
+  fi
   base="https://github.com/RMDxRambod/RMD-Panel/releases/download/$tag"
   if ! curl -fsSL --connect-timeout 15 --max-time 120 --max-filesize 1048576 --proto '=https' \
       "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" 2>/dev/null; then
@@ -1573,14 +1638,14 @@ case "${1:-menu}" in
   restart) svc restart rmd-panel ;;
   logs|log) logs ;;
   info|show-info) show_info ;;
-  update) update_all ;;
+  update) shift; update_all "$@" ;;
   backup) backup ;;
   reset-password) if read -r -s -p "رمز تازه: " p; then echo; reset_password "$p"; else echo "لغو شد." >&2; exit 1; fi ;;
   port) set_port "${2:?پورت را بدهید}" ;;
   domain) set_domain_mode domain "${2:?دامنه را بدهید}" ;;
   ip) set_domain_mode ip ;;
   uninstall) uninstall ;;
-  help|-h|--help) echo "rmd [status|start|stop|restart|logs|info|update|backup|reset-password|port N|domain D|ip|uninstall]" ;;
+  help|-h|--help) echo "rmd [status|start|stop|restart|logs|info|update [--allow-downgrade]|backup|reset-password|port N|domain D|ip|uninstall]" ;;
   menu)
     while true; do
       echo; echo "=== مدیریت RMD PANEL ==="; status_all

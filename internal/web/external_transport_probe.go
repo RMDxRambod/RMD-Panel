@@ -2,6 +2,8 @@ package web
 
 import (
 	"context"
+	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,15 +19,30 @@ import (
 var externalProbeMu sync.Mutex
 var externalProbeInFlight = map[string]bool{}
 
+// probeFreshWindow is how long a probe verdict stays fresh
+// (round 29: 180 -> 420s; with the 60s probe cadence and the
+// two-failure hysteresis a 180s window flapped ready on one
+// slow or lost probe cycle).
+const probeFreshWindow = 420
+
 // probeFreshAt is the two-sided freshness window (round 26): a
 // node clock running ahead must not keep a stale probe "fresh"
 // for the size of the skew.
 func probeFreshAt(checkedAt, now int64) bool {
-	return checkedAt > now-180 && checkedAt <= now+300
+	return checkedAt > now-probeFreshWindow && checkedAt <= now+300
 }
 
 func externalProbeFresh(g *database.Gateway, now int64) bool {
-	return g != nil && g.ExternalProbeCheckedAt > now-180 && g.ExternalProbeCheckedAt <= now+300
+	return g != nil && probeFreshAt(g.ExternalProbeCheckedAt, now)
+}
+
+// externalProbeThrottled reports whether the last external
+// probe is recent enough to skip a new one. Round 29: a
+// CheckedAt far in the future (> now+300) is invalid, not
+// "fresh forever" — it must not throttle reprobing until the
+// wall clock catches up with a corrupt/skewed stamp.
+func externalProbeThrottled(checkedAt, now int64) bool {
+	return checkedAt > now-60 && checkedAt <= now+300
 }
 
 // externalProbePorts resolves the ports to probe externally:
@@ -49,16 +66,93 @@ func externalProbePorts(g *database.Gateway) (dotPort, dohPort int) {
 	return dotPort, dohPort
 }
 
+// externalProbeHostRegistered is the round-29 SSRF guard on the
+// probe target name: the panel only ever probes the hostname
+// registered for THIS gateway (its ACME domain or the shared
+// transport hostname the node reported) — never a name that
+// merely arrived in some other field.
+func externalProbeHostRegistered(g *database.Gateway, host string) bool {
+	if g == nil || host == "" {
+		return false
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	for _, registered := range []string{g.ACMEDomain, g.TransportHostname} {
+		if name, err := normalizeResellerSubDomain(registered); err == nil && name != "" && name == host {
+			return true
+		}
+	}
+	return false
+}
+
+// applyExternalProbeVerdict folds one external probe run into
+// the stored gateway verdict with round-29 hysteresis, per
+// probed transport (port > 0):
+//   - success or inconclusive: verdict stored, streak reset;
+//   - conclusive NETWORK failure against a previously
+//     positive verdict: failures 1-2 keep the verdict, the
+//     3rd drops it;
+//   - hard failure (resolve/TLS/certificate/HTTP/DNS, or a
+//     refused sensitive port): drops immediately.
+//
+// An unprobed (disabled) transport is left untouched here;
+// toggling a transport clears every verdict field instead
+// (clearGatewayProbeVerdicts).
+func applyExternalProbeVerdict(cur *database.Gateway, probe coredns.TransportProbe, dotPort, dohPort int) {
+	merge := func(prevOK, prevInconclusive bool, prevStreak int,
+		ok, inconclusive, networkFailure bool) (bool, bool, int) {
+		switch {
+		case ok || inconclusive:
+			return ok, inconclusive, 0
+		case networkFailure && (prevOK || prevInconclusive):
+			streak := prevStreak + 1
+			if streak <= 2 {
+				return prevOK, prevInconclusive, streak
+			}
+			return false, false, streak
+		default:
+			return false, false, 0
+		}
+	}
+	if dotPort > 0 {
+		cur.ExternalDoTProbeOK, cur.ExternalDoTInconclusive, cur.ExternalDoTFailStreak =
+			merge(cur.ExternalDoTProbeOK, cur.ExternalDoTInconclusive, cur.ExternalDoTFailStreak,
+				probe.DoTOK, probe.DoTInconclusive, probe.DoTNetworkFailure)
+	}
+	if dohPort > 0 {
+		cur.ExternalDoHProbeOK, cur.ExternalDoHInconclusive, cur.ExternalDoHFailStreak =
+			merge(cur.ExternalDoHProbeOK, cur.ExternalDoHInconclusive, cur.ExternalDoHFailStreak,
+				probe.DoHOK, probe.DoHInconclusive, probe.DoHNetworkFailure)
+	}
+	cur.ExternalProbeCheckedAt = probe.CheckedAt
+	cur.ExternalProbeError = capNodeString(probe.Error, nodeReportErrorCap)
+}
+
+// clearGatewayProbeVerdicts zeroes every internal and external
+// probe verdict field (round 29): a hostname change or a
+// DoH/DoT toggle must not let the old listener's verdict keep
+// the new configuration "ready" until the next probe lands.
+func clearGatewayProbeVerdicts(g *database.Gateway) {
+	if g == nil {
+		return
+	}
+	g.DoHProbeOK, g.DoTProbeOK = false, false
+	g.ProbeCheckedAt, g.ProbeError = 0, ""
+	g.ExternalDoHProbeOK, g.ExternalDoTProbeOK = false, false
+	g.ExternalDoHInconclusive, g.ExternalDoTInconclusive = false, false
+	g.ExternalDoHFailStreak, g.ExternalDoTFailStreak = 0, 0
+	g.ExternalProbeCheckedAt, g.ExternalProbeError = 0, ""
+}
+
 func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 	if ws == nil || ws.db == nil || g == nil || isInternalGateway(g) {
 		return
 	}
 	host := ws.gatewayDotHostname(g)
 	now := time.Now().Unix()
-	if host == "" || g.CertNotAfter <= now || (!boolOrDefault(g.DoTEnabled, true) && !boolOrDefault(g.DoHEnabled, true)) { // round 26: desired, not running (running needs the probe: deadlock)
+	if host == "" || !externalProbeHostRegistered(g, host) || g.CertNotAfter <= now || (!boolOrDefault(g.DoTEnabled, true) && !boolOrDefault(g.DoHEnabled, true)) { // round 26: desired, not running (running needs the probe: deadlock)
 		return
 	}
-	if g.ExternalProbeCheckedAt > now-60 {
+	if externalProbeThrottled(g.ExternalProbeCheckedAt, now) {
 		return
 	}
 	externalProbeMu.Lock()
@@ -82,7 +176,8 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 		gatewayMu.Lock()
 		defer gatewayMu.Unlock()
 		cur, err := ws.db.GetGateway(id)
-		if err != nil || cur == nil || ws.gatewayDotHostname(cur) != host {
+		if err != nil || cur == nil || ws.gatewayDotHostname(cur) != host ||
+			!externalProbeHostRegistered(cur, host) {
 			return
 		}
 		// Round 26: a verdict from before a port/enable/cert
@@ -94,12 +189,12 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 			cur.CertNotAfter != g.CertNotAfter {
 			return
 		}
-		cur.ExternalDoTProbeOK = probe.DoTOK
-		cur.ExternalDoHProbeOK = probe.DoHOK
-		cur.ExternalDoTInconclusive = probe.DoTInconclusive
-		cur.ExternalDoHInconclusive = probe.DoHInconclusive
-		cur.ExternalProbeCheckedAt = probe.CheckedAt
-		cur.ExternalProbeError = capNodeString(probe.Error, nodeReportErrorCap)
-		_ = ws.db.SaveGateway(*cur)
+		applyExternalProbeVerdict(cur, probe, dotPort, dohPort)
+		if err := ws.db.SaveGateway(*cur); err != nil {
+			// Round 29: a swallowed save error left the panel
+			// believing a verdict was stored while ready
+			// silently aged out; at least leave a trace.
+			log.Printf("[Node] external transport probe verdict for gateway %s could not be saved: %v", id, err)
+		}
 	}(g.ID, host, dotPort, dohPort)
 }

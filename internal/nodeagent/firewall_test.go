@@ -75,8 +75,11 @@ func TestFirewallUFWActiveOpensExactPorts(t *testing.T) {
 			t.Fatalf("missing %q in calls:\n%s", want, joined)
 		}
 	}
-	if strings.Contains(joined, "iptables") {
-		t.Fatalf("raw iptables touched beside active ufw:\n%s", joined)
+	// Round 29: every active backend is applied — raw
+	// iptables beside active ufw is checked/applied too, not
+	// skipped on the first manager's success.
+	if !strings.Contains(joined, "iptables --wait 5 -I INPUT 1 -p tcp --dport 853") {
+		t.Fatalf("raw iptables not applied beside active ufw:\n%s", joined)
 	}
 	if st := cfg.loadFirewallStatus(); !st.OK || len(st.Ports) != 2 {
 		t.Fatalf("status not persisted ok: %+v", st)

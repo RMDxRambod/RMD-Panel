@@ -114,7 +114,13 @@ func (ws *WebServer) dotGuideText(g *database.Gateway, now int64) string {
 		return "برای Private DNS یک hostname جدا از دامنهٔ اشتراک انتخاب کنید (مثلاً dot.example.com)، برای آن رکورد A به IP همین نود بسازید و بعد همین‌جا ثبتش کنید؛ صدور و تمدید گواهی و فعال‌سازی DoT روی خود نود انجام می‌شود و به دسترسی مستقیم به سرور نود نیاز نیست."
 	}
 	if ws.gatewayDotReady(g, now) {
-		return fmt.Sprintf("Private DNS آماده است: hostname مشترک این نود «%s» است و مشتری‌ها همین نام را در تنظیمات Private DNS وارد می‌کنند.", host)
+		guide := fmt.Sprintf("Private DNS آماده است: hostname مشترک این نود «%s» است و مشتری‌ها همین نام را در تنظیمات Private DNS وارد می‌کنند.", host)
+		if _, warning := gatewayExternalVerification(g, true); warning != "" {
+			// Round 29: ready on an inconclusive external
+			// check must say it is not verified from outside.
+			guide += " " + warning
+		}
+		return guide
 	}
 	record := "رکورد A آن را به IP همین نود اشاره دهید"
 	if ip != "" {

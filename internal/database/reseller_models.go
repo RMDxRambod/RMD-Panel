@@ -345,12 +345,21 @@ type Gateway struct {
 	// Round 26: panel egress blocked (control probe failed too);
 	// external verification inconclusive, ready rests on the
 	// node's fresh probe with a warning.
-	ExternalDoHInconclusive bool   `json:"external_doh_inconclusive,omitempty"`
-	ExternalDoTInconclusive bool   `json:"external_dot_inconclusive,omitempty"`
-	FirewallOK              bool   `json:"firewall_ok,omitempty"`
-	FirewallError           string `json:"firewall_error,omitempty"`
-	DoHPort                 int    `json:"doh_port,omitempty"`
-	DoTPort                 int    `json:"dot_port,omitempty"`
+	ExternalDoHInconclusive bool `json:"external_doh_inconclusive,omitempty"`
+	ExternalDoTInconclusive bool `json:"external_dot_inconclusive,omitempty"`
+	// Round 29 hysteresis: consecutive conclusive NETWORK
+	// failures of the external probe held against a positive
+	// verdict (1-2 keep ready, the 3rd drops it; success or
+	// inconclusive resets, TLS/certificate/DNS drops at
+	// once). Migration: gateways are JSON records in bbolt,
+	// so records written before this field decode with a
+	// zero streak — no backfill needed or possible.
+	ExternalDoHFailStreak int    `json:"external_doh_fail_streak,omitempty"`
+	ExternalDoTFailStreak int    `json:"external_dot_fail_streak,omitempty"`
+	FirewallOK            bool   `json:"firewall_ok,omitempty"`
+	FirewallError         string `json:"firewall_error,omitempty"`
+	DoHPort               int    `json:"doh_port,omitempty"`
+	DoTPort               int    `json:"dot_port,omitempty"`
 	// RecentQueriesJSON is the node's last heartbeat query-log batch
 	// (admin-only display; never sent to resellers or buyers).
 	RecentQueriesJSON string `json:"recent_queries_json,omitempty"`

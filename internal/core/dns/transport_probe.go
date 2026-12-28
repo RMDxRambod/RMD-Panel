@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,8 +39,104 @@ type TransportProbe struct {
 	// probe with an explicit warning, not a false not-ready.
 	DoHInconclusive bool
 	DoTInconclusive bool
-	CheckedAt       int64
-	Error           string
+	// Round 29 hysteresis: a conclusive NETWORK failure (TCP
+	// dial/connect refused or timed out, with the control leg
+	// proving panel egress works) is distinguished from a hard
+	// failure (resolve/TLS/certificate/HTTP/DNS). Only the
+	// network kind is held against a previously positive
+	// verdict for up to two consecutive failures; a hard
+	// failure drops ready immediately.
+	DoHNetworkFailure bool
+	DoTNetworkFailure bool
+	// Consecutive conclusive network failures held by the
+	// hysteresis (internal probe state; the panel mirrors the
+	// same counters on the gateway record).
+	DoHFailStreak int
+	DoTFailStreak int
+	// Hostname is the name this verdict actually probed
+	// (round 29): a ready verdict for one name must never be
+	// advertised for another (reseller hostname on the
+	// internal node).
+	Hostname  string
+	CheckedAt int64
+	Error     string
+}
+
+// probeFailStreakLimit is how many consecutive conclusive
+// network failures a previously positive verdict survives
+// (round 29): failures 1 and 2 keep the verdict, the 3rd
+// drops it. A success or an inconclusive verdict resets the
+// streak; a hard failure drops immediately regardless.
+const probeFailStreakLimit = 2
+
+// mergeProbeHysteresis folds one fresh probe run into the
+// previous verdict (round 29, internal node probe). Only a
+// wanted transport participates; an unwanted one is cleared.
+func mergeProbeHysteresis(prev, next TransportProbe, dotWanted, dohWanted bool) TransportProbe {
+	if prev.Hostname != "" && next.Hostname != "" && prev.Hostname != next.Hostname {
+		// A verdict for another name holds nothing here.
+		prev = TransportProbe{}
+	}
+	merge := func(prevOK, prevInconclusive bool, prevStreak int,
+		ok, inconclusive, networkFailure *bool, streak *int) {
+		switch {
+		case *ok || *inconclusive:
+			*streak = 0
+		case *networkFailure && (prevOK || prevInconclusive):
+			*streak = prevStreak + 1
+			if *streak <= probeFailStreakLimit {
+				// Hold the previous positive verdict through
+				// a transient network failure.
+				*ok, *inconclusive = prevOK, prevInconclusive
+			} else {
+				*ok, *inconclusive = false, false
+			}
+		default:
+			// Hard failure (resolve/TLS/cert/HTTP/DNS), or a
+			// network failure with no positive verdict to
+			// hold: drops immediately, streak exhausted.
+			*ok, *inconclusive, *streak = false, false, 0
+		}
+	}
+	if dotWanted {
+		merge(prev.DoTOK, prev.DoTInconclusive, prev.DoTFailStreak,
+			&next.DoTOK, &next.DoTInconclusive, &next.DoTNetworkFailure, &next.DoTFailStreak)
+	} else {
+		next.DoTOK, next.DoTInconclusive, next.DoTNetworkFailure, next.DoTFailStreak = false, false, false, 0
+	}
+	if dohWanted {
+		merge(prev.DoHOK, prev.DoHInconclusive, prev.DoHFailStreak,
+			&next.DoHOK, &next.DoHInconclusive, &next.DoHNetworkFailure, &next.DoHFailStreak)
+	} else {
+		next.DoHOK, next.DoHInconclusive, next.DoHNetworkFailure, next.DoHFailStreak = false, false, false, 0
+	}
+	return next
+}
+
+// sensitiveProbePorts are ports a transport probe must never
+// dial (round 29 SSRF guard): even a registered gateway port
+// may not turn the panel/node probe into a scanner for admin
+// services on the resolved address. Standard 443/853 and a
+// registered custom port >= 1024 outside this set stay
+// allowed (custom DoT/DoH ports are a real feature).
+var sensitiveProbePorts = map[int]bool{
+	22: true, 23: true, 25: true, 53: true, 110: true,
+	135: true, 139: true, 143: true, 445: true, 993: true,
+	995: true, 1433: true, 1521: true, 1723: true,
+	2049: true, 3306: true, 3389: true, 5432: true,
+	5900: true, 6379: true, 9200: true, 11211: true,
+	27017: true,
+}
+
+func probePortAllowed(port int) bool {
+	if port < 1 || port > 65535 || sensitiveProbePorts[port] {
+		return false
+	}
+	// Privileged ports: only the standard transport ports.
+	if port < 1024 && port != 443 && port != 853 {
+		return false
+	}
+	return true
 }
 
 const (
@@ -251,20 +348,42 @@ func isPublicProbeIP(ip net.IP) bool {
 		}
 		return true
 	}
-	// IPv6: documentation, discard-only, deprecated site-local.
-	if len(ip) == net.IPv6len {
-		if ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8 {
-			return false
-		}
-		if ip[0] == 0x01 && ip[1] == 0x00 && ip[2] == 0 && ip[3] == 0 {
-			return false
-		}
-		if ip[0] == 0xfe && ip[1]&0xc0 == 0xc0 {
+	// IPv6 special-purpose ranges (round 29 completed the
+	// list): translation/tunnelling ranges that embed an IPv4
+	// address (NAT64/Teredo/6to4 can embed a private one and
+	// turn the probe into an SSRF oracle), ORCHID, deprecated
+	// site-local fec0::/10, documentation, discard-only,
+	// benchmarking and SRv6 SIDs.
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	for _, p := range nonPublicProbePrefixes {
+		if p.Contains(addr.Unmap()) {
 			return false
 		}
 	}
 	return true
 }
+
+var nonPublicProbePrefixes = func() []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range []string{
+		"64:ff9b::/96", "64:ff9b:1::/48", // NAT64
+		"100::/64",     // discard-only
+		"2001::/32",    // Teredo
+		"2001:2::/48",  // benchmarking
+		"2001:10::/28", // ORCHID (deprecated)
+		"2001:20::/28", // ORCHIDv2
+		"2001:db8::/32",
+		"2002::/16", // 6to4
+		"5f00::/16", // SRv6 SIDs
+		"fec0::/10", // site-local (deprecated)
+	} {
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	return out
+}()
 
 func probeDoT(ctx context.Context, host string, port int) error {
 	req, raw, err := probeQuery()
@@ -425,7 +544,7 @@ func probeDoHAddr(ctx context.Context, host string, ip net.IP, port int, req *dn
 // A port <= 0 means that transport is disabled on the node and is
 // not probed at all (round 28: only the active transport).
 func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort int) TransportProbe {
-	probe := TransportProbe{}
+	probe := TransportProbe{Hostname: strings.ToLower(strings.TrimSpace(host))}
 	var errs []string
 	// Round 27/28: each leg gets its own bounded budget inside
 	// the caller's ctx, so a blackholed node leg cannot starve
@@ -435,7 +554,12 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 		defer cancel()
 		return fn(lctx)
 	}
-	if dotPort > 0 {
+	if dotPort > 0 && !probePortAllowed(dotPort) {
+		// Round 29 SSRF guard: never dial a sensitive port,
+		// even one registered on the gateway. Hard failure:
+		// ready drops, no hysteresis, no inconclusive.
+		errs = append(errs, fmt.Sprintf("external DoT %s:%d: refusing to probe a sensitive/non-transport port", host, dotPort))
+	} else if dotPort > 0 {
 		if err := leg(func(c context.Context) error { return getProbeDoT()(c, host, dotPort) }); err != nil {
 			msg := fmt.Sprintf("external DoT %s:%d: %v", host, dotPort, err)
 			// Round 26 control probe: shared-host panels often
@@ -453,6 +577,11 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 				if cerr := leg(func(c context.Context) error { return getProbeDoT()(c, "dns.google", dotPort) }); cerr != nil && isDialProbeError(cerr) && ctx.Err() == nil {
 					probe.DoTInconclusive = true
 					msg += fmt.Sprintf(" (control DoT probe on same port also failed to connect: %v; panel outbound TCP %d appears blocked, external DoT verification inconclusive)", cerr, dotPort)
+				} else {
+					// Round 29: conclusive network failure
+					// (egress proven by the control leg) —
+					// hysteresis-eligible, unlike TLS/DNS.
+					probe.DoTNetworkFailure = true
 				}
 			}
 			errs = append(errs, msg)
@@ -460,7 +589,9 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 			probe.DoTOK = true
 		}
 	}
-	if dohPort > 0 {
+	if dohPort > 0 && !probePortAllowed(dohPort) {
+		errs = append(errs, fmt.Sprintf("external DoH %s:%d: refusing to probe a sensitive/non-transport port", host, dohPort))
+	} else if dohPort > 0 {
 		if err := leg(func(c context.Context) error { return getProbeDoH()(c, host, dohPort) }); err != nil {
 			msg := fmt.Sprintf("external DoH %s:%d: %v", host, dohPort, err)
 			// Round 27: same egress trap as DoT. Shared-host
@@ -485,6 +616,10 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 				} else {
 					probe.DoHInconclusive = true
 					msg += fmt.Sprintf(" (custom DoH port %d has no same-port control endpoint; external DoH verification inconclusive, not externally verifiable from this panel)", dohPort)
+				}
+				if !probe.DoHInconclusive {
+					// Round 29: conclusive network failure.
+					probe.DoHNetworkFailure = true
 				}
 			}
 			errs = append(errs, msg)
@@ -522,9 +657,13 @@ func (s *Server) invalidateOneTransportProbe(doh bool) {
 	if doh {
 		s.probe.DoHOK = false
 		s.probe.DoHInconclusive = false
+		s.probe.DoHNetworkFailure = false
+		s.probe.DoHFailStreak = 0
 	} else {
 		s.probe.DoTOK = false
 		s.probe.DoTInconclusive = false
+		s.probe.DoTNetworkFailure = false
+		s.probe.DoTFailStreak = 0
 	}
 	s.probeMu.Unlock()
 }
@@ -540,7 +679,7 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 	running := s.running
 	s.tlsMu.Unlock()
 
-	probe := TransportProbe{}
+	probe := TransportProbe{Hostname: host}
 	var errs []string
 	if !running {
 		probe.Error = "DNS server is not running"
@@ -556,15 +695,24 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 			defer cancel()
 			return fn(lctx)
 		}
-		if dotWanted && dotPort > 0 {
+		if dotWanted && dotPort > 0 && !probePortAllowed(dotPort) {
+			errs = append(errs, fmt.Sprintf("DoT %s:%d: refusing to probe a sensitive/non-transport port", host, dotPort))
+		} else if dotWanted && dotPort > 0 {
 			if err := leg(func(c context.Context) error { return getProbeDoT()(c, host, dotPort) }); err != nil {
+				// Round 29: dial/connect failure is the
+				// hysteresis-eligible network kind;
+				// resolve/TLS/certificate/DNS is hard.
+				probe.DoTNetworkFailure = isDialProbeError(err)
 				errs = append(errs, fmt.Sprintf("DoT %s:%d: %v", host, dotPort, err))
 			} else {
 				probe.DoTOK = true
 			}
 		}
-		if dohWanted && dohPort > 0 {
+		if dohWanted && dohPort > 0 && !probePortAllowed(dohPort) {
+			errs = append(errs, fmt.Sprintf("DoH %s:%d: refusing to probe a sensitive/non-transport port", host, dohPort))
+		} else if dohWanted && dohPort > 0 {
 			if err := leg(func(c context.Context) error { return getProbeDoH()(c, host, dohPort) }); err != nil {
+				probe.DoHNetworkFailure = isDialProbeError(err)
 				errs = append(errs, fmt.Sprintf("DoH %s:%d: %v", host, dohPort, err))
 			} else {
 				probe.DoHOK = true
@@ -581,6 +729,11 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 	// result describes a listener that no longer exists.
 	if s.probeGen.Load() == gen {
 		s.probeMu.Lock()
+		// Round 29 hysteresis against the stored verdict:
+		// a transient conclusive network failure does not
+		// flap ready; the third consecutive one drops it,
+		// and a hard failure drops it at once.
+		probe = mergeProbeHysteresis(s.probe, probe, dotWanted, dohWanted)
 		s.probe = probe
 		s.probeMu.Unlock()
 	}

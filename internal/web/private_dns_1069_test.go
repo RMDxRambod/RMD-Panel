@@ -28,6 +28,11 @@ func seedReadyTransport(t *testing.T, ws *WebServer, host string) {
 		ws.SetCertHolder(holder)
 	}
 	ws.SetTransportHooks(func() (bool, bool, bool) { return true, true, true }, func(string) error { return nil })
+	// Round 29: the internal probe verdict names the probed
+	// hostname; only that name may read ready.
+	ws.SetTransportProbeHook(func() InternalProbeState {
+		return InternalProbeState{Hostname: host, DoTOK: true, DoHOK: true, CheckedAt: time.Now().Unix()}
+	})
 }
 
 func TestPrivateDNSContractReadyAndNotReady(t *testing.T) {

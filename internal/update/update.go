@@ -40,7 +40,7 @@ var (
 
 const (
 	maxAPIBody    = 2 << 20
-	maxScriptSize = 256 << 10
+	maxScriptSize = 1 << 20 // round 29: installer outgrew 256KiB
 	maxNotes      = 4000
 	// The real install layout (install-rmd-panel.sh): binary and
 	// service are rmd-panel under /opt/rmd-panel. The old
@@ -360,9 +360,22 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 	// Keep the previous binary for panel rollback. A snapshot
 	// failure must abort BEFORE anything changes: proceeding
 	// without a rollback copy while claiming one exists is how
-	// a bad update becomes unrecoverable.
-	if err := c.snapshotPrevious(tag); err != nil {
+	// a bad update becomes unrecoverable. Round 29: the
+	// snapshot is transactional — if Apply then fails before
+	// the operation really starts (helper request, download,
+	// systemd-run), the prior .prev/state are restored, so a
+	// failed attempt never leaves a phantom target/rollback
+	// state behind. (Moving the snapshot after the start
+	// would race the installer replacing the binary.)
+	snapshotCleanup, snapshotCommit, err := c.snapshotPreviousTx(tag)
+	if err != nil {
 		return fmt.Errorf("update: could not snapshot current binary for rollback: %w", err)
+	}
+	fail := func(err error) error {
+		if cerr := snapshotCleanup(); cerr != nil {
+			return fmt.Errorf("%w (also restoring pre-update snapshot state: %v)", err, cerr)
+		}
+		return err
 	}
 	if c.helperAvailable() {
 		// Standard non-root install: hand the request to the
@@ -372,19 +385,20 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 		// release SHA256SUMS.txt and runs it; the request
 		// file carries nothing but the validated tag.
 		if err := c.writeUpdateRequest("update", tag); err != nil {
-			return err
+			return fail(err)
 		}
 		started = true
+		snapshotCommit()
 		return nil
 	}
 	dir, err := os.MkdirTemp("", "wpdns-update-")
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	script := filepath.Join(dir, "install-rmd-panel.sh")
 	if err := c.fetchVerified(ctx, tag, script); err != nil {
 		_ = os.RemoveAll(dir)
-		return err
+		return fail(err)
 	}
 	// --collect removes the unit afterwards; a still-running unit of the same
 	// name makes systemd-run fail, which is the cross-process guard.
@@ -394,9 +408,10 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 		"bash", script)
 	if err != nil {
 		_ = os.RemoveAll(dir)
-		return fmt.Errorf("update: could not start the updater: %w", err)
+		return fail(fmt.Errorf("update: could not start the updater: %w", err))
 	}
 	started = true
+	snapshotCommit()
 	return nil
 }
 

@@ -197,6 +197,11 @@ type WebServer struct {
 	// listener hooks (cert_holder.go SetTransportHooks).
 	transportState  func() (dohRunning, dotRunning, available bool)
 	transportEnsure func(host string) error
+	// transportProbe is the internal node's own probe verdict
+	// (round 29): which hostname it actually probed, so a
+	// reseller hostname that was never probed is not declared
+	// ready on the internal node.
+	transportProbe func() InternalProbeState
 
 	// totpReplay makes validated TOTP codes single-use across every gated
 	// endpoint (login included) — one observed code must not authorise every
@@ -1805,6 +1810,8 @@ func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"private_dns_cert_expires_at": contract.CertExpiresAt,
 		"dot_ready":                   contract.DoTReady,
 		"doh_ready":                   contract.DoHReady,
+		"external_verification":       contract.ExternalVerification,
+		"private_dns_warning":         contract.Warning,
 		"dns_primary":                 dnsPrimary,
 		"dns_secondary":               dnsSecondary,
 		"dns_pair_status":             dnsPairStatus(dnsPrimary, dnsSecondary),

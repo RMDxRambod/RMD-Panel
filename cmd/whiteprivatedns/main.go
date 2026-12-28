@@ -930,6 +930,11 @@ func main() {
 	if dotHolder != nil {
 		dnsServer.SetDOTCertSource(dotHolder)
 	}
+	webServer.SetTransportProbeHook(func() internalWeb.InternalProbeState {
+		p := dnsServer.TransportProbeState()
+		return internalWeb.InternalProbeState{
+			Hostname: p.Hostname, DoTOK: p.DoTOK, DoHOK: p.DoHOK, CheckedAt: p.CheckedAt}
+	})
 	webServer.SetTransportHooks(dnsServer.TransportsState, func(host string) error {
 		if host != "" {
 			dnsServer.SetTransportHostname(host)

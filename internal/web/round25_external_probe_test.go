@@ -28,7 +28,7 @@ func TestRound25ExternalProbeGatesReady(t *testing.T) {
 	if !ws.gatewayDotReady(gw, now) {
 		t.Fatal("not ready with fresh external probe")
 	}
-	gw.ExternalProbeCheckedAt = now - 181
+	gw.ExternalProbeCheckedAt = now - 421 // round 29: freshness window is 420s
 	if ws.gatewayDotReady(gw, now) {
 		t.Fatal("ready with stale external probe")
 	}

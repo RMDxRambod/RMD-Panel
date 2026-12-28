@@ -41,6 +41,43 @@ type privateDNSContract struct {
 	DoTReady      bool   `json:"dot_ready"`
 	DoHReady      bool   `json:"doh_ready"`
 	DoHURL        string `json:"doh_url"`
+	// Round 29: how readiness was verified, said out loud.
+	// "verified" = the panel's external probe proved it;
+	// "inconclusive" = ready rests on an inconclusive
+	// external check; "internal_probe_only" = the internal
+	// node's own probe. The latter two carry Warning: ready
+	// is NOT verified from outside.
+	ExternalVerification string `json:"external_verification,omitempty"`
+	Warning              string `json:"private_dns_warning,omitempty"`
+}
+
+// Bilingual ready-but-unverified warnings (round 29). Every
+// surface that can say "ready" on an inconclusive or
+// internal-only basis must carry one of these verbatim.
+const (
+	warningInconclusiveFA = "هشدار: آماده‌بودن بر پایهٔ بررسی نامشخص (inconclusive) است و از بیرون تأیید نشده است؛ ممکن است از شبکهٔ مشتری وصل نشود."
+	warningInconclusiveEN = "Warning: readiness is based on an inconclusive external check and is not verified from outside; it may not connect from the customer's network."
+	warningInternalOnlyFA = "هشدار: آماده‌بودن بر پایهٔ probe داخلی همین سرور است و از بیرون تأیید نشده است؛ ممکن است از شبکهٔ مشتری وصل نشود."
+	warningInternalOnlyEN = "Warning: readiness is based on this server's internal probe only and is not verified from outside; it may not connect from the customer's network."
+)
+
+func inconclusiveWarning() string { return warningInconclusiveFA + " " + warningInconclusiveEN }
+func internalOnlyWarning() string { return warningInternalOnlyFA + " " + warningInternalOnlyEN }
+
+// gatewayExternalVerification classifies a gateway's ready
+// basis for the reseller/admin views (round 29): the same
+// verdict the contract reports, from the same stored fields.
+func gatewayExternalVerification(g *database.Gateway, dotReady bool) (string, string) {
+	if g == nil || !dotReady {
+		return "", ""
+	}
+	if g.ExternalDoTProbeOK {
+		return "verified", ""
+	}
+	if g.ExternalDoTInconclusive {
+		return "inconclusive", inconclusiveWarning()
+	}
+	return "", ""
 }
 
 func (ws *WebServer) dohPort() int {
@@ -236,6 +273,16 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 		}
 		out.DoTReady = certValid && boolOrDefault(g.DoTEnabled, true) && g.DoTRunning && g.DoTProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix()) && (g.ExternalDoTProbeOK || g.ExternalDoTInconclusive) && externalProbeFresh(g, time.Now().Unix())
 		out.DoHReady = certValid && boolOrDefault(g.DoHEnabled, true) && g.DoHRunning && g.DoHProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix()) && (g.ExternalDoHProbeOK || g.ExternalDoHInconclusive) && externalProbeFresh(g, time.Now().Unix())
+		// Round 29: ready on an inconclusive external check
+		// says so explicitly, in the contract itself.
+		switch {
+		case (out.DoTReady && !g.ExternalDoTProbeOK && g.ExternalDoTInconclusive) ||
+			(out.DoHReady && !g.ExternalDoHProbeOK && g.ExternalDoHInconclusive):
+			out.ExternalVerification = "inconclusive"
+			out.Warning = inconclusiveWarning()
+		case out.DoTReady || out.DoHReady:
+			out.ExternalVerification = "verified"
+		}
 		if certValid && !out.DoTReady && !out.DoHReady {
 			out.CertStatus = service.CertStatusListenerDown
 		}
@@ -327,7 +374,35 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 	}
 	out.DoTReady = certValid && dotRunning && ipHost == ""
 	out.DoHReady = certValid && dohRunning
-	if certValid && !dohRunning && !dotRunning {
+	// Round 29: the internal node's ready rests on its own
+	// probe of ONE hostname. A different name — above all a
+	// reseller's hostname on the internal node — was never
+	// probed and must not be declared ready on that verdict.
+	if ipHost == "" && ws.transportProbe != nil {
+		probe := ws.transportProbe()
+		if !strings.EqualFold(strings.TrimSpace(probe.Hostname), host) ||
+			!probeFreshAt(probe.CheckedAt, time.Now().Unix()) {
+			out.DoTReady, out.DoHReady = false, false
+		} else {
+			if !probe.DoTOK {
+				out.DoTReady = false
+			}
+			if !probe.DoHOK {
+				out.DoHReady = false
+			}
+		}
+	} else if ipHost == "" && resellerOwned {
+		// No probe hook wired: a reseller hostname's readiness
+		// is unproven, so it is not declared ready.
+		out.DoTReady, out.DoHReady = false, false
+	}
+	if out.DoTReady || out.DoHReady {
+		// Internal ready is internal-probe-only by
+		// construction: say it is not verified from outside.
+		out.ExternalVerification = "internal_probe_only"
+		out.Warning = internalOnlyWarning()
+	}
+	if certValid && !out.DoTReady && !out.DoHReady {
 		out.CertStatus = service.CertStatusListenerDown
 	}
 	if out.DoTReady {
@@ -368,18 +443,25 @@ type dnsTestResult struct {
 	DoTReady        bool   `json:"dot_ready"`
 	DoHReady        bool   `json:"doh_ready"`
 	CertStatus      string `json:"cert_status"`
-	Scope           string `json:"scope"` // always "last_query_only"
+	// Round 29: same verification basis + warning as the
+	// contract, so the connection test cannot read as
+	// externally proven when it is not.
+	ExternalVerification string `json:"external_verification,omitempty"`
+	Warning              string `json:"private_dns_warning,omitempty"`
+	Scope                string `json:"scope"` // always "last_query_only"
 }
 
 func (ws *WebServer) dnsTestForClient(client *database.Client, currentIP string, contract privateDNSContract) dnsTestResult {
 	out := dnsTestResult{
-		CurrentIP:       currentIP,
-		IPRegistered:    portalIPBound(client.AllowedIPs, currentIP),
-		PrivateDNSReady: contract.Ready,
-		DoTReady:        contract.DoTReady,
-		DoHReady:        contract.DoHReady,
-		CertStatus:      contract.CertStatus,
-		Scope:           "last_query_only",
+		CurrentIP:            currentIP,
+		IPRegistered:         portalIPBound(client.AllowedIPs, currentIP),
+		PrivateDNSReady:      contract.Ready,
+		DoTReady:             contract.DoTReady,
+		DoHReady:             contract.DoHReady,
+		CertStatus:           contract.CertStatus,
+		ExternalVerification: contract.ExternalVerification,
+		Warning:              contract.Warning,
+		Scope:                "last_query_only",
 	}
 	ips := append([]string{currentIP}, client.AllowedIPs...)
 	var best service.LastSeenQuery

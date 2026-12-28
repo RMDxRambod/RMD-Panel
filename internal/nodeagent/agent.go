@@ -2192,6 +2192,10 @@ func (a *Agent) snapshotStatusLocked() *statusSnapshot {
 		gc := a.tenantGC
 		st.TenantGC = &gc
 	}
+	// Round 29: the update health gate reads the transport
+	// verdict from the status file.
+	transports := a.transportReportLocked()
+	st.Transports = &transports
 	snap.st = st
 	return snap
 }
