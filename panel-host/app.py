@@ -10,6 +10,7 @@ no UI, route, bot flow or customer API.
 
 import base64
 import calendar
+import contextvars
 import csv
 import decimal
 import gzip
@@ -18691,10 +18692,12 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         gateway, "external_dot_probe_ok"))
     ext_doh_ok = _transport_flag(_gateway_raw_field(
         gateway, "external_doh_probe_ok"))
-    # Round 26: inconclusive = panel egress blocked (control
-    # probe failed too); ready then rests on the node's fresh
-    # probe, with an explicit warning instead of a false
-    # not-ready forever on shared hosting.
+    # Inconclusive = this panel cannot verify (round 36:
+    # control probe failed too, split-horizon with no
+    # fallback, local egress block, custom port); ready then
+    # rests on the node's fresh probe, with an explicit
+    # warning. A refusing node leg with a healthy control is
+    # definite not-ready, never stored inconclusive.
     ext_dot_inc = _transport_flag(_gateway_raw_field(
         gateway, "external_dot_inconclusive"))
     ext_doh_inc = _transport_flag(_gateway_raw_field(
@@ -18757,29 +18760,32 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
             own_error = (dot_probe_error if "DoT" in label
                          else doh_probe_error)
             if inc:
-                # Round 34: ready on the node's fresh internal
-                # probe only (panel-to-node path / split
-                # resolver / egress inconclusive) -- the
-                # warning is explicit in both languages, in
-                # the panel and (via this guide + the DNS
-                # test) in the subscription, never a silent
-                # external success. The admin also sees the
-                # raw diagnosis + next step; a buyer never
-                # sees raw probe text or internal addresses.
+                # Ready on the node's fresh internal probe
+                # only (round 36: inconclusive means this
+                # panel cannot verify -- control also failed,
+                # split resolver with no fallback, local
+                # egress block, or a custom port; a refusing
+                # node leg with a healthy control is definite
+                # not-ready and never lands here). The warning
+                # is explicit in both languages, in the panel
+                # and (via this guide + the DNS test) in the
+                # subscription, never a silent external
+                # success. The admin also sees the raw
+                # diagnosis + next step; a buyer never sees
+                # raw probe text or internal addresses.
                 text = (("Active and ready to use. Warning: "
                          "external verification from this panel "
                          "was inconclusive (cannot be verified "
-                         "from this panel, the panel-to-node "
-                         "path did not answer); readiness rests "
+                         "from this panel); readiness rests "
                          "on the node's fresh internal probe, "
                          "not on a successful outside check.")
                         if en else
                         ("فعال و آمادهٔ استفاده است. هشدار: "
                          "راستی‌آزمایی خارجی از این پنل ممکن "
                          "نبود (از این پنل قابل راستی‌آزمایی "
-                         "نیست و مسیر پنل تا نود پاسخ نداد)؛ "
-                         "آماده‌بودن بر پایهٔ تست داخلی تازهٔ "
-                         "خود نود است، نه بررسی بیرونی موفق."))
+                         "نیست)؛ آماده‌بودن بر پایهٔ تست داخلی "
+                         "تازهٔ خود نود است، نه بررسی بیرونی "
+                         "موفق."))
                 if admin_detail and own_error:
                     text += (" Diagnosis: " if en
                              else " تشخیص: ") + own_error
@@ -18864,13 +18870,25 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                         ("%s هنوز آماده نیست؛ تست اتصال عمومی "
                          "(TCP %d) موفق نبود. اگر ماند به "
                          "پشتیبانی پیام بدهید." % (label, port)))
-            # Round 34: a split-horizon / panel-to-node path
-            # diagnosis already carries its own precise next
-            # step; do not append the generic "node firewall
-            # / A record is broken" tail that mis-blamed a
+            # Round 36: a panel-to-node diagnosis (node leg
+            # refused/timed out, same-port control healthy)
+            # is a definite not-ready and already carries
+            # its exact next steps; no generic tail, and
+            # never the "not externally verified" wording.
+            # Checked first: the split-horizon fallback note
+            # rides along in the same error when the verified
+            # IP was dialled, and must not reclassify it.
+            if "panel-to-node" in own_error:
+                return (("%s is not ready: %s"
+                         % (label, own_error)) if en else
+                        ("%s آماده نیست: %s"
+                         % (label, own_error)))
+            # A split-horizon / inconclusive diagnosis
+            # already carries its own precise next step; do
+            # not append the generic "node firewall / A
+            # record is broken" tail that mis-blames a
             # healthy node for this panel's vantage point.
             if "split-horizon" in own_error \
-                    or "panel-to-node" in own_error \
                     or "inconclusive" in own_error:
                 return (("%s is not externally verified from "
                          "this panel: %s" % (label, own_error))
@@ -22185,7 +22203,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.90"
+PANEL_VERSION = "1.0.91"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22228,6 +22246,7 @@ def fetch_panel_update(opener=None, error_out=None):
                       "releases/latest" % UPDATE_REPO) as resp:
             release = json.loads(_read_limited(
                     resp, 2 * 1024 * 1024).decode("utf-8"))
+        _touch_update_lock()
         assets = {a.get("name"): a.get("browser_download_url")
                   for a in release.get("assets") or []
                   if isinstance(a, dict)}
@@ -22238,6 +22257,7 @@ def fetch_panel_update(opener=None, error_out=None):
                 info = json.loads(_read_limited(
                     resp, 64 * 1024).decode("utf-8"))
             version = str(info.get("version") or version)
+        _touch_update_lock()
         zip_url = assets.get(PANEL_ZIP_ASSET) or ""
         sums_url = assets.get("SHA256SUMS.txt") or ""
         sha = ""
@@ -22497,6 +22517,7 @@ def _write_sync_journal(journal_path, payload):
         json.dump(payload, fh)
         fh.flush()
         os.fsync(fh.fileno())
+    _assert_update_fence()
     _atomic_replace(tmp_path, journal_path)
 
 
@@ -22537,12 +22558,18 @@ def _sync_staged_panel(staging, install_dir, protect=(),
                 continue
             staged.add(rel)
             plan.append((os.path.join(base, name), rel))
+    # Fencing: a holder whose lease was taken over as stale
+    # must not start (or continue) mutating the tree under the
+    # new owner; the syncing journal stays for safe recovery.
+    _assert_update_fence()
     if journal_path:
         _write_sync_journal(journal_path, {
             "state": "syncing", "backup_path": backup_path or "",
             "install_dir": os.path.abspath(install_dir),
             "files": sorted(staged), "started_at": int(time.time())})
     for src, rel in plan:
+        _assert_update_fence()
+        _touch_update_lock()
         dst = os.path.join(install_dir, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         if os.path.islink(dst):
@@ -22555,13 +22582,19 @@ def _sync_staged_panel(staging, install_dir, protect=(),
                 fh_out.flush()
                 os.fsync(fh_out.fileno())
             shutil.copystat(src, tmp_dst)
+            # Last-moment fence: shrink the window where a
+            # taken-over holder can land a file under the new
+            # owner's recovery rollback to the rename itself.
+            _assert_update_fence()
             _atomic_replace(tmp_dst, dst)
         finally:
             try:
                 os.remove(tmp_dst)
             except OSError:
                 pass
+    _assert_update_fence()
     for base, dirs, files in os.walk(install_dir, topdown=False):
+        _touch_update_lock()
         rel_base = os.path.relpath(base, install_dir)
         top = "" if rel_base == "." else rel_base.split(os.sep)[0]
         if top in _UPDATE_SKIP_DIRS:
@@ -22585,6 +22618,7 @@ def _sync_staged_panel(staging, install_dir, protect=(),
                            "BOT-README.fa.md"))
             if not deletable:
                 continue
+            _assert_update_fence()
             try:
                 os.remove(os.path.join(base, name))
             except OSError:
@@ -22600,6 +22634,7 @@ def _sync_staged_panel(staging, install_dir, protect=(),
         # Deletions in this directory are durable only once
         # the directory itself is fsynced.
         _fsync_directory(base)
+    _assert_update_fence()
     if journal_path:
         if journal_final:
             # Sync done but health unproven until the new code
@@ -22720,6 +22755,10 @@ def _recover_update_journal(app, install_dir, conn=None,
         return ("آپدیت یا برگشت دیگری همین حالا در حال انجام "
                 "است؛ بازیابی journal به بعد از پایان آن موکول "
                 "شد.")
+    except _UpdateFenced:
+        logger.warning("journal recovery fenced by stale "
+                       "lock takeover")
+        return _UPDATE_FENCED_MESSAGE
 
 
 def _confirm_pending_health_locked(app, conn, journal,
@@ -22732,6 +22771,7 @@ def _confirm_pending_health_locked(app, conn, journal,
     fingerprint) answered with the target version. Never call
     this on hope -- a false success is worse than a rollback.
     Returns "" or a rollback error message."""
+    _assert_update_fence()
     if conn is not None:
         row = conn.execute("PRAGMA integrity_check").fetchone()
         if not row or row[0] != "ok":
@@ -22911,19 +22951,311 @@ class _UpdateBusy(Exception):
     """Another update/rollback already holds the update lock."""
 
 
-class _update_lock:
-    """Exclusive cross-process lock for update/rollback.
+_UPDATE_FENCED_MESSAGE = (
+    "قفل آپدیت به‌علت بی‌پیشرفتی عملیات قبلی به تلاش تازه "
+    "سپرده شد؛ این تلاش متوقف شد و چیزی به‌عنوان موفقیت ثبت "
+    "نشد. journal و بکاپ برای برگشت امن نگه داشته شدند؛ "
+    "نتیجهٔ تلاش تازه را در همین صفحه ببینید.")
 
-    Two Passenger workers (or auto-update racing a manual click)
-    must never sync the code tree at the same time. flock on a
-    lock file next to the DB; O_EXCL fallback where flock is
-    unavailable. Raises _UpdateBusy instead of queueing."""
+
+class _UpdateFenced(Exception):
+    """This holder lost the update lease to a stale takeover.
+
+    Raised at mutation boundaries so a wedged-then-woken holder
+    stops instead of syncing/rolling back/pruning under the new
+    owner. The journal + backup stay for the new owner's safe
+    recovery; a fenced attempt never blacklists the version and
+    never restores over the new owner's work."""
+
+
+# The lock object held by THIS thread, so sync/restore/backup
+# helpers can assert fencing + record progress without changing
+# every signature (tests substitute those helpers).
+_UPDATE_LOCK_FENCE = contextvars.ContextVar(
+    "rmd_update_lock_fence", default=None)
+
+
+def _touch_update_lock():
+    """Record holder progress (lease heartbeat) if this thread
+    holds the update lock. Progress -- not a background thread --
+    is what keeps the lease fresh: a holder wedged in a trickling
+    download, a hung verify subprocess or a stuck fsync stops
+    touching and its lease goes stale, while a live holder
+    touches at every phase/file boundary."""
+    lock = _UPDATE_LOCK_FENCE.get()
+    if lock is not None:
+        lock.touch()
+
+
+def _assert_update_fence():
+    lock = _UPDATE_LOCK_FENCE.get()
+    if lock is not None and not lock.owned():
+        raise _UpdateFenced()
+
+
+def _update_cfg_seconds(app, key, default, low, high):
+    try:
+        value = float(app.cfg.get(key) or default)
+    except (TypeError, ValueError):
+        value = default
+    return min(max(value, low), high)
+
+
+class _update_lock:
+    """Exclusive cross-process lease for update/rollback.
+
+    Round 36 live failure: the panel update wedged behind the
+    old lock ("another update/rollback is already running") and
+    only a manual cPanel Restart freed it. flock alone cannot
+    tell a live holder from a wedged one (a trickling download,
+    a hung verify child, a stuck fsync all hold it forever), and
+    the first hop is executed by the OLD code, which writes no
+    owner metadata at all.
+
+    So the flock is now a lease: the holder records owner +
+    progress in an atomically-replaced sidecar and touches it at
+    every phase/file boundary. A contender that finds the flock
+    held may take over ONLY when the lease is provably stale:
+
+    - new-code holder: no progress for
+      ``update_lock_stale_seconds`` (default 300; the longest
+      uncheckpointed phase, the verify subprocess, is 90s), or
+    - legacy holder (no sidecar -- the first hop): the journal
+      proves the sync already finished (pending_health for the
+      version now serving, aged past the stale window or its
+      deadline), or a syncing journal is far past any plausible
+      sync (recovery then rolls back from the journal backup --
+      the safe rollback is preserved, never skipped), or the
+      flock has been continuously busy with no journal for
+      ``update_lock_legacy_stale_seconds`` (default 900, tracked
+      in a first-seen sidecar).
+
+    Takeover renames the lock file under a short takeover mutex
+    (so two contenders cannot both steal) and flocks a fresh
+    inode. The old holder is fenced: its next mutation boundary
+    raises _UpdateFenced and it stops without blacklisting,
+    restoring or pruning under the new owner. A fresh lease is
+    never preempted. O_EXCL fallback where flock is unavailable
+    gets the same lease/takeover treatment (a killed holder
+    used to leave the .excl file behind forever)."""
 
     def __init__(self, app):
+        self.app = app
         self.path = os.path.join(_update_data_dir(app),
                                  ".rmd-update.lock")
+        self.owner_path = self.path + ".owner.json"
+        self.seen_path = self.path + ".seen.json"
+        self.token = secrets.token_hex(8)
         self._fh = None
         self._excl = False
+        self._inode = None
+        self._started_wall = time.time()
+        self._last_touch = 0.0
+        self._fence_prev = None
+        self._entered = False
+        self.took_over = False
+
+    # -- lease metadata -------------------------------------------
+    def _stale_seconds(self):
+        return _update_cfg_seconds(
+            self.app, "update_lock_stale_seconds", 300, 5, 3600)
+
+    def _read_json(self, path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                value = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _write_owner(self, state="held"):
+        payload = {
+            "token": self.token, "pid": os.getpid(),
+            "state": state, "inode": self._inode,
+            "started_at": int(self._started_wall),
+            "progress_at": int(time.time()),
+        }
+        tmp = "%s.tmp-%s-%d" % (self.owner_path, self.token,
+                                threading.get_ident())
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            _atomic_replace(tmp, self.owner_path)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    def touch(self, force=False):
+        now = time.monotonic()
+        if not force and now - self._last_touch < 2:
+            return
+        self._last_touch = now
+        if self._fh is not None or self._excl:
+            if self._path_inode() == self._inode:
+                self._write_owner("held")
+
+    def _path_inode(self):
+        try:
+            return os.stat(self.path).st_ino
+        except OSError:
+            return None
+
+    def owned(self):
+        if self._fh is None and not self._excl:
+            return False
+        if self._path_inode() != self._inode:
+            return False
+        owner = self._read_json(self.owner_path)
+        return bool(owner) and owner.get("token") == self.token \
+            and owner.get("state") == "held"
+
+    # -- stale decision -------------------------------------------
+    def _journal_peek(self):
+        return self._read_json(_update_journal_path(self.app))
+
+    def _takeover_allowed(self, record_seen=True):
+        """True only when the current holder is provably stale
+        (see class docstring). Called with the flock held by
+        someone else, under the takeover mutex."""
+        stale = self._stale_seconds()
+        now_wall = time.time()
+        owner = self._read_json(self.owner_path)
+        if owner and owner.get("state") == "held" and \
+                owner.get("inode") == self._path_inode():
+            try:
+                progress = float(owner.get("progress_at") or 0)
+            except (TypeError, ValueError):
+                progress = 0
+            if not progress:
+                # Corrupt progress stamp: the sidecar mtime is
+                # the last touch evidence available.
+                try:
+                    progress = os.path.getmtime(self.owner_path)
+                except OSError:
+                    progress = 0
+            # No progress for the stale window (or a progress
+            # stamp impossibly far in the future after a clock
+            # correction): the holder is wedged, not working.
+            return bool(progress) and \
+                abs(now_wall - progress) > stale
+        # Legacy holder (old code, first hop): no live sidecar.
+        # The journal is the only honest evidence of its phase.
+        journal = self._journal_peek()
+        now_app = self.app.now()
+        if journal:
+            state = str(journal.get("state") or "")
+            try:
+                started = int(journal.get("started_at") or 0)
+            except (TypeError, ValueError):
+                started = 0
+            try:
+                deadline = int(journal.get("deadline") or 0)
+            except (TypeError, ValueError):
+                deadline = 0
+            if state == "pending_health":
+                target = str(journal.get("version") or "")
+                if target and _version_tuple(PANEL_VERSION) == \
+                        _version_tuple(target):
+                    # Sync finished and this code is serving:
+                    # health is proven; only post-sync
+                    # bookkeeping can still hold the flock.
+                    return bool(
+                        (started and
+                         now_app - started > stale) or
+                        (deadline and now_app > deadline))
+                # Unproven target past its deadline + grace:
+                # takeover lets recovery probe once more and
+                # then roll back + blacklist -- the safe path
+                # the wedged holder is blocking.
+                return bool(deadline and
+                            now_app > deadline + stale)
+            if state == "syncing":
+                # A real sync touches files constantly and
+                # finishes in minutes even on a slow host; far
+                # past that the holder died/wedged mid-sync and
+                # recovery must roll back from the backup.
+                return bool(started and now_app - started >
+                            max(600, stale * 3))
+            return False
+        # No journal: pre-sync (download/verify/backup) or
+        # post-confirm bookkeeping. Only continuous busy
+        # evidence over a long window proves a wedge; a single
+        # busy sighting never preempts a live legacy apply.
+        legacy_stale = _update_cfg_seconds(
+            self.app, "update_lock_legacy_stale_seconds",
+            900, 30, 86400)
+        inode = self._path_inode()
+        seen = self._read_json(self.seen_path)
+        if seen and seen.get("inode") == inode:
+            try:
+                first_seen = float(seen.get("first_seen") or 0)
+            except (TypeError, ValueError):
+                first_seen = 0
+            if first_seen and now_wall - first_seen > \
+                    legacy_stale:
+                return True
+            return False
+        if record_seen:
+            tmp = "%s.tmp-%s" % (self.seen_path, self.token)
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump({"inode": inode,
+                               "first_seen": int(now_wall)}, fh)
+                _atomic_replace(tmp, self.seen_path)
+            except OSError:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        return False
+
+    # -- acquisition ----------------------------------------------
+    def _try_flock(self, fcntl):
+        fh = open(self.path, "a+")
+        try:
+            fcntl.flock(fh.fileno(),
+                        fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        self._fh = fh
+        self._inode = os.fstat(fh.fileno()).st_ino
+        return True
+
+    def _try_excl(self):
+        try:
+            fd = os.open(self.path + ".excl",
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            return False
+        self._fh = os.fdopen(fd, "a+")
+        self._excl = True
+        # The lease inode identity is the lock path's; create it
+        # so owner/seen bookkeeping has a stable inode.
+        with open(self.path, "a+"):
+            pass
+        self._inode = self._path_inode()
+        return True
+
+    def _acquire_once(self, fcntl):
+        if fcntl is not None:
+            return self._try_flock(fcntl)
+        return self._try_excl()
+
+    def _finish_acquire(self):
+        self._write_owner("held")
+        self._last_touch = time.monotonic()
+        try:
+            os.remove(self.seen_path)
+        except OSError:
+            pass
+        self._entered = True
+        self._fence_prev = _UPDATE_LOCK_FENCE.get()
+        _UPDATE_LOCK_FENCE.set(self)
 
     def __enter__(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -22931,24 +23263,139 @@ class _update_lock:
             import fcntl
         except ImportError:
             fcntl = None
-        if fcntl is not None:
-            self._fh = open(self.path, "a+")
-            try:
-                fcntl.flock(self._fh.fileno(),
-                            fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                self._fh.close()
-                self._fh = None
+        # The takeover mutex serializes acquire + owner-sidecar
+        # write against stale decisions + rename, so a contender
+        # can never rename a just-acquired live holder's lock
+        # file in the window before its sidecar lands. It is
+        # held only for those instants, never during the update.
+        with _update_takeover_mutex(
+                self.path, timeout=_update_cfg_seconds(
+                    self.app, "update_lock_mutex_seconds",
+                    10, 0.1, 60)):
+            if self._acquire_once(fcntl):
+                self._finish_acquire()
+                return self
+            if not self._takeover_allowed():
                 raise _UpdateBusy()
-        else:
+            # Provably stale: rename the wedged holder's lock
+            # file aside (its fd keeps the old inode; fencing
+            # stops it at its next mutation boundary) and flock
+            # a fresh inode.
+            stale_path = "%s.stale-%s" % (self.path, self.token)
+            renamed = False
+            for suffix in ("", ".excl"):
+                try:
+                    os.rename(self.path + suffix,
+                              stale_path + suffix)
+                    renamed = True
+                except OSError:
+                    pass
+            if not renamed:
+                raise _UpdateBusy()
+            for suffix in ("", ".excl"):
+                try:
+                    os.remove(stale_path + suffix)
+                except OSError:
+                    pass
+            if not self._acquire_once(fcntl):
+                raise _UpdateBusy()
+            self.took_over = True
+            logger.warning(
+                "update lock taken over from a stale holder")
+            self._finish_acquire()
+            return self
+
+    def __exit__(self, *exc):
+        self._entered = False
+        if _UPDATE_LOCK_FENCE.get() is self:
+            prev = self._fence_prev
+            # A fenced holder may exit out of LIFO order in the
+            # same thread (takeover contender still active);
+            # never resurrect an exited lock as this thread's
+            # fence.
+            if prev is not None and not prev._entered:
+                prev = None
+            _UPDATE_LOCK_FENCE.set(prev)
+        self._fence_prev = None
+        if self._fh is not None:
+            # Mark released only while still the owner: a fenced
+            # holder must not clobber the new owner's sidecar or
+            # delete its lock/excl file.
+            if self.owned():
+                self._write_owner("released")
+                if self._excl:
+                    try:
+                        os.remove(self.path + ".excl")
+                    except OSError:
+                        pass
+            try:
+                import fcntl
+                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            self._fh.close()
+            self._fh = None
+            self._excl = False
+        return False
+
+
+class _update_takeover_mutex:
+    """Short mutex around update-lock acquire/takeover only."""
+
+    def __init__(self, lock_path, timeout=10):
+        self.path = lock_path + ".mutex"
+        self.timeout = timeout
+        self._fh = None
+        self._excl_path = None
+
+    def __enter__(self):
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
+            # Bounded wait: the mutex is held for instants, so a
+            # holder past the deadline is wedged; report busy
+            # instead of blocking boot/request threads forever
+            # behind the very wedge this lease exists to break.
+            self._fh = open(self.path, "a+")
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    fcntl.flock(self._fh.fileno(),
+                                fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return self
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        self._fh.close()
+                        self._fh = None
+                        raise _UpdateBusy()
+                    time.sleep(0.05)
+        # No flock anywhere: O_EXCL spin, breaking a mutex file
+        # abandoned by a killed acquirer (held for instants).
+        deadline = time.monotonic() + self.timeout
+        while True:
             try:
                 fd = os.open(self.path + ".excl",
                              os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.close(fd)
+                self._excl_path = self.path + ".excl"
+                return self
             except FileExistsError:
-                raise _UpdateBusy()
-            os.close(fd)
-            self._excl = True
-        return self
+                try:
+                    age = time.time() - os.path.getmtime(
+                        self.path + ".excl")
+                except OSError:
+                    age = 0
+                if age > 30 or time.monotonic() > deadline:
+                    try:
+                        os.remove(self.path + ".excl")
+                    except OSError:
+                        pass
+                    if time.monotonic() > deadline:
+                        return self
+                    continue
+                time.sleep(0.05)
 
     def __exit__(self, *exc):
         if self._fh is not None:
@@ -22959,12 +23406,23 @@ class _update_lock:
                 pass
             self._fh.close()
             self._fh = None
-        if self._excl:
-            self._excl = False
+        if self._excl_path:
             try:
-                os.remove(self.path + ".excl")
+                os.remove(self._excl_path)
             except OSError:
                 pass
+            self._excl_path = None
+        return False
+
+
+def _update_lock_stale(app):
+    """Peek: would a contender be allowed to take the update
+    lock over from a wedged holder right now?"""
+    probe = _update_lock(app)
+    try:
+        with _update_takeover_mutex(probe.path):
+            return probe._takeover_allowed()
+    except Exception:
         return False
 
 
@@ -23056,11 +23514,27 @@ def _prune_update_backups(app, keep_path=""):
 
     Only called under the update lock after a successful
     update/rollback, so exactly one (valid) backup remains on
-    the host; an invalid kept candidate is never pruned-to."""
+    the host; an invalid kept candidate is never pruned-to.
+    Round 36: a VALID backup newer than the kept one belongs to
+    a later operation (e.g. the takeover owner that replaced a
+    wedged holder) and is never pruned by the older holder;
+    incomplete newer backups are still deleted."""
+    try:
+        keep_mtime = os.path.getmtime(keep_path) if keep_path else 0
+    except OSError:
+        keep_mtime = 0
     for path in _update_backup_candidates(app):
+        _assert_update_fence()
+        _touch_update_lock()
         if keep_path and os.path.abspath(path) == \
                 os.path.abspath(keep_path):
             continue
+        try:
+            if keep_mtime and os.path.getmtime(path) > \
+                    keep_mtime and _valid_update_backup(path):
+                continue
+        except OSError:
+            pass
         try:
             os.remove(path)
         except OSError:
@@ -23076,6 +23550,7 @@ def _create_update_backup(app, install_dir):
     zip is deleted, so an incomplete backup is never left behind
     to be selected later. Returns the backup path."""
     import zipfile
+    _assert_update_fence()
     backup_dir = _update_backup_dir(app)
     os.makedirs(backup_dir, exist_ok=True)
     backup_path = ""
@@ -23125,6 +23600,7 @@ def _create_update_backup(app, install_dir):
                         continue
                     if _is_protected_rel(rel, protected):
                         continue
+                    _touch_update_lock()
                     zf.write(full, rel)
         if not _valid_update_backup(backup_path,
                                     require_core=False):
@@ -23283,13 +23759,38 @@ def _verify_staged_panel(app, conn, staging, expected_version):
         env = {"PATH": os.environ.get("PATH", ""),
                "PYTHONDONTWRITEBYTECODE": "1",
                "PYTHONNOUSERSITE": "1"}
-        proc = subprocess.run(
+        _touch_update_lock()
+        # Own process group + group kill on timeout: a staged
+        # tree that spawns a grandchild holding the stdout pipe
+        # used to wedge communicate() (and with it the update
+        # lock holder) forever past the timeout.
+        timeout = _update_cfg_seconds(
+            app, "update_verify_timeout_seconds", 90, 1, 300)
+        proc = subprocess.Popen(
             [sys.executable, "-c", script, staging, db_copy,
              declared],
-            capture_output=True, text=True, timeout=90,
-            cwd=staging, env=env)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, cwd=staging, env=env,
+            start_new_session=hasattr(os, "killpg"))
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                if hasattr(os, "killpg"):
+                    import signal as _signal
+                    os.killpg(proc.pid, _signal.SIGKILL)
+                else:
+                    proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=10)
+            except Exception:
+                pass
+            raise
+        _touch_update_lock()
         if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()
+            detail = (stderr or stdout or "").strip()
             detail = detail.splitlines()[-1] if detail else \
                 "exit %d" % proc.returncode
             raise ValueError(
@@ -23483,6 +23984,7 @@ def _probe_panel_version(app, conn=None, opener=None,
         ("http://127.0.0.1/healthz", host),
     ]
     for candidate, host_header in candidates:
+        _touch_update_lock()
         headers = {"User-Agent": "RMD-PANEL-restart-probe",
                    "Cache-Control": "no-cache"}
         if host_header:
@@ -23854,6 +24356,8 @@ def apply_panel_update(app, conn, opener=None, install_dir=None,
     except _UpdateBusy:
         return False, ("آپدیت یا برگشت دیگری همین حالا در حال "
                        "انجام است؛ چند لحظه بعد دوباره تلاش کنید.")
+    except _UpdateFenced:
+        return False, _UPDATE_FENCED_MESSAGE
 
 
 def _apply_panel_update_locked(app, conn, opener=None,
@@ -23871,6 +24375,7 @@ def _apply_panel_update_locked(app, conn, opener=None,
         app, install_dir0, conn=conn)
     if recover_error:
         return False, recover_error
+    _touch_update_lock()
     status = panel_update_status(app, conn, force=True,
                                  opener=opener)
     if status.get("blacklisted"):
@@ -23895,11 +24400,13 @@ def _apply_panel_update_locked(app, conn, opener=None,
                        "روی این هاست ممکن نیست. از راهنمای "
                        "دستی استفاده کنید.")
     open_url = _update_opener(opener)
+    _touch_update_lock()
     try:
         with open_url(status["zip_url"]) as resp:
             payload = resp.read(50 * 1024 * 1024 + 1)
     except Exception:
         return False, "دانلود زیپ رسمی ناموفق بود؛ دوباره تلاش کنید."
+    _touch_update_lock()
     if len(payload) > 50 * 1024 * 1024:
         return False, "حجم زیپ غیرعادی است؛ آپدیت متوقف شد."
     if hashlib.sha256(payload).hexdigest() != status["sha256"]:
@@ -23910,8 +24417,11 @@ def _apply_panel_update_locked(app, conn, opener=None,
         return False, shortfall
     try:
         backup_path = _create_update_backup(app, install_dir)
+    except _UpdateFenced:
+        return False, _UPDATE_FENCED_MESSAGE
     except Exception:
         return False, "بکاپ قبل از آپدیت ساخته نشد؛ آپدیت متوقف شد."
+    _touch_update_lock()
     staging = tempfile.mkdtemp(prefix="rmd-update-")
     sync_started = False
     try:
@@ -23933,6 +24443,12 @@ def _apply_panel_update_locked(app, conn, opener=None,
                 "install_dir": os.path.abspath(install_dir),
                 "started_at": app.now(),
                 "deadline": app.now() + 15 * 60})
+    except _UpdateFenced:
+        # Lease taken over as stale: stop. No blacklist (the
+        # release did not fail), no restore/prune over the new
+        # owner's work; the syncing journal + backup remain for
+        # the new owner's safe recovery rollback.
+        return False, _UPDATE_FENCED_MESSAGE
     except Exception as exc:
         # Rollback from the pre-update backup, removing any file
         # the failed update added. A rollback failure is reported
@@ -24051,6 +24567,8 @@ def rollback_panel_update(app, conn, install_dir=None):
     except _UpdateBusy:
         return False, ("آپدیت یا برگشت دیگری همین حالا در حال "
                        "انجام است؛ چند لحظه بعد دوباره تلاش کنید.")
+    except _UpdateFenced:
+        return False, _UPDATE_FENCED_MESSAGE
 
 
 def _rollback_panel_update_locked(app, conn, install_dir=None):
@@ -24073,11 +24591,18 @@ def _rollback_panel_update_locked(app, conn, install_dir=None):
     # Snapshot the current tree before touching anything.
     try:
         snapshot_path = _create_update_backup(app, install_dir)
+    except _UpdateFenced:
+        return False, _UPDATE_FENCED_MESSAGE
     except Exception as exc:
         return False, ("اسنپ‌شات وضعیت فعلی ساخته نشد (%s)؛ "
                        "برگشت انجام نشد و چیزی تغییر نکرد." % exc)
+    _touch_update_lock()
     try:
         _restore_backup_zip(app, backup_path, install_dir)
+    except _UpdateFenced:
+        # Do not restore the snapshot over the new owner; the
+        # journal + both backups stay for safe recovery.
+        return False, _UPDATE_FENCED_MESSAGE
     except Exception as exc:
         try:
             _restore_backup_zip(app, snapshot_path, install_dir)
@@ -24131,7 +24656,14 @@ def _kick_panel_update(app, probe_host=""):
     hot-reload wrapper finish the restart automatically.
     Single-flight per app; the cross-worker _update_lock still
     refuses a second apply/rollback. cfg['periodic_sync']
-    (tests / tiny installs) keeps the old inline behaviour."""
+    (tests / tiny installs) keeps the old inline behaviour.
+    Round 36: the single-flight flag itself must not wedge the
+    panel -- if the background run is older than the lock lease
+    stale window AND the lock lease is provably stale (wedged
+    holder), a fresh click starts a new run that takes the lock
+    over; a live, progressing run still refuses the click. Run
+    tokens stop a wedged-then-woken thread from clearing the
+    new run's flag."""
     if app.cfg.get("periodic_sync"):
         conn = app.db()
         try:
@@ -24145,12 +24677,27 @@ def _kick_panel_update(app, probe_host=""):
     if lock is None:
         lock = app._panel_update_kick_lock = threading.Lock()
         app._panel_update_running = False
+    run_token = secrets.token_hex(8)
     with lock:
         if app._panel_update_running:
-            return False, ("آپدیت یا برگشت دیگری همین حالا در "
-                           "حال انجام است؛ چند لحظه بعد دوباره "
-                           "تلاش کنید.")
+            started = getattr(
+                app, "_panel_update_started_at", 0) or 0
+            stale = _update_cfg_seconds(
+                app, "update_lock_stale_seconds", 300, 5, 3600)
+            wedged = started and \
+                time.monotonic() - started > stale and \
+                _update_lock_stale(app)
+            if not wedged:
+                return False, (
+                    "آپدیت یا برگشت دیگری همین حالا در "
+                    "حال انجام است؛ چند لحظه بعد دوباره "
+                    "تلاش کنید.")
+            logger.warning(
+                "background panel update wedged; starting a "
+                "takeover run")
         app._panel_update_running = True
+        app._panel_update_run_token = run_token
+        app._panel_update_started_at = time.monotonic()
 
     def _thread():
         conn = None
@@ -24179,14 +24726,18 @@ def _kick_panel_update(app, probe_host=""):
                 except Exception:
                     pass
             with lock:
-                app._panel_update_running = False
+                if getattr(app, "_panel_update_run_token",
+                           None) == run_token:
+                    app._panel_update_running = False
 
     try:
         threading.Thread(target=_thread, daemon=True).start()
     except Exception:
         logger.exception("background panel update start failed")
         with lock:
-            app._panel_update_running = False
+            if getattr(app, "_panel_update_run_token",
+                       None) == run_token:
+                app._panel_update_running = False
         return False, ("شروع آپدیت در پس‌زمینه ناموفق بود؛ "
                        "دوباره تلاش کنید.")
     return True, ("⏳ آپدیت در پس‌زمینه شروع شد؛ دانلود، بررسی "
@@ -32369,11 +32920,20 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
                       '<div class="cal" id="live-date"></div></div>')
     family = style["family"]
     if family == "tabs":
+        # Round 36 live failure: the DNS-test result popup (and
+        # its inline copy) lives inside the DNS tab panel, but
+        # the POST reload always re-checked the status tab --
+        # .tab-panel{display:none} hid the fixed popup with its
+        # ancestor, so the buyer tested twice, the page went to
+        # /dns-test and back, and no result ever showed. Land on
+        # the DNS tab when a test result is present so the popup
+        # ancestor is displayed and the inline result remains
+        # visible after dismissing it.
         main = (
             '<input class="tab-radio" type="radio" name="subtab" '
-            'id="tab-status" checked>'
+            'id="tab-status"%s>'
             '<input class="tab-radio" type="radio" name="subtab" '
-            'id="tab-dns">'
+            'id="tab-dns"%s>'
             '<input class="tab-radio" type="radio" name="subtab" '
             'id="tab-guide">'
             '<div class="tabs">'
@@ -32384,7 +32944,9 @@ def _subscription_rich_page(req, conn, user, reseller, values, style,
             '<div class="tab-panel p-status">%s%s</div>'
             '<div class="tab-panel p-dns">%s</div>'
             '<div class="tab-panel p-guide">%s</div></div>'
-            % ("Status" if en else "وضعیت",
+            % ("" if dns_test else " checked",
+               " checked" if dns_test else "",
+               "Status" if en else "وضعیت",
                "Connect guide" if en else "راهنمای اتصال",
                hero, ip_card, dns_card, guide))
     elif family == "sidebar":
@@ -35925,28 +36487,26 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     known-healthy endpoint on the SAME standard port (DoT 853
     only; DoH 443/8443) also failing at transport level, a
     CUSTOM DoT/DoH port failing at transport level (no control
-    exists for it), this panel's resolver answering the node
-    hostname with a private/loopback/link-local split-horizon
-    address and no verified fallback to dial, or (round 34)
-    the node leg failing at transport level while the
-    same-port control probe fully SUCCEEDS. That last case
-    was previously a definite failure on the theory that a
-    healthy control proves panel egress, so the node port
-    must be closed; live it proved the opposite -- a healthy
-    node (fresh internal probe, valid cert, outside check-host
-    and a real DoH query succeeding) stayed not-ready forever
-    because only the panel-to-node path (shared-host egress
-    IP, provider firewall/GeoIP/fail2ban, routing to that one
-    node IP) did not answer. One vantage point cannot
-    distinguish "port closed to the world" from "this panel's
-    egress is filtered on the way to this node", so the
-    honest verdict is inconclusive with an explicit warning:
-    readiness then rests on the node's fresh internal probe
+    exists for it), or this panel's resolver answering the
+    node hostname with a private/loopback/link-local
+    split-horizon address and no verified fallback to dial.
+    Readiness then rests on the node's fresh internal probe
     (gateway_guide still requires it), never on a claimed
-    outside success, and the error text names the
-    panel-to-node path / provider firewall and the next step
-    (test the port from outside this host, check provider
-    rules for this panel's egress IP). Certificate/TLS-config
+    outside success. Round 36 (Go parity): the node leg
+    failing at transport level while the same-port control
+    probe fully SUCCEEDS is NOT inconclusive any more. Round
+    34 read it inconclusive (panel-to-node path), so ready
+    rested on the node's internal probe -- which
+    hairpins/local-legs past the provider firewall, and live
+    that advertised "DoH ready" while customers got
+    connection refused on 8443. The panel just proved its
+    egress on that exact port; a refusing node path is a
+    definite, network-class not-ready (hysteresis still
+    absorbs a transient), and the error text names the
+    possibilities and the exact next steps (test the port
+    from outside this host, check the node listener and
+    node/provider firewall rules, check rules for this panel
+    host's egress IP). Certificate/TLS-config
     errors, invalid or HTTP-error answers, the internal leg
     deadline, a node-leg gaierror with no fallback, and
     refused reserved/transition/documentation addresses stay
@@ -36501,17 +37061,19 @@ def _external_transport_probe(host, doh_port, dot_port=853,
 
         ``control`` is a zero-arg callable running the
         same-port control probe, or None on a custom port.
-        Round 34 classification (see docstring): split-horizon
-        resolver answer, local egress block, custom-port
-        transport failure, control transport/resolve failure,
-        AND node transport failure with a fully healthy
-        same-port control (panel-to-node path) are all
+        Classification (see docstring): split-horizon resolver
+        answer, local egress block, custom-port transport
+        failure, and control transport/resolve failure are
         inconclusive -- ready then rests on the node's fresh
         internal probe with an explicit warning, never on a
         claimed outside success. Definite answers (TLS/cert,
         invalid/HTTP, deadline, gaierror without fallback,
-        reserved-address refusal) and a control that answered
-        with a definite error stay definite failures.
+        reserved-address refusal), a control that answered
+        with a definite error, and (round 36) a node transport
+        failure with a fully healthy same-port control stay
+        definite failures; the last is network-class, so
+        hysteresis absorbs a transient before it drops a
+        previously positive verdict.
         """
         if exc is None:
             out[prefix + "_ok"] = True
@@ -36551,25 +37113,34 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             return
         control_exc = control()
         if control_exc is None:
-            # Round 34 panel-to-node path: same-port control
-            # is healthy, only the leg to this node did not
-            # answer from this panel. Precise diagnosis, no
-            # claim the node or its firewall is proven
-            # broken, and a clear next step.
-            out[prefix + "_inconclusive"] = True
+            # Round 36: same-port control is fully healthy,
+            # only the leg to this node did not answer. This
+            # used to read inconclusive (panel-to-node path)
+            # and ready then rested on the node's internal
+            # probe -- which hairpins/local-legs past the
+            # provider firewall, so a port refused to every
+            # customer still read "ready" (live: DoH ready,
+            # 8443 refused from outside). The panel just
+            # proved its egress on this exact port; a
+            # refusing node path is a definite, network-class
+            # not-ready (``_network`` already set above, so
+            # hysteresis absorbs a transient). The diagnosis
+            # still names the panel-to-node possibility and
+            # the exact next steps; wording mirrors the Go
+            # panel (transport_probe.go) verbatim.
             out[prefix + "_error"] += (
                 " (control %s probe on TCP %d succeeded but "
                 "the panel-to-node path to %s:%d did not "
-                "answer, a panel-to-node path or "
-                "provider-firewall problem from this "
-                "panel's vantage point, not proof the node "
-                "is down, external %s "
-                "verification inconclusive "
-                "/ از این پنل قابل راستی‌آزمایی نیست. "
-                "Next step: test TCP %d from outside this "
-                "host and check node/provider firewall rules "
-                "for this panel host's egress IP)"
-                % (label, port, host, port, label, port))
+                "answer, so this transport is not ready for "
+                "customers: the node listener is down, or a "
+                "node/provider firewall refuses TCP %d, or "
+                "this panel's egress to this node is "
+                "filtered. Next steps: test TCP %d from "
+                "outside this host, check the node listener "
+                "and node/provider firewall rules for TCP "
+                "%d, and check firewall rules for this panel "
+                "host's egress IP)"
+                % (label, port, host, port, port, port, port))
         elif _control_inconclusive(control_exc):
             out[prefix + "_inconclusive"] = True
             out[prefix + "_error"] += (

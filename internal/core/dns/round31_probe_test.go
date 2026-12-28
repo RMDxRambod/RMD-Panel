@@ -91,9 +91,9 @@ func TestRound31ExternalFallbackNodeLegsOnly(t *testing.T) {
 	if controlFallback {
 		t.Fatal("control leg carried the node fallback")
 	}
-	// Round 34: node dial failure + healthy control is the
-	// panel-to-node path -- inconclusive, network-class.
-	if p.DoTOK || !p.DoTNetworkFailure || !p.DoTInconclusive {
-		t.Fatalf("probe = %+v, want panel-to-node inconclusive", p)
+	// Round 36: node dial failure + healthy control is a
+	// definite network-class not-ready, not inconclusive.
+	if p.DoTOK || !p.DoTNetworkFailure || p.DoTInconclusive {
+		t.Fatalf("probe = %+v, want definite network not-ready", p)
 	}
 }

@@ -98,9 +98,20 @@ func (a *Agent) knownTransportDomain() string {
 // connection-refused. The leaf's own first non-wildcard SAN is
 // the truth about which name this gateway serves; adopt it
 // only when no panel-claimed domain exists, so an owner panel's
-// hostname is never overridden by a stale pair.
+// hostname is never overridden by a stale pair. Round 36: the
+// same adoption applies when the persisted claim's owner panel
+// connection no longer exists (removed panel, stale state) --
+// nobody is defending that name, and deferring both listeners
+// against it forever helps no one. A claim whose owner panel
+// is still connected is never overridden.
 func (a *Agent) adoptStoredACMEDomain(leaf *x509.Certificate) string {
-	if leaf == nil || a.acmeDomain != "" {
+	if leaf == nil {
+		return ""
+	}
+	staleClaim := a.acmeDomain != "" &&
+		a.transportDomainOwner != "" &&
+		a.connectionByName(a.transportDomainOwner) == nil
+	if a.acmeDomain != "" && !staleClaim {
 		return ""
 	}
 	for _, san := range leaf.DNSNames {
@@ -109,6 +120,12 @@ func (a *Agent) adoptStoredACMEDomain(leaf *x509.Certificate) string {
 			continue
 		}
 		if transportCertStatus(leaf, name) == "valid" {
+			if staleClaim {
+				// The removed owner panel's claim is gone
+				// with it; the next panel to register a
+				// hostname claims it cleanly.
+				a.transportDomainOwner = ""
+			}
 			a.acmeDomain = name
 			a.acmeStatus = "issued:" + name
 			go a.saveACMEState()
@@ -914,6 +931,13 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 	}
 	if a.dnsServer != nil {
 		rep.DoHRunning, rep.DoTRunning, rep.Available = a.dnsServer.TransportsState()
+		if rep.Error == "" {
+			// Round 36: a bind failure (port taken, permission)
+			// is the root reason a transport refuses; it used
+			// to live only in the node log while the panel
+			// showed a generic not-running.
+			rep.Error = a.dnsServer.TransportBindError()
+		}
 		probe := a.dnsServer.TransportProbeState()
 		rep.DoHProbeOK, rep.DoTProbeOK = probe.DoHOK, probe.DoTOK
 		rep.ProbeCheckedAt, rep.ProbeError = probe.CheckedAt, probe.Error

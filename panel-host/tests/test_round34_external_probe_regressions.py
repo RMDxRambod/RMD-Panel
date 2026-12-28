@@ -11,13 +11,18 @@ node IP (206.1.98.26:8443) failed.
 
 Root causes pinned here:
 1. A node-leg transport failure with a fully healthy same-port
-   control was a DEFINITE failure, so one vantage point (the
-   shared-host panel egress to that one node IP) could keep a
-   healthy node not-ready forever. Now it is inconclusive:
-   ready rests on the node's fresh internal probe with an
-   explicit fa/en warning, never a claimed outside success,
-   and the admin diagnosis names the panel-to-node path /
-   provider firewall + next step. Definite answers (TLS/cert,
+   control read inconclusive in round 34; round 36 reversed
+   that (live: "DoH ready" over a customer-refused 8443 --
+   the node's internal probe hairpins past the provider
+   firewall, so it cannot rescue the verdict). It is now a
+   definite, network-class not-ready (hysteresis absorbs a
+   transient) and the admin diagnosis names the panel-to-node
+   path / provider firewall + exact next steps. Inconclusive
+   remains only when this panel cannot verify (control also
+   fails, split-horizon with no fallback, local egress block,
+   custom port); ready then rests on the node's fresh
+   internal probe with an explicit fa/en warning, never a
+   claimed outside success. Definite answers (TLS/cert,
    deadline, control answering with a definite error) stay
    definite.
 2. A split-horizon private answer with no verified fallback
@@ -197,10 +202,11 @@ def _split_resolve(name, index):
 
 
 class PanelToNodePathTest(unittest.TestCase):
-    def test_path_failure_control_healthy_is_inconclusive(self):
+    def test_path_failure_control_healthy_is_definite(self):
         # Live shape: split resolver, fallback dialled at the
         # verified node IP, that leg refused/timed out, the
-        # same-port controls fully succeed.
+        # same-port controls fully succeed. Round 36: definite
+        # network-class not-ready, never inconclusive.
         for exc in (ConnectionRefusedError(111, "refused"),
                     TimeoutError("timed out")):
             harness = ProbeHarness(
@@ -210,8 +216,8 @@ class PanelToNodePathTest(unittest.TestCase):
             out = harness.run(fallback_ip=NODE_IP)
             self.assertFalse(out["dot_ok"], out)
             self.assertFalse(out["doh_ok"], out)
-            self.assertTrue(out["dot_inconclusive"], out)
-            self.assertTrue(out["doh_inconclusive"], out)
+            self.assertFalse(out["dot_inconclusive"], out)
+            self.assertFalse(out["doh_inconclusive"], out)
             self.assertTrue(out["dot_network"], out)
             self.assertTrue(out["doh_network"], out)
             # Controls really ran on the same ports and passed.
@@ -223,27 +229,30 @@ class PanelToNodePathTest(unittest.TestCase):
                 self.assertIn("via " + NODE_IP, error)
                 self.assertIn("split-horizon", error)
                 self.assertIn("panel-to-node", error)
-                self.assertIn("provider-firewall", error)
-                self.assertIn("not proof the node is down",
-                              error)
-                self.assertIn("Next step:", error)
+                self.assertIn("provider firewall", error)
+                self.assertIn("not ready for customers", error)
+                self.assertIn("Next steps:", error)
                 self.assertIn("outside this host", error)
-                self.assertIn("قابل راستی‌آزمایی نیست", error)
+                self.assertNotIn("قابل راستی‌آزمایی نیست",
+                                 error)
+                self.assertNotIn("inconclusive", error)
                 # No "; " inside a leg: gateway_guide splits
                 # the combined error on it per transport.
                 self.assertNotIn("; ", error)
 
-    def test_path_failure_without_split_also_inconclusive(self):
+    def test_path_failure_without_split_also_definite(self):
         harness = ProbeHarness(failures={
             (NODE_IP, 853): TimeoutError("timed out"),
             (NODE_IP, 8443): TimeoutError("timed out")})
         out = harness.run(fallback_ip=NODE_IP)
-        self.assertTrue(out["dot_inconclusive"], out)
-        self.assertTrue(out["doh_inconclusive"], out)
+        self.assertFalse(out["dot_inconclusive"], out)
+        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertTrue(out["dot_network"], out)
+        self.assertTrue(out["doh_network"], out)
         self.assertIn("panel-to-node", out["doh_error"])
         self.assertNotIn("split-horizon", out["doh_error"])
 
-    def test_doh_443_fallback_and_path_inconclusive(self):
+    def test_doh_443_fallback_and_path_definite(self):
         harness = ProbeHarness(
             failures={(NODE_IP, 443):
                       ConnectionRefusedError(111, "refused")},
@@ -252,7 +261,8 @@ class PanelToNodePathTest(unittest.TestCase):
                           fallback_ip=NODE_IP)
         self.assertIn((NODE_IP, 443), harness.calls)
         self.assertIn((CONTROL_DOH_IP, 443), harness.calls)
-        self.assertTrue(out["doh_inconclusive"], out)
+        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertTrue(out["doh_network"], out)
         self.assertIn("split-horizon", out["doh_error"])
         self.assertIn("panel-to-node", out["doh_error"])
 
@@ -325,7 +335,8 @@ class PerLegNoteTest(unittest.TestCase):
             resolve=resolve)
         out = harness.run(fallback_ip=NODE_IP)
         self.assertIn("split-horizon", out["dot_error"])
-        self.assertTrue(out["dot_inconclusive"], out)
+        self.assertFalse(out["dot_inconclusive"], out)
+        self.assertTrue(out["dot_network"], out)
         self.assertTrue(out["doh_ok"], out)
         self.assertEqual(out["doh_error"], "", out)
 
@@ -344,15 +355,26 @@ class PerLegNoteTest(unittest.TestCase):
         self.assertTrue(out["dot_ok"], out)
         self.assertEqual(out["dot_error"], "", out)
         self.assertIn("split-horizon", out["doh_error"])
-        self.assertTrue(out["doh_inconclusive"], out)
+        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertTrue(out["doh_network"], out)
 
 
 class ReadyOnInternalProbeTest(unittest.TestCase):
     def _path_error(self):
+        # Round 36: inconclusive only when this panel cannot
+        # verify -- here the same-port controls fail too
+        # (panel egress blocked), so ready may rest on the
+        # node's fresh internal probe with a warning. A
+        # healthy control + refusing node leg is definite
+        # not-ready and never reaches this class.
         harness = ProbeHarness(
             failures={(NODE_IP, 853):
                       ConnectionRefusedError(111, "refused"),
                       (NODE_IP, 8443):
+                      TimeoutError("timed out"),
+                      (CONTROL_DOT_IP, 853):
+                      ConnectionRefusedError(111, "refused"),
+                      (CONTROL_DOH_IP, 8443):
                       TimeoutError("timed out")},
             resolve=_split_resolve)
         out = harness.run(fallback_ip=NODE_IP)
@@ -401,7 +423,7 @@ class ReadyOnInternalProbeTest(unittest.TestCase):
         admin = panel.gateway_guide(
             self._gateway(), now=NOW, lang="fa",
             admin_detail=True)
-        self.assertIn("panel-to-node",
+        self.assertIn("control DoT probe also failed",
                       admin["private_dns_status"])
         self.assertIn(INTERNAL_IP, admin["private_dns_status"])
         self.assertIn("853", admin["private_dns_status"])
@@ -542,11 +564,11 @@ class VerdictGuardTest(unittest.TestCase):
                 "fallback_ip": NODE_IP}
             result = {
                 "dot_ok": False, "doh_ok": False,
-                "dot_error": ("external DoT panel-to-node "
-                              "path " + "x" * 700
+                "dot_error": ("external DoT control probe "
+                              "also failed " + "x" * 700
                               + " Next step: dot"),
-                "doh_error": ("external DoH panel-to-node "
-                              "path " + "y" * 700
+                "doh_error": ("external DoH control probe "
+                              "also failed " + "y" * 700
                               + " Next step: doh"),
                 "dot_inconclusive": True,
                 "doh_inconclusive": True,
@@ -573,7 +595,7 @@ class VerdictGuardTest(unittest.TestCase):
         # moved off the seeded value.
         self.assertNotEqual(row["external_probe_checked_at"],
                             NOW - 100, row)
-        self.assertIn("panel-to-node",
+        self.assertIn("control probe also failed",
                       row["external_probe_error"], row)
         # Per-leg cap: the DoH diagnosis is not cut off by
         # the combined length (round 34).

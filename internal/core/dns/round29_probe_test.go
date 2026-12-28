@@ -103,12 +103,13 @@ func TestRound29InternalProbeHysteresisSequence(t *testing.T) {
 }
 
 func TestRound29ExternalNetworkClassification(t *testing.T) {
-	// Round 34: dial failure + fully healthy same-port
-	// control = panel-to-node inconclusive (network-class),
-	// not a definite failure.
+	// Round 36: dial failure + fully healthy same-port
+	// control = definite network-class not-ready (the
+	// panel proved its egress; inconclusive minted ready
+	// over a refused port).
 	stubProbeLegs(t, dialErr(), nil)
 	p := ProbeTransportsExternal(context.Background(), "dns.node.example", 853, 8443)
-	if !p.DoTNetworkFailure || !p.DoHNetworkFailure || !p.DoTInconclusive || !p.DoHInconclusive {
+	if !p.DoTNetworkFailure || !p.DoHNetworkFailure || p.DoTInconclusive || p.DoHInconclusive {
 		t.Fatalf("panel-to-node dial failure misclassified: %+v", p)
 	}
 	// TLS failure = hard, never network.

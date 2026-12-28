@@ -95,19 +95,20 @@ func TestRound28ExternalInconclusiveOnlyDial(t *testing.T) {
 			t.Fatalf("control TLS failure read inconclusive: %+v", p)
 		}
 	})
-	// Round 34 host-panel parity: node transport failure with
-	// a fully healthy same-port control is the panel-to-node
-	// path, inconclusive -- one vantage point cannot prove
-	// the node port closed to the world.
-	t.Run("doh_dial_control_ok_panel_to_node_inconclusive", func(t *testing.T) {
+	// Round 36: node transport failure with a fully healthy
+	// same-port control is a definite network-class
+	// not-ready. The round-34 inconclusive reading minted
+	// ready DoH over a customer-refused 8443 (live 1.0.90).
+	t.Run("doh_dial_control_ok_panel_to_node_definite", func(t *testing.T) {
 		stubProbeLegs(t, dialErr(), nil)
 		p := ProbeTransportsExternal(context.Background(), "dns.node.example", 0, 8443)
-		if !p.DoHInconclusive || p.DoHOK || !p.DoHNetworkFailure {
-			t.Fatalf("healthy control + node dial failure not panel-to-node inconclusive: %+v", p)
+		if p.DoHInconclusive || p.DoHOK || !p.DoHNetworkFailure {
+			t.Fatalf("healthy control + node dial failure not definite network not-ready: %+v", p)
 		}
 		if !strings.Contains(p.Error, "panel-to-node") ||
-			!strings.Contains(p.Error, "provider-firewall") ||
-			!strings.Contains(p.Error, "Next step:") {
+			!strings.Contains(p.Error, "provider firewall") ||
+			!strings.Contains(p.Error, "not ready for customers") ||
+			!strings.Contains(p.Error, "Next steps:") {
 			t.Fatalf("panel-to-node diagnosis missing: %q", p.Error)
 		}
 	})

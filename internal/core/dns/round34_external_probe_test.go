@@ -12,12 +12,14 @@ import (
 	"testing"
 )
 
-// Round 34 external-probe policy, host-panel parity: a node-leg
-// transport failure with a fully healthy same-port control is
-// the panel-to-node path (inconclusive, precise diagnosis, next
-// step), a private split-horizon answer with no verified
-// fallback is inconclusive and never dialled, definite answers
-// stay definite, and note/dialed state is per leg.
+// Round 34 external-probe policy, host-panel parity, as
+// amended round 36: a node-leg transport failure with a fully
+// healthy same-port control is a definite network-class
+// not-ready (it used to read inconclusive and mint ready DoH
+// over a refused 8443), a private split-horizon answer with no
+// verified fallback is inconclusive and never dialled,
+// definite answers stay definite, and note/dialed state is
+// per leg.
 
 const (
 	r34Host       = "dns.my-dns.cc.cd"
@@ -70,7 +72,7 @@ func r34Legs(p TransportProbe) []string {
 	return strings.Split(p.Error, "; ")
 }
 
-func TestRound34PanelToNodePathInconclusive(t *testing.T) {
+func TestRound34PanelToNodePathDefiniteNotReady(t *testing.T) {
 	for _, nodeErr := range []error{
 		stageErr(probeStageDial, fmt.Errorf("dial tcp %s:853: connect: connection refused", r34NodeIP)),
 		stageErr(probeStageDial, fmt.Errorf("dial tcp %s:853: i/o timeout", r34NodeIP)),
@@ -81,7 +83,7 @@ func TestRound34PanelToNodePathInconclusive(t *testing.T) {
 		calls := r34StubLegs(t, nodeErr, nil)
 		p := ProbeTransportsExternalWithFallback(context.Background(),
 			r34Host, 853, 8443, r34NodeIP)
-		if p.DoTOK || p.DoHOK || !p.DoTInconclusive || !p.DoHInconclusive ||
+		if p.DoTOK || p.DoHOK || p.DoTInconclusive || p.DoHInconclusive ||
 			!p.DoTNetworkFailure || !p.DoHNetworkFailure {
 			t.Fatalf("nodeErr %v: verdict wrong: %+v", nodeErr, p)
 		}
@@ -103,10 +105,9 @@ func TestRound34PanelToNodePathInconclusive(t *testing.T) {
 		for _, leg := range legs {
 			for _, want := range []string{
 				"via " + r34NodeIP, "split-horizon", r34InternalIP,
-				"panel-to-node", "provider-firewall",
-				"not proof the node is down", "Next step:",
-				"outside this host", "قابل راستی‌آزمایی نیست",
-				"succeeded",
+				"panel-to-node", "provider firewall",
+				"not ready for customers", "Next steps:",
+				"outside this host", "succeeded",
 			} {
 				if !strings.Contains(leg, want) {
 					t.Fatalf("nodeErr %v: leg %q missing %q", nodeErr, leg, want)
@@ -123,20 +124,22 @@ func TestRound34PanelToNodeWithoutSplitAndDoH443(t *testing.T) {
 	r34StubLegs(t, dialErr(), nil)
 	p := ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 853, 8443, r34NodeIP)
-	if !p.DoTInconclusive || !p.DoHInconclusive {
-		t.Fatalf("path failure not inconclusive: %+v", p)
+	if p.DoTInconclusive || p.DoHInconclusive ||
+		!p.DoTNetworkFailure || !p.DoHNetworkFailure {
+		t.Fatalf("path failure not definite network not-ready: %+v", p)
 	}
 	if strings.Contains(p.Error, "split-horizon") {
 		t.Fatalf("split note invented without split answer: %q", p.Error)
 	}
 
 	// DoH on 443: fallback dialled, same-port control, path
-	// verdict inconclusive.
+	// verdict definite not-ready (round 36).
 	r34SplitLookup(t)
 	calls := r34StubLegs(t, dialErr(), nil)
 	p = ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 0, 443, r34NodeIP)
-	if !p.DoHInconclusive || !strings.Contains(p.Error, "via "+r34NodeIP) ||
+	if p.DoHInconclusive || !p.DoHNetworkFailure ||
+		!strings.Contains(p.Error, "via "+r34NodeIP) ||
 		!strings.Contains(p.Error, "panel-to-node") {
 		t.Fatalf("DoH 443 path verdict wrong: %+v", p)
 	}
@@ -326,7 +329,7 @@ func TestRound34PerLegNoteDoesNotLeak(t *testing.T) {
 	)
 	p := ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 853, 8443, r34NodeIP)
-	if !p.DoHOK || !p.DoTInconclusive {
+	if !p.DoHOK || p.DoTInconclusive || !p.DoTNetworkFailure {
 		t.Fatalf("verdict wrong: %+v", p)
 	}
 	legs := r34Legs(p)
@@ -366,7 +369,7 @@ func TestRound34PerLegNoteDoesNotLeak(t *testing.T) {
 	)
 	p = ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 853, 8443, r34NodeIP)
-	if !p.DoTOK || !p.DoHInconclusive {
+	if !p.DoTOK || p.DoHInconclusive || !p.DoHNetworkFailure {
 		t.Fatalf("verdict wrong: %+v", p)
 	}
 	legs = r34Legs(p)

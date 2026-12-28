@@ -156,11 +156,14 @@ type Agent struct {
 	// inference); the report must name it instead of a generic
 	// "not running" while both listeners stay unbound.
 	transportsDisabled bool
-	// acmeCertErr is why a stored ACME pair could not be used
-	// (round 35: pair present and unexpired, but not covering
-	// the known transport hostname — both listeners deferred
-	// with only a log line while the panel showed a valid
-	// certificate). Cleared when a valid pair loads.
+	// acmeCertErr is why the transport certificate pair could
+	// not be used (round 35: stored ACME pair present and
+	// unexpired, but not covering the known transport
+	// hostname — both listeners deferred with only a log line
+	// while the panel showed a valid certificate; round 36:
+	// the manual pair's defer reason rides here too, since
+	// transportsErr is cleared by every heartbeat directive).
+	// Cleared when a valid pair loads.
 	acmeCertErr    string
 	acmeStatus     string
 	acmeSeqApplied int64
@@ -410,6 +413,13 @@ func (a *Agent) prepare() error {
 			if a.transportsErr == "" {
 				a.transportsErr = "گواهی دستی DoH/DoT خوانده نشد (" + err.Error() + ")؛ DoT/DoH تا صدور/اصلاح گواهی معتبر متوقف است و DNS ساده ادامه دارد"
 			}
+			// Round 36: keep the defer reason in acmeCertErr,
+			// which survives the per-heartbeat transportsErr
+			// clearing in applyTransports (the TLSCertError
+			// report fallback only fires once the pair is
+			// expired, so an unloadable-but-unexpired pair
+			// read as a generic not-running).
+			a.acmeCertErr = a.transportsErr
 			// Expiry honesty even when the pair cannot load:
 			// report the cert file's own notAfter if it parses.
 			if raw, rerr := readStateFileBounded(a.cfg.TLS.CertFile, 1<<20); rerr == nil {
@@ -427,20 +437,48 @@ func (a *Agent) prepare() error {
 			// non-covering pair defers DoT/DoH (plain DNS still
 			// serves) instead of occupying 853/8443 with a handshake
 			// every client rejects.
-			if status := transportCertStatus(leaf, a.knownTransportDomain()); status != "valid" {
+			known := a.knownTransportDomain()
+			status := transportCertStatus(leaf, known)
+			if status != "valid" {
+				// Round 36: the manual pair gets the same
+				// SAN adoption as a stored ACME pair. A
+				// valid pair for dns.<domain> beside a
+				// gateway cfg.Domain (or a stale claim
+				// whose owner panel is gone) deferred both
+				// listeners forever and reported no
+				// hostname, while the panel showed a valid
+				// certificate and 853/8443 refused.
+				if adopted := a.adoptStoredACMEDomain(leaf); adopted != "" &&
+					transportCertStatus(leaf, adopted) == "valid" {
+					known, status = adopted, "valid"
+				}
+			}
+			if status != "valid" {
 				a.transportsErr = a.cfg.TLSCertError
 				if a.transportsErr == "" {
 					a.transportsErr = "گواهی دستی DoH/DoT معتبر نیست (" + status + ")؛ DoT/DoH تا صدور گواهی معتبر متوقف است"
 				}
+				// Survives heartbeat clearing (round 36, see
+				// the unloadable-pair branch above).
+				a.acmeCertErr = a.transportsErr
 				log.Printf("[Node] Manual DoT/DoH certificate is not valid (%s) — transports deferred", status)
 			} else {
 				tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+				a.acmeCertErr = ""
 				// Round 35: a valid manual pair is an issued
 				// certificate for the known hostname; without
 				// this the host panel's issued gate kept both
 				// transports not-ready forever on manual-cert
 				// nodes (and after every restart).
-				if known := a.knownTransportDomain(); known != "" &&
+				// Round 36: also record the hostname itself.
+				// acmeStatus said issued:<known> while the
+				// report Hostname (acmeDomain) stayed empty,
+				// so the panel/subscription hostname read
+				// "—" on every manual-cert node.
+				if a.acmeDomain == "" && known != "" {
+					a.acmeDomain = known
+				}
+				if known != "" &&
 					!strings.HasPrefix(a.acmeStatus, "issued:") {
 					a.acmeStatus = "issued:" + known
 				}

@@ -1,3 +1,16 @@
+# RMD PANEL v1.0.91
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.91
+
+- **قفل کهنهٔ آپدیت پنل هاست دیگر مشتری را گیر نمی‌اندازد**: قفل آپدیت به lease پیشرفت تبدیل شد؛ holder گیرکرده یا هاپ اول از نسخهٔ قدیمی با شاهد journal و کهنگی اثبات‌شده کنار می‌رود، holder قدیمی در مرز بعدی متوقف می‌شود و برگشت امن سر جایش است. Restart دستی برای آزادکردن قفل لازم نیست.
+- **ready دروغین DoH/DoT بسته شد**: وقتی تست بیرونی پنل روی پورت نود refused/timeout می‌گیرد ولی کنترل هم‌پورت سالم است، وضعیت قطعی «آماده نیست» با قدم‌های دقیق فایروال و listener است، نه «نامشخص» و آمادهٔ نمایشی. hostname گواهی دستی و claim قدیمی نود هم دیگر listenerهای 853/8443 را deferred و hostname اشتراک را خالی نگه نمی‌دارند و علت bind/defer به مدیر می‌رسد.
+- **پاپ‌آپ تست اتصال DNS دیده می‌شود**: نتیجهٔ تست دیگر داخل تب مخفی نمی‌ماند و صفحه روی تب DNS فرود می‌آید تا پاپ‌آپ و نتیجهٔ inline هر دو دیده شوند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.91: stale host-panel update locks no longer strand customers — the update lock is a progress lease with proven-stale takeover, fencing of the old holder and safe rollback, including the first hop from old versions. False DoH/DoT ready is closed: a refused/timed-out external probe with a healthy same-port control is definite not-ready with exact listener/firewall next steps in both panels; manual-certificate hostnames and stale node claims no longer defer the 853/8443 listeners or blank the subscription hostname, and bind/defer reasons reach the admin. The DNS connection-test result popup is visible again instead of hiding inside an inactive tab. The node install command is unchanged.
+
 # RMD PANEL v1.0.90
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

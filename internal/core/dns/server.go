@@ -126,7 +126,17 @@ type Server struct {
 	dotServingGen atomic.Int64
 	dohServeGen   atomic.Int64
 	dohServingGen atomic.Int64
-	bindHost      string
+	// dotBindErr/dohBindErr are the last bind failures of the
+	// TLS listeners (round 36), guarded by tlsMu like the
+	// listener fields. A rebind/ensure bind failure used to
+	// exist only in the node log: the heartbeat report said
+	// a generic not-running (or, for the healthy sibling
+	// transport, ready) with no reason, so a refused
+	// 853/8443 could not be diagnosed from the panel.
+	// Cleared on a successful bind and on close/disable.
+	dotBindErr string
+	dohBindErr string
+	bindHost   string
 	// extraBindHosts are additional plain-DNS addresses of the
 	// SAME host (legacy secondary listener): a second public IP
 	// assigned to this server, bound on UDP+TCP 53 internally
@@ -547,6 +557,7 @@ func (s *Server) certBindableLocked() bool {
 // closeDoTLocked closes the DoT listener synchronously.
 // Caller holds tlsMu.
 func (s *Server) closeDoTLocked() {
+	s.dotBindErr = ""
 	s.dotServingGen.Store(0)
 	if s.dotLn != nil {
 		_ = s.dotLn.Close()
@@ -633,9 +644,11 @@ func (s *Server) startDoT() error {
 
 	dotLn, err := tls.Listen("tcp", dotAddr, dotCfg)
 	if err != nil {
+		s.dotBindErr = fmt.Sprintf("DoT listener could not bind %s: %v (این پورت از بیرون وصل نمی‌شود؛ پورت را روی سرور آزاد کنید یا سرویس دیگری که آن را گرفته متوقف کنید)", dotAddr, err)
 		log.Printf("[DNS] Warning: could not bind DoT on %s: %v", dotAddr, err)
 		return fmt.Errorf("bind DoT %s: %w", dotAddr, err)
 	}
+	s.dotBindErr = ""
 	s.dotLn = dotLn
 	s.dotServer = &dns.Server{
 		Listener:      netutil.LimitListener(dotLn, maxDoTConns),
@@ -728,9 +741,11 @@ func (s *Server) startHTTPS() error {
 
 	dohLn, err := net.Listen("tcp", dohAddr)
 	if err != nil {
+		s.dohBindErr = fmt.Sprintf("DoH listener could not bind %s: %v (این پورت از بیرون وصل نمی‌شود؛ پورت را روی سرور آزاد کنید یا سرویس دیگری که آن را گرفته متوقف کنید)", dohAddr, err)
 		log.Printf("[DNS] Warning: could not bind HTTPS/DoH on %s: %v", dohAddr, err)
 		return fmt.Errorf("bind HTTPS/DoH %s: %w", dohAddr, err)
 	}
+	s.dohBindErr = ""
 
 	dohCfg := s.tlsConfig.Clone()
 	dohCfg.NextProtos = []string{"h2", "http/1.1"}
@@ -766,6 +781,7 @@ func (s *Server) startHTTPS() error {
 // listener, which could leave the port bound after a disable.
 // Caller holds tlsMu.
 func (s *Server) closeDoHLocked() {
+	s.dohBindErr = ""
 	s.dohServingGen.Store(0)
 	if s.dohLn != nil {
 		_ = s.dohLn.Close()
@@ -820,6 +836,24 @@ func (s *Server) TransportPorts() (dotPort, dohPort int) {
 	s.tlsMu.Lock()
 	defer s.tlsMu.Unlock()
 	return s.dotPort, s.dohPort
+}
+
+// TransportBindError reports the last DoT/DoH bind failure
+// (round 36), empty when both wanted listeners bound. The
+// node heartbeat carries it so the panel names the real
+// reason a transport refuses connections instead of a
+// generic not-running beside a ready sibling.
+func (s *Server) TransportBindError() string {
+	s.tlsMu.Lock()
+	defer s.tlsMu.Unlock()
+	var parts []string
+	if s.dotWanted && s.dotBindErr != "" {
+		parts = append(parts, s.dotBindErr)
+	}
+	if s.dohWanted && s.dohBindErr != "" {
+		parts = append(parts, s.dohBindErr)
+	}
+	return strings.Join(parts, "; ")
 }
 
 // SetTLSConfig installs (or replaces) the DoT/DoH certificate and
@@ -941,6 +975,7 @@ func (s *Server) Stop() {
 	s.tlsMu.Lock()
 	dotServer, dohServer := s.dotServer, s.dohServer
 	s.dotServer, s.dohServer = nil, nil
+	s.dotBindErr, s.dohBindErr = "", ""
 	s.dotServingGen.Store(0)
 	s.dohServingGen.Store(0)
 	if s.dotLn != nil {

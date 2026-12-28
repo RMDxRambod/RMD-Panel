@@ -37,13 +37,20 @@ type TransportProbe struct {
 	// Inconclusive (rounds 26/34, host-panel parity): this
 	// panel cannot verify the transport from its vantage
 	// point -- its egress to the port is blocked (same-port
-	// control failed too), its resolver answered split-horizon
-	// with no verified fallback to dial, or the node leg
-	// failed at transport level while the same-port control
-	// fully succeeded (panel-to-node path / provider
-	// firewall). Ready then rests on the node's fresh
-	// internal probe with an explicit fa/en warning, never on
-	// a claimed outside success and never a false not-ready.
+	// control failed too) or its resolver answered
+	// split-horizon with no verified fallback to dial.
+	// Ready then rests on the node's fresh internal probe
+	// with an explicit fa/en warning, never on a claimed
+	// outside success. Round 36: a node leg that fails at
+	// transport level while the same-port control fully
+	// succeeds is NOT inconclusive any more -- live, that
+	// shape read "DoH ready" in the panel while customers
+	// got connection refused on 8443 (the node's internal
+	// probe hairpins/local-legs past the provider firewall,
+	// so it cannot rescue this verdict). The panel proved
+	// its egress on that port; the node path refusing is a
+	// definite not-ready (network-class, so hysteresis
+	// still absorbs a transient).
 	DoHInconclusive bool
 	DoTInconclusive bool
 	// Round 29 hysteresis: a NETWORK failure (transport
@@ -977,14 +984,16 @@ func controlCannotVerify(cerr error) bool {
 // probe with an explicit warning, never a claimed outside
 // success -- for: a private split-horizon answer with no
 // verified fallback, a local egress block, a custom-port
-// transport failure, a control transport/resolve failure, AND
-// a node transport failure with a fully healthy same-port
-// control (panel-to-node path / provider firewall from this
-// panel's vantage point). Definite answers stay definite:
-// TLS/certificate, invalid/HTTP/DNS answers, the internal leg
-// deadline, a gaierror with no fallback, a
-// reserved/documentation/transition refusal, and a control
-// that answered with a definite error.
+// transport failure, and a control transport/resolve failure.
+// Definite answers stay definite: TLS/certificate,
+// invalid/HTTP/DNS answers, the internal leg deadline, a
+// gaierror with no fallback, a
+// reserved/documentation/transition refusal, a control that
+// answered with a definite error, and (round 36) a node
+// transport failure with a fully healthy same-port control:
+// the panel proved its egress on that port, so the refusing
+// node path is not-ready, not inconclusive -- the old shape
+// advertised a refused 8443 as ready DoH.
 func runExternalLeg(leg func(func(context.Context) error) error,
 	label, host string, port int, standard bool, fallbackIP string,
 	fn func(context.Context, string, int) error,
@@ -1058,17 +1067,22 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 		cerr := control()
 		switch {
 		case cerr == nil:
-			// Panel-to-node path: the same-port control is
-			// fully healthy, only the leg to this node did
-			// not answer from this panel. One vantage point
-			// cannot distinguish "port closed to the world"
-			// from "this panel's egress is filtered on the
-			// way to this node", so the honest verdict is
-			// inconclusive with a precise diagnosis and a
-			// clear next step -- never a claim the node is
-			// down, never a claimed outside success.
-			v.inconclusive = true
-			v.msg += fmt.Sprintf(" (control %s probe on TCP %d succeeded but the panel-to-node path to %s:%d did not answer, a panel-to-node path or provider-firewall problem from this panel's vantage point, not proof the node is down, external %s verification inconclusive / از این پنل قابل راستی‌آزمایی نیست. Next step: test TCP %d from outside this host and check node/provider firewall rules for this panel host's egress IP)", label, port, host, port, label, port)
+			// Round 36: the same-port control is fully
+			// healthy, only the leg to this node did not
+			// answer. This used to read inconclusive
+			// (panel-to-node path), and ready then rested
+			// on the node's internal probe -- which
+			// hairpins/local-legs past the provider
+			// firewall, so a port refused to every
+			// customer still read "ready" in the panel
+			// (live 1.0.90: DoH ready, 8443 refused from
+			// outside). The panel just proved its egress
+			// on this exact port; a refusing node path is
+			// a definite, network-class not-ready. The
+			// diagnosis still names the panel-to-node
+			// possibility and the exact next steps, and
+			// hysteresis absorbs a transient.
+			v.msg += fmt.Sprintf(" (control %s probe on TCP %d succeeded but the panel-to-node path to %s:%d did not answer, so this transport is not ready for customers: the node listener is down, or a node/provider firewall refuses TCP %d, or this panel's egress to this node is filtered. Next steps: test TCP %d from outside this host, check the node listener and node/provider firewall rules for TCP %d, and check firewall rules for this panel host's egress IP)", label, port, host, port, port, port, port)
 		case controlCannotVerify(cerr):
 			v.inconclusive = true
 			v.msg += fmt.Sprintf(" (control %s probe also failed: %v, panel outbound TCP %d appears blocked, external %s verification inconclusive / از این پنل قابل راستی‌آزمایی نیست)", label, cerr, port, label)
