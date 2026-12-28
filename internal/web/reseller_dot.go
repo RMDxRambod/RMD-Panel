@@ -130,7 +130,11 @@ func (ws *WebServer) dotGuideText(g *database.Gateway, now int64) string {
 	if g.TransportShared {
 		shared = " این نود به چند پنل وصل است و hostname و گواهی DoT بین همهٔ پنل‌ها مشترک است؛ همین نام در همهٔ پنل‌ها معتبر است و تغییرش فقط از پنل مالک انجام می‌شود."
 	}
-	return fmt.Sprintf("برای فعال‌شدن Private DNS با hostname «%s» %s و صبر کنید رکورد منتشر شود؛ بعد صدور گواهی روی خود نود انجام و DoT خودکار فعال می‌شود.%s", host, record, shared)
+	guide := fmt.Sprintf("برای فعال‌شدن Private DNS با hostname «%s» %s و صبر کنید رکورد منتشر شود؛ بعد صدور گواهی روی خود نود انجام و DoT خودکار فعال می‌شود.%s", host, record, shared)
+	if _, warning := gatewayExternalVerification(g, false); warning != "" {
+		guide += " " + warning
+	}
+	return guide
 }
 
 // validateDoTHostname checks a proposed DoT hostname for one

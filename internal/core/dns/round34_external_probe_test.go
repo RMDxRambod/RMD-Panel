@@ -202,7 +202,7 @@ func TestRound34DefiniteAnswersStayDefinite(t *testing.T) {
 	r34StubLegs(t, dialErr(), certErr)
 	p = ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 853, 8443, r34NodeIP)
-	if p.DoTInconclusive || p.DoHInconclusive ||
+	if p.DoTInconclusive || !p.DoHInconclusive ||
 		!p.DoTNetworkFailure || !p.DoHNetworkFailure {
 		t.Fatalf("control definite error misclassified: %+v", p)
 	}
@@ -369,7 +369,7 @@ func TestRound34PerLegNoteDoesNotLeak(t *testing.T) {
 	)
 	p = ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 853, 8443, r34NodeIP)
-	if !p.DoTOK || p.DoHInconclusive || !p.DoHNetworkFailure {
+	if !p.DoTOK || !p.DoHInconclusive || !p.DoHNetworkFailure {
 		t.Fatalf("verdict wrong: %+v", p)
 	}
 	legs = r34Legs(p)

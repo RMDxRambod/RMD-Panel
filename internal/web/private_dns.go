@@ -76,7 +76,7 @@ func internalOnlyWarning() string { return warningInternalOnlyFA + " " + warning
 // basis for the reseller/admin views (round 29): the same
 // verdict the contract reports, from the same stored fields.
 func gatewayExternalVerification(g *database.Gateway, dotReady bool) (string, string) {
-	if g == nil || !dotReady {
+	if g == nil {
 		return "", ""
 	}
 	if g.ExternalDoTProbeOK {

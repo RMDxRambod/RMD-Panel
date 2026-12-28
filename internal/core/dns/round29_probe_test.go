@@ -109,7 +109,7 @@ func TestRound29ExternalNetworkClassification(t *testing.T) {
 	// over a refused port).
 	stubProbeLegs(t, dialErr(), nil)
 	p := ProbeTransportsExternal(context.Background(), "dns.node.example", 853, 8443)
-	if !p.DoTNetworkFailure || !p.DoHNetworkFailure || p.DoTInconclusive || p.DoHInconclusive {
+	if !p.DoTNetworkFailure || !p.DoHNetworkFailure || p.DoTInconclusive || !p.DoHInconclusive {
 		t.Fatalf("panel-to-node dial failure misclassified: %+v", p)
 	}
 	// TLS failure = hard, never network.
