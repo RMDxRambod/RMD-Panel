@@ -169,11 +169,18 @@ func (ws *WebServer) uploadSubscriptionLogo(w http.ResponseWriter, r *http.Reque
 // validateLogoImage accepts PNG/JPEG/WebP by magic bytes (and a real decode
 // for PNG/JPEG), rejects SVG and everything else, and caps dimensions.
 func validateLogoImage(data []byte) (string, error) {
+	return validateLogoImageMax(data, maxLogoBytes)
+}
+
+// validateLogoImageMax is validateLogoImage with a caller cap
+// (round 34: a wallet-charge receipt may be 600 KB, a reseller
+// logo 200 KB; the master logo keeps its 512 KiB).
+func validateLogoImageMax(data []byte, maxBytes int) (string, error) {
 	if len(data) == 0 {
 		return "", fmt.Errorf("لوگو خالی است / Logo file is empty")
 	}
-	if len(data) > maxLogoBytes {
-		return "", fmt.Errorf("حجم لوگو بیشتر از ۵۱۲ کیلوبایت است / Logo exceeds the 512 KiB limit")
+	if len(data) > maxBytes {
+		return "", fmt.Errorf("حجم تصویر بیشتر از %d کیلوبایت است / Image exceeds the %d KiB limit", maxBytes/1024, maxBytes/1024)
 	}
 	trimmed := bytes.TrimSpace(data)
 	if bytes.HasPrefix(trimmed, []byte("<")) || bytes.Contains(bytes.ToLower(trimmed[:min(len(trimmed), 512)]), []byte("<svg")) {
@@ -419,6 +426,13 @@ func (ws *WebServer) botView(bot salesBotSettings) salesBotView {
 		plans = []service.SalesPlan{}
 	}
 	allowed, _ := ws.allowedPlans()
+	if ws.salesScope != "" {
+		// A reseller scope sees its own allowed set, never the
+		// master's (round 34).
+		if r, err := ws.db.GetReseller(ws.salesScope); err == nil && r != nil {
+			allowed = r.AllowedPlans
+		}
+	}
 	status := bot.BotStatus
 	if status == "" {
 		switch {
@@ -435,7 +449,7 @@ func (ws *WebServer) botView(bot salesBotSettings) salesBotView {
 	state := ws.loadSalesBotState()
 	orders := make([]salesBotOrderView, 0, len(state.Orders))
 	for _, o := range state.Orders {
-		orders = append(orders, salesBotOrderView{ID: o.ID, Kind: o.Kind, TelegramUserID: o.TelegramUserID, Username: o.Username, Profile: sbGamingProfile(o.Profile), Price: o.Price, Days: o.Days, QuotaGB: o.QuotaGB, ReceiptText: o.ReceiptText, HasReceiptFile: o.ReceiptFileID != "", Status: o.Status, CreatedAt: o.CreatedAt})
+		orders = append(orders, salesBotOrderView{ID: o.ID, Kind: o.Kind, TelegramUserID: o.TelegramUserID, Username: o.Username, Profile: sbGamingProfile(o.Profile), Price: o.Price, Days: o.Days, QuotaGB: o.QuotaGB, ReceiptText: o.ReceiptText, HasReceiptFile: o.ReceiptFileID != "" || o.ReceiptData != "", Status: o.Status, CreatedAt: o.CreatedAt})
 	}
 	sort.Slice(orders, func(i, j int) bool { return orders[i].CreatedAt > orders[j].CreatedAt })
 	if len(orders) > 50 {
@@ -454,7 +468,7 @@ func (ws *WebServer) botView(bot salesBotSettings) salesBotView {
 		LastError: bot.LastError, WebhookConnected: bot.WebhookConnected,
 		WebhookURL: webhookURL, Status: status,
 		Plans: plans, PlansUpdatedAt: bot.PlansUpdatedAt,
-		AllowedPlans: allowed, Config: service.LoadSalesBotConfig(ws.db),
+		AllowedPlans: allowed, Config: ws.salesBotConfigFor(bot),
 		TextDefaults: service.SalesBotTextDefaults(), Orders: orders,
 		APIGuide:   salesBotGuideFA,
 		APIGuideEN: salesBotGuideEN,

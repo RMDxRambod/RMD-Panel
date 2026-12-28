@@ -128,6 +128,11 @@ jobs:
             grep -q "^RELEASE_TAG=\"$GITHUB_REF_NAME\"" "$f" || { echo "$f: RELEASE_TAG pin missing after sed"; exit 1; }
           done
           # cPanel host package: runtime files only, no tests/screenshots.
+          # Round 34: fresh mtime on the WSGI startup files so a
+          # pre-1.0.89 panel (whose updater only touches
+          # tmp/restart.txt, ignored by LiteSpeed/lswsgi) still
+          # recycles its worker when the sync lands these files.
+          touch panel-host/passenger_wsgi.py panel-host/app.py
           zip -r dist/RMD-PANEL-Host-cPanel.zip panel-host/app.py panel-host/dns_sales.py panel-host/miniapp.py panel-host/gateways.py panel-host/passenger_wsgi.py panel-host/admin_cli.py panel-host/requirements.txt panel-host/README.fa.md panel-host/BOT-README.fa.md panel-host/assets
           cd dist
           sha256sum install-rmd-panel.sh install-rmd-node.sh rmd.sh panel-version.json rmd-panel-linux-amd64 rmd-panel-linux-arm64 RMD-PANEL-Host-cPanel.zip > SHA256SUMS.txt

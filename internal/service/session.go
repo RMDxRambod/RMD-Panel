@@ -151,10 +151,21 @@ func (s *SessionManager) Identity(token string) (SessionIdentity, bool) {
 // DeleteForUser revokes every session of one account (disable/delete/
 // password change of a panel admin).
 func (s *SessionManager) DeleteForUser(username string) {
+	s.DeleteForUserExcept(username, "")
+}
+
+// DeleteForUserExcept revokes every session of one account except
+// keepToken (round 34: a reseller changing their own password stays
+// signed in on the current session while every other — possibly
+// stolen — session dies, host parity).
+func (s *SessionManager) DeleteForUserExcept(username, keepToken string) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for tok, sess := range s.sessions {
-		if sess.identity.Username == username {
+		if sess.identity.Username == username && tok != keepToken {
 			delete(s.sessions, tok)
 		}
 	}

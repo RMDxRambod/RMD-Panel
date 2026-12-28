@@ -103,10 +103,19 @@ class SplitHorizonProbeTest(unittest.TestCase):
                                  ("8.8.4.4", 853)])
         self.assertIn("split-horizon", out["dot_error"])
 
-    def test_no_fallback_stays_definite_refusal(self):
+    def test_no_fallback_split_horizon_inconclusive(self):
+        # Round 34 supersedes the round-31 definite refusal:
+        # with no verified fallback the private answer is
+        # still never dialled, but it is this panel resolver's
+        # split-horizon view -- inconclusive, ready only on
+        # the node's fresh internal probe with a warning.
         out, calls = self._probe({}, doh_port=0)
         self.assertIn("refusing non-public", out["dot_error"])
-        self.assertFalse(out["dot_network"])
+        self.assertIn("split-horizon", out["dot_error"])
+        self.assertIn("NOT proven", out["dot_error"])
+        self.assertTrue(out["dot_network"], out)
+        self.assertTrue(out["dot_inconclusive"], out)
+        self.assertFalse(out["dot_ok"])
         self.assertEqual(calls, [])
 
     def test_private_or_garbage_fallback_ignored(self):
@@ -116,6 +125,9 @@ class SplitHorizonProbeTest(unittest.TestCase):
                 {}, doh_port=0, fallback_ip=bad)
             self.assertIn("refusing non-public",
                           out["dot_error"], bad)
+            # No usable fallback: split-horizon inconclusive
+            # (round 34), and the bad fallback is never dialled.
+            self.assertTrue(out["dot_inconclusive"], bad)
             self.assertEqual(calls, [], bad)
 
     def test_override_never_uses_fallback(self):
@@ -438,17 +450,28 @@ class ProbeClassificationTest(unittest.TestCase):
         def gai(name, *args, **kw):
             return _addrinfo(INTERNAL_IP)
 
-        for doh_port, dot_port in ((9443, 8853), (443, 0)):
-            out, calls = self._probe(
-                gai, lambda a: None, doh_port=doh_port,
-                dot_port=dot_port, fallback_ip=NODE_IP)
-            self.assertEqual(calls, [], (doh_port, dot_port))
-            self.assertNotIn(NODE_IP, [c[0] for c in calls])
-            if dot_port:
-                self.assertIn("refusing non-public",
-                              out["dot_error"])
-            self.assertIn("refusing non-public",
-                          out["doh_error"])
+        # Custom ports: fallback never dialled (scan-oracle
+        # limit), split-horizon inconclusive (round 34).
+        out, calls = self._probe(
+            gai, lambda a: None, doh_port=9443,
+            dot_port=8853, fallback_ip=NODE_IP)
+        self.assertEqual(calls, [])
+        self.assertIn("refusing non-public", out["dot_error"])
+        self.assertIn("refusing non-public", out["doh_error"])
+        self.assertTrue(out["dot_inconclusive"], out)
+        self.assertTrue(out["doh_inconclusive"], out)
+        # Round 34: DoH 443 is a standard port (same-port
+        # control exists), so the verified fallback IS dialled
+        # there, exactly like 8443.
+        def refused(address):
+            raise ConnectionRefusedError(111, "refused")
+
+        out, calls = self._probe(
+            gai, refused, doh_port=443, dot_port=0,
+            fallback_ip=NODE_IP)
+        self.assertIn((NODE_IP, 443), calls)
+        self.assertIn("split-horizon", out["doh_error"])
+        self.assertIn("verified public IP", out["doh_error"])
 
 
 class VerdictDbTest(unittest.TestCase):

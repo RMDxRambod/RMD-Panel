@@ -67,6 +67,22 @@ func externalProbePorts(g *database.Gateway) (dotPort, dohPort int) {
 	return dotPort, dohPort
 }
 
+// gatewayDoTOnStandardPort reports whether the gateway's
+// effective DoT port is 853 (round 34, host-panel parity):
+// Android Private DNS has no port field, so a healthy DoT on
+// a custom port must never mint a ready Private DNS hostname
+// buyers cannot connect to.
+func gatewayDoTOnStandardPort(g *database.Gateway) bool {
+	if g == nil {
+		return false
+	}
+	port := g.DoTPort
+	if port < 1 || port > 65535 {
+		port = 853
+	}
+	return port == 853
+}
+
 // externalProbeHostRegistered is the round-29 SSRF guard on the
 // probe target name: the panel only ever probes the hostname
 // registered for THIS gateway (its ACME domain or the shared
@@ -85,15 +101,32 @@ func externalProbeHostRegistered(g *database.Gateway, host string) bool {
 	return false
 }
 
+// capExternalProbeError caps EACH leg's diagnosis separately
+// (round 34): the split-horizon + panel-to-node text is ~700
+// chars per leg, so capping the combined text silently cut the
+// second leg's diagnosis/next step off mid-sentence. Legs are
+// joined with "; " and a leg never contains it.
+func capExternalProbeError(v string) string {
+	legs := strings.Split(v, "; ")
+	for i, leg := range legs {
+		legs[i] = capNodeString(leg, nodeReportErrorCap)
+	}
+	return strings.Join(legs, "; ")
+}
+
 // applyExternalProbeVerdict folds one external probe run into
 // the stored gateway verdict with round-29 hysteresis, per
 // probed transport (port > 0):
-//   - success or inconclusive: verdict stored, streak reset;
-//   - conclusive NETWORK failure against a previously
+//   - success: verdict stored, streak reset;
+//   - inconclusive: verdict stored, streak PRESERVED (an
+//     inconclusive round must not launder alternating network
+//     failures forever, host-panel parity);
+//   - definite NETWORK failure against a previously
 //     positive verdict: failures 1-2 keep the verdict, the
 //     3rd drops it;
-//   - hard failure (resolve/TLS/certificate/HTTP/DNS, or a
-//     refused sensitive port): drops immediately.
+//   - hard failure (TLS/certificate/invalid/HTTP/DNS, a
+//     reserved-address refusal, or a refused sensitive port):
+//     drops immediately.
 //
 // An unprobed (disabled) transport is left untouched here;
 // toggling a transport clears every verdict field instead
@@ -102,8 +135,10 @@ func applyExternalProbeVerdict(cur *database.Gateway, probe coredns.TransportPro
 	merge := func(prevOK, prevInconclusive bool, prevStreak int,
 		ok, inconclusive, networkFailure bool) (bool, bool, int) {
 		switch {
-		case ok || inconclusive:
+		case ok:
 			return ok, inconclusive, 0
+		case inconclusive:
+			return ok, inconclusive, prevStreak
 		case networkFailure && (prevOK || prevInconclusive):
 			streak := prevStreak + 1
 			if streak <= 2 {
@@ -125,7 +160,7 @@ func applyExternalProbeVerdict(cur *database.Gateway, probe coredns.TransportPro
 				probe.DoHOK, probe.DoHInconclusive, probe.DoHNetworkFailure)
 	}
 	cur.ExternalProbeCheckedAt = probe.CheckedAt
-	cur.ExternalProbeError = capNodeString(probe.Error, nodeReportErrorCap)
+	cur.ExternalProbeError = capExternalProbeError(probe.Error)
 }
 
 // clearGatewayProbeVerdicts zeroes every internal and external
@@ -165,12 +200,13 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 	externalProbeMu.Unlock()
 	// Round 28: probe only the active transport(s).
 	dotPort, dohPort := externalProbePorts(g)
-	// Round 31 split-horizon fallback: the node's own
-	// heartbeat-reported public address (LastReportedIP) is
-	// the verified one; the admin-entered ServerIP is only a
-	// fallback when the node has never reported (it can be
-	// stale or simply wrong, and probing it proved nothing
-	// about this node).
+	// Round 31/34 split-horizon fallback: every proven
+	// address of this gateway (heartbeat-reported, server_ip,
+	// heartbeat secondary), vetted public -- see
+	// externalProbeFallbackIP. The gateway here already
+	// carries this heartbeat's reported addresses
+	// (recordGatewayReport folded them in), so a fresh
+	// heartbeat report is a fallback source too.
 	fallbackIP := externalProbeFallbackIP(g)
 	go func(id, host string, dotPort, dohPort int) {
 		defer func() {
@@ -195,11 +231,17 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 		curDoT, curDoH := externalProbePorts(cur)
 		if curDoH != dohPort || curDoT != dotPort ||
 			cur.CertNotAfter != g.CertNotAfter ||
-			externalProbeFallbackIP(cur) != fallbackIP {
-			// Fallback IP included (round 31): the verdict may
-			// have been probed at that verified IP when the
-			// panel resolver answered split-horizon; a changed
-			// heartbeat address makes it stale.
+			!externalProbeFallbackStillProven(cur, fallbackIP) {
+			// Fallback IP included (rounds 31/34): the verdict
+			// may have been probed at that verified IP when the
+			// panel resolver answered split-horizon. The guard
+			// accepts it in ANY proven field (server_ip / last
+			// reported / secondary) -- requiring it to still be
+			// the single picked fallback silently discarded
+			// verdicts probed via a secondary/last-reported
+			// address once a higher-priority field filled in.
+			// Only a fallback that is no longer proven at all
+			// (the gateway moved) makes the verdict stale.
 			return
 		}
 		applyExternalProbeVerdict(cur, probe, dotPort, dohPort)
@@ -212,20 +254,65 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 	}(g.ID, host, dotPort, dohPort)
 }
 
-// externalProbeFallbackIP resolves the split-horizon fallback
-// address: LastReportedIP (authenticated heartbeat) first,
-// admin ServerIP only when the node never reported one.
-func externalProbeFallbackIP(g *database.Gateway) string {
+// gatewayProvenProbeIPs is every proven address of this
+// gateway, in fallback priority order: the heartbeat-reported
+// IP, the configured server_ip, and the heartbeat-reported
+// secondary (reported only while plain DNS really serves on
+// that second address of this same host). Operator-typed guide
+// values (GuidePrimary/GuideSecondary/GuidePublicIP) are never
+// a fallback source on their own: a typed address could name
+// another node or a public resolver.
+func gatewayProvenProbeIPs(g *database.Gateway) []string {
 	if g == nil {
-		return ""
+		return nil
 	}
-	// Round 33 vet-or: a non-public LastReportedIP must not
-	// shadow a valid admin ServerIP.
-	for _, cand := range []string{g.LastReportedIP, g.ServerIP} {
+	return []string{g.LastReportedIP, g.ServerIP, g.LastReportedSecondaryIP}
+}
+
+// externalProbeFallbackIP resolves the split-horizon fallback
+// address from every proven address of the gateway (round 34):
+// the DNS pair already treats last-reported/secondary as
+// proven (a private bind in server_ip with the public address
+// in last_reported_ip delivers a healthy single DNS), but the
+// probe looked only at last-reported/server_ip, found no
+// fallback, and refused the same healthy node split-horizon
+// forever when the public address lived only in the secondary.
+func externalProbeFallbackIP(g *database.Gateway) string {
+	// Round 33 vet-or: a non-public candidate must not shadow
+	// a valid later one. Round 34: vet with the probe's own
+	// public-address rule, not a partial one — CGNAT/TEST-NET/
+	// benchmarking/reserved/multicast and the IPv6 special
+	// ranges passed the old check, were returned here, and
+	// were then refused inside the probe, so the split-horizon
+	// fallback silently never dialled while a valid address
+	// sat shadowed behind them.
+	for _, cand := range gatewayProvenProbeIPs(g) {
 		ip := strings.TrimSpace(cand)
-		if parsed := net.ParseIP(ip); parsed != nil && !parsed.IsPrivate() && !parsed.IsLoopback() && !parsed.IsLinkLocalUnicast() && !parsed.IsUnspecified() {
-			return ip
+		if parsed := net.ParseIP(ip); parsed != nil && coredns.IsPublicProbeIP(parsed) {
+			return parsed.String()
 		}
 	}
 	return ""
+}
+
+// externalProbeFallbackStillProven is the verdict-write guard
+// for the fallback (round 34): the probed fallback must still
+// be a proven public address of this gateway, in any proven
+// field. An empty fallback (none was dialled) always passes.
+func externalProbeFallbackStillProven(g *database.Gateway, fallbackIP string) bool {
+	fallbackIP = strings.TrimSpace(fallbackIP)
+	if fallbackIP == "" {
+		return true
+	}
+	parsed := net.ParseIP(fallbackIP)
+	if parsed == nil || !coredns.IsPublicProbeIP(parsed) {
+		return false
+	}
+	for _, cand := range gatewayProvenProbeIPs(g) {
+		if candParsed := net.ParseIP(strings.TrimSpace(cand)); candParsed != nil &&
+			candParsed.Equal(parsed) {
+			return true
+		}
+	}
+	return false
 }

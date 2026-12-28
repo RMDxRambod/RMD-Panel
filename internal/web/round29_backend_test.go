@@ -30,7 +30,7 @@ func TestRound29ExternalHysteresis(t *testing.T) {
 	if gw.ExternalDoTProbeOK || gw.ExternalDoHInconclusive || gw.ExternalDoTFailStreak != 3 {
 		t.Fatalf("3rd network failure kept verdict: %+v", gw)
 	}
-	// Success resets; inconclusive resets.
+	// Success resets; inconclusive preserves (round 34).
 	gw.ExternalDoTFailStreak = 2
 	applyExternalProbeVerdict(gw, coredns.TransportProbe{CheckedAt: now, DoTOK: true}, 853, 0)
 	if !gw.ExternalDoTProbeOK || gw.ExternalDoTFailStreak != 0 {
@@ -38,8 +38,8 @@ func TestRound29ExternalHysteresis(t *testing.T) {
 	}
 	gw.ExternalDoTFailStreak = 2
 	applyExternalProbeVerdict(gw, coredns.TransportProbe{CheckedAt: now, DoTInconclusive: true}, 853, 0)
-	if gw.ExternalDoTProbeOK || !gw.ExternalDoTInconclusive || gw.ExternalDoTFailStreak != 0 {
-		t.Fatalf("inconclusive did not reset streak: %+v", gw)
+	if gw.ExternalDoTProbeOK || !gw.ExternalDoTInconclusive || gw.ExternalDoTFailStreak != 2 {
+		t.Fatalf("inconclusive did not preserve streak: %+v", gw)
 	}
 	// Hard failure (TLS/DNS: neither ok, inconclusive, nor
 	// network) drops at once.

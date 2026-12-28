@@ -8,7 +8,8 @@ import (
 )
 
 // Round 29: hysteresis (2 network failures held, 3rd drops,
-// hard failure drops at once, success/inconclusive resets),
+// hard failure drops at once, success resets, inconclusive
+// preserves the streak -- round 34 host-panel parity),
 // sensitive-port SSRF guard, completed non-public IPv6 ranges.
 
 func TestRound29MergeProbeHysteresis(t *testing.T) {
@@ -35,11 +36,12 @@ func TestRound29MergeProbeHysteresis(t *testing.T) {
 	if !got.DoTOK || got.DoTFailStreak != 0 {
 		t.Fatalf("success did not reset streak: %+v", got)
 	}
-	// Inconclusive resets the streak and stays positive.
+	// Inconclusive stays positive but preserves the streak
+	// (round 34): it must not launder alternating failures.
 	got = mergeProbeHysteresis(prev,
 		TransportProbe{Hostname: "dns.node.example", DoTInconclusive: true}, true, false)
-	if !got.DoTInconclusive || got.DoTFailStreak != 0 {
-		t.Fatalf("inconclusive did not reset streak: %+v", got)
+	if !got.DoTInconclusive || got.DoTFailStreak != 2 {
+		t.Fatalf("inconclusive did not preserve streak: %+v", got)
 	}
 	// Hard failure drops immediately, streak exhausted.
 	got = mergeProbeHysteresis(prev,
@@ -101,12 +103,13 @@ func TestRound29InternalProbeHysteresisSequence(t *testing.T) {
 }
 
 func TestRound29ExternalNetworkClassification(t *testing.T) {
-	// Dial failure + healthy control = conclusive NETWORK
-	// failure (hysteresis-eligible), not inconclusive.
+	// Round 34: dial failure + fully healthy same-port
+	// control = panel-to-node inconclusive (network-class),
+	// not a definite failure.
 	stubProbeLegs(t, dialErr(), nil)
 	p := ProbeTransportsExternal(context.Background(), "dns.node.example", 853, 8443)
-	if !p.DoTNetworkFailure || !p.DoHNetworkFailure || p.DoTInconclusive || p.DoHInconclusive {
-		t.Fatalf("conclusive dial failure misclassified: %+v", p)
+	if !p.DoTNetworkFailure || !p.DoHNetworkFailure || !p.DoTInconclusive || !p.DoHInconclusive {
+		t.Fatalf("panel-to-node dial failure misclassified: %+v", p)
 	}
 	// TLS failure = hard, never network.
 	stubProbeLegs(t, stageErr(probeStageTLS, errors.New("tls: bad certificate")), nil)
@@ -114,11 +117,27 @@ func TestRound29ExternalNetworkClassification(t *testing.T) {
 	if p.DoTNetworkFailure || p.DoHNetworkFailure {
 		t.Fatalf("TLS failure read as network failure: %+v", p)
 	}
-	// Resolve failure = hard (DNS), never network.
+	// Round 34: a resolver failure is the verifier failing,
+	// not the node -- network class for hysteresis (host
+	// panel: gaierror), never inconclusive. A private
+	// split-horizon answer with no fallback IS inconclusive;
+	// a reserved/documentation refusal stays definite.
 	stubProbeLegs(t, stageErr(probeStageResolve, errors.New("no such host")), nil)
 	p = ProbeTransportsExternal(context.Background(), "dns.node.example", 853, 0)
-	if p.DoTNetworkFailure {
-		t.Fatalf("resolve failure read as network failure: %+v", p)
+	if !p.DoTNetworkFailure || p.DoTInconclusive {
+		t.Fatalf("resolver failure misclassified: %+v", p)
+	}
+	stubProbeLegs(t, stageErr(probeStageSplitHorizon,
+		errors.New("refusing non-public probe address 10.10.34.35")), nil)
+	p = ProbeTransportsExternal(context.Background(), "dns.node.example", 853, 0)
+	if !p.DoTNetworkFailure || !p.DoTInconclusive {
+		t.Fatalf("split-horizon answer not network/inconclusive: %+v", p)
+	}
+	stubProbeLegs(t, stageErr(probeStageNonPublic,
+		errors.New("refusing non-public probe address 203.0.113.5")), nil)
+	p = ProbeTransportsExternal(context.Background(), "dns.node.example", 853, 0)
+	if p.DoTNetworkFailure || p.DoTInconclusive {
+		t.Fatalf("reserved answer read as network/inconclusive: %+v", p)
 	}
 }
 

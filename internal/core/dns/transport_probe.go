@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -33,20 +34,30 @@ import (
 type TransportProbe struct {
 	DoHOK bool
 	DoTOK bool
-	// Inconclusive (round 26): the panel's own egress to the
-	// port is blocked (control probe to a known-healthy public
-	// endpoint failed too), so external verification from this
-	// panel is impossible; ready rests on the node's fresh
-	// probe with an explicit warning, not a false not-ready.
+	// Inconclusive (rounds 26/34, host-panel parity): this
+	// panel cannot verify the transport from its vantage
+	// point -- its egress to the port is blocked (same-port
+	// control failed too), its resolver answered split-horizon
+	// with no verified fallback to dial, or the node leg
+	// failed at transport level while the same-port control
+	// fully succeeded (panel-to-node path / provider
+	// firewall). Ready then rests on the node's fresh
+	// internal probe with an explicit fa/en warning, never on
+	// a claimed outside success and never a false not-ready.
 	DoHInconclusive bool
 	DoTInconclusive bool
-	// Round 29 hysteresis: a conclusive NETWORK failure (TCP
-	// dial/connect refused or timed out, with the control leg
-	// proving panel egress works) is distinguished from a hard
-	// failure (resolve/TLS/certificate/HTTP/DNS). Only the
+	// Round 29 hysteresis: a NETWORK failure (transport
+	// timeout/refused/reset/EOF/unreachable, a resolver
+	// failure, a split-horizon answer, or the internal leg
+	// deadline) is distinguished from a hard failure
+	// (TLS/certificate, invalid/HTTP/DNS answer, a
+	// reserved/documentation/transition address). Only the
 	// network kind is held against a previously positive
 	// verdict for up to two consecutive failures; a hard
-	// failure drops ready immediately.
+	// failure drops ready immediately. An inconclusive
+	// verdict carries the network flag too (it IS a transport
+	// failure) and preserves the streak instead of resetting
+	// it, so alternating failures cannot launder forever.
 	DoHNetworkFailure bool
 	DoTNetworkFailure bool
 	// Consecutive conclusive network failures held by the
@@ -81,8 +92,13 @@ func mergeProbeHysteresis(prev, next TransportProbe, dotWanted, dohWanted bool) 
 	merge := func(prevOK, prevInconclusive bool, prevStreak int,
 		ok, inconclusive, networkFailure *bool, streak *int) {
 		switch {
-		case *ok || *inconclusive:
+		case *ok:
 			*streak = 0
+		case *inconclusive:
+			// Preserve the streak (host-panel parity): an
+			// inconclusive round must not launder alternating
+			// network failures forever.
+			*streak = prevStreak
 		case *networkFailure && (prevOK || prevInconclusive):
 			*streak = prevStreak + 1
 			if *streak <= probeFailStreakLimit {
@@ -313,16 +329,46 @@ func setProbeLookupIP(fn func(context.Context, string) ([]net.IP, error)) {
 type probeFallback struct {
 	ip   net.IP
 	note *string
+	// dialed records the exact addresses THIS leg dialled
+	// (round 34 per-leg state): the admin error names the
+	// real destination IP, and one leg's addresses/note can
+	// never leak into the other transport's verdict.
+	dialed *[]string
 }
 
 type probeFallbackKey struct{}
 
 func withProbeFallback(ctx context.Context, fallbackIP string, note *string) context.Context {
+	return withProbeLeg(ctx, fallbackIP, note, nil)
+}
+
+// withProbeLeg attaches one leg's fallback + note/dialed state.
+// The state is attached even with no usable fallback, so a leg
+// that dials the resolved public addresses still records where
+// it actually went; probeFallbackFrom only reports a vetted
+// public fallback IP.
+func withProbeLeg(ctx context.Context, fallbackIP string, note *string, dialed *[]string) context.Context {
 	ip := net.ParseIP(strings.TrimSpace(fallbackIP))
 	if ip == nil || !isPublicProbeIP(ip) {
-		return ctx
+		ip = nil
 	}
-	return context.WithValue(ctx, probeFallbackKey{}, probeFallback{ip: ip, note: note})
+	return context.WithValue(ctx, probeFallbackKey{},
+		probeFallback{ip: ip, note: note, dialed: dialed})
+}
+
+// recordProbeDialed notes one dialled address on this leg.
+func recordProbeDialed(ctx context.Context, ip net.IP) {
+	fb, ok := ctx.Value(probeFallbackKey{}).(probeFallback)
+	if !ok || fb.dialed == nil || ip == nil {
+		return
+	}
+	s := ip.String()
+	for _, seen := range *fb.dialed {
+		if seen == s {
+			return
+		}
+	}
+	*fb.dialed = append(*fb.dialed, s)
 }
 
 func withoutProbeFallback(ctx context.Context) context.Context {
@@ -335,18 +381,30 @@ func probeFallbackFrom(ctx context.Context) (probeFallback, bool) {
 }
 
 // probeStage classifies where a probe leg failed (round 28).
-// Only a dial/connect failure may ever read "inconclusive" (the
-// panel's egress may be blocked); once TCP connects, a TLS, HTTP
-// or DNS failure is a conclusive verdict about the node itself,
-// even if a control probe also fails.
+// Only a transport failure (dial/connect, or reset/EOF/timeout/
+// unreachable later in the leg) may ever read "inconclusive";
+// a TLS/certificate, HTTP or DNS answer failure is a definite
+// verdict about the node itself, even if a control probe also
+// fails (round 34 host-panel parity).
 type probeStage int
 
 const (
-	probeStageResolve probeStage = iota // hostname lookup / address vetting
+	probeStageResolve probeStage = iota // hostname lookup itself failed (verifier's resolver)
 	probeStageDial                      // TCP connect never completed
 	probeStageTLS                       // handshake / certificate
 	probeStageHTTP                      // DoH HTTP layer
 	probeStageDNS                       // DNS question/answer over the transport
+	// The lookup ANSWERED with a reserved/documentation/
+	// transition address and no verified fallback could be
+	// dialled: a definite refusal, never dialled.
+	probeStageNonPublic
+	// Round 34: the lookup answered with a private/loopback/
+	// link-local/ULA address -- this panel's own split-horizon
+	// resolver view -- and no verified fallback could be
+	// dialled. External verdict: inconclusive (the panel
+	// cannot verify from here), never dialled, and NOT proof
+	// the public A record or the node firewall is broken.
+	probeStageSplitHorizon
 )
 
 type probeError struct {
@@ -369,28 +427,171 @@ func stageErr(stage probeStage, err error) error {
 }
 
 // isDialProbeError reports whether err is purely a TCP
-// dial/connect failure — the only inconclusive-eligible kind.
+// dial/connect failure.
 func isDialProbeError(err error) bool {
 	var pe *probeError
 	return errors.As(err, &pe) && pe.stage == probeStageDial
 }
 
 // isResolveProbeError: the panel/node resolver itself failed
-// (round 33) -- that is the verifier failing, not the node.
+// (round 33) or answered non-public -- that is the verifier
+// failing, not the node. For CONTROL legs any of these proves
+// the panel cannot verify through its resolver.
 func isResolveProbeError(err error) bool {
+	var pe *probeError
+	return errors.As(err, &pe) &&
+		(pe.stage == probeStageResolve ||
+			pe.stage == probeStageNonPublic ||
+			pe.stage == probeStageSplitHorizon)
+}
+
+// isResolverFailureProbeError is the narrower kind: the lookup
+// itself failed (gaierror / no addresses), never a tainted
+// answer. With no fallback it stays a definite, not-ready
+// verdict (network-class for hysteresis only).
+func isResolverFailureProbeError(err error) bool {
 	var pe *probeError
 	return errors.As(err, &pe) && pe.stage == probeStageResolve
 }
 
-// aggregateProbeErr folds per-address failures: any conclusive
-// (non-dial) failure wins over dial failures, because something
-// answered on at least one address and answered wrong; only when
-// every address failed to connect is the leg dial-only.
-func aggregateProbeErr(lastDial, firstConclusive error) error {
-	if firstConclusive != nil {
-		return firstConclusive
+// isSplitHorizonProbeError: private split-horizon answer, no
+// verified fallback dialled (round 34).
+func isSplitHorizonProbeError(err error) bool {
+	var pe *probeError
+	return errors.As(err, &pe) && pe.stage == probeStageSplitHorizon
+}
+
+// isInternalDeadlineProbeError: OUR leg/caller deadline expired.
+// It says nothing about the node or panel egress, so it never
+// creates an inconclusive verdict (definite, network-class for
+// hysteresis). A socket-level timeout against the peer is a
+// transport failure instead (see isTransportProbeError).
+func isInternalDeadlineProbeError(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled)
+}
+
+// isLocalEgressBlockProbeError: the panel host itself refused
+// the outbound connect (EPERM/EACCES) -- the panel cannot
+// verify, inconclusive without needing a control leg.
+func isLocalEgressBlockProbeError(err error) bool {
+	return errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EACCES)
+}
+
+// underlyingTransportFailure reports whether the wrapped cause
+// is a transport-level failure: timeout/refused/reset/aborted/
+// EOF/unreachable/broken pipe. Certificate verification, TLS
+// alerts/record errors and invalid answers are NOT transport:
+// something answered, and answered wrong.
+func underlyingTransportFailure(err error) bool {
+	if err == nil || isInternalDeadlineProbeError(err) {
+		return false
 	}
-	return lastDial
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return false
+	}
+	var hostErr x509.HostnameError
+	if errors.As(err, &hostErr) {
+		return false
+	}
+	var certInvalid x509.CertificateInvalidError
+	if errors.As(err, &certInvalid) {
+		return false
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuth) {
+		return false
+	}
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return false
+	}
+	var recordErr tls.RecordHeaderError
+	if errors.As(err, &recordErr) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	for _, errno := range []syscall.Errno{
+		syscall.ETIMEDOUT, syscall.ECONNREFUSED,
+		syscall.ECONNRESET, syscall.ECONNABORTED,
+		syscall.EHOSTUNREACH, syscall.ENETUNREACH,
+		syscall.EPIPE, syscall.EADDRNOTAVAIL,
+	} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return false
+}
+
+// isTransportProbeError: the node leg failed at transport level
+// (timeout/refused/reset/EOF/unreachable), at dial time or
+// later (handshake/read). The only inconclusive-eligible node
+// failure besides split-horizon / local egress block.
+func isTransportProbeError(err error) bool {
+	if err == nil || isInternalDeadlineProbeError(err) {
+		return false
+	}
+	var pe *probeError
+	if !errors.As(err, &pe) {
+		return underlyingTransportFailure(err)
+	}
+	switch pe.stage {
+	case probeStageDial:
+		return true
+	case probeStageTLS, probeStageHTTP, probeStageDNS:
+		return underlyingTransportFailure(err)
+	}
+	return false
+}
+
+// isNetworkProbeFailure: network-class for hysteresis --
+// transport, resolver failure, split-horizon and the internal
+// deadline. Definite TLS/cert/invalid/HTTP/reserved answers
+// are not network failures.
+func isNetworkProbeFailure(err error) bool {
+	return isTransportProbeError(err) ||
+		isResolverFailureProbeError(err) ||
+		isSplitHorizonProbeError(err) ||
+		isInternalDeadlineProbeError(err)
+}
+
+// probeErrRank orders per-address failures (host-panel parity):
+// a definite answer wins over everything (something answered
+// wrong on at least one address), a local egress block wins
+// over other transport failures, and our own deadline loses to
+// all (it proves nothing about any address).
+func probeErrRank(err error) int {
+	switch {
+	case err == nil:
+		return -1
+	case isInternalDeadlineProbeError(err):
+		return 0
+	case isLocalEgressBlockProbeError(err):
+		return 2
+	case isNetworkProbeFailure(err):
+		return 1
+	default:
+		return 3
+	}
+}
+
+// aggregateProbeErr folds per-address failures by rank; only
+// when every address failed at transport level is the leg a
+// transport failure.
+func aggregateProbeErr(a, b error) error {
+	if probeErrRank(b) > probeErrRank(a) {
+		return b
+	}
+	return a
 }
 
 func (s *Server) probeSnapshot() TransportProbe {
@@ -442,14 +643,17 @@ func publicProbeIPs(ctx context.Context, host string) ([]net.IP, error) {
 		// (SNI stays the hostname), like split-horizon.
 		if fb, ok := probeFallbackFrom(ctx); ok {
 			if fb.note != nil && *fb.note == "" {
-				*fb.note = fmt.Sprintf("panel resolver failed for %s (%v); probed the node's verified public IP %s with SNI %s instead", host, err, fb.ip, host)
+				*fb.note = fmt.Sprintf("panel resolver failed for %s (%v), probed the node's verified public IP %s with SNI %s instead", host, err, fb.ip, host)
 			}
+			recordProbeDialed(ctx, fb.ip)
 			return []net.IP{fb.ip}, nil
 		}
 		if err != nil {
-			return nil, stageErr(probeStageResolve, err)
+			return nil, stageErr(probeStageResolve, fmt.Errorf(
+				"resolver failed for %s: %w (this is the probing host's resolver, not the node, next step: fix this host's DNS resolver or make sure the node's verified public IP is reported so the probe can dial it directly)", host, err))
 		}
-		return nil, stageErr(probeStageResolve, fmt.Errorf("no addresses for %s", host))
+		return nil, stageErr(probeStageResolve, fmt.Errorf(
+			"no addresses for %s (next step: check the hostname A record and this host's DNS resolver)", host))
 	}
 	for _, ip := range ips {
 		if !isPublicProbeIP(ip) {
@@ -458,17 +662,62 @@ func publicProbeIPs(ctx context.Context, host string) ([]net.IP, error) {
 			// public IP (vetted in withProbeFallback).
 			if fb, ok := probeFallbackFrom(ctx); ok {
 				if fb.note != nil && *fb.note == "" {
-					*fb.note = fmt.Sprintf("panel resolver returned non-public %s for %s (split-horizon); probed the node's verified public IP %s with SNI %s instead", ip, host, fb.ip, host)
+					*fb.note = fmt.Sprintf("panel resolver split-horizon: non-public %s for %s, probed the node's verified public IP %s with SNI %s instead", ip, host, fb.ip, host)
 				}
+				recordProbeDialed(ctx, fb.ip)
 				return []net.IP{fb.ip}, nil
 			}
-			return nil, stageErr(probeStageResolve, fmt.Errorf("refusing non-public probe address %s for %s", ip, host))
+			if isSplitHorizonIP(ip) {
+				// Round 34: no verified fallback to dial and
+				// this panel's own resolver answered its
+				// internal view -- the panel cannot verify
+				// from here. Inconclusive, never dialled,
+				// NOT proof the public A record or the node
+				// firewall is broken.
+				return nil, stageErr(probeStageSplitHorizon, fmt.Errorf(
+					"refusing non-public probe address %s, this host's own resolver answered split-horizon for %s and no verified public node IP is known to probe instead, so external verification from this panel is inconclusive (از این پنل قابل راستی‌آزمایی نیست) and the public A record and node firewall are NOT proven broken. Next step: check the hostname's public A record points at the node, test the port from outside this host, and make sure the node reports its public IP", ip, host))
+			}
+			// Reserved/documentation/transition answer: not a
+			// split-horizon view, a definite refusal.
+			return nil, stageErr(probeStageNonPublic, fmt.Errorf(
+				"refusing non-public probe address %s for %s: reserved/documentation/transition address, never dialled", ip, host))
 		}
 	}
 	if len(ips) > 8 {
 		ips = ips[:8]
 	}
 	return ips, nil
+}
+
+// splitHorizonPrefixes are the addresses a shared host's
+// split-horizon resolver plausibly answers with (its own
+// internal view): RFC1918, loopback, link-local and ULA.
+// Reserved/documentation/transition/CGNAT answers are NOT
+// split-horizon and stay definite refusals.
+var splitHorizonPrefixes = func() []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range []string{
+		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+		"127.0.0.0/8", "169.254.0.0/16", "::1/128",
+		"fe80::/10", "fc00::/7",
+	} {
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	return out
+}()
+
+func isSplitHorizonIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range splitHorizonPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsPublicProbeIP is the exported form for callers vetting a
@@ -553,21 +802,19 @@ func probeDoT(ctx context.Context, host string, port int) error {
 		return err
 	}
 	// Round 26: try every vetted address; a dead first A/AAAA
-	// record must not fail a healthy hostname. Round 28: a
-	// conclusive failure on any address outranks dial failures.
-	var lastDial, firstConclusive error
+	// record must not fail a healthy hostname. Failures fold
+	// by rank (aggregateProbeErr): a definite answer on any
+	// address outranks transport failures.
+	var best error
 	for _, ip := range ips {
+		recordProbeDialed(ctx, ip)
 		err := probeDoTAddr(ctx, host, ip, port, req, raw, nil)
 		if err == nil {
 			return nil
 		}
-		if isDialProbeError(err) {
-			lastDial = err
-		} else if firstConclusive == nil {
-			firstConclusive = err
-		}
+		best = aggregateProbeErr(best, err)
 	}
-	return aggregateProbeErr(lastDial, firstConclusive)
+	return best
 }
 
 func probeDoTAddr(ctx context.Context, host string, ip net.IP, port int, req *dns.Msg, raw []byte, roots *x509.CertPool) error {
@@ -622,19 +869,16 @@ func probeDoH(ctx context.Context, host string, port int) error {
 	if err != nil {
 		return err
 	}
-	var lastDial, firstConclusive error
+	var best error
 	for _, ip := range ips {
+		recordProbeDialed(ctx, ip)
 		err := probeDoHAddr(ctx, host, ip, port, req, raw, nil)
 		if err == nil {
 			return nil
 		}
-		if isDialProbeError(err) {
-			lastDial = err
-		} else if firstConclusive == nil {
-			firstConclusive = err
-		}
+		best = aggregateProbeErr(best, err)
 	}
-	return aggregateProbeErr(lastDial, firstConclusive)
+	return best
 }
 
 func probeDoHAddr(ctx context.Context, host string, ip net.IP, port int, req *dns.Msg, raw []byte, roots *x509.CertPool) error {
@@ -705,12 +949,146 @@ func ProbeTransportsExternal(ctx context.Context, host string, dotPort, dohPort 
 	return ProbeTransportsExternalWithFallback(ctx, host, dotPort, dohPort, "")
 }
 
+// externalLegVerdict is one transport leg's external verdict.
+type externalLegVerdict struct {
+	ok           bool
+	inconclusive bool
+	network      bool
+	msg          string
+}
+
+// controlCannotVerify reports whether a control-leg failure
+// proves this panel cannot verify: transport failure, resolver
+// failure/tainted answer, or a local egress block. A control
+// that connected and answered with a definite TLS/HTTP error --
+// or only hit our internal deadline -- proves nothing
+// inconclusive.
+func controlCannotVerify(cerr error) bool {
+	return cerr != nil && !isInternalDeadlineProbeError(cerr) &&
+		(isTransportProbeError(cerr) || isResolveProbeError(cerr) ||
+			isLocalEgressBlockProbeError(cerr))
+}
+
+// runExternalLeg records one node leg's verdict (round 34
+// host-panel parity). control runs the same-port control probe
+// (nil on a custom port, where no control endpoint exists).
+//
+// Inconclusive -- ready then rests on the node's fresh internal
+// probe with an explicit warning, never a claimed outside
+// success -- for: a private split-horizon answer with no
+// verified fallback, a local egress block, a custom-port
+// transport failure, a control transport/resolve failure, AND
+// a node transport failure with a fully healthy same-port
+// control (panel-to-node path / provider firewall from this
+// panel's vantage point). Definite answers stay definite:
+// TLS/certificate, invalid/HTTP/DNS answers, the internal leg
+// deadline, a gaierror with no fallback, a
+// reserved/documentation/transition refusal, and a control
+// that answered with a definite error.
+func runExternalLeg(leg func(func(context.Context) error) error,
+	label, host string, port int, standard bool, fallbackIP string,
+	fn func(context.Context, string, int) error,
+	control func() error) externalLegVerdict {
+	// Per-leg note/dialed state: a DoT split-horizon note can
+	// never leak into the DoH leg or vice versa.
+	note := ""
+	var dialed []string
+	fb := ""
+	if standard {
+		// The split-horizon fallback is dialled only on the
+		// standard ports (DoT 853, DoH 8443/443): a custom
+		// port plus a self-reported address would otherwise
+		// be a port-scan oracle against that address.
+		fb = fallbackIP
+	}
+	err := leg(func(c context.Context) error {
+		return fn(withProbeLeg(c, fb, &note, &dialed), host, port)
+	})
+	via := ""
+	if len(dialed) > 0 {
+		via = " via " + strings.Join(dialed, ",")
+	}
+	// No "; " inside a leg: the combined stored error is split
+	// on it per transport, and each leg is capped separately.
+	finish := func(v externalLegVerdict) externalLegVerdict {
+		v.msg = strings.ReplaceAll(v.msg, "; ", ", ")
+		return v
+	}
+	if err == nil {
+		v := externalLegVerdict{ok: true}
+		if note != "" {
+			v.msg = fmt.Sprintf("external %s %s:%d%s: %s",
+				label, host, port, via, note)
+		}
+		return finish(v)
+	}
+	v := externalLegVerdict{
+		msg:     fmt.Sprintf("external %s %s:%d%s: %v", label, host, port, via, err),
+		network: isNetworkProbeFailure(err),
+	}
+	if note != "" && !strings.Contains(v.msg, note) {
+		v.msg += " (" + note + ")"
+	}
+	switch {
+	case isSplitHorizonProbeError(err):
+		v.inconclusive = true
+	case isResolverFailureProbeError(err):
+		// The panel's own resolver failed -- the verifier
+		// failing, not the node. Network class for
+		// hysteresis, never inconclusive, and no control
+		// leg: it would resolve through the same resolver.
+	case isLocalEgressBlockProbeError(err):
+		v.inconclusive = true
+		v.network = true
+		v.msg += fmt.Sprintf(" (local egress block on this panel host, external %s verification inconclusive / از این پنل قابل راستی‌آزمایی نیست)", label)
+	case isInternalDeadlineProbeError(err):
+		// Our own deadline: definite, never inconclusive.
+		v.network = true
+	case !isTransportProbeError(err):
+		// Definite answer (TLS/cert, invalid/HTTP/DNS,
+		// reserved-address refusal): not-ready stands.
+		v.network = false
+	case !standard:
+		// No same-port control exists for a custom port, so
+		// a transport failure is explicitly inconclusive --
+		// no egress claim.
+		v.inconclusive = true
+		v.msg += fmt.Sprintf(" (custom port %d cannot be verified from this panel / از این پنل قابل راستی‌آزمایی نیست, external %s verification inconclusive, not externally verifiable from this panel. Next step: test TCP %d from outside this host)", port, label, port)
+	default:
+		cerr := control()
+		switch {
+		case cerr == nil:
+			// Panel-to-node path: the same-port control is
+			// fully healthy, only the leg to this node did
+			// not answer from this panel. One vantage point
+			// cannot distinguish "port closed to the world"
+			// from "this panel's egress is filtered on the
+			// way to this node", so the honest verdict is
+			// inconclusive with a precise diagnosis and a
+			// clear next step -- never a claim the node is
+			// down, never a claimed outside success.
+			v.inconclusive = true
+			v.msg += fmt.Sprintf(" (control %s probe on TCP %d succeeded but the panel-to-node path to %s:%d did not answer, a panel-to-node path or provider-firewall problem from this panel's vantage point, not proof the node is down, external %s verification inconclusive / از این پنل قابل راستی‌آزمایی نیست. Next step: test TCP %d from outside this host and check node/provider firewall rules for this panel host's egress IP)", label, port, host, port, label, port)
+		case controlCannotVerify(cerr):
+			v.inconclusive = true
+			v.msg += fmt.Sprintf(" (control %s probe also failed: %v, panel outbound TCP %d appears blocked, external %s verification inconclusive / از این پنل قابل راستی‌آزمایی نیست)", label, cerr, port, label)
+		default:
+			// Control answered with a definite error (or hit
+			// only our deadline): panel egress TCP is proven
+			// and the node leg failure stands as definite.
+			v.msg += fmt.Sprintf(" (control %s probe on TCP %d answered with a definite error: %v)", label, port, cerr)
+		}
+	}
+	return finish(v)
+}
+
 // ProbeTransportsExternalWithFallback is ProbeTransportsExternal
 // plus the round-31 split-horizon fallback: fallbackIP is the
-// gateway's verified public address from its authenticated
-// heartbeat record. It is used ONLY when the panel resolver
-// answers the node hostname with a non-public address, and
-// never for control legs.
+// gateway's verified public address from its proven record
+// (server_ip / last reported / secondary / heartbeat report,
+// never a typed guide value). It is used ONLY when the panel
+// resolver answers the node hostname with a non-public address
+// (or fails), on the standard ports, and never for control legs.
 func ProbeTransportsExternalWithFallback(ctx context.Context, host string, dotPort, dohPort int, fallbackIP string) TransportProbe {
 	probe := TransportProbe{Hostname: strings.ToLower(strings.TrimSpace(host))}
 	var errs []string
@@ -728,99 +1106,47 @@ func ProbeTransportsExternalWithFallback(ctx context.Context, host string, dotPo
 		// ready drops, no hysteresis, no inconclusive.
 		errs = append(errs, fmt.Sprintf("external DoT %s:%d: refusing to probe a sensitive/non-transport port", host, dotPort))
 	} else if dotPort > 0 {
-		note := ""
-		if err := leg(func(c context.Context) error {
-			fb := ""
-			if dotPort == 853 {
-				fb = fallbackIP
+		// Round 34: the control endpoint is only known-healthy
+		// on 853; dialling dns.google on a CUSTOM port proved
+		// nothing (nothing listens there) yet read "panel
+		// outbound appears blocked" and masked a dead node
+		// listener as inconclusive with a false diagnosis.
+		var control func() error
+		if dotPort == 853 {
+			control = func() error {
+				return leg(func(c context.Context) error {
+					return getProbeDoT()(withoutProbeFallback(c), "dns.google", 853)
+				})
 			}
-			return getProbeDoT()(withProbeFallback(c, fb, &note), host, dotPort)
-		}); err != nil {
-			msg := fmt.Sprintf("external DoT %s:%d: %v", host, dotPort, err)
-			if note != "" {
-				msg += " (" + note + ")"
-			}
-			// Round 26 control probe: shared-host panels often
-			// cannot dial outbound 853 at all. If a known-healthy
-			// public DoT endpoint fails too, this panel cannot
-			// verify DoT; inconclusive, not a node failure.
-			// Round 28: only when BOTH failures are dial/connect
-			// failures — a TLS/HTTP/DNS/resolve error from the
-			// node is conclusive even if the control also fails,
-			// and a control that connected but failed TLS proves
-			// egress works. The control leg uses the SAME port
-			// as the node (custom DoT port included): egress
-			// being open on 853 says nothing about a custom port.
-			if isDialProbeError(err) {
-				if cerr := leg(func(c context.Context) error { return getProbeDoT()(withoutProbeFallback(c), "dns.google", dotPort) }); cerr != nil && (isDialProbeError(cerr) || isResolveProbeError(cerr)) && ctx.Err() == nil {
-					probe.DoTInconclusive = true
-					msg += fmt.Sprintf(" (control DoT probe on same port also failed to connect: %v; panel outbound TCP %d appears blocked, external DoT verification inconclusive)", cerr, dotPort)
-				} else {
-					// Round 29: conclusive network failure
-					// (egress proven by the control leg) —
-					// hysteresis-eligible, unlike TLS/DNS.
-					probe.DoTNetworkFailure = true
-				}
-			}
-			errs = append(errs, msg)
-		} else {
-			probe.DoTOK = true
-			if note != "" {
-				errs = append(errs, fmt.Sprintf("external DoT %s:%d: %s", host, dotPort, note))
-			}
+		}
+		v := runExternalLeg(leg, "DoT", host, dotPort,
+			dotPort == 853, fallbackIP, getProbeDoT(), control)
+		probe.DoTOK, probe.DoTInconclusive, probe.DoTNetworkFailure =
+			v.ok, v.inconclusive, v.network
+		if v.msg != "" {
+			errs = append(errs, v.msg)
 		}
 	}
 	if dohPort > 0 && !probePortAllowed(dohPort) {
 		errs = append(errs, fmt.Sprintf("external DoH %s:%d: refusing to probe a sensitive/non-transport port", host, dohPort))
 	} else if dohPort > 0 {
-		note := ""
-		if err := leg(func(c context.Context) error {
-			fb := ""
-			if dohPort == 8443 {
-				fb = fallbackIP
+		// 443 is a standard DoH port with a same-port control
+		// endpoint, exactly like 8443.
+		standard := dohPort == 8443 || dohPort == 443
+		var control func() error
+		if standard {
+			control = func() error {
+				return leg(func(c context.Context) error {
+					return getProbeDoH()(withoutProbeFallback(c), "cloudflare-dns.com", dohPort)
+				})
 			}
-			return getProbeDoH()(withProbeFallback(c, fb, &note), host, dohPort)
-		}); err != nil {
-			msg := fmt.Sprintf("external DoH %s:%d: %v", host, dohPort, err)
-			if note != "" {
-				msg += " (" + note + ")"
-			}
-			// Round 27: same egress trap as DoT. Shared-host
-			// panels commonly cannot dial outbound 8443 either;
-			// live 1.0.76 DoH answered real queries from a phone
-			// while the panel probe got connection refused and
-			// ready never lit. A same-port control probe to a
-			// known-healthy public DoH endpoint distinguishes
-			// "node unreachable" from "panel egress blocked".
-			// Round 28: dial/connect failures only (TLS/HTTP/DNS
-			// from the node is conclusive), and a custom DoH port
-			// has no same-port control endpoint, so a connect
-			// failure there is explicitly inconclusive /
-			// not externally verifiable instead of a silent
-			// conclusive not-ready.
-			if isDialProbeError(err) && ctx.Err() == nil {
-				if dohPort == 8443 || dohPort == 443 {
-					if cerr := leg(func(c context.Context) error {
-						return getProbeDoH()(withoutProbeFallback(c), "cloudflare-dns.com", dohPort)
-					}); cerr != nil && (isDialProbeError(cerr) || isResolveProbeError(cerr)) && ctx.Err() == nil {
-						probe.DoHInconclusive = true
-						msg += fmt.Sprintf(" (control DoH probe also failed to connect: %v; panel outbound TCP %d appears blocked, external DoH verification inconclusive)", cerr, dohPort)
-					}
-				} else {
-					probe.DoHInconclusive = true
-					msg += fmt.Sprintf(" (custom DoH port %d has no same-port control endpoint; external DoH verification inconclusive, not externally verifiable from this panel)", dohPort)
-				}
-				if !probe.DoHInconclusive {
-					// Round 29: conclusive network failure.
-					probe.DoHNetworkFailure = true
-				}
-			}
-			errs = append(errs, msg)
-		} else {
-			probe.DoHOK = true
-			if note != "" {
-				errs = append(errs, fmt.Sprintf("external DoH %s:%d: %s", host, dohPort, note))
-			}
+		}
+		v := runExternalLeg(leg, "DoH", host, dohPort,
+			standard, fallbackIP, getProbeDoH(), control)
+		probe.DoHOK, probe.DoHInconclusive, probe.DoHNetworkFailure =
+			v.ok, v.inconclusive, v.network
+		if v.msg != "" {
+			errs = append(errs, v.msg)
 		}
 	}
 	// Stamp completion, not start: with control probes the run
@@ -901,8 +1227,11 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 		// not hairpin its own public address otherwise never
 		// read ready internally. Public reachability remains
 		// the panel external probe's proof, never this one's.
-		// Resolve/TLS/certificate/DNS failures stay hard: the
-		// local leg is not consulted for them.
+		// TLS/certificate/DNS failures stay hard: the local
+		// leg is not consulted for them. Round 34: resolver
+		// failures and split-horizon answers join the dial
+		// class (this host's resolver proves nothing about
+		// the listener).
 		runLeg := func(name string, doh bool, port int,
 			fn func(context.Context, string, int) error) (ok, networkFailure bool) {
 			// Own public bind address is the split-horizon
@@ -918,7 +1247,16 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 				}
 				return true, false
 			}
-			if isDialProbeError(err) {
+			// Round 34: a transport failure (dial/reset/EOF/
+			// timeout), a resolver failure or a split-horizon
+			// answer on THIS host (bind 0.0.0.0, so no public
+			// fallback to dial) proves nothing about the local
+			// listener. Consult the local leg before failing
+			// the internal verdict forever; TLS/certificate/
+			// invalid-answer failures stay hard and never
+			// reach here.
+			if isTransportProbeError(err) || isResolveProbeError(err) ||
+				isInternalDeadlineProbeError(err) {
 				var localIP net.IP
 				var localErr error
 				_ = leg(func(c context.Context) error {
@@ -927,7 +1265,7 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 				})
 				if localErr == nil {
 					notes = append(notes, fmt.Sprintf(
-						"%s %s:%d: public dial failed (%v); local listener at %s answered with SNI %s and a real DNS answer — internal verdict ok (NAT without hairpin possible); public reachability is proven by the panel external probe, not this internal check",
+						"%s %s:%d: public check failed (%v); local listener at %s answered with SNI %s and a real DNS answer — internal verdict ok (NAT without hairpin, or this host's resolver/split DNS, possible); public reachability is proven by the panel external probe, not this internal check",
 						name, host, port, err,
 						net.JoinHostPort(localIP.String(), strconv.Itoa(port)), host))
 					if note != "" {
@@ -941,9 +1279,15 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 					msg += " (" + note + ")"
 				}
 				errs = append(errs, msg)
-				// Round 29: dial/connect failure is the
-				// hysteresis-eligible network kind.
-				return false, true
+				// Round 29/34: transport, resolver and
+				// deadline failures are the hysteresis-eligible
+				// network kind; a split-horizon answer with
+				// a dead local listener is definite (the
+				// internal verdict has no inconclusive: the
+				// listener itself just failed locally).
+				return false, isTransportProbeError(err) ||
+					isResolverFailureProbeError(err) ||
+					isInternalDeadlineProbeError(err)
 			}
 			msg := fmt.Sprintf("%s %s:%d: %v", name, host, port, err)
 			if note != "" {
@@ -966,7 +1310,7 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 		}
 		if len(errs) > 0 {
 			probe.Error = strings.Join(append(errs, notes...), "; ") +
-				" (listener may be bound locally but unreachable publicly: check firewall/provider rules for TCP 853/8443 and the hostname A record)"
+				" (next steps, in order: if the error above names this host's resolver/split DNS, fix that first; otherwise check firewall/provider rules for TCP 853/8443 and the hostname A record)"
 		} else if len(notes) > 0 {
 			probe.Error = strings.Join(notes, "; ")
 		}

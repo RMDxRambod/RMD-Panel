@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/httpx"
 	"whiteprivatedns/internal/service"
 )
@@ -90,6 +92,12 @@ func (ws *WebServer) salesPanelView() map[string]any {
 	// the gateway views above; shop.gateways is stripped here.
 	shopView := shop
 	shopView.Gateways = nil
+	if ws.salesScope != "" {
+		// Master-only shop fields never ride a reseller view.
+		shopView.PausePanel = false
+		shopView.PanelTrialDays = 0
+		shopView.PanelTrialCap = 0
+	}
 
 	// Per-user aggregates in one pass each (round 9): the old
 	// nested loops were O(U x (S+O+U)) under salesBotMu, so the
@@ -149,7 +157,16 @@ func (ws *WebServer) salesPanelView() map[string]any {
 
 	orders := make([]*salesBotOrder, 0, len(st.Orders))
 	for _, o := range st.Orders {
-		orders = append(orders, o)
+		if o == nil {
+			continue
+		}
+		cp := *o
+		// The receipt image itself never rides the panel view;
+		// has_receipt (below) is the flag, the receipt endpoint
+		// streams the bytes.
+		cp.HasReceipt = o.ReceiptData != "" || o.ReceiptFileID != ""
+		cp.ReceiptData = ""
+		orders = append(orders, &cp)
 	}
 	sort.Slice(orders, func(i, j int) bool { return orders[i].CreatedAt > orders[j].CreatedAt })
 	if len(orders) > 300 {
@@ -245,9 +262,14 @@ func (ws *WebServer) salesPanelView() map[string]any {
 		}
 	}
 
-	payg := ws.loadPaygSettings()
+	// Round 34: a reseller scope never sees master PAYG prices
+	// or the other tenants.
+	var payg any
 	resellers := []map[string]any{}
-	if ws.db != nil {
+	if ws.salesScope == "" {
+		payg = ws.loadPaygSettings()
+	}
+	if ws.salesScope == "" && ws.db != nil {
 		if list, err := ws.db.ListResellers(); err == nil {
 			for _, r := range list {
 				resellers = append(resellers, map[string]any{
@@ -273,8 +295,8 @@ func (ws *WebServer) salesPanelView() map[string]any {
 		"wallet_txns":   txnsView,
 		"payg":          payg,
 		"resellers":     resellers,
-		"public_origin": ws.salesPublicOrigin(),
-		"miniapp_url":   rt.miniAppURL(),
+		"public_origin": scopedPublicOrigin(ws),
+		"miniapp_url":   scopedMiniAppURL(ws, rt),
 		"summary": map[string]any{
 			"pending": pending, "approved": approved, "revenue": revenue,
 			"users": len(st.Users), "open_tickets": openTickets,
@@ -408,7 +430,26 @@ func (ws *WebServer) handleSalesPanelReceipt(w http.ResponseWriter, r *http.Requ
 	st := ws.loadSalesBotState()
 	bot := ws.loadSalesBot()
 	ws.salesBotMu.Unlock()
-	order, ok := st.Orders[orderID]
+	ws.serveSalesReceipt(w, r, st.Orders[orderID], bot)
+}
+
+// serveSalesReceipt streams one order's receipt (web upload or
+// Telegram file). The caller resolved the order in its scope.
+func (ws *WebServer) serveSalesReceipt(w http.ResponseWriter, r *http.Request, order *salesBotOrder, bot salesBotSettings) {
+	ok := order != nil
+	if ok && order != nil && order.ReceiptData != "" {
+		// Web-uploaded receipt (round 34): stream the stored
+		// image; no Telegram round-trip.
+		if validated, err := validateImageDataURL(order.ReceiptData, maxReceiptBytes); err == nil {
+			kind, b64, _ := strings.Cut(strings.TrimPrefix(validated, "data:image/"), ";base64,")
+			if data, err := base64.StdEncoding.DecodeString(b64); err == nil {
+				w.Header().Set("Content-Type", "image/"+kind)
+				w.Header().Set("Cache-Control", "no-store")
+				_, _ = w.Write(data)
+				return
+			}
+		}
+	}
 	if !ok || order == nil || order.ReceiptFileID == "" {
 		httpx.WriteJSONError(w, http.StatusNotFound,
 			"برای این سفارش عکس رسیدی ثبت نشده است.")
@@ -636,7 +677,58 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 
 	save := func() error { return rt.saveState() }
 
+	// Round 34: in a reseller scope the master-only actions are
+	// refused here too (defense in depth behind the reseller
+	// endpoint allowlist) — PAYG prices, panel-wallet bulk
+	// charges, reports and whole-bot backup/restore are the
+	// master's, never a tenant's.
+	if ws.salesScope != "" {
+		switch req.Action {
+		case "save_payg", "report_now", "backup_export", "backup_restore":
+			return nil, panelErr(http.StatusForbidden,
+				"این بخش فقط برای مدیر اصلی است")
+		}
+	}
+
 	switch req.Action {
+	case "save_plans":
+		// The bot's own plan catalogue (round 34: the reseller
+		// web panel edits plans like the host panel). Validated
+		// against the plans this scope may sell; an empty list
+		// in a reseller scope means "inherit the master's".
+		var in struct {
+			Plans []service.SalesPlan `json:"plans"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		allowed, _ := ws.allowedPlans()
+		if ws.salesScope != "" {
+			if r, err := ws.db.GetReseller(ws.salesScope); err == nil && r != nil {
+				allowed = r.AllowedPlans
+			}
+		}
+		plans, err := service.ValidateSalesPlans(in.Plans, allowed)
+		if err != nil {
+			return nil, err
+		}
+		if ws.salesScope != "" && len(plans) == 0 {
+			if err := ws.db.MutateReseller(ws.salesScope, func(fresh *database.Reseller) error {
+				fresh.BotPlansJSON = ""
+				fresh.UpdatedAt = rt.now
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+			return map[string]any{"saved": true, "inherited": true}, nil
+		}
+		bot.Plans = plans
+		bot.PlansUpdatedAt = rt.now
+		if err := ws.saveSalesBot(bot); err != nil {
+			return nil, err
+		}
+		return map[string]any{"saved": true, "plans": len(plans)}, nil
+
 	case "save_shop":
 		// Whole extended shop config from a settings page. Gateway
 		// secrets never ride this payload (edited via save_gateway),
@@ -651,6 +743,13 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		in.LastDailyReportAt = shop.LastDailyReportAt
 		in.LastCapAlertAt = shop.LastCapAlertAt
 		in.BulkRuns = shop.BulkRuns
+		if ws.salesScope != "" {
+			// Master-only shop fields keep their stored values
+			// in a reseller scope (round 34).
+			in.PausePanel = shop.PausePanel
+			in.PanelTrialDays = shop.PanelTrialDays
+			in.PanelTrialCap = shop.PanelTrialCap
+		}
 		in.ensure()
 		if err := validateShopConfigForSave(&in); err != nil {
 			return nil, err
@@ -859,6 +958,12 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}
 		if in.Mode != "bot" && in.Mode != "panel" && in.Mode != "smart" {
 			return nil, fmt.Errorf("mode must be bot, panel or smart")
+		}
+		if ws.salesScope != "" && in.Mode != "bot" {
+			// Panel/smart bulk credits panel wallets by Telegram
+			// id across tenants — master only.
+			return nil, panelErr(http.StatusForbidden,
+				"شارژ همگانی کیف پول پنل فقط برای مدیر اصلی است")
 		}
 		if in.Amount < 0 || in.Amount > paygMaxAmountToman || in.Days < 0 || in.Days > 3650 {
 			return nil, fmt.Errorf("amount/days out of range")
@@ -1145,6 +1250,10 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if !ok {
 			return nil, panelErr(http.StatusNotFound, "order not found")
 		}
+		if ws.salesScope != "" && isPanelOrderKind(order.Kind) {
+			return nil, panelErr(http.StatusForbidden,
+				"سفارش پنل فقط توسط مدیر اصلی بررسی می‌شود")
+		}
 		if order.Status != "pending" && order.Status != "provisioning" && order.Status != "awaiting_payment" {
 			return nil, panelErr(http.StatusConflict, "order already decided")
 		}
@@ -1411,4 +1520,21 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}, nil
 	}
 	return nil, fmt.Errorf("unknown action %q", req.Action)
+}
+
+// scopedPublicOrigin / scopedMiniAppURL keep the master panel
+// domain out of a reseller's panel view (round 34); gateway
+// webhook addresses stay, as the reseller must register them.
+func scopedPublicOrigin(ws *WebServer) string {
+	if ws.salesScope != "" {
+		return ""
+	}
+	return ws.salesPublicOrigin()
+}
+
+func scopedMiniAppURL(ws *WebServer, rt *salesBotRuntime) string {
+	if ws.salesScope != "" {
+		return ""
+	}
+	return rt.miniAppURL()
 }

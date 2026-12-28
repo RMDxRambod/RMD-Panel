@@ -55,8 +55,8 @@ type privateDNSContract struct {
 // surface that can say "ready" on an inconclusive or
 // internal-only basis must carry one of these verbatim.
 const (
-	warningInconclusiveFA = "هشدار: آماده‌بودن بر پایهٔ بررسی نامشخص (inconclusive) است و از بیرون تأیید نشده است؛ ممکن است از شبکهٔ مشتری وصل نشود."
-	warningInconclusiveEN = "Warning: readiness is based on an inconclusive external check and is not verified from outside; it may not connect from the customer's network."
+	warningInconclusiveFA = "هشدار: راستی‌آزمایی خارجی از این پنل ممکن نبود (از این پنل قابل راستی‌آزمایی نیست)؛ آماده‌بودن بر پایهٔ تست داخلی تازهٔ خود نود است، نه بررسی بیرونی موفق، و از بیرون تأیید نشده است؛ ممکن است از شبکهٔ مشتری وصل نشود."
+	warningInconclusiveEN = "Warning: external verification from this panel was inconclusive (cannot be verified from this panel); readiness rests on the node's fresh internal probe, not on a successful outside check, and is not verified from outside; it may not connect from the customer's network."
 	warningInternalOnlyFA = "هشدار: آماده‌بودن بر پایهٔ probe داخلی همین سرور است و از بیرون تأیید نشده است؛ ممکن است از شبکهٔ مشتری وصل نشود."
 	warningInternalOnlyEN = "Warning: readiness is based on this server's internal probe only and is not verified from outside; it may not connect from the customer's network."
 )
@@ -87,6 +87,15 @@ func (ws *WebServer) dohPort() int {
 		return ws.dnsCfg.DoHPort
 	}
 	return 8443
+}
+
+func (ws *WebServer) dotPort() int {
+	ws.dnsMu.RLock()
+	defer ws.dnsMu.RUnlock()
+	if ws.dnsCfg != nil && ws.dnsCfg.DoTPort >= 1 && ws.dnsCfg.DoTPort <= 65535 {
+		return ws.dnsCfg.DoTPort
+	}
+	return 853
 }
 
 func dohURLForHost(host string, port int) string {
@@ -271,7 +280,7 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 		default:
 			out.CertStatus = service.CertStatusValid
 		}
-		out.DoTReady = certValid && boolOrDefault(g.DoTEnabled, true) && g.DoTRunning && g.DoTProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix()) && (g.ExternalDoTProbeOK || g.ExternalDoTInconclusive) && externalProbeFresh(g, time.Now().Unix())
+		out.DoTReady = certValid && gatewayDoTOnStandardPort(g) && boolOrDefault(g.DoTEnabled, true) && g.DoTRunning && g.DoTProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix()) && (g.ExternalDoTProbeOK || g.ExternalDoTInconclusive) && externalProbeFresh(g, time.Now().Unix())
 		out.DoHReady = certValid && boolOrDefault(g.DoHEnabled, true) && g.DoHRunning && g.DoHProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix()) && (g.ExternalDoHProbeOK || g.ExternalDoHInconclusive) && externalProbeFresh(g, time.Now().Unix())
 		// Round 29: ready on an inconclusive external check
 		// says so explicitly, in the contract itself.
@@ -372,7 +381,11 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 	if ws.transportState != nil {
 		dohRunning, dotRunning, _ = ws.transportState()
 	}
-	out.DoTReady = certValid && dotRunning && ipHost == ""
+	// Round 34: Private DNS ready only on TCP 853, internal
+	// node included (a custom DoT port cannot be typed into
+	// Android Private DNS).
+	out.DoTReady = certValid && dotRunning && ipHost == "" &&
+		ws.dotPort() == 853
 	out.DoHReady = certValid && dohRunning
 	// Round 29: the internal node's ready rests on its own
 	// probe of ONE hostname. A different name — above all a

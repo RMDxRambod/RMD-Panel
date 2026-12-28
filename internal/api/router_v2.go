@@ -101,6 +101,7 @@ type v2ClientDTO struct {
 	IPPassword      string `json:"ip_password"`
 	Username        string `json:"username"`
 	ClientLimit     int    `json:"client_limit"`
+	MaxClients      int    `json:"max_clients"`
 }
 
 // RegisterRoutesV2 attaches the /api/v2 endpoints.
@@ -392,6 +393,8 @@ type v2PatchRequest struct {
 	ProfilePlan     *string   `json:"profile_plan"`
 	Enabled         *bool     `json:"enabled"`
 	ValidityDaysAdd *int      `json:"validity_days_add"`
+	MaxClients      *int      `json:"max_clients"`
+	ClientLimit     *int      `json:"client_limit"`
 }
 
 func (p v2PatchRequest) toService() service.UpdateClientRequest {
@@ -429,6 +432,8 @@ func (p v2PatchRequest) toService() service.UpdateClientRequest {
 	if p.ValidityDaysAdd != nil {
 		req.DaysToAdd = p.ValidityDaysAdd
 	}
+	req.MaxClients = p.MaxClients
+	req.ClientLimit = p.ClientLimit
 	return req
 }
 
@@ -474,7 +479,7 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"uuid": newUUID})
-	case "regenerate-secret":
+	case "regenerate-secret", "regenerate-token":
 		secret, err := a.clients.RegenerateRegisterSecret(clientID)
 		if err != nil {
 			writeClientErr(w, err)
@@ -538,7 +543,7 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 			return
 		}
 		view()
-	case "add-ip", "remove-ip":
+	case "add-ip", "remove-ip", "ips/add", "ips/remove":
 		var req struct {
 			IP string `json:"ip"`
 		}
@@ -550,7 +555,7 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 			return
 		}
 		var err error
-		if action == "add-ip" {
+		if action == "add-ip" || action == "ips/add" {
 			err = a.clients.SetClientIP(clientID, req.IP)
 		} else {
 			err = a.clients.RemoveClientIP(clientID, req.IP)
@@ -564,7 +569,7 @@ func (a *API) v2ClientAction(w http.ResponseWriter, r *http.Request, clientID, a
 		}
 		view()
 	default:
-		writeProblem(w, http.StatusNotFound, "unknown_action", "actions are reset-traffic, regenerate-uuid, regenerate-secret, renew, toggle, add-ip and remove-ip")
+		writeProblem(w, http.StatusNotFound, "unknown_action", "actions are reset-traffic, regenerate-uuid, regenerate-secret (alias regenerate-token), renew, toggle, add-ip (alias ips/add) and remove-ip (alias ips/remove)")
 	}
 }
 
@@ -633,6 +638,7 @@ func (a *API) v2ViewToDTOWith(r *http.Request, c service.ClientView, res *delive
 	dto.DNSPairStatus = apiPairStatus(dto.DNSPrimary, dto.DNSSecondary)
 	dto.Username = c.Name
 	dto.ClientLimit = c.MaxClients
+	dto.MaxClients = c.MaxClients
 	return dto
 }
 

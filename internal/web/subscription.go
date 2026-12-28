@@ -248,6 +248,9 @@ func (ws *WebServer) validateResellerSubDomain(resellerID, raw string) (string, 
 	if isMasterDomainHost(ws.masterDomains(), host) {
 		return "", fmt.Errorf("این دامنه متعلق به پنل اصلی است و قابل استفاده نیست")
 	}
+	if login := ws.resellerLoginDomain(); login != "" && host == login {
+		return "", fmt.Errorf("این دامنه دامنهٔ ورود نماینده‌هاست و برای اشتراک قابل استفاده نیست")
+	}
 	if ws.db != nil {
 		resellers, err := ws.db.ListResellers()
 		if err != nil {
@@ -295,6 +298,10 @@ func (ws *WebServer) resellerSubDomain(client *database.Client) string {
 	}
 	reseller, err := ws.db.GetReseller(client.OwnerResellerID)
 	if err != nil || reseller == nil {
+		return ""
+	}
+	// Round 34: an unverified claim never reaches a buyer link.
+	if !subDomainUsable(reseller) {
 		return ""
 	}
 	host, err := ws.validateResellerSubDomain(reseller.ID, reseller.SubDomain)

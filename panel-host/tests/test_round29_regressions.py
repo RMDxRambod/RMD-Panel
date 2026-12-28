@@ -154,14 +154,25 @@ class ProbeUnitTest(unittest.TestCase):
 
     def test_resolve_refuses_nonpublic_ranges(self):
         for ip in ("fec0::1", "64:ff9b::808:808",
-                   "64:ff9b:1::1", "2001::1", "2002:808:808::1",
-                   "10.0.0.1"):
+                   "64:ff9b:1::1", "2001::1", "2002:808:808::1"):
             out, calls = self._probe(
                 {}, doh_port=0, ips={HOSTNAME: (ip,)})
             self.assertIn("refusing non-public", out["dot_error"],
                           ip)
             self.assertFalse(out["dot_network"], ip)
+            self.assertFalse(out["dot_inconclusive"], ip)
             self.assertEqual(calls, [], ip)
+        # Round 34: a private split-horizon answer with no
+        # verified fallback is still never dialled, but it is
+        # the panel resolver's internal view -- inconclusive
+        # (network-class), not a definite node failure.
+        out, calls = self._probe(
+            {}, doh_port=0, ips={HOSTNAME: ("10.0.0.1",)})
+        self.assertIn("refusing non-public", out["dot_error"])
+        self.assertIn("split-horizon", out["dot_error"])
+        self.assertTrue(out["dot_network"], out)
+        self.assertTrue(out["dot_inconclusive"], out)
+        self.assertEqual(calls, [])
 
     def test_override_probed_own_host_port_path(self):
         seen = {}

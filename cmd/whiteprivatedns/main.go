@@ -859,6 +859,7 @@ func main() {
 		webServer.RenewIfDue,
 		webServer.RenewSubscriptionIfDue,
 		webServer.RenewDOTIfDue,
+		webServer.RenewResellerDomainsIfDue,
 	)
 	defer func() { renewalLoop.stopAndJoin(5 * time.Second) }()
 	webServer.StartACMEIfNeeded()

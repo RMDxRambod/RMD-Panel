@@ -89,7 +89,10 @@ func TestRound31InternalProbeHardFailureSkipsLocal(t *testing.T) {
 			return stageErr(probeStageTLS, errors.New("tls: bad certificate"))
 		},
 		func(context.Context, string, int) error {
-			return stageErr(probeStageResolve, errors.New("no such host"))
+			// Round 34: a resolver failure now consults the
+			// local leg (split-horizon on this host); the
+			// hard-failure class here is TLS/DNS.
+			return stageErr(probeStageDNS, errors.New("invalid DNS answer"))
 		},
 	)
 	localCalled := false

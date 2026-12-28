@@ -709,6 +709,11 @@ type portalData struct {
 	// HasLogo: a customer logo is stored and served at /sub-logo. Without
 	// one the brand tile shows the R fallback mark.
 	HasLogo bool
+	// LogoURL is the logo this page may show: /sub-logo for the
+	// master's own users, the reseller's own data URL for theirs
+	// (round 34). Validated on save; template.URL because the
+	// value is a data URL html/template would otherwise filter.
+	LogoURL template.URL
 	// NeutralBrand: reseller-owned client; never show master logo/brand.
 	NeutralBrand bool
 	// Version is the running build, for the footer. It is a field rather than a
@@ -1069,6 +1074,7 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 		ServerDNS: safeHostDisplay(serverDNS),
 		Title:     ws.portalBrandTitle(),
 		HasLogo:   ws.HasSubscriptionLogo(),
+		LogoURL:   "/sub-logo",
 		Version:   version.Display(),
 		DoHPort:   dohPortForDisplay(ws.dnsCfg),
 		DoTPort:   dotPortForDisplay(ws.dnsCfg),
@@ -1112,6 +1118,7 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 		}
 		data.NeutralBrand = true
 		data.HasLogo = false
+		data.LogoURL = ""
 		data.Title = t.NeutralTitle
 		data.Slogan = ""
 		data.NeonCSS = ""
@@ -1127,6 +1134,15 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 				}
 				if reseller.BrandName != "" {
 					data.Title = reseller.BrandName
+				}
+				if reseller.SubLogoData != "" {
+					// Re-validate at render: a legacy/corrupt
+					// stored value never reaches the page.
+					if logo, err := validateImageDataURL(
+						reseller.SubLogoData, maxResellerLogoBytes); err == nil {
+						data.HasLogo = true
+						data.LogoURL = template.URL(logo)
+					}
 				}
 			}
 		}
@@ -1173,6 +1189,7 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 			// only runs for a resolved client.
 			data.NeutralBrand = true
 			data.HasLogo = false
+			data.LogoURL = ""
 			data.Title = t.NeutralTitle
 			if lang != portalLangFa {
 				data.T.Subtitle = "Low-Latency Gaming DNS Engine"
@@ -1334,7 +1351,7 @@ const portalErrorHTML = `<!DOCTYPE html>
   <meta name="color-scheme" content="dark light">
   <meta name="robots" content="noindex, nofollow">
   <title>{{.T.ErrDocTitle}} — {{.Title}}</title>
-  {{- if .HasLogo}}<link rel="icon" href="/sub-logo">{{else if not .NeutralBrand}}<link rel="icon" href="/brand/rmd-panel-mark.svg">{{end}}
+  {{- if .HasLogo}}<link rel="icon" href="{{.LogoURL}}">{{else if not .NeutralBrand}}<link rel="icon" href="/brand/rmd-panel-mark.svg">{{end}}
   <link rel="stylesheet" href="/css/portal.css">
   {{.NeonCSS}}
   {{.ThemeCSS}}
@@ -1398,7 +1415,7 @@ const portalPageHTML = `<!DOCTYPE html>
   <!-- The URL of this page contains the subscription token; it is not for indexing. -->
   <meta name="robots" content="noindex, nofollow">
   <title>{{.T.DocTitle}} - {{.Name}} | {{.Title}}</title>
-  {{- if .HasLogo}}<link rel="icon" href="/sub-logo">{{else if not .NeutralBrand}}<link rel="icon" href="/brand/rmd-panel-mark.svg">{{end}}
+  {{- if .HasLogo}}<link rel="icon" href="{{.LogoURL}}">{{else if not .NeutralBrand}}<link rel="icon" href="/brand/rmd-panel-mark.svg">{{end}}
   <link rel="stylesheet" href="/css/portal.css">
   {{.NeonCSS}}
   {{.ThemeCSS}}
@@ -1409,7 +1426,7 @@ const portalPageHTML = `<!DOCTYPE html>
     <div class="card topbar">
       <div class="brand">
         {{- if .HasLogo}}
-        <div class="brand-logo brand-logo-img"><img src="/sub-logo" alt="{{.Title}}"></div>
+        <div class="brand-logo brand-logo-img"><img src="{{.LogoURL}}" alt="{{.Title}}"></div>
         {{- else if not .NeutralBrand}}
         <div class="brand-logo brand-logo-img"><img src="/brand/rmd-panel-mark.svg" alt=""></div>
         {{- end}}

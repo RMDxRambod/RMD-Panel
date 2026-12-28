@@ -426,7 +426,10 @@ class DedupeBulkUserTest(PanelUxTest):
         # Round 7: the first install is pending health proof
         # after restart, so a second apply is blocked before
         # anything (even a tampered zip) can replace it.
-        self.assertIn("اثبات نشده", message)
+        # Round 34: the block message says the restart/health
+        # check is automatic -- no manual cPanel restart.
+        self.assertIn("اثبات سلامت", message)
+        self.assertIn("نیازی به Restart دستی", message)
         # Dashboard banner (master) + update page.
         conn = self.conn()
         master.set_setting(conn, "panel_update_checked_at",

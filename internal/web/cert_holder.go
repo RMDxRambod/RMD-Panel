@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,6 +29,11 @@ import (
 type certHolder struct {
 	mu   sync.RWMutex
 	cert *tls.Certificate
+	// extra holds SNI certificates for additional names the
+	// panel listener serves (round 34: the reseller login domain
+	// and verified reseller custom domains). The primary cert
+	// stays the default for every other name.
+	extra map[string]*tls.Certificate
 }
 
 // newCertHolder wraps an initial pair. A nil cert is allowed: the holder then
@@ -41,10 +47,51 @@ func newCertHolder(cert *tls.Certificate) *certHolder {
 // GetCertificate is the tls.Config closure. It never fails: an absent
 // certificate returns nil and the handshake itself errors, which is the
 // pre-v2.2.0 behaviour of a config with no pair.
-func (h *certHolder) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+func (h *certHolder) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
+	if hello != nil && hello.ServerName != "" && len(h.extra) > 0 {
+		if cert, ok := h.extra[strings.ToLower(hello.ServerName)]; ok {
+			return cert, nil
+		}
+	}
 	return h.cert, nil
+}
+
+// SetExtraForHost installs (or, with nil, removes) the SNI
+// certificate for one additional hostname.
+func (h *certHolder) SetExtraForHost(host string, cert *tls.Certificate) {
+	if h == nil {
+		return
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if cert == nil {
+		delete(h.extra, host)
+		return
+	}
+	if h.extra == nil {
+		h.extra = map[string]*tls.Certificate{}
+	}
+	h.extra[host] = cert
+}
+
+// ExtraHosts lists the SNI names currently installed.
+func (h *certHolder) ExtraHosts() []string {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make([]string, 0, len(h.extra))
+	for host := range h.extra {
+		out = append(out, host)
+	}
+	return out
 }
 
 // Swap promotes a new pair under the write lock. Callers validate first.
@@ -127,6 +174,9 @@ func (ws *WebServer) SetCertHolder(h *certHolder) {
 	ws.certHolderMu.Lock()
 	ws.certHolder = h
 	ws.certHolderMu.Unlock()
+	// SNI certificates for the reseller login/custom domains
+	// ride the same holder from boot (round 34).
+	ws.loadExtraDomainCerts()
 }
 
 // CertHolder is the exported name for the hot-swap certificate source; main

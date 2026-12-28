@@ -35,7 +35,8 @@ func TestRound31SplitHorizonFallback(t *testing.T) {
 		t.Fatalf("note = %q, want split-horizon substitution recorded", note)
 	}
 
-	// Without a fallback the refusal stays definite.
+	// Without a fallback the private answer is refused
+	// (split-horizon inconclusive at the verdict level).
 	if _, err := publicProbeIPs(context.Background(), "dns.my-dns.cc.cd"); err == nil ||
 		!strings.Contains(err.Error(), "refusing non-public") {
 		t.Fatalf("no-fallback err = %v, want refusing non-public", err)
@@ -90,7 +91,9 @@ func TestRound31ExternalFallbackNodeLegsOnly(t *testing.T) {
 	if controlFallback {
 		t.Fatal("control leg carried the node fallback")
 	}
-	if p.DoTOK || !p.DoTNetworkFailure || p.DoTInconclusive {
-		t.Fatalf("probe = %+v, want conclusive network failure", p)
+	// Round 34: node dial failure + healthy control is the
+	// panel-to-node path -- inconclusive, network-class.
+	if p.DoTOK || !p.DoTNetworkFailure || !p.DoTInconclusive {
+		t.Fatalf("probe = %+v, want panel-to-node inconclusive", p)
 	}
 }

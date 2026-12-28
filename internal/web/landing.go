@@ -192,11 +192,16 @@ body {
 // configured domain turns neutral within the TTL.
 const landingResellerCacheTTL = 15 * time.Second
 
+type landingBrand struct {
+	name string
+	logo string
+}
+
 var landingResellerCache struct {
 	mu     sync.Mutex
 	ws     *WebServer
 	at     time.Time
-	brands map[string]string
+	brands map[string]landingBrand
 }
 
 // landingHostKey normalises a Host header / stored SubDomain for
@@ -211,14 +216,14 @@ func landingHostKey(host string) string {
 	return h
 }
 
-func (ws *WebServer) landingResellerBrands() map[string]string {
+func (ws *WebServer) landingResellerBrands() map[string]landingBrand {
 	landingResellerCache.mu.Lock()
 	defer landingResellerCache.mu.Unlock()
 	if landingResellerCache.ws == ws &&
 		time.Since(landingResellerCache.at) < landingResellerCacheTTL {
 		return landingResellerCache.brands
 	}
-	brands := map[string]string{}
+	brands := map[string]landingBrand{}
 	if ws.db != nil {
 		if resellers, err := ws.db.ListResellers(); err == nil {
 			// Same read-path rules as resellerSubDomain, plus the
@@ -235,15 +240,24 @@ func (ws *WebServer) landingResellerBrands() map[string]string {
 					claims[host]++
 				}
 			}
-			for _, r := range resellers {
-				if !r.Enabled {
+			for i := range resellers {
+				r := &resellers[i]
+				if !r.Enabled || !subDomainUsable(r) {
 					continue
 				}
 				host, err := normalizeResellerSubDomain(r.SubDomain)
 				if err != nil || host == "" || isMasterDomainHost(master, host) || claims[host] != 1 {
 					continue
 				}
-				brands[host] = strings.TrimSpace(r.BrandName)
+				logo := ""
+				if r.SubLogoData != "" {
+					if validated, err := validateImageDataURL(
+						r.SubLogoData, maxResellerLogoBytes); err == nil {
+						logo = validated
+					}
+				}
+				brands[host] = landingBrand{
+					name: strings.TrimSpace(r.BrandName), logo: logo}
 			}
 		}
 	}
@@ -260,10 +274,11 @@ func (ws *WebServer) landingPageForHost(host string) string {
 	if key == "" {
 		return landingPageHTML
 	}
-	brand, isReseller := ws.landingResellerBrands()[key]
+	entry, isReseller := ws.landingResellerBrands()[key]
 	if !isReseller {
 		return landingPageHTML
 	}
+	brand := entry.name
 	if brand == "" {
 		brand = key
 	}
@@ -301,12 +316,15 @@ func (ws *WebServer) landingPageForHost(host string) string {
 		`<p class="static-fallback" aria-hidden="true">01001000 01111001 01110000 01100101 01110010 01000100 01001110 01010011</p>`,
 		`<p class="static-fallback" aria-hidden="true">`+esc+`</p>`,
 	).Replace(page)
-	// Drop the master-mark favicon for a plain neutral dot.
+	// Drop the master-mark favicon: the reseller's own logo when
+	// set, else a plain neutral dot.
 	if start := strings.Index(page, `<link rel="icon"`); start >= 0 {
 		if end := strings.Index(page[start:], ">"); end >= 0 {
-			page = page[:start] +
-				`<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect x='4' y='4' width='120' height='120' rx='28' fill='%23050810'/%3E%3Ccircle cx='64' cy='64' r='18' fill='%2300ff41'/%3E%3C/svg%3E">` +
-				page[start+end+1:]
+			icon := `<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect x='4' y='4' width='120' height='120' rx='28' fill='%23050810'/%3E%3Ccircle cx='64' cy='64' r='18' fill='%2300ff41'/%3E%3C/svg%3E">`
+			if entry.logo != "" {
+				icon = `<link rel="icon" href="` + entry.logo + `">`
+			}
+			page = page[:start] + icon + page[start+end+1:]
 		}
 	}
 	return page

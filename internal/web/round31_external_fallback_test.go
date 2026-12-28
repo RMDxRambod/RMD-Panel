@@ -16,13 +16,13 @@ func TestRound31ExternalProbeFallbackIP(t *testing.T) {
 		want string
 	}{
 		{"reported wins", &database.Gateway{
-			ServerIP: "198.51.100.9", LastReportedIP: "206.1.98.26"},
+			ServerIP: "45.33.20.9", LastReportedIP: "206.1.98.26"},
 			"206.1.98.26"},
 		{"server ip only when never reported", &database.Gateway{
-			ServerIP: "198.51.100.9"}, "198.51.100.9"},
+			ServerIP: "45.33.20.9"}, "45.33.20.9"},
 		{"blank reported falls back", &database.Gateway{
-			ServerIP: "198.51.100.9", LastReportedIP: "  "},
-			"198.51.100.9"},
+			ServerIP: "45.33.20.9", LastReportedIP: "  "},
+			"45.33.20.9"},
 		{"both empty", &database.Gateway{}, ""},
 		{"nil gateway", nil, ""},
 	}

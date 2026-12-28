@@ -171,6 +171,14 @@ type UpdateClientRequest struct {
 	// anchors it at the moment of the request, so the first rollover is a whole
 	// period away instead of immediate.
 	TrafficResetCycle *string `json:"traffic_reset_cycle"`
+
+	// MaxClients is the device/IP-binding cap (round 34: the master
+	// client form edits it like the host panel). Explicit values
+	// are 1..100; lowering the cap trims AllowedIPs to the newest
+	// addresses. ClientLimit is the host-panel alias name; both
+	// set to different values is refused, never silently resolved.
+	MaxClients  *int `json:"max_clients"`
+	ClientLimit *int `json:"client_limit"`
 }
 
 type ClientService struct {
@@ -1148,6 +1156,17 @@ func (s *ClientService) UpdateClient(id string, req UpdateClientRequest) (*datab
 			return nil, err
 		}
 	}
+	if req.MaxClients != nil && req.ClientLimit != nil &&
+		*req.MaxClients != *req.ClientLimit {
+		return nil, fmt.Errorf("max_clients and client_limit disagree")
+	}
+	maxClients := req.MaxClients
+	if maxClients == nil {
+		maxClients = req.ClientLimit
+	}
+	if maxClients != nil && (*maxClients < 1 || *maxClients > 100) {
+		return nil, fmt.Errorf("max_clients must be between 1 and 100")
+	}
 	client, err := s.db.GetClient(id)
 	if err != nil {
 		return nil, err
@@ -1257,6 +1276,17 @@ func (s *ClientService) UpdateClient(id string, req UpdateClientRequest) (*datab
 		}
 		if client.CustomPolicies == nil {
 			client.CustomPolicies = []string{}
+		}
+	}
+
+	if maxClients != nil {
+		client.MaxClients = *maxClients
+		// Lowering the cap evicts the oldest bound addresses at
+		// once (newest are the tail — registerIP appends), the
+		// same trim the reseller path applies.
+		if len(client.AllowedIPs) > client.MaxClients {
+			client.AllowedIPs = append([]string(nil),
+				client.AllowedIPs[len(client.AllowedIPs)-client.MaxClients:]...)
 		}
 	}
 

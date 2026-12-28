@@ -125,6 +125,34 @@ type Reseller struct {
 	// (built-in or imported theme id from the themes page; "" = the
 	// panel-wide theme). Applied on this reseller's users' /sub page.
 	SubThemeID string `json:"sub_theme_id,omitempty"`
+	// SubLogoData is this reseller's own subscription-page logo
+	// (PNG/JPEG/WebP data URL, magic-checked, <=200 KB). It is the
+	// only logo this reseller's users ever see; the master logo
+	// never renders on a reseller user's page.
+	SubLogoData string `json:"sub_logo_data,omitempty"`
+	// AllowedThemeIDs is the admin-set theme allowlist (round 34,
+	// host parity): empty = every built-in and admin-imported
+	// theme may be activated; non-empty = only the listed theme
+	// ids (built-in ids and imported ids) may be activated,
+	// including this reseller's own imports.
+	AllowedThemeIDs []string `json:"allowed_theme_ids,omitempty"`
+	// SubThemeAssigned marks SubThemeID as admin-assigned (host
+	// assigned_theme_id): it renders even outside the allowlist,
+	// while a reseller-chosen theme must stay inside it.
+	SubThemeAssigned bool `json:"sub_theme_assigned,omitempty"`
+	// Custom subscription-domain ownership (round 34, host
+	// parity). SubDomainStatus is none|pending|verified|failed;
+	// "" is a legacy pre-verification domain (kept working, never
+	// reported as verified). A new claim is pending with a TXT
+	// token the owner publishes at _rmd-verify.<domain>; only a
+	// TXT + DNS + TLS pass flips it to verified, and only then do
+	// subscription links use the domain. An unverified claim
+	// older than 7 days is released.
+	SubDomainStatus    string            `json:"sub_domain_status,omitempty"`
+	SubDomainToken     string            `json:"sub_domain_token,omitempty"`
+	SubDomainClaimedAt int64             `json:"sub_domain_claimed_at,omitempty"`
+	SubDomainCheckedAt int64             `json:"sub_domain_checked_at,omitempty"`
+	SubDomainDetail    map[string]string `json:"sub_domain_detail,omitempty"`
 
 	CreatedAt int64 `json:"created_at"`
 	UpdatedAt int64 `json:"updated_at"`

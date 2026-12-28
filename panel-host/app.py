@@ -5781,7 +5781,8 @@ SAFE_SETTING_KEYS = [
     "backup_last_verified_at",
     "panel_update_blacklist", "panel_update_latest",
     "panel_update_checked_at", "panel_update_last_attempt_at",
-    "panel_update_check_failed", "auto_update_last_attempt_at",
+    "panel_update_check_failed", "panel_update_check_error",
+    "panel_update_check_error_at", "auto_update_last_attempt_at",
     "auto_update_last_result", "dns_sales_cap_alert_key",
     "split_payment_backfill_done",
 ]
@@ -17630,8 +17631,42 @@ def handle_dashboard(app, req, conn):
         conn.rollback()
         upd = {"available": False, "version": PANEL_VERSION}
     update_banner = ""
+    # Round 34: a failed update CHECK used to be invisible on
+    # the dashboard (only the update page showed it), so a
+    # panel could sit un-updated for days with no sign. Show
+    # the warning + the last stored error here too.
+    if upd.get("check_failed") and _is_admin_role(req):
+        _err = str(upd.get("check_error") or "").strip()
+        update_banner += alert_html("warn", (
+            "⚠ Panel update check failed — it is unknown "
+            "whether an update exists." + (
+                " Last error: %s" % _err if _err else "")
+            + " See the update page to retry.") if en else (
+            "⚠ بررسی آپدیت پنل ناموفق بود — معلوم نیست "
+            "آپدیتی هست یا نه." + (
+                " آخرین خطا: %s" % _err if _err else "")
+            + " برای تلاش دوباره به صفحهٔ آپدیت بروید."))
+    _pending = _pending_health_journal(app)
+    if _pending and _is_admin_role(req):
+        # An installed update is still proving health: keep
+        # the automatic restart watcher alive from here too
+        # (it may have died with a recycled worker).
+        _kick_restart_watcher(
+            app, os.path.dirname(os.path.abspath(__file__)),
+            target_version=str(_pending.get("version") or ""),
+            deadline=int(_pending.get("deadline") or 0))
+        update_banner += alert_html("warn", (
+            "⏳ Update %s is installed; its automatic restart "
+            "and health check are in progress. No manual "
+            "cPanel restart is needed." %
+            (_pending.get("version") or "?")) if en else (
+            "⏳ آپدیت %s نصب شده و Restart و بررسی سلامت آن "
+            "به‌صورت خودکار در حال انجام است؛ نیازی به "
+            "Restart دستی در cPanel نیست." %
+            fa_digits(str(_pending.get("version") or "?"),
+                      lang)))
     if upd.get("available") and _is_admin_role(req):
-        update_banner = (
+        update_banner += (
             '<div class="card"><b>⬆ آپدیت تازه پنل مستر: '
             'نسخه <span title="%s">%s</span></b> '
             '<span class="muted">(فعلی <span title="%s">%s</span>)'
@@ -18691,18 +18726,48 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
     def _transport_status(label, ready, enabled, running):
         if ready:
             inc = ext_dot_inc if "DoT" in label else ext_doh_inc
+            own_error = (dot_probe_error if "DoT" in label
+                         else doh_probe_error)
             if inc:
-                return (("Active and ready to use. External "
-                         "verification from this panel was "
-                         "inconclusive (cannot be verified from "
-                         "this panel); readiness rests on the "
-                         "node's fresh probe.") if en else
-                        ("فعال و آمادهٔ استفاده است. راستی‌آزمایی "
-                         "خارجی از این پنل ممکن نبود (از این پنل "
-                         "قابل راستی‌آزمایی نیست)؛ آماده‌بودن بر "
-                         "پایهٔ تست تازهٔ خود نود است."))
-            return ("Active and ready to use." if en else
+                # Round 34: ready on the node's fresh internal
+                # probe only (panel-to-node path / split
+                # resolver / egress inconclusive) -- the
+                # warning is explicit in both languages, in
+                # the panel and (via this guide + the DNS
+                # test) in the subscription, never a silent
+                # external success. The admin also sees the
+                # raw diagnosis + next step; a buyer never
+                # sees raw probe text or internal addresses.
+                text = (("Active and ready to use. Warning: "
+                         "external verification from this panel "
+                         "was inconclusive (cannot be verified "
+                         "from this panel, the panel-to-node "
+                         "path did not answer); readiness rests "
+                         "on the node's fresh internal probe, "
+                         "not on a successful outside check.")
+                        if en else
+                        ("فعال و آمادهٔ استفاده است. هشدار: "
+                         "راستی‌آزمایی خارجی از این پنل ممکن "
+                         "نبود (از این پنل قابل راستی‌آزمایی "
+                         "نیست و مسیر پنل تا نود پاسخ نداد)؛ "
+                         "آماده‌بودن بر پایهٔ تست داخلی تازهٔ "
+                         "خود نود است، نه بررسی بیرونی موفق."))
+                if admin_detail and own_error:
+                    text += (" Diagnosis: " if en
+                             else " تشخیص: ") + own_error
+                return text
+            text = ("Active and ready to use." if en else
                     "فعال و آمادهٔ استفاده است.")
+            if admin_detail and own_error and (
+                    "split-horizon" in own_error
+                    or "verified public IP" in own_error):
+                # The probe succeeded only via the verified-IP
+                # fallback: hostname resolution from this
+                # panel is still split, say so to the admin
+                # instead of a bare clean success.
+                text += (" Diagnosis: " if en
+                         else " تشخیص: ") + own_error
+            return text
         if suppressed:
             return cert_status
         if not enabled:
@@ -18761,6 +18826,19 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                         ("%s هنوز آماده نیست؛ تست اتصال عمومی "
                          "(TCP %d) موفق نبود. اگر ماند به "
                          "پشتیبانی پیام بدهید." % (label, port)))
+            # Round 34: a split-horizon / panel-to-node path
+            # diagnosis already carries its own precise next
+            # step; do not append the generic "node firewall
+            # / A record is broken" tail that mis-blamed a
+            # healthy node for this panel's vantage point.
+            if "split-horizon" in own_error \
+                    or "panel-to-node" in own_error \
+                    or "inconclusive" in own_error:
+                return (("%s is not externally verified from "
+                         "this panel: %s" % (label, own_error))
+                        if en else
+                        ("%s از این پنل بیرونی راستی‌آزمایی "
+                         "نشد: %s" % (label, own_error)))
             return (("%s listener is bound but the public "
                      "connection test failed: %s Check firewall/"
                      "provider rules for TCP %d and the "
@@ -22064,7 +22142,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.88"
+PANEL_VERSION = "1.0.89"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22095,8 +22173,12 @@ def _safe_update_url(url):
         parsed.hostname in _UPDATE_HOSTS
 
 
-def fetch_panel_update(opener=None):
-    """Latest release info for the master panel, or None."""
+def fetch_panel_update(opener=None, error_out=None):
+    """Latest release info for the master panel, or None.
+
+    When ``error_out`` (a list) is given, the failure detail is
+    appended to it so the dashboard can show WHY the check
+    failed instead of a bare check_failed flag (round 34)."""
     open_url = _update_opener(opener)
     try:
         with open_url("https://api.github.com/repos/%s/"
@@ -22138,8 +22220,15 @@ def fetch_panel_update(opener=None):
                     % UPDATE_REPO),
                 "published_at": str(
                     release.get("published_at") or "")}
-    except Exception:
-        pass
+    except Exception as exc:
+        if error_out is not None:
+            error_out.append("%s: %s" % (
+                type(exc).__name__, exc))
+    # Round 34: a release answer without a safe zip asset is
+    # also a failed check, with a reason worth showing.
+    if error_out is not None and not error_out:
+        error_out.append(
+            "release answer had no usable version/zip asset")
     # Round 33: api.github.com is rate-limited per IP (60/h
     # unauthenticated) and shared-host egress IPs are shared
     # with every other tenant -- a 403 there read as "no
@@ -22164,9 +22253,12 @@ def fetch_panel_update(opener=None):
                     "https://github.com/%s/releases/latest"
                     % UPDATE_REPO,
                     "published_at": ""}
-    except Exception:
+    except Exception as exc:
         logger.warning("panel update check failed",
                        exc_info=True)
+        if error_out is not None:
+            error_out.append("%s: %s" % (
+                type(exc).__name__, exc))
     return None
 
 
@@ -22258,6 +22350,13 @@ def panel_update_status(app, conn, force=False, opener=None,
         attempt = 0
     check_failed = get_setting(
         conn, "panel_update_check_failed", "") == "1"
+    check_error = get_setting(
+        conn, "panel_update_check_error", "")
+    try:
+        check_error_at = int(get_setting(
+            conn, "panel_update_check_error_at", "0") or 0)
+    except ValueError:
+        check_error_at = 0
     if not isinstance(cached, dict):
         cached = {}
     # Round 33: a FAILED check retries in 30 minutes, not 6
@@ -22271,7 +22370,9 @@ def panel_update_status(app, conn, force=False, opener=None,
         _kick_update_check(app)
         due = False
     if due:
-        found = fetch_panel_update(opener)
+        _errors = []
+        found = fetch_panel_update(opener, error_out=_errors)
+        attempt = now
         set_setting(conn, "panel_update_last_attempt_at", now)
         if found:
             cached = found
@@ -22281,9 +22382,22 @@ def panel_update_status(app, conn, force=False, opener=None,
             set_setting(conn, "panel_update_latest",
                         json.dumps(found))
             set_setting(conn, "panel_update_check_failed", "0")
+            check_error = ""
+            check_error_at = 0
+            set_setting(conn, "panel_update_check_error", "")
+            set_setting(conn, "panel_update_check_error_at", 0)
         else:
             check_failed = True
             set_setting(conn, "panel_update_check_failed", "1")
+            # Round 34: keep the last error for the dashboard
+            # banner; a bare flag told the admin nothing.
+            check_error = "؛ ".join(
+                " ".join(str(e).split()) for e in _errors
+            )[:300] or "دریافت نسخه از GitHub ناموفق بود"
+            check_error_at = now
+            set_setting(conn, "panel_update_check_error",
+                        check_error)
+            set_setting(conn, "panel_update_check_error_at", now)
         conn.commit()
     if not cached:
         cached = {"version": PANEL_VERSION,
@@ -22300,6 +22414,9 @@ def panel_update_status(app, conn, force=False, opener=None,
         and not cached["blacklisted"]
     cached["checked_at"] = checked
     cached["check_failed"] = bool(check_failed)
+    cached["check_error"] = check_error if check_failed else ""
+    cached["check_error_at"] = check_error_at if check_failed else 0
+    cached["last_attempt_at"] = attempt
     return cached
 
 _UPDATE_CORE_MODULES = ("app.py", "dns_sales.py", "miniapp.py",
@@ -22495,17 +22612,19 @@ def _rollback_from_journal(app, conn, journal, install_dir,
     if not backup_path or not _valid_update_backup(
             backup_path, require_core=False):
         return ("آپدیت قبلی نیمه‌کاره مانده و بکاپ برگشت آن پیدا "
-                "نشد؛ پنل را دستی بررسی و Restart کنید. "
+                "نشد؛ پنل را دستی بررسی کنید. "
                 "(journal نگه داشته شد)")
     try:
         _restore_backup_zip(app, backup_path, install_dir)
     except Exception as exc:
         return ("برگشت آپدیت نیمه‌کاره ناموفق بود (%s)؛ بکاپ %s "
-                "را دستی برگردانید و Restart کنید."
+                "را دستی برگردانید؛ بعد از برگرداندن، پنل با "
+                "اولین بازدید خودکار بالا می‌آید."
                 % (exc, os.path.basename(backup_path)))
     if conn is not None and blacklist and journal.get("version"):
         _blacklist_version(conn, journal["version"])
     _touch_restart(app, install_dir)
+    _kick_restart_watcher(app, install_dir, expect_change=True)
     return ""
 
 
@@ -22560,6 +22679,42 @@ def _recover_update_journal(app, install_dir, conn=None,
                 "شد.")
 
 
+def _confirm_pending_health_locked(app, conn, journal,
+                                   install_dir, target):
+    """Record a proven pending-health update and clear journal.
+
+    Caller holds _update_lock and has PROOF the target code is
+    serving: either this very boot imported+migrated it, or a
+    /healthz probe of this install (matching install-id
+    fingerprint) answered with the target version. Never call
+    this on hope -- a false success is worse than a rollback.
+    Returns "" or a rollback error message."""
+    if conn is not None:
+        row = conn.execute("PRAGMA integrity_check").fetchone()
+        if not row or row[0] != "ok":
+            return _rollback_from_journal(
+                app, conn, journal, install_dir)
+        set_setting(conn, "panel_update_applied_version", target)
+        set_setting(conn, "panel_update_latest", "")
+        set_setting(conn, "panel_update_checked_at", 0)
+        set_setting(conn, "panel_update_last_attempt_at", 0)
+        set_setting(conn, "panel_update_check_failed", "0")
+        set_setting(conn, "panel_update_check_error", "")
+        set_setting(conn, "panel_update_check_error_at", 0)
+        set_setting(conn, "auto_update_last_result",
+                    "ok: نسخه %s بعد از Restart خودکار سالم "
+                    "تأیید شد." % target)
+        conn.commit()
+    try:
+        _journal = _update_journal_path(app)
+        os.remove(_journal)
+        _fsync_directory(os.path.dirname(
+            os.path.abspath(_journal)))
+    except OSError:
+        pass
+    return ""
+
+
 def _recover_update_journal_locked(app, install_dir, conn=None,
                                    startup=False):
     """Boot/apply-time journal recovery. Caller holds
@@ -22602,47 +22757,52 @@ def _recover_update_journal_locked(app, install_dir, conn=None,
             # Health proven by this boot (import + migrate ran
             # before this call at startup; at apply time the
             # running code is the target only after a restart).
-            if conn is not None:
-                row = conn.execute(
-                    "PRAGMA integrity_check").fetchone()
-                if not row or row[0] != "ok":
-                    return _rollback_from_journal(
-                        app, conn, journal, install_dir)
-                set_setting(conn, "panel_update_applied_version",
-                            target)
-                set_setting(conn, "panel_update_latest", "")
-                set_setting(conn, "panel_update_checked_at", 0)
-                set_setting(conn, "panel_update_last_attempt_at", 0)
-                set_setting(conn, "panel_update_check_failed", "0")
-                set_setting(conn, "auto_update_last_result",
-                            "ok: نسخه %s بعد از Restart سالم "
-                            "تأیید شد." % target)
-                conn.commit()
-            try:
-                _journal = _update_journal_path(app)
-                os.remove(_journal)
-                _fsync_directory(os.path.dirname(
-                    os.path.abspath(_journal)))
-            except OSError:
-                pass
-            return ""
+            return _confirm_pending_health_locked(
+                app, conn, journal, install_dir, target)
         deadline = int(journal.get("deadline") or 0)
         if deadline and app.now() > deadline:
+            # Round 34: one last automatic attempt before the
+            # rollback -- touch the restart triggers and probe
+            # the panel's own public /healthz. A new worker may
+            # already be serving the target while THIS old
+            # worker still runs (its boot confirmation can have
+            # deferred on the update lock); rolling the files
+            # back under it would undo a healthy update.
+            _touch_restart(app, install_dir)
+            probed = _probe_panel_version(app, conn=conn)
+            if target and probed and _version_tuple(probed) == \
+                    _version_tuple(target):
+                return _confirm_pending_health_locked(
+                    app, conn, journal, install_dir, target)
             error = _rollback_from_journal(
                 app, conn, journal, install_dir)
             if error:
                 return error
-            return ("سلامت نسخه %s بعد از Restart اثبات نشد؛ "
-                    "خودکار به نسخه قبلی برگشت و آن نسخه در "
-                    "لیست سیاه رفت." % (target or "?"))
+            return ("سلامت نسخه %s با وجود تلاش‌های خودکار "
+                    "Restart اثبات نشد؛ خودکار به نسخه قبلی "
+                    "برگشت و آن نسخه در لیست سیاه رفت."
+                    % (target or "?"))
+        # Within the window and the old code is still serving:
+        # round 34 -- do not just wait for a restart that the
+        # host may never trigger on its own (LiteSpeed/lswsgi
+        # ignores Passenger's tmp/restart.txt, which was the
+        # only trigger: the customer was told to restart the
+        # Python App by hand in cPanel and the update rolled
+        # back unproven). Re-touch every trigger and keep a
+        # background watcher probing /healthz until the new
+        # version proves itself or the deadline passes.
+        _touch_restart(app, install_dir)
+        _kick_restart_watcher(app, install_dir,
+                              target_version=target,
+                              deadline=deadline)
         if startup:
-            # Old code booted again within the window; the
-            # restart to the new code may still come. Periodic
-            # checks enforce the deadline.
             return ""
-        return ("آپدیت نسخه %s نصب شده ولی سلامت آن بعد از "
-                "Restart هنوز اثبات نشده است؛ اول Python App را "
-                "Restart کنید." % (target or "?"))
+        return ("آپدیت نسخه %s نصب شده و Restart و بررسی "
+                "سلامت آن به‌صورت خودکار در حال انجام است؛ "
+                "نیازی به Restart دستی در cPanel نیست. تا "
+                "اثبات سلامت نسخه تازه، آپدیت دیگری شروع "
+                "نمی‌شود و اگر اثبات نشود خودکار به نسخه "
+                "قبلی برمی‌گردد." % (target or "?"))
     # syncing (or unknown state): died mid-sync -> roll back.
     return _rollback_from_journal(app, conn, journal, install_dir)
 
@@ -23117,13 +23277,303 @@ def _restore_backup_zip(app, backup_path, install_dir):
 
 
 def _touch_restart(app, install_dir):
+    """Ask the host to restart the panel worker. Automatic only.
+
+    Round 34 root cause: this used to write ONLY
+    ``tmp/restart.txt`` -- the Phusion Passenger trigger. The
+    real shared host runs LiteSpeed/lswsgi, which ignores that
+    file; it watches the WSGI startup script's mtime instead.
+    Worse, the update sync preserves the zip's timestamps
+    (copystat), so even the freshly synced passenger_wsgi.py
+    carried an OLD mtime and no worker ever recycled: the new
+    version sat on disk, the old one kept serving, health was
+    never proven and the customer was told to press Restart in
+    cPanel by hand. Touch every trigger both servers honour:
+    tmp/restart.txt (Passenger) and the startup script mtime
+    (LiteSpeed/lswsgi; app.py too, for installs whose startup
+    file is app.py). Content is never modified. The mtime is
+    real wall-clock now (never the app clock, which tests and
+    skewed hosts can move) and strictly newer than the file's
+    current mtime, so the change is always visible."""
     try:
-        os.makedirs(os.path.join(install_dir, "tmp"), exist_ok=True)
-        with open(os.path.join(install_dir, "tmp", "restart.txt"),
-                  "w") as fh:
+        os.makedirs(os.path.join(install_dir, "tmp"),
+                    exist_ok=True)
+        with open(os.path.join(install_dir, "tmp",
+                               "restart.txt"), "w") as fh:
             fh.write(str(app.now()))
     except OSError:
         pass
+    for name in ("passenger_wsgi.py", "app.py"):
+        path = os.path.join(install_dir, name)
+        try:
+            if not os.path.isfile(path) or os.path.islink(path):
+                continue
+            current = os.stat(path).st_mtime
+            stamp = max(time.time(), current + 1)
+            os.utime(path, (stamp, stamp))
+        except OSError:
+            pass
+
+
+def _panel_install_id(conn):
+    """Stable random id of THIS install (created once, committed
+    so a fresh worker sees it). Binds a /healthz probe answer to
+    this panel's database: a misconfigured central_url pointing
+    at some other panel must never "prove" our update."""
+    value = get_setting(conn, "panel_install_id", "")
+    if not value:
+        value = uuid.uuid4().hex
+        set_setting(conn, "panel_install_id", value)
+        conn.commit()
+    return value
+
+
+def _install_id_fingerprint(install_id):
+    if not install_id:
+        return ""
+    import hashlib as _hashlib
+    return _hashlib.sha256(
+        str(install_id).encode()).hexdigest()[:16]
+
+
+_PLACEHOLDER_PROBE_SUFFIXES = (".example.com", ".example",
+                               ".invalid", ".test", ".local")
+
+
+def _panel_probe_url(app):
+    """Public /healthz URL of this panel, or "" when probing is
+    not honestly possible (central_url unset / placeholder).
+    Probing a placeholder would hit a stranger's site and could
+    fake a health proof, so it is refused outright."""
+    host = normalize_host_domain(app.cfg.get("central_url"))
+    if not host or host == "localhost" or \
+            host.endswith(_PLACEHOLDER_PROBE_SUFFIXES):
+        return ""
+    return "https://" + host + "/healthz"
+
+
+def _probe_panel_version(app, conn=None, opener=None,
+                         timeout=5):
+    """Version serving the panel's public /healthz, or None.
+
+    The probe request itself is the wake-up: on LiteSpeed the
+    first request after the startup-script touch spawns the
+    fresh worker. An answer only counts when it carries this
+    install's fingerprint (see _panel_install_id); an old
+    worker (no version/fingerprint in /healthz), another
+    panel, or any network failure reads as None -- unproven,
+    never as success. HTTPS first, plain HTTP as the fallback
+    when HTTPS cannot even connect (broken cert on a fresh
+    subdomain still routes to the same app on shared hosts)."""
+    url = _panel_probe_url(app)
+    if not url:
+        return None
+    expected = ""
+    if conn is not None:
+        try:
+            expected = _install_id_fingerprint(
+                _panel_install_id(conn))
+        except Exception:
+            expected = ""
+    open_url = opener or app.cfg.get("restart_probe_opener")
+    urls = [url, "http://" + url[len("https://"):]]
+    for index, candidate in enumerate(urls):
+        request = urllib.request.Request(
+            candidate + "?rmd_probe=%d" % int(time.time()),
+            headers={"User-Agent": "RMD-PANEL-restart-probe",
+                     "Cache-Control": "no-cache"})
+        try:
+            if open_url is not None:
+                resp = open_url(request, timeout=timeout)
+            else:
+                resp = urllib.request.urlopen(
+                    request, timeout=timeout)
+            with resp:
+                payload = json.loads(
+                    resp.read(64 * 1024).decode("utf-8"))
+        except Exception:
+            if index + 1 < len(urls):
+                continue
+            return None
+        if not isinstance(payload, dict) or \
+                payload.get("status") != "ok":
+            return None
+        if expected and payload.get("install") != expected:
+            return None
+        version = str(payload.get("version") or "")
+        return version or None
+    return None
+
+
+def _pending_health_journal(app):
+    """Pending-health journal dict or None (read-only peek for
+    banners/watcher kicks; never renames a corrupt journal --
+    that stays _read_update_journal's job under the lock)."""
+    try:
+        with open(_update_journal_path(app),
+                  encoding="utf-8") as fh:
+            journal = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if isinstance(journal, dict) and \
+            journal.get("state") == "pending_health":
+        return journal
+    return None
+
+
+def _kick_restart_watcher(app, install_dir, target_version="",
+                          deadline=0, expect_change=False):
+    """Background touch+probe loop until the restart lands.
+
+    Periodic alone was not enough: it only runs when traffic
+    arrives and (before round 34) did nothing inside the
+    pending window, so a LiteSpeed panel sat on the old worker
+    until the deadline rolled the update back. The watcher
+    re-touches every restart trigger and probes /healthz every
+    few seconds; on proof of the target version it confirms
+    health under _update_lock (the new worker's own boot
+    confirmation may have deferred on that lock). With
+    expect_change (rollback), any different serving version
+    proves the worker recycled. The loop is bounded by the
+    journal deadline (real seconds, capped at 15 minutes) and
+    single-flight per (install, target); if this worker is
+    recycled first, the new code's boot settles the journal
+    and the watcher dies with the old worker -- either way no
+    human presses Restart. Returns True when a watcher runs."""
+    if app.cfg.get("disable_restart_watcher"):
+        return False
+    try:
+        interval = float(
+            app.cfg.get("restart_probe_interval") or 10)
+    except (TypeError, ValueError):
+        interval = 10
+    interval = min(max(interval, 0.05), 60)
+    remaining = 15 * 60
+    if deadline:
+        remaining = min(remaining,
+                        max(0, int(deadline) - app.now()))
+    if remaining <= 0:
+        remaining = interval
+    key = (os.path.abspath(install_dir), target_version,
+           bool(expect_change))
+    lock = getattr(app, "_restart_watcher_lock", None)
+    if lock is None:
+        lock = app._restart_watcher_lock = threading.Lock()
+        app._restart_watchers = set()
+    with lock:
+        if key in app._restart_watchers:
+            return True
+        app._restart_watchers.add(key)
+
+    def _watch():
+        end = time.monotonic() + remaining
+        rounds = 0
+        try:
+            while True:
+                rounds += 1
+                if not os.path.isdir(install_dir):
+                    return
+                _touch_restart(app, install_dir)
+                conn = None
+                try:
+                    conn = app.db()
+                    probed = _probe_panel_version(app, conn=conn)
+                except Exception:
+                    logger.exception("restart probe failed")
+                    probed = None
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                if probed and target_version and \
+                        _version_tuple(probed) == \
+                        _version_tuple(target_version):
+                    # Proven serving. Confirm under the lock;
+                    # if another worker holds it (apply still
+                    # finishing / new boot confirming), retry
+                    # on the next round instead of forcing it.
+                    try:
+                        with _update_lock(app):
+                            journal, _corrupt = \
+                                _read_update_journal(app)
+                            if not journal:
+                                return
+                            if journal.get("state") == \
+                                    "pending_health" and \
+                                    str(journal.get("version")
+                                        or "") == target_version:
+                                conn = app.db()
+                                try:
+                                    _confirm_pending_health_locked(
+                                        app, conn, journal,
+                                        install_dir,
+                                        target_version)
+                                finally:
+                                    conn.close()
+                                return
+                    except _UpdateBusy:
+                        pass
+                    except Exception:
+                        logger.exception(
+                            "restart watcher confirm failed")
+                elif probed and expect_change and \
+                        _version_tuple(probed) != \
+                        _version_tuple(PANEL_VERSION):
+                    return
+                # Last resort, still automatic: some LiteSpeed
+                # builds honour neither restart.txt nor the
+                # startup-script mtime, so touch+probe alone
+                # would sit on the old worker until the deadline
+                # rollback -- and the customer would be back to
+                # pressing Restart in cPanel. After several
+                # unproven rounds on a shared-host layout
+                # (passenger_wsgi.py present), recycle THIS
+                # worker: Passenger/lswsgi respawn it on the
+                # next request, now importing the new code,
+                # whose boot confirms the journal. Never in
+                # dev/test layouts (no startup script) and
+                # never when explicitly disabled.
+                try:
+                    recycle_after = int(app.cfg.get(
+                        "restart_self_recycle_after") or 6)
+                except (TypeError, ValueError):
+                    recycle_after = 6
+                if rounds >= max(1, recycle_after) and \
+                        _panel_probe_url(app) and \
+                        not app.cfg.get(
+                            "disable_restart_self_recycle") and \
+                        os.path.isfile(os.path.join(
+                            install_dir, "passenger_wsgi.py")):
+                    kill = app.cfg.get(
+                        "restart_self_recycle_kill")
+                    logger.warning(
+                        "restart triggers unproven after %d "
+                        "rounds; recycling own worker", rounds)
+                    if kill is not None:
+                        kill()
+                    else:
+                        import signal
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return
+                if time.monotonic() >= end:
+                    return
+                time.sleep(min(
+                    interval,
+                    max(0.05, end - time.monotonic())))
+        finally:
+            with lock:
+                app._restart_watchers.discard(key)
+
+    try:
+        threading.Thread(target=_watch, daemon=True).start()
+    except Exception:
+        logger.exception("restart watcher start failed")
+        with lock:
+            app._restart_watchers.discard(key)
+        return False
+    return True
 
 
 def _tree_size_bytes(root, app=None, install_dir=None):
@@ -23359,8 +23809,9 @@ def _apply_panel_update_locked(app, conn, opener=None,
         except Exception as rollback_exc:
             return False, ("آپدیت خراب شد (%s) و برگشت خودکار هم "
                            "ناموفق بود (%s). پنل ممکن است نیمه‌کاره "
-                           "باشد؛ بکاپ %s را دستی برگردانید و "
-                           "Python App را Restart کنید."
+                           "باشد؛ بکاپ %s را دستی برگردانید؛ "
+                           "بعد از آن پنل با اولین بازدید خودکار "
+                           "بالا می‌آید."
                            % (exc, rollback_exc,
                               os.path.basename(backup_path)))
         # Prune older backups even on failure (keep the one
@@ -23368,6 +23819,8 @@ def _apply_panel_update_locked(app, conn, opener=None,
         # backups up on the host forever.
         _prune_update_backups(app, keep_path=backup_path)
         _touch_restart(app, install_dir)
+        _kick_restart_watcher(app, install_dir,
+                              expect_change=True)
         if transient:
             return False, ("آپدیت به‌خاطر خطای گذرای هاست "
                            "ناموفق بود (%s) و به نسخه قبلی برگشت "
@@ -23391,15 +23844,25 @@ def _apply_panel_update_locked(app, conn, opener=None,
     set_setting(conn, "panel_update_checked_at", 0)
     set_setting(conn, "panel_update_last_attempt_at", 0)
     set_setting(conn, "panel_update_check_failed", "0")
+    set_setting(conn, "panel_update_check_error", "")
+    set_setting(conn, "panel_update_check_error_at", 0)
     conn.commit()
     # Keep only the newest (validated) backup.
     _prune_update_backups(app, keep_path=backup_path)
     _touch_restart(app, install_dir)
-    return True, ("⏳ نسخه %s نصب شد و Restart درخواست شد؛ "
-                  "موفقیت آپدیت پس از اثبات سلامت نسخه جدید در "
-                  "بوت بعدی تأیید می‌شود. اگر سلامت اثبات نشود، "
-                  "خودکار به نسخه قبلی برمی‌گردد. بکاپ نسخه قبلی "
-                  "نگه داشته شد." % status["version"])
+    # Round 34: keep touching + probing in the background
+    # until the new worker proves itself; the customer never
+    # restarts the Python App by hand.
+    _kick_restart_watcher(
+        app, install_dir, target_version=status["version"],
+        deadline=app.now() + 15 * 60)
+    return True, ("⏳ نسخه %s نصب شد و Restart و بررسی سلامت "
+                  "آن به‌صورت خودکار در حال انجام است؛ نیازی "
+                  "به Restart دستی در cPanel نیست. موفقیت "
+                  "آپدیت پس از اثبات سلامت نسخه جدید تأیید "
+                  "می‌شود و اگر اثبات نشود، خودکار به نسخه "
+                  "قبلی برمی‌گردد. بکاپ نسخه قبلی نگه داشته شد."
+                  % status["version"])
 
 
 def rollback_panel_update(app, conn, install_dir=None):
@@ -23451,8 +23914,9 @@ def _rollback_panel_update_locked(app, conn, install_dir=None):
         except Exception as restore_exc:
             return False, ("برگشت ناموفق بود (%s) و بازگردانی "
                            "وضعیت فعلی هم ناموفق بود (%s). بکاپ "
-                           "وضعیت فعلی: %s؛ دستی برگردانید و "
-                           "Restart کنید."
+                           "وضعیت فعلی: %s؛ دستی برگردانید؛ "
+                           "بعد از آن پنل با اولین بازدید خودکار "
+                           "بالا می‌آید."
                            % (exc, restore_exc,
                               os.path.basename(snapshot_path)))
         return False, ("برگشت ناموفق بود: %s — وضعیت فعلی "
@@ -23465,14 +23929,17 @@ def _rollback_panel_update_locked(app, conn, install_dir=None):
     set_setting(conn, "panel_update_checked_at", 0)
     set_setting(conn, "panel_update_last_attempt_at", 0)
     set_setting(conn, "panel_update_check_failed", "0")
+    set_setting(conn, "panel_update_check_error", "")
+    set_setting(conn, "panel_update_check_error_at", 0)
     conn.commit()
     _prune_update_backups(app, keep_path=snapshot_path)
     _touch_restart(app, install_dir)
+    _kick_restart_watcher(app, install_dir, expect_change=True)
     return True, ("✅ پنل به بکاپ قبل از آپدیت برگشت (%s). "
                   "اسنپ‌شات وضعیت قبل از برگشت نگه داشته شد "
-                  "(%s) تا برگشت قابل خنثی‌کردن باشد. اگر صفحه "
-                  "عوض نشد، Python App را در cPanel یک بار "
-                  "Restart کنید."
+                  "(%s) تا برگشت قابل خنثی‌کردن باشد. Restart "
+                  "پنل به‌صورت خودکار انجام می‌شود و نیازی به "
+                  "Restart دستی در cPanel نیست."
                   % (os.path.basename(backup_path),
                      os.path.basename(snapshot_path)))
 
@@ -23488,14 +23955,17 @@ def handle_panel_update(app, req, conn):
             _st = panel_update_status(app, conn, force=True)
             if _st.get("check_failed"):
                 message_ok = False
+                _err = str(_st.get("check_error") or "").strip()
                 message = (
                     "Version check failed: the release could not "
                     "be fetched, so it is unknown whether an "
                     "update exists. Check the connection and "
-                    "retry." if en else
+                    "retry." + (" Last error: %s" % _err
+                                if _err else "") if en else
                     "بررسی نسخه ناموفق بود: دریافت نسخه از "
                     "GitHub انجام نشد و معلوم نیست آپدیتی هست "
-                    "یا نه؛ اتصال را بررسی و دوباره تلاش کنید.")
+                    "یا نه؛ اتصال را بررسی و دوباره تلاش کنید."
+                    + (" آخرین خطا: %s" % _err if _err else ""))
             else:
                 message = ("Version check done." if en
                            else "بررسی نسخه انجام شد.")
@@ -23621,9 +24091,10 @@ def handle_panel_update(app, req, conn):
         "<li>In the host File Manager, extract the zip over the "
         "app folder; do not delete "
         "<span class=\"mono\">panel-data</span>.</li>"
-        "<li>Restart the app in cPanel → Setup Python App.</li>"
+        "<li>Open the panel: it restarts automatically on "
+        "the first visit (no manual cPanel restart).</li>"
         "<li>If anything is wrong, restore the backup and "
-        "restart again.</li>") if en else (
+        "open the panel again.</li>") if en else (
         "<li>از پوشه پنل و <span class=\"mono\">panel-data"
         "</span> بکاپ بگیرید.</li>"
         "<li>زیپ رسمی را از لینک بالا دانلود کنید و SHA256 "
@@ -23631,18 +24102,44 @@ def handle_panel_update(app, req, conn):
         "<li>در File Manager هاست، زیپ را روی پوشه اپ Extract "
         "کنید؛ <span class=\"mono\">panel-data</span> را حذف "
         "نکنید.</li>"
-        "<li>در cPanel ← Setup Python App دکمه Restart را "
-        "بزنید.</li>"
-        "<li>اگر مشکلی بود، بکاپ را برگردانید و دوباره "
-        "Restart کنید.</li>")
+        "<li>پنل را باز کنید؛ با اولین بازدید خودکار "
+        "Restart می‌شود و نیازی به Restart دستی در "
+        "cPanel نیست.</li>"
+        "<li>اگر مشکلی بود، بکاپ را برگردانید و پنل را "
+        "دوباره باز کنید.</li>")
+    _pending = _pending_health_journal(app)
+    pending_html = ""
+    if _pending:
+        _kick_restart_watcher(
+            app, os.path.dirname(os.path.abspath(__file__)),
+            target_version=str(_pending.get("version") or ""),
+            deadline=int(_pending.get("deadline") or 0))
+        pending_html = alert_html("warn", (
+            "⏳ Update %s is installed; its automatic restart "
+            "and health check are in progress. No manual "
+            "cPanel restart is needed." %
+            (_pending.get("version") or "?")) if en else (
+            "⏳ آپدیت %s نصب شده و Restart و بررسی سلامت آن "
+            "به‌صورت خودکار در حال انجام است؛ نیازی به "
+            "Restart دستی در cPanel نیست." %
+            fa_digits(str(_pending.get("version") or "?"),
+                      lang)))
+    check_error_html = ""
+    if status.get("check_failed") and status.get("check_error"):
+        check_error_html = (
+            '<p class="muted small">%s: <span class="mono">'
+            '%s</span></p>' % (
+                "Last check error" if en else "آخرین خطای بررسی",
+                esc(status["check_error"])))
     body = (
         '<div class="page-head"><h1>⬆ %s</h1></div>'
         % ("Master panel update" if en else "آپدیت پنل مستر")
         + (alert_html("ok" if message_ok else "err", message)
            if message else "")
+        + pending_html
         + '<div class="card"><h2>%s</h2>'
           '<p>%s: <b title="%s">%s</b> · %s: '
-          '<b title="%s">%s</b></p>%s%s'
+          '<b title="%s">%s</b></p>%s%s%s'
           '<form method="post" action="/admin/update">%s'
           '<button class="btn" name="action" value="check">'
           '🔄 %s</button> %s</form>'
@@ -23659,6 +24156,7 @@ def handle_panel_update(app, req, conn):
                esc(status["sha256"]))) if status.get("sha256")
            else "",
            blacklist_html,
+           check_error_html,
            csrf_field(csrf),
            "Check for updates" if en else "بررسی نسخه تازه",
            apply_button,
@@ -35122,21 +35620,41 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     an enabled transport is probed; its stored verdict is
     left untouched by the caller).
 
-    Inconclusive is reserved for network errors where this
-    panel cannot verify: a local egress block, a control probe
-    to a known-healthy endpoint on the SAME standard port
-    (DoT 853 only; DoH 443/8443) also failing at transport
-    level, or a CUSTOM DoT/DoH port failing at transport
-    level (no control exists for it -- explicitly "cannot be
-    verified from this panel", never a claim that egress is
-    blocked). Certificate/TLS-config errors, invalid or
-    HTTP-error answers and refused non-public addresses are
-    definite failures. Round 31: a gaierror on the NODE leg
-    is a network failure for hysteresis (a resolver hiccup
-    must not drop a positive verdict at once) but never
-    inconclusive, and a gaierror on the CONTROL leg proves
-    nothing inconclusive either -- only a transport-level
-    control failure does. Each leg
+    Inconclusive is reserved for failures where this panel
+    cannot verify: a local egress block, a control probe to a
+    known-healthy endpoint on the SAME standard port (DoT 853
+    only; DoH 443/8443) also failing at transport level, a
+    CUSTOM DoT/DoH port failing at transport level (no control
+    exists for it), this panel's resolver answering the node
+    hostname with a private/loopback/link-local split-horizon
+    address and no verified fallback to dial, or (round 34)
+    the node leg failing at transport level while the
+    same-port control probe fully SUCCEEDS. That last case
+    was previously a definite failure on the theory that a
+    healthy control proves panel egress, so the node port
+    must be closed; live it proved the opposite -- a healthy
+    node (fresh internal probe, valid cert, outside check-host
+    and a real DoH query succeeding) stayed not-ready forever
+    because only the panel-to-node path (shared-host egress
+    IP, provider firewall/GeoIP/fail2ban, routing to that one
+    node IP) did not answer. One vantage point cannot
+    distinguish "port closed to the world" from "this panel's
+    egress is filtered on the way to this node", so the
+    honest verdict is inconclusive with an explicit warning:
+    readiness then rests on the node's fresh internal probe
+    (gateway_guide still requires it), never on a claimed
+    outside success, and the error text names the
+    panel-to-node path / provider firewall and the next step
+    (test the port from outside this host, check provider
+    rules for this panel's egress IP). Certificate/TLS-config
+    errors, invalid or HTTP-error answers, the internal leg
+    deadline, a node-leg gaierror with no fallback, and
+    refused reserved/transition/documentation addresses stay
+    definite failures: something answered, or the name itself
+    is wrong, and no warning may paper over that. A gaierror
+    on the CONTROL leg is inconclusive (round 33: the panel
+    resolver failing on the control name proves the panel
+    cannot verify). Each leg
     (DoT, control DoT, DoH, control DoH, override) has its
     own 8s budget (round 29); the internal deadline itself
     never creates an inconclusive verdict. Round 30: that
@@ -35168,13 +35686,17 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     contains a non-public address, NO resolved address is
     dialled (the answer is tainted, rebinding included); the
     leg dials only the vetted fallback IP, SNI/Host still the
-    hostname, and the substitution is noted in the error text
-    even on success. Without a public fallback the refusal
-    stays a definite failure, and control/override legs never
-    use the fallback. Round 31: the fallback is dialled only
-    on the standard ports (DoT 853 / DoH 8443) -- a custom
-    port plus a self-reported server_ip would otherwise be a
-    port-scan oracle against that address.
+    hostname, and the substitution is noted in that leg's own
+    error text even on success (round 34: per-leg notes -- a
+    shared note keyed only by hostname leaked the DoT split
+    note into a healthy DoH leg and vice versa). Without a
+    public fallback a private split-horizon answer is
+    inconclusive (round 34, see above), never dialled, and
+    control/override legs never use the fallback. The
+    fallback is dialled only on the standard ports (DoT 853 /
+    DoH 8443 and, round 34, DoH 443) -- a custom port plus a
+    self-reported server_ip would otherwise be a port-scan
+    oracle against that address.
     """
     import base64 as _b64
     import contextlib as _contextlib
@@ -35201,10 +35723,29 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     # Round 31: the fallback is vetted exactly like a resolved
     # address; a private/garbage fallback is simply absent.
     _fallback = _is_public_probe_ip(fallback_ip)
-    # Set by _resolve when a leg dialled the fallback instead
-    # of the (tainted) resolved answer; surfaced in the error
-    # text so a split-horizon substitution is never silent.
-    _fallback_note = {}
+    # Round 34: per-leg state, keyed by leg name ("dot",
+    # "doh", "control-dot", ...). The old note dict was keyed
+    # only by hostname, and both node legs share the hostname,
+    # so a DoT split-horizon substitution was reported as a
+    # DoH split-horizon too (and a DoH one leaked back into a
+    # failed DoT leg) -- a false diagnosis on a healthy leg.
+    # "note" is set by _resolve when that leg dialled the
+    # fallback instead of the (tainted) resolved answer;
+    # "dialled" records the exact addresses that leg dialled
+    # so the admin error names the real destination IP.
+    _leg_state = {}
+
+    def _leg(key):
+        return _leg_state.setdefault(
+            key, {"note": "", "dialled": []})
+
+    class _SplitHorizonError(OSError):
+        """This panel's resolver answered a private address.
+
+        Panel-side inability to verify, not a node verdict:
+        classified inconclusive for a node leg (round 34),
+        definite for a manual override leg."""
+        pass
 
     def _timeout(deadline):
         left = deadline - time.monotonic()
@@ -35212,7 +35753,17 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             raise OSError("external probe deadline exceeded")
         return min(4.0, left)
 
-    def _resolve(name, deadline, allow_fallback=False):
+    # Addresses a shared host's split-horizon resolver plausibly
+    # answers with (its own internal view). Reserved /
+    # documentation / transition answers are NOT split-horizon
+    # and stay definite refusals below.
+    _split_nets = tuple(_ipaddr.ip_network(net) for net in (
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+        "127.0.0.0/8", "169.254.0.0/16", "::1/128",
+        "fe80::/10", "fc00::/7"))
+
+    def _resolve(name, deadline, allow_fallback=False,
+                 leg_key="", node_leg=False):
         """Vetted public IPs for ``name``, bounded (round 30).
 
         getaddrinfo has no timeout: a slow/hostile authoritative
@@ -35261,18 +35812,54 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                             # Split-horizon/rebinding answer:
                             # dial NONE of it, only the
                             # gateway's verified public IP.
-                            _fallback_note[name] = (
-                                "panel resolver returned "
-                                "non-public %s for %s "
-                                "(split-horizon); probed the "
-                                "node's verified public IP %s "
-                                "with SNI %s instead"
+                            # No "; " in the note: the stored
+                            # combined error is split on "; "
+                            # per transport in gateway_guide.
+                            _leg(leg_key)["note"] = (
+                                "panel resolver split-horizon: "
+                                "non-public %s for %s, probed "
+                                "the node's verified public IP "
+                                "%s with SNI %s instead"
                                 % (ip, name, _fallback, name))
                             result["ips"] = [_fallback]
                             return
+                        if node_leg and any(
+                                addr.version == net.version
+                                and addr in net
+                                for net in _split_nets):
+                            # Round 34: no verified fallback
+                            # to dial, and this panel's own
+                            # resolver answered its internal
+                            # view -- the panel cannot verify
+                            # from here. Inconclusive (ready
+                            # only on the node's fresh
+                            # internal probe, with warning),
+                            # never dialled, and NOT proof
+                            # the public A record or the node
+                            # firewall is broken.
+                            raise _SplitHorizonError(
+                                "refusing non-public probe "
+                                "address %s, this host's own "
+                                "resolver answered "
+                                "split-horizon for %s and no "
+                                "verified public node IP is "
+                                "known to probe instead, so "
+                                "external verification from "
+                                "this panel is inconclusive "
+                                "(از این پنل قابل "
+                                "راستی‌آزمایی نیست) and the "
+                                "public A record and node "
+                                "firewall are NOT proven "
+                                "broken. Next step: check the "
+                                "hostname's public A record "
+                                "points at the node, test the "
+                                "port from outside this host, "
+                                "and make sure the node "
+                                "reports its public IP"
+                                % (ip, name))
                         raise OSError(
                             "refusing non-public probe "
-                            "address %s" % ip)
+                            "address %s for %s" % (ip, name))
                     if ip not in seen:
                         seen.add(ip)
                         if len(ips) < \
@@ -35302,8 +35889,8 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             if allow_fallback and _fallback and (
                     isinstance(exc, _socket.gaierror)
                     or "resolve deadline" in str(exc)):
-                _fallback_note[name] = (
-                    "panel resolver failed for %s (%s); "
+                _leg(leg_key)["note"] = (
+                    "panel resolver failed for %s (%s), "
                     "probed the node's verified public IP %s "
                     "with SNI %s instead"
                     % (name, exc, _fallback, name))
@@ -35408,7 +35995,8 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         verdict inconclusive, so it stays out of
         _is_network_error)."""
         return _is_network_error(exc) or _is_deadline(exc) \
-            or isinstance(exc, _socket.gaierror)
+            or isinstance(exc, _socket.gaierror) \
+            or isinstance(exc, _SplitHorizonError)
 
     def _local_egress_block(exc):
         return isinstance(exc, OSError) and exc.errno in (
@@ -35435,18 +36023,21 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 best = exc
         return best
 
-    def _probe_dot(name, port, allow_fallback=False):
+    def _probe_dot(name, port, allow_fallback=False,
+                   leg_key="", node_leg=False):
         # Round 29: this leg's own budget. Round 30: the
         # budget is absolute -- resolve, handshake and the
         # answer read all share it and none can trickle past.
         deadline = time.monotonic() + _EXTERNAL_PROBE_LEG_SECONDS
         try:
             ips = _resolve(name, deadline,
-                           allow_fallback=allow_fallback)
+                           allow_fallback=allow_fallback,
+                           leg_key=leg_key, node_leg=node_leg)
         except Exception as exc:
             return exc
         errors = []
         for ip in ips:
+            _leg(leg_key)["dialled"].append(ip)
             if time.monotonic() >= deadline:
                 errors.append(OSError(
                     "external probe deadline exceeded"))
@@ -35498,15 +36089,18 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         return _pick_error(errors)
 
     def _probe_doh(name, port, path="/dns-query",
-                   allow_fallback=False):
+                   allow_fallback=False, leg_key="",
+                   node_leg=False):
         deadline = time.monotonic() + _EXTERNAL_PROBE_LEG_SECONDS
         try:
             ips = _resolve(name, deadline,
-                           allow_fallback=allow_fallback)
+                           allow_fallback=allow_fallback,
+                           leg_key=leg_key, node_leg=node_leg)
         except Exception as exc:
             return exc
         errors = []
         for ip in ips:
+            _leg(leg_key)["dialled"].append(ip)
             if time.monotonic() >= deadline:
                 errors.append(OSError(
                     "external probe deadline exceeded"))
@@ -35579,18 +36173,13 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         return _pick_error(errors)
 
     def _control_inconclusive(control_exc):
-        """The control proves panel egress trouble only when
-        it fails at transport level too. Round 31: a control
-        gaierror proves nothing inconclusive (the panel
-        resolver failing on the control name is not egress
-        evidence for the node leg); a control that answered
-        with a TLS/HTTP error -- or only hit our internal
-        deadline -- likewise proves nothing."""
-        # Round 33: a control leg that cannot even resolve
-        # (gaierror / resolve deadline / non-public answer)
-        # proves the panel cannot verify -- inconclusive,
-        # never a definite node failure. Only a control that
-        # connected and answered TLS/HTTP proves egress.
+        """The control proves the panel cannot verify when it
+        fails at transport level, cannot resolve (round 33:
+        gaierror / resolve deadline / non-public answer), or
+        hits a local egress block. Only a control that
+        connected and answered with a definite TLS/HTTP error
+        -- or only hit our internal deadline -- proves
+        nothing inconclusive."""
         return control_exc is not None and (
             _is_network_error(control_exc)
             or isinstance(control_exc, _socket.gaierror)
@@ -35599,90 +36188,131 @@ def _external_transport_probe(host, doh_port, dot_port=853,
 
     _unverifiable = (
         " (custom port %d cannot be verified from this panel "
-        "/ از این پنل قابل راستی‌آزمایی نیست; external %s "
+        "/ از این پنل قابل راستی‌آزمایی نیست, external %s "
         "verification inconclusive)")
 
+    def _via(leg_key):
+        dialled = _leg(leg_key)["dialled"]
+        return (" via " + ",".join(dialled)) if dialled else ""
+
+    def _finish_leg(prefix, label, port, exc, leg_key,
+                    standard_ports, control):
+        """Record one node leg's verdict in ``out``.
+
+        ``control`` is a zero-arg callable running the
+        same-port control probe, or None on a custom port.
+        Round 34 classification (see docstring): split-horizon
+        resolver answer, local egress block, custom-port
+        transport failure, control transport/resolve failure,
+        AND node transport failure with a fully healthy
+        same-port control (panel-to-node path) are all
+        inconclusive -- ready then rests on the node's fresh
+        internal probe with an explicit warning, never on a
+        claimed outside success. Definite answers (TLS/cert,
+        invalid/HTTP, deadline, gaierror without fallback,
+        reserved-address refusal) and a control that answered
+        with a definite error stay definite failures.
+        """
+        if exc is None:
+            out[prefix + "_ok"] = True
+            note = _leg(leg_key)["note"]
+            if note:
+                out[prefix + "_error"] = (
+                    "external %s %s:%d%s: %s"
+                    % (label, host, port, _via(leg_key), note))
+            return
+        out[prefix + "_error"] = (
+            "external %s %s:%d%s: %s"
+            % (label, host, port, _via(leg_key), exc))
+        out[prefix + "_network"] = _is_network_failure(exc)
+        note = _leg(leg_key)["note"]
+        if note and note not in out[prefix + "_error"]:
+            out[prefix + "_error"] += " (%s)" % note
+        if isinstance(exc, _SplitHorizonError):
+            out[prefix + "_inconclusive"] = True
+            return
+        if _local_egress_block(exc):
+            out[prefix + "_inconclusive"] = True
+            out[prefix + "_error"] += (
+                " (local egress block on this panel host, "
+                "external %s verification inconclusive "
+                "/ از این پنل قابل راستی‌آزمایی نیست)"
+                % label)
+            return
+        if not _is_network_error(exc):
+            return
+        if port not in standard_ports:
+            # Round 29: no control exists for a custom port,
+            # so a transport failure is explicitly
+            # inconclusive -- no egress claim.
+            out[prefix + "_inconclusive"] = True
+            out[prefix + "_error"] += _unverifiable % (
+                port, label)
+            return
+        control_exc = control()
+        if control_exc is None:
+            # Round 34 panel-to-node path: same-port control
+            # is healthy, only the leg to this node did not
+            # answer from this panel. Precise diagnosis, no
+            # claim the node or its firewall is proven
+            # broken, and a clear next step.
+            out[prefix + "_inconclusive"] = True
+            out[prefix + "_error"] += (
+                " (control %s probe on TCP %d succeeded but "
+                "the panel-to-node path to %s:%d did not "
+                "answer, a panel-to-node path or "
+                "provider-firewall problem from this "
+                "panel's vantage point, not proof the node "
+                "is down, external %s "
+                "verification inconclusive "
+                "/ از این پنل قابل راستی‌آزمایی نیست. "
+                "Next step: test TCP %d from outside this "
+                "host and check node/provider firewall rules "
+                "for this panel host's egress IP)"
+                % (label, port, host, port, label, port))
+        elif _control_inconclusive(control_exc):
+            out[prefix + "_inconclusive"] = True
+            out[prefix + "_error"] += (
+                " (control %s probe also failed: %s, panel "
+                "outbound TCP %d appears blocked, external "
+                "%s verification inconclusive "
+                "/ از این پنل قابل راستی‌آزمایی نیست)"
+                % (label, control_exc, port, label))
+        else:
+            # Control answered with a definite error (or hit
+            # only our deadline): panel egress TCP is proven
+            # and the node leg failure stands as definite.
+            out[prefix + "_error"] += (
+                " (control %s probe on TCP %d answered with "
+                "a definite error: %s)"
+                % (label, port, control_exc))
+
     if dot_port:
-        # Round 31: split-horizon fallback only on the
-        # standard port (scan-oracle limit, see docstring).
-        dot_exc = _probe_dot(host, dot_port,
-                             allow_fallback=dot_port == 853)
-        if dot_exc is None:
-            out["dot_ok"] = True
-            if host in _fallback_note:
-                out["dot_error"] = ("external DoT %s:%d: %s"
-                                    % (host, dot_port,
-                                       _fallback_note[host]))
-        else:
-            out["dot_error"] = "external DoT %s:%d: %s" % (
-                host, dot_port, dot_exc)
-            out["dot_network"] = _is_network_failure(dot_exc)
-            if _local_egress_block(dot_exc):
-                out["dot_inconclusive"] = True
-            elif _is_network_error(dot_exc):
-                if dot_port != 853:
-                    # Round 29: the DoT control only ever runs
-                    # on 853; a custom port has no control, so
-                    # a network failure is explicitly
-                    # inconclusive -- no egress claim.
-                    out["dot_inconclusive"] = True
-                    out["dot_error"] += _unverifiable % (
-                        dot_port, "DoT")
-                else:
-                    control_exc = _probe_dot("dns.google", 853)
-                    if _control_inconclusive(control_exc):
-                        out["dot_inconclusive"] = True
-                        out["dot_error"] += (
-                            " (control DoT probe also failed: "
-                            "%s; panel outbound TCP 853 appears "
-                            "blocked, external DoT verification "
-                            "inconclusive)" % control_exc)
+        # Split-horizon fallback only on the standard port
+        # (scan-oracle limit, see docstring).
+        _finish_leg(
+            "dot", "DoT", dot_port,
+            _probe_dot(host, dot_port,
+                       allow_fallback=dot_port == 853,
+                       leg_key="dot", node_leg=True),
+            "dot", (853,),
+            lambda: _probe_dot("dns.google", 853,
+                               leg_key="control-dot"))
     if doh_port:
-        doh_exc = _probe_doh(host, doh_port,
-                             allow_fallback=doh_port == 8443)
-        if doh_exc is None:
-            out["doh_ok"] = True
-            if host in _fallback_note:
-                out["doh_error"] = ("external DoH %s:%d: %s"
-                                    % (host, doh_port,
-                                       _fallback_note[host]))
-        else:
-            out["doh_error"] = "external DoH %s:%d: %s" % (
-                host, doh_port, doh_exc)
-            out["doh_network"] = _is_network_failure(doh_exc)
-            if _local_egress_block(doh_exc):
-                out["doh_inconclusive"] = True
-            elif _is_network_error(doh_exc):
-                if doh_port not in (8443, 443):
-                    # Round 29: custom DoH port, same rule as
-                    # custom DoT (and as the Go panel).
-                    out["doh_inconclusive"] = True
-                    out["doh_error"] += _unverifiable % (
-                        doh_port, "DoH")
-                else:
-                    control_exc = _probe_doh(
-                        "cloudflare-dns.com", doh_port)
-                    if _control_inconclusive(control_exc):
-                        out["doh_inconclusive"] = True
-                        out["doh_error"] += (
-                            " (control DoH probe also failed: "
-                            "%s; panel outbound TCP %d appears "
-                            "blocked, external DoH verification "
-                            "inconclusive)"
-                            % (control_exc, doh_port))
-    if host in _fallback_note and not out["dot_ok"] \
-            and out["dot_error"] \
-            and _fallback_note[host] not in out["dot_error"]:
-        out["dot_error"] += " (%s)" % _fallback_note[host]
-    if host in _fallback_note and not out["doh_ok"] \
-            and out["doh_error"] \
-            and _fallback_note[host] not in out["doh_error"]:
-        out["doh_error"] += " (%s)" % _fallback_note[host]
+        _finish_leg(
+            "doh", "DoH", doh_port,
+            _probe_doh(host, doh_port,
+                       allow_fallback=doh_port in (8443, 443),
+                       leg_key="doh", node_leg=True),
+            "doh", (8443, 443),
+            lambda: _probe_doh("cloudflare-dns.com", doh_port,
+                               leg_key="control-doh"))
     override = _valid_doh_override_url(override_url)
     if override:
         out["override_skipped"] = False
         _url, ov_host, ov_port, ov_path = override
-        ov_exc = _probe_doh(ov_host, ov_port, ov_path)
+        ov_exc = _probe_doh(ov_host, ov_port, ov_path,
+                            leg_key="override")
         if ov_exc is None:
             out["override_ok"] = True
         else:
@@ -35917,8 +36547,25 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
     # falls back to the stored public address instead of
     # silently disabling the fallback (the probe would vet
     # the private value away and refuse a healthy node).
-    fallback_ip = _is_public_probe_ip(reported_ip) \
-        or _is_public_probe_ip(stored_ip)
+    # Round 34: the stored side is EVERY proven address of
+    # this gateway, not only the server_ip column. The DNS
+    # pair already treats last_reported_ip /
+    # last_reported_secondary_ip as proven (a private bind in
+    # server_ip with the public address in last_reported_ip
+    # delivers a healthy single DNS), but the probe looked
+    # only at server_ip, found no fallback, and refused the
+    # same healthy node split-horizon forever. This
+    # heartbeat's secondary_public_ip is the same class of
+    # authenticated report. Operator-typed guide values are
+    # still never a fallback source on their own.
+    fallback_ip = ""
+    for _candidate in (
+            [reported_ip] + _gateway_proven_ips(gateway)
+            + [(fields.get("secondary_public_ip")
+                or "").strip()]):
+        fallback_ip = _is_public_probe_ip(_candidate)
+        if fallback_ip:
+            break
     snapshot = {
         "fallback_ip": fallback_ip,
         "host": host,
@@ -36124,9 +36771,13 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
     doh_ok, doh_inc, doh_streak = _verdict(
         "doh", bool(result.get("doh_skipped",
                                not snapshot["doh_port"])))
+    # Round 34: cap EACH leg, not the combined text -- the
+    # split-horizon + panel-to-node diagnosis is ~700 chars
+    # per leg, so the old combined 1024 cap silently cut the
+    # DoH leg's diagnosis/next step off mid-sentence.
     error = "; ".join(
-        e for e in (result.get("dot_error") or "",
-                    result.get("doh_error") or "") if e)[:1024]
+        e[:1024] for e in (result.get("dot_error") or "",
+                           result.get("doh_error") or "") if e)
     # Snapshot guards: the row must still describe the exact
     # setup that was probed (round 29: enabled, approval and
     # acme_domain included). A skipped transport does not
@@ -36163,9 +36814,19 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
             # Round 31: the verdict may have been probed at
             # this verified IP (split-horizon fallback); a
             # gateway that moved to another address mid-probe
-            # must not inherit it.
-            guards.append("COALESCE(server_ip,'')=?")
-            params.append(snapshot["fallback_ip"])
+            # must not inherit it. Round 34: the fallback may
+            # come from any proven column (server_ip /
+            # last_reported_ip / last_reported_secondary_ip),
+            # so the guard accepts it in any of them -- the
+            # old server_ip-only guard silently discarded
+            # every verdict probed via a last_reported_ip
+            # fallback, leaving a stale split-horizon error
+            # and a stale checked_at forever.
+            guards.append(
+                "(COALESCE(server_ip,'')=? "
+                "OR COALESCE(last_reported_ip,'')=? "
+                "OR COALESCE(last_reported_secondary_ip,'')=?)")
+            params.extend([snapshot["fallback_ip"]] * 3)
         if snapshot["doh_port"]:
             guards.append("COALESCE(doh_port,0) IN (0,?)")
             params.append(snapshot["doh_port"])
@@ -41881,8 +42542,14 @@ def _dispatch_inner(app, req):
                 app, req, conn,
                 neutral=req.host == res_domain)
         if path == "/healthz" and method == "GET":
+            # Round 34: version + install fingerprint let the
+            # post-update restart watcher PROVE the new worker
+            # is serving this install (see _probe_panel_version).
             return json_respond(req, 200, {
                 "status": "ok", "panel": "RMD PANEL",
+                "version": PANEL_VERSION,
+                "install": _install_id_fingerprint(
+                    get_setting(conn, "panel_install_id", "")),
                 "server_time": app.now(),
                 "heartbeat_interval_seconds": HEARTBEAT_INTERVAL_SECONDS})
         if path == "/assets/rambod-panel.svg" and method == "GET":

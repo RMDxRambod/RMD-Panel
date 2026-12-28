@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/httpx"
+	"whiteprivatedns/internal/service"
 	"whiteprivatedns/internal/service/acme"
 )
 
@@ -174,6 +176,9 @@ const (
 	acmePurposePanel        = "panel"
 	acmePurposeSubscription = "subscription"
 	acmePurposeDOT          = "dot"
+	// Reseller login domain + verified reseller custom domains
+	// (round 34): SNI certificates on the panel listener.
+	acmePurposeResellerDomain = "reseller-domain"
 )
 
 func (ws *WebServer) handleTLSSettings(w http.ResponseWriter, r *http.Request) {
@@ -546,6 +551,29 @@ func (ws *WebServer) applyIssuedPurpose(domain, purpose, certPath, keyPath strin
 		log.Printf("[Web] Subscription domain applied (%q) and the listener rebound to its certificate", domain)
 		return ""
 
+	case acmePurposeResellerDomain:
+		// The pair lives under certs/acme/<domain>/ like every
+		// other purpose; applying = installing it as the SNI
+		// certificate for that name on the panel holder.
+		if domain == "" {
+			return ""
+		}
+		ws.certHolderMu.Lock()
+		if ws.certHolder == nil {
+			ws.certHolder = newCertHolder(nil)
+		}
+		holder := ws.certHolder
+		ws.certHolderMu.Unlock()
+		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+		if err != nil {
+			return fmt.Sprintf("the certificate for %s could not be loaded: %v", domain, err)
+		}
+		if status := service.ValidateTLSCertificate(&cert, domain, time.Now()); status != service.CertStatusValid {
+			return fmt.Sprintf("the certificate for %s is not valid (%s)", domain, status)
+		}
+		holder.SetExtraForHost(domain, &cert)
+		log.Printf("[TLS] panel listener now serves %s (SNI)", domain)
+		return ""
 	case acmePurposeDOT:
 		// The whole dot apply — record persist, holder state, listener rebind —
 		// runs under one mutex. A clear racing a re-issue used to be able to
@@ -673,6 +701,72 @@ func (ws *WebServer) RenewDOTIfDue() {
 	}
 	_, email := ws.tlsSettings.ACMEContact()
 	ws.renewPurposeIfDue(acmePurposeDOT, domain, email)
+}
+
+// RenewResellerDomainsIfDue renews the reseller login domain and
+// every verified reseller custom domain whose ACME pair is inside
+// the renewal window (round 34). One issuance per pass — the
+// single-flight gate serialises, and the loop runs every 6h.
+func (ws *WebServer) RenewResellerDomainsIfDue() {
+	_, email := ws.tlsSettings.ACMEContact()
+	for _, domain := range ws.extraDomainNames() {
+		ws.renewPurposeIfDue(acmePurposeResellerDomain, domain, email)
+	}
+	ws.loadExtraDomainCerts()
+}
+
+// extraDomainNames: login domain + verified/legacy custom domains.
+func (ws *WebServer) extraDomainNames() []string {
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(host string) {
+		if host != "" && !seen[host] {
+			seen[host] = true
+			out = append(out, host)
+		}
+	}
+	add(ws.resellerLoginDomain())
+	if ws.db != nil {
+		if list, err := ws.db.ListResellers(); err == nil {
+			for i := range list {
+				if subDomainUsable(&list[i]) {
+					if host, err := normalizeResellerSubDomain(list[i].SubDomain); err == nil {
+						add(host)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// loadExtraDomainCerts (re)installs SNI certificates for the
+// login/custom domains from certs/acme/<domain>/ when a valid
+// pair is on disk, and drops names no longer configured.
+func (ws *WebServer) loadExtraDomainCerts() {
+	ws.certHolderMu.Lock()
+	holder := ws.certHolder
+	ws.certHolderMu.Unlock()
+	if holder == nil {
+		return
+	}
+	want := map[string]bool{}
+	for _, domain := range ws.extraDomainNames() {
+		want[domain] = true
+		certPath := filepath.Join(ws.acmeDir(), domain+".crt")
+		keyPath := filepath.Join(ws.acmeDir(), domain+".key")
+		if err := ValidatePanelCertificate(certPath, keyPath, domain); err != nil {
+			continue
+		}
+		if cert, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil {
+			holder.SetExtraForHost(domain, &cert)
+		}
+	}
+	for _, host := range holder.ExtraHosts() {
+		if !want[host] {
+			holder.SetExtraForHost(host, nil)
+		}
+	}
 }
 
 // renewPurposeIfDue runs one single-flighted issuance for the named purpose

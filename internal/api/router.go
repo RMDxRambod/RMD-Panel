@@ -692,7 +692,8 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(redactViewForRole(r, a.clients.ViewClient(updated)))
 		return
 	}
-	if clientID, ok := strings.CutSuffix(id, "/regenerate-secret"); ok {
+	// /regenerate-token is the host-parity alias (round 34).
+	if clientID, ok := cutSuffixAny(id, "/regenerate-secret", "/regenerate-token"); ok {
 		if r.Method != http.MethodPost {
 			httpx.WriteMethodNotAllowed(w, "POST")
 			return
@@ -706,7 +707,7 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSONErrorFor(w, http.StatusInternalServerError, err)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"register_secret": secret})
+		_ = json.NewEncoder(w).Encode(map[string]string{"register_secret": secret, "token": secret})
 		return
 	}
 	if idx := strings.Index(id, "/ips"); idx > 0 && (id[idx:] == "/ips" || strings.HasPrefix(id[idx:], "/ips/")) {
@@ -723,11 +724,21 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 		}
 		ip := strings.TrimSpace(req.IP)
+		// Host-parity aliases: POST /ips/add, POST /ips/remove.
+		alias := ""
+		if ipInPath == "add" || ipInPath == "remove" {
+			alias = ipInPath
+			ipInPath = ""
+		}
 		if ip == "" {
 			ip = ipInPath
 		}
-		switch r.Method {
-		case http.MethodPost:
+		if alias != "" && r.Method != http.MethodPost {
+			httpx.WriteMethodNotAllowed(w, "POST")
+			return
+		}
+		switch {
+		case alias == "add":
 			if ip == "" {
 				httpx.WriteJSONError(w, http.StatusBadRequest, "ip is required")
 				return
@@ -736,7 +747,25 @@ func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
 				writeClientErr(w, err)
 				return
 			}
-		case http.MethodDelete:
+		case alias == "remove":
+			if ip == "" {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "ip is required")
+				return
+			}
+			if err := a.clients.RemoveClientIP(clientID, ip); err != nil {
+				writeClientErr(w, err)
+				return
+			}
+		case r.Method == http.MethodPost:
+			if ip == "" {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "ip is required")
+				return
+			}
+			if err := a.clients.SetClientIP(clientID, ip); err != nil {
+				writeClientErr(w, err)
+				return
+			}
+		case r.Method == http.MethodDelete:
 			if ip == "" {
 				httpx.WriteJSONError(w, http.StatusBadRequest, "ip is required")
 				return
@@ -1629,4 +1658,14 @@ func serveMaybeEnveloped(w http.ResponseWriter, r *http.Request, next http.Handl
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": payload})
+}
+
+// cutSuffixAny is CutSuffix against several suffixes.
+func cutSuffixAny(s string, suffixes ...string) (string, bool) {
+	for _, suffix := range suffixes {
+		if cut, ok := strings.CutSuffix(s, suffix); ok {
+			return cut, true
+		}
+	}
+	return s, false
 }

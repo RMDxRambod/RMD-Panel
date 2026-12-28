@@ -120,6 +120,9 @@ func (ws *WebServer) viewResellerForIdent(r *database.Reseller, now int64, ident
 		v.BotCardNumber, v.BotCardHolder = "", ""
 		v.TelegramUserID, v.BotAdminTelegramID = "", ""
 		v.BotWebhookURL, v.BotWebhookError = "", ""
+		// The TXT ownership token is the owner's to publish,
+		// not read data for a scoped key.
+		v.SubDomainToken = ""
 	}
 	return v
 }
@@ -127,8 +130,11 @@ func (ws *WebServer) viewResellerForIdent(r *database.Reseller, now int64, ident
 // --- resellers ---------------------------------------------------------------
 
 func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
-	// Exact arity: resellers, resellers/<id>, resellers/<id>/wallet.
-	if len(parts) > 3 || (len(parts) == 3 && parts[2] != "wallet") {
+	// Exact arity: resellers, resellers/<id>, resellers/<id>/wallet
+	// and the host-parity wallet/charge|adjust aliases.
+	if len(parts) > 4 || (len(parts) == 3 && parts[2] != "wallet") ||
+		(len(parts) == 4 && (parts[2] != "wallet" ||
+			(parts[3] != "charge" && parts[3] != "adjust"))) {
 		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
 		return
 	}
@@ -190,6 +196,10 @@ func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident 
 	}
 	if len(parts) == 3 {
 		ws.pubResellerWallet(w, r, ident, reseller, now)
+		return
+	}
+	if len(parts) == 4 {
+		ws.pubResellerWalletAlias(w, r, ident, reseller, now, parts[3])
 		return
 	}
 	switch r.Method {
@@ -528,37 +538,169 @@ func orderViewFor(o *salesBotOrder, ident *pubIdentity) map[string]any {
 	return view
 }
 
+// resolvePubScope maps an owner/scope name to a reseller
+// (nil = master). "" and "master" are the master scope; a
+// reseller id or username names that tenant.
+func (ws *WebServer) resolvePubScope(owner string) (*database.Reseller, error) {
+	owner = strings.TrimSpace(owner)
+	if owner == "" || owner == "master" {
+		return nil, nil
+	}
+	if ws.db == nil {
+		return nil, errPubScopeNotFound
+	}
+	if r, err := ws.db.GetReseller(owner); err == nil && r != nil {
+		return r, nil
+	}
+	if r, err := ws.db.GetResellerByUsername(owner); err == nil && r != nil {
+		return r, nil
+	}
+	return nil, errPubScopeNotFound
+}
+
+var errPubScopeNotFound = pubScopeError("owner not found")
+
+type pubScopeError string
+
+func (e pubScopeError) Error() string { return string(e) }
+
+// loadScopedSalesState loads one scope's bot state under the
+// sales lock (master when reseller is nil).
+func (ws *WebServer) loadScopedSalesState(reseller *database.Reseller) *salesBotState {
+	ws.salesBotMu.Lock()
+	defer ws.salesBotMu.Unlock()
+	if reseller == nil {
+		return ws.loadSalesBotState()
+	}
+	var st *salesBotState
+	_ = ws.withResellerBotScope(reseller, func() {
+		st = ws.loadSalesBotState()
+	})
+	if st == nil {
+		st = &salesBotState{Orders: map[string]*salesBotOrder{},
+			Users: map[string]*salesBotUser{}}
+	}
+	return st
+}
+
 func (ws *WebServer) pubOrders(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
-	if len(parts) > 2 {
+	if len(parts) > 3 || (len(parts) == 3 &&
+		parts[2] != "approve" && parts[2] != "reject") {
 		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
+		return
+	}
+	owner, err := ws.resolvePubScope(r.URL.Query().Get("owner"))
+	if err != nil {
+		pubErr(w, http.StatusNotFound, "not_found", "owner not found")
+		return
+	}
+	ownerName := "master"
+	if owner != nil {
+		ownerName = owner.ID
+	}
+	if len(parts) == 3 {
+		// POST /orders/{id}/approve|reject (host parity). The
+		// orders:write scope gate already ran in pubAuth.
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, "POST")
+			return
+		}
+		var in struct {
+			Reason string `json:"reason"`
+			Owner  string `json:"owner"`
+		}
+		if r.ContentLength != 0 {
+			_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in)
+		}
+		if in.Owner != "" {
+			owner, err = ws.resolvePubScope(in.Owner)
+			if err != nil {
+				pubErr(w, http.StatusNotFound, "not_found", "owner not found")
+				return
+			}
+			ownerName = "master"
+			if owner != nil {
+				ownerName = owner.ID
+			}
+		}
+		action := "approve"
+		if parts[2] == "reject" {
+			action = "reject"
+		}
+		data, _ := json.Marshal(map[string]any{
+			"id": parts[1], "action": action, "reason": in.Reason,
+		})
+		var result any
+		var doErr error
+		var scopeErr error
+		ws.runSalesPass(r.Context(), func() {
+			run := func() {
+				result, doErr = ws.salesPanelDo(r.Context(),
+					salesPanelAction{Action: "order_decide", Data: data})
+			}
+			if owner == nil {
+				run()
+			} else {
+				scopeErr = ws.withResellerBotScope(owner, run)
+			}
+		})
+		if scopeErr != nil {
+			pubErr(w, http.StatusInternalServerError, "internal", scopeErr.Error())
+			return
+		}
+		if doErr != nil {
+			status := http.StatusBadRequest
+			if pe, ok := doErr.(*panelActionError); ok {
+				status = pe.status
+			}
+			pubErr(w, status, "order_error", doErr.Error())
+			return
+		}
+		st := ws.loadScopedSalesState(owner)
+		if o := st.Orders[parts[1]]; o != nil {
+			view := orderViewFor(o, ident)
+			view["owner"] = ownerName
+			pubOK(w, http.StatusOK, view)
+			return
+		}
+		pubOK(w, http.StatusOK, result)
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		methodNotAllowed(w, "GET, HEAD")
 		return
 	}
-	ws.salesBotMu.Lock()
-	st := ws.loadSalesBotState()
-	ws.salesBotMu.Unlock()
+	st := ws.loadScopedSalesState(owner)
 	if len(parts) > 1 && parts[1] != "" {
 		if o := st.Orders[parts[1]]; o != nil {
-			pubOK(w, http.StatusOK, orderViewFor(o, ident))
+			view := orderViewFor(o, ident)
+			view["owner"] = ownerName
+			pubOK(w, http.StatusOK, view)
 			return
 		}
 		pubErr(w, http.StatusNotFound, "not_found", "order not found")
 		return
 	}
 	status := r.URL.Query().Get("status")
+	kind := r.URL.Query().Get("kind")
 	userID := r.URL.Query().Get("telegram_user_id")
 	items := []map[string]any{}
 	for _, o := range st.Orders {
+		if o == nil {
+			continue
+		}
 		if status != "" && o.Status != status {
+			continue
+		}
+		if kind != "" && o.Kind != kind {
 			continue
 		}
 		if userID != "" && strconv.FormatInt(o.TelegramUserID, 10) != userID {
 			continue
 		}
-		items = append(items, orderViewFor(o, ident))
+		view := orderViewFor(o, ident)
+		view["owner"] = ownerName
+		items = append(items, view)
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i]["created_at"].(int64) > items[j]["created_at"].(int64) })
 	limit, offset := pubPagination(r)
@@ -761,35 +903,200 @@ func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, ident *p
 	pubOK(w, http.StatusOK, ticketForIdent(t, ident))
 }
 
+func planView(p service.SalesPlan, owner string) map[string]any {
+	return map[string]any{
+		"id": p.ID, "name": p.Name, "label_fa": p.LabelFA, "label_en": p.LabelEN,
+		"profile_plan": "gaming", "price_toman": p.Price, "price": p.Price,
+		"currency": p.Currency,
+		"days":     p.Days, "duration_months": p.Months, "quota_gb": p.TrafficGB,
+		"traffic_gb": p.TrafficGB, "traffic_reset_cycle": p.TrafficReset,
+		"enabled": p.Enabled, "owner": owner, "kind": "dns",
+	}
+}
+
+// pubPlans: GET list/detail plus create/update/delete (host
+// parity), for the master catalogue or one reseller's own
+// (?owner=<reseller id|username>, or "owner" in the body).
+// Writes need plans:write (pubAuth scope gate).
 func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []string) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodPost,
+		http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		methodNotAllowed(w, "GET, HEAD, POST, PUT, PATCH, DELETE")
+		return
+	}
 	if len(parts) > 2 {
 		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
 		return
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		methodNotAllowed(w, "GET, HEAD")
-		return
-	}
-	cfg := service.LoadSalesBotConfig(ws.db)
-	items := make([]map[string]any, 0, len(cfg.Plans))
-	for _, p := range cfg.Plans {
-		if len(parts) > 1 && parts[1] != "" && p.ID != parts[1] {
-			continue
+	ownerName := r.URL.Query().Get("owner")
+	var bodyPlan *service.SalesPlan
+	if r.Method == http.MethodPost || r.Method == http.MethodPut ||
+		r.Method == http.MethodPatch {
+		var in struct {
+			service.SalesPlan
+			Owner      string `json:"owner"`
+			PriceToman *int64 `json:"price_toman"`
 		}
-		items = append(items, map[string]any{
-			"id": p.ID, "name": p.Name, "label_fa": p.LabelFA, "label_en": p.LabelEN,
-			"profile_plan": "gaming", "price_toman": p.Price, "currency": p.Currency,
-			"days": p.Days, "duration_months": p.Months, "quota_gb": p.TrafficGB, "traffic_reset_cycle": p.TrafficReset,
-			"enabled": p.Enabled,
-		})
-	}
-	if len(parts) > 1 && parts[1] != "" {
-		if len(items) == 0 {
-			pubErr(w, http.StatusNotFound, "not_found", "plan not found")
+		if !pubDecode(w, r, &in) {
 			return
 		}
-		pubOK(w, http.StatusOK, items[0])
+		if in.Owner != "" {
+			ownerName = in.Owner
+		}
+		if in.PriceToman != nil {
+			in.Price = *in.PriceToman
+		}
+		plan := in.SalesPlan
+		bodyPlan = &plan
+	}
+	owner, err := ws.resolvePubScope(ownerName)
+	if err != nil {
+		pubErr(w, http.StatusNotFound, "not_found", "owner not found")
 		return
+	}
+	ownerLabel := "master"
+	if owner != nil {
+		ownerLabel = owner.ID
+	}
+
+	// One locked scope pass for read or write.
+	var plans []service.SalesPlan
+	var opErr error
+	var status int
+	ws.salesBotMu.Lock()
+	run := func() {
+		bot := ws.loadSalesBot()
+		plans = bot.Plans
+		allowed, _ := ws.allowedPlans()
+		if owner != nil {
+			allowed = owner.AllowedPlans
+		}
+		save := func(next []service.SalesPlan) {
+			validated, err := service.ValidateSalesPlans(next, allowed)
+			if err != nil {
+				opErr, status = err, http.StatusBadRequest
+				return
+			}
+			if owner != nil && len(validated) == 0 {
+				if err := ws.db.MutateReseller(owner.ID, func(fresh *database.Reseller) error {
+					fresh.BotPlansJSON = ""
+					fresh.UpdatedAt = time.Now().Unix()
+					return nil
+				}); err != nil {
+					opErr, status = err, http.StatusInternalServerError
+					return
+				}
+				plans = ws.loadSalesBot().Plans
+				return
+			}
+			bot.Plans = validated
+			bot.PlansUpdatedAt = time.Now().Unix()
+			if err := ws.saveSalesBot(bot); err != nil {
+				opErr, status = err, http.StatusInternalServerError
+				return
+			}
+			plans = validated
+		}
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+		case http.MethodPost:
+			if len(parts) > 1 && parts[1] != "" {
+				opErr, status = errPubScopeNotFound, http.StatusNotFound
+				return
+			}
+			if bodyPlan.ID == "" {
+				bodyPlan.ID = "plan-" + sbRandomHex(4)
+			}
+			for _, p := range plans {
+				if p.ID == bodyPlan.ID {
+					opErr, status = pubScopeError("plan id already exists"), http.StatusConflict
+					return
+				}
+			}
+			save(append(append([]service.SalesPlan{}, plans...), *bodyPlan))
+		case http.MethodPut, http.MethodPatch:
+			if len(parts) < 2 || parts[1] == "" {
+				opErr, status = pubScopeError("plan id is required"), http.StatusBadRequest
+				return
+			}
+			next := append([]service.SalesPlan{}, plans...)
+			found := false
+			for i := range next {
+				if next[i].ID == parts[1] {
+					bodyPlan.ID = parts[1]
+					next[i] = *bodyPlan
+					found = true
+				}
+			}
+			if !found {
+				opErr, status = errPubScopeNotFound, http.StatusNotFound
+				return
+			}
+			save(next)
+		case http.MethodDelete:
+			if len(parts) < 2 || parts[1] == "" {
+				opErr, status = pubScopeError("plan id is required"), http.StatusBadRequest
+				return
+			}
+			next := []service.SalesPlan{}
+			found := false
+			for _, p := range plans {
+				if p.ID == parts[1] {
+					found = true
+					continue
+				}
+				next = append(next, p)
+			}
+			if !found {
+				opErr, status = errPubScopeNotFound, http.StatusNotFound
+				return
+			}
+			save(next)
+		default:
+			opErr, status = pubScopeError("method not allowed"), http.StatusBadRequest
+		}
+	}
+	if owner == nil {
+		run()
+	} else if err := ws.withResellerBotScope(owner, run); err != nil {
+		opErr, status = err, http.StatusInternalServerError
+	}
+	ws.salesBotMu.Unlock()
+	if opErr != nil {
+		code := "invalid_request"
+		if status == http.StatusNotFound {
+			code = "not_found"
+		}
+		pubErr(w, status, code, opErr.Error())
+		return
+	}
+	if r.Method == http.MethodDelete {
+		pubOK(w, http.StatusOK, map[string]any{"deleted": true, "id": parts[1]})
+		return
+	}
+	if len(parts) > 1 && parts[1] != "" && r.Method != http.MethodPost {
+		for _, p := range plans {
+			if p.ID == parts[1] {
+				pubOK(w, http.StatusOK, planView(p, ownerLabel))
+				return
+			}
+		}
+		pubErr(w, http.StatusNotFound, "not_found", "plan not found")
+		return
+	}
+	if r.Method == http.MethodPost && bodyPlan != nil {
+		for _, p := range plans {
+			if p.ID == bodyPlan.ID {
+				pubOK(w, http.StatusCreated, planView(p, ownerLabel))
+				return
+			}
+		}
+	}
+	items := make([]map[string]any, 0, len(plans))
+	for _, p := range plans {
+		items = append(items, planView(p, ownerLabel))
 	}
 	pubOK(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
 }
@@ -1270,3 +1577,266 @@ var errInvalidScopes = &pubError{"invalid scopes"}
 type pubError struct{ s string }
 
 func (e *pubError) Error() string { return e.s }
+
+// --- gateways / wallets / wallet aliases (round 34) -------------
+
+// pubGateways is the host-parity gateway surface: the physical
+// node gateways behind /nodes, list + detail.
+func (ws *WebServer) pubGateways(w http.ResponseWriter, r *http.Request, parts []string) {
+	if len(parts) > 2 {
+		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	if ws.db == nil {
+		pubErr(w, http.StatusServiceUnavailable, "unavailable", "database unavailable")
+		return
+	}
+	now := time.Now().Unix()
+	ws.ensureDefaultNode(now)
+	gateways, _ := ws.db.ListGateways()
+	nodes, _ := ws.db.ListLogicalNodes("")
+	nodeCount := map[string]int{}
+	for _, n := range nodes {
+		nodeCount[n.GatewayID]++
+	}
+	view := func(g *database.Gateway) map[string]any {
+		online := false
+		if isInternalGateway(g) {
+			online = g.Enabled && (ws.defaultEngine == nil || ws.defaultNodeRunning())
+		} else {
+			online = g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
+				g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
+		}
+		serverIP := g.ServerIP
+		if serverIP == "" {
+			serverIP = g.LastReportedIP
+		}
+		return map[string]any{
+			"id": g.ID, "name": g.Name, "kind": "gateway",
+			"owner_reseller_id": g.OwnerResellerID, "enabled": g.Enabled,
+			"online": online,
+			"status": map[bool]string{true: "online", false: "offline"}[online],
+			"domain": g.Domain, "server_ip": serverIP, "version": g.Version,
+			"approval_status":   g.ApprovalStatus,
+			"last_heartbeat_at": g.LastHeartbeatAt,
+			"clients":           g.LastClientCount, "usage_bytes": g.UsageBytes,
+			"nodes": nodeCount[g.ID], "is_internal": isInternalGateway(g),
+		}
+	}
+	if len(parts) > 1 && parts[1] != "" {
+		for i := range gateways {
+			if gateways[i].ID == parts[1] {
+				pubOK(w, http.StatusOK, view(&gateways[i]))
+				return
+			}
+		}
+		pubErr(w, http.StatusNotFound, "not_found", "gateway not found")
+		return
+	}
+	items := make([]map[string]any, 0, len(gateways))
+	for i := range gateways {
+		items = append(items, view(&gateways[i]))
+	}
+	limit, offset := pubPagination(r)
+	page, total := pubPage(items, limit, offset)
+	pubOK(w, http.StatusOK, map[string]any{
+		"items": page, "total": total, "limit": limit, "offset": offset,
+	})
+}
+
+// pubResellerWalletAlias: POST /resellers/{id}/wallet/charge
+// (credit amount) and .../adjust (signed delta), host parity.
+// Idempotency-Key honoured like the wallet route.
+func (ws *WebServer) pubResellerWalletAlias(w http.ResponseWriter, r *http.Request, ident *pubIdentity, reseller *database.Reseller, now int64, action string) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, "POST")
+		return
+	}
+	ws.pubIdempotent(w, r, ident, func(w http.ResponseWriter) {
+		var in struct {
+			Amount  int64  `json:"amount"`
+			Delta   int64  `json:"delta"`
+			OrderID string `json:"order_id"`
+			Detail  string `json:"detail"`
+		}
+		if !pubDecode(w, r, &in) {
+			return
+		}
+		if err := validatePublicWalletKind("", in.OrderID); err != nil {
+			pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		delta := in.Delta
+		if action == "charge" {
+			if in.Amount <= 0 || in.Amount > 1_000_000_000_000 {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "amount must be positive (Toman)")
+				return
+			}
+			if delta != 0 && delta != in.Amount {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "amount and delta disagree")
+				return
+			}
+			delta = in.Amount
+		} else {
+			if delta == 0 && in.Amount != 0 {
+				delta = in.Amount
+			}
+			if delta == 0 || delta > 1_000_000_000_000 || delta < -1_000_000_000_000 {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "delta must be non-zero (Toman)")
+				return
+			}
+		}
+		kind := "api_charge"
+		var wallet *database.ResellerWallet
+		var done bool
+		var err error
+		if delta < 0 {
+			kind = "api_adjust"
+			wallet, done, err = ws.debitResellerWallet(reseller.ID, -delta, kind, in.OrderID, now, in.Detail)
+		} else {
+			wallet, done, err = ws.creditResellerWallet(reseller.ID, delta, kind, in.OrderID, now, in.Detail)
+		}
+		if err != nil {
+			pubErr(w, http.StatusBadRequest, "wallet_error", err.Error())
+			return
+		}
+		if wallet == nil {
+			pubErr(w, http.StatusInternalServerError, "internal", "wallet unavailable")
+			return
+		}
+		pubOK(w, http.StatusOK, map[string]any{
+			"wallet": walletView(wallet, ws.loadPaygSettings()), "applied": done,
+		})
+	})
+}
+
+// pubWallets is the host-parity buyer-wallet surface:
+// GET /wallets/{scope}/{telegram_user_id} and
+// POST /wallets/{scope}/{telegram_user_id}/adjust, where scope
+// is "master" or a reseller id/username. (The legacy
+// /wallet/{id} route keeps its master-buyer meaning.)
+func (ws *WebServer) pubWallets(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
+	if len(parts) < 3 || len(parts) > 4 ||
+		(len(parts) == 4 && parts[3] != "adjust") {
+		pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
+		return
+	}
+	owner, err := ws.resolvePubScope(parts[1])
+	if err != nil {
+		pubErr(w, http.StatusNotFound, "not_found", "owner not found")
+		return
+	}
+	userID, err := strconv.ParseInt(parts[2], 10, 64)
+	if err != nil || userID == 0 {
+		pubErr(w, http.StatusBadRequest, "invalid_request", "telegram_user_id must be a number")
+		return
+	}
+	ownerLabel := "master"
+	if owner != nil {
+		ownerLabel = owner.ID
+	}
+	if len(parts) == 4 {
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, "POST")
+			return
+		}
+		ws.pubIdempotent(w, r, ident, func(w http.ResponseWriter) {
+			var in struct {
+				Delta  int64  `json:"delta"`
+				Amount int64  `json:"amount"`
+				Action string `json:"action"`
+			}
+			if !pubDecode(w, r, &in) {
+				return
+			}
+			delta := in.Delta
+			if in.Amount != 0 {
+				if in.Amount < 0 || (in.Action != "credit" && in.Action != "debit") {
+					pubErr(w, http.StatusBadRequest, "invalid_request", "amount needs action credit or debit")
+					return
+				}
+				signed := in.Amount
+				if in.Action == "debit" {
+					signed = -in.Amount
+				}
+				if delta != 0 && delta != signed {
+					pubErr(w, http.StatusBadRequest, "invalid_request", "delta and amount/action disagree")
+					return
+				}
+				delta = signed
+			}
+			if delta == 0 || delta > 1_000_000_000_000 || delta < -1_000_000_000_000 {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "a non-zero delta/amount is required")
+				return
+			}
+			var balance int64
+			var okMove bool
+			var saveErr error
+			ws.salesBotMu.Lock()
+			run := func() {
+				rt := ws.newSalesBotRuntime(r.Context(), ws.loadSalesBot())
+				rt.suppressWalletEvent = true
+				balance, okMove = rt.walletMove(userID, delta, "api_adjust", "")
+				if okMove {
+					saveErr = rt.saveState()
+				}
+			}
+			if owner == nil {
+				run()
+			} else if err := ws.withResellerBotScope(owner, run); err != nil {
+				saveErr = err
+			}
+			ws.salesBotMu.Unlock()
+			if saveErr != nil {
+				pubErr(w, http.StatusInternalServerError, "internal", "wallet state could not be saved")
+				return
+			}
+			if !okMove {
+				pubErr(w, http.StatusBadRequest, "insufficient_balance", "balance would go negative")
+				return
+			}
+			if delta > 0 && owner == nil {
+				ws.emitPublicEvent("wallet.charged", map[string]any{
+					"kind": "api_adjust", "telegram_user_id": userID,
+					"amount_toman": delta, "balance_toman": balance,
+				})
+			}
+			pubOK(w, http.StatusOK, map[string]any{
+				"owner": ownerLabel, "telegram_user_id": userID,
+				"balance_toman": balance, "exists": true,
+			})
+		})
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w, "GET, HEAD")
+		return
+	}
+	st := ws.loadScopedSalesState(owner)
+	u := st.Users[strconv.FormatInt(userID, 10)]
+	txns := []salesWalletTxn{}
+	for _, t := range st.WalletTxns {
+		if t.TelegramUser == userID {
+			txns = append(txns, t)
+		}
+	}
+	if len(txns) > 100 {
+		txns = txns[len(txns)-100:]
+	}
+	if u == nil {
+		pubOK(w, http.StatusOK, map[string]any{
+			"owner": ownerLabel, "telegram_user_id": userID,
+			"balance_toman": 0, "exists": false, "transactions": txns,
+		})
+		return
+	}
+	pubOK(w, http.StatusOK, map[string]any{
+		"owner": ownerLabel, "telegram_user_id": userID,
+		"username": u.Username, "exists": true,
+		"balance_toman": u.WalletBalance, "transactions": txns,
+	})
+}

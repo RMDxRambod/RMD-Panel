@@ -57,6 +57,10 @@ type importedTheme struct {
 	Name      string `json:"name"`
 	CSS       string `json:"css"`
 	CreatedAt int64  `json:"created_at"`
+	// OwnerResellerID is "" for an admin theme; a reseller's own
+	// import carries their id and is never visible, activatable,
+	// exportable or renderable for another reseller (round 34).
+	OwnerResellerID string `json:"owner_reseller_id,omitempty"`
 }
 
 type themesState struct {
@@ -310,12 +314,15 @@ func themeStyleElements(content string) ([]string, error) {
 	return parts, nil
 }
 
-// themeExists reports whether id is a built-in or imported theme.
+// themeExists reports whether id is a built-in or ADMIN-imported
+// theme (a reseller-owned theme does not exist for the master
+// surface or for any other reseller).
 func (ws *WebServer) themeExists(id string) bool {
 	return ws.themeCSSByID(id) != ""
 }
 
-// themeCSSByID resolves a theme id to its portal CSS ("" = unknown).
+// themeCSSByID resolves a built-in or admin-imported theme id to
+// its portal CSS ("" = unknown or reseller-owned).
 func (ws *WebServer) themeCSSByID(id string) string {
 	for _, t := range builtinThemes {
 		if t.ID == id {
@@ -323,11 +330,80 @@ func (ws *WebServer) themeCSSByID(id string) string {
 		}
 	}
 	for _, t := range ws.loadThemes().Imported {
-		if t.ID == id {
+		if t.ID == id && t.OwnerResellerID == "" {
 			return t.CSS
 		}
 	}
 	return ""
+}
+
+// themeCSSForReseller resolves id in one reseller's scope:
+// built-in, admin-imported, or that reseller's own import. Another
+// reseller's theme resolves to "" — never rendered, never leaked.
+func (ws *WebServer) themeCSSForReseller(reseller *database.Reseller, id string) string {
+	if css := ws.themeCSSByID(id); css != "" {
+		return css
+	}
+	if reseller == nil {
+		return ""
+	}
+	for _, t := range ws.loadThemes().Imported {
+		if t.ID == id && t.OwnerResellerID == reseller.ID {
+			return t.CSS
+		}
+	}
+	return ""
+}
+
+// themeValidForReseller: a theme the admin may assign/allow for
+// this reseller, or the reseller may see (host
+// theme_id_valid_for_reseller).
+func (ws *WebServer) themeValidForReseller(reseller *database.Reseller, id string) bool {
+	if id == "" {
+		return true
+	}
+	return ws.themeCSSForReseller(reseller, id) != ""
+}
+
+// themeAllowedForReseller adds the admin allowlist (empty = no
+// restriction) on top of validity.
+func (ws *WebServer) themeAllowedForReseller(reseller *database.Reseller, id string) bool {
+	if !ws.themeValidForReseller(reseller, id) {
+		return false
+	}
+	if reseller == nil || len(reseller.AllowedThemeIDs) == 0 {
+		return true
+	}
+	for _, a := range reseller.AllowedThemeIDs {
+		if a == id {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeAllowedThemeIDs validates an admin allowlist payload:
+// every id must be valid for this reseller (another reseller's
+// theme can never be allowlisted), duplicates collapse, empty
+// means no restriction.
+func (ws *WebServer) normalizeAllowedThemeIDs(reseller *database.Reseller, in []string) ([]string, error) {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, id := range in {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		if !ws.themeValidForReseller(reseller, id) {
+			return nil, fmt.Errorf("تم مجاز نامعتبر است: %s", id)
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	if len(out) > 200 {
+		return nil, fmt.Errorf("allowed_theme_ids is too long")
+	}
+	return out, nil
 }
 
 // resellerThemeCSS is the CSS a reseller's users' subscription page
@@ -337,8 +413,17 @@ func (ws *WebServer) resellerThemeCSS(reseller *database.Reseller) string {
 	if reseller == nil {
 		return ""
 	}
-	if css := ws.themeCSSByID(reseller.SubThemeID); css != "" {
-		return SanitizeThemeCSS(css)
+	// Ownership first: another reseller's theme never renders
+	// here even if its id was stored on this record. An
+	// admin-assigned theme renders outside the allowlist; a
+	// reseller-chosen one must stay inside it (host
+	// active_theme_id).
+	if reseller.SubThemeID != "" &&
+		(reseller.SubThemeAssigned ||
+			ws.themeAllowedForReseller(reseller, reseller.SubThemeID)) {
+		if css := ws.themeCSSForReseller(reseller, reseller.SubThemeID); css != "" {
+			return SanitizeThemeCSS(css)
+		}
 	}
 	if bg := normalizeNeon(reseller.SubBgColor); bg != "" {
 		// Ink follows the background luminance (round 24): a
@@ -377,6 +462,7 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 					assignments = append(assignments, map[string]any{
 						"reseller_id": r.ID, "username": r.Username,
 						"name": r.Name, "theme_id": r.SubThemeID, "locked": r.SubLocked,
+						"allowed_theme_ids": r.AllowedThemeIDs,
 					})
 				}
 			}
@@ -387,11 +473,12 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 		})
 	case http.MethodPost:
 		var req struct {
-			Action     string `json:"action"` // activate|import|delete|export|assign
-			ID         string `json:"id"`
-			Name       string `json:"name"`
-			Content    string `json:"content"`
-			ResellerID string `json:"reseller_id"`
+			Action          string    `json:"action"` // activate|import|delete|export|assign
+			ID              string    `json:"id"`
+			Name            string    `json:"name"`
+			Content         string    `json:"content"`
+			ResellerID      string    `json:"reseller_id"`
+			AllowedThemeIDs *[]string `json:"allowed_theme_ids"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxThemesBody)).Decode(&req); err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
@@ -427,7 +514,7 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			for _, t := range st.Imported {
-				if t.ID == req.ID {
+				if t.ID == req.ID && t.OwnerResellerID == "" {
 					css = t.CSS
 				}
 			}
@@ -449,7 +536,13 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case "import":
-			if len(st.Imported) >= maxImportedThemes {
+			adminThemes := 0
+			for _, t := range st.Imported {
+				if t.OwnerResellerID == "" {
+					adminThemes++
+				}
+			}
+			if adminThemes >= maxImportedThemes {
 				httpx.WriteJSONError(w, http.StatusBadRequest,
 					fmt.Sprintf("theme limit reached (%d); delete an old theme first", maxImportedThemes))
 				return
@@ -497,6 +590,13 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 				for _, r := range list {
 					if r.SubThemeID == req.ID {
 						assigned = append(assigned, r)
+						continue
+					}
+					for _, id := range r.AllowedThemeIDs {
+						if id == req.ID {
+							assigned = append(assigned, r)
+							break
+						}
 					}
 				}
 			}
@@ -525,8 +625,10 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 				err := ws.db.MutateReseller(r.ID, func(fresh *database.Reseller) error {
 					if fresh.SubThemeID == req.ID {
 						fresh.SubThemeID = ""
-						fresh.UpdatedAt = time.Now().Unix()
+						fresh.SubThemeAssigned = false
 					}
+					fresh.AllowedThemeIDs = removeString(fresh.AllowedThemeIDs, req.ID)
+					fresh.UpdatedAt = time.Now().Unix()
 					return nil
 				})
 				if err != nil && err != database.ErrResellerNotFound && first == nil {
@@ -539,7 +641,7 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 			}
 		case "export":
 			for _, t := range st.Imported {
-				if t.ID == req.ID {
+				if t.ID == req.ID && t.OwnerResellerID == "" {
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"format": "RMD-THEME-1", "name": t.Name, "css": t.CSS,
 					})
@@ -563,19 +665,32 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 				httpx.WriteJSONError(w, http.StatusBadRequest, "reseller_id is required")
 				return
 			}
-			if req.ID != "" && !ws.themeExists(req.ID) {
-				httpx.WriteJSONError(w, http.StatusNotFound, "theme not found")
-				return
-			}
 			reseller, err := ws.db.GetReseller(req.ResellerID)
 			if err != nil || reseller == nil {
 				httpx.WriteJSONError(w, http.StatusNotFound, "reseller not found")
 				return
 			}
+			if req.ID != "" && !ws.themeValidForReseller(reseller, req.ID) {
+				httpx.WriteJSONError(w, http.StatusNotFound, "theme not found")
+				return
+			}
+			var allowed []string
+			if req.AllowedThemeIDs != nil {
+				allowed, err = ws.normalizeAllowedThemeIDs(reseller, *req.AllowedThemeIDs)
+				if err != nil {
+					httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+					return
+				}
+			}
 			reseller.SubThemeID = req.ID
+			reseller.SubThemeAssigned = req.ID != ""
 			reseller.UpdatedAt = time.Now().Unix()
 			if err := ws.db.MutateReseller(reseller.ID, func(fresh *database.Reseller) error {
 				fresh.SubThemeID = req.ID
+				fresh.SubThemeAssigned = req.ID != ""
+				if req.AllowedThemeIDs != nil {
+					fresh.AllowedThemeIDs = allowed
+				}
 				fresh.UpdatedAt = reseller.UpdatedAt
 				return nil
 			}); err != nil {
@@ -584,6 +699,7 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok": true, "reseller_id": reseller.ID, "theme_id": reseller.SubThemeID,
+				"allowed_theme_ids": allowed,
 			})
 			return
 		default:
@@ -597,4 +713,202 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 	default:
 		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST")
 	}
+}
+
+// --- reseller themes (round 34, host parity) ---------------------
+//
+// GET lists exactly what this reseller may activate: allowlisted
+// built-ins, allowlisted admin imports (CSS included — it is the
+// preview the gallery renders, and an admin theme is shared by
+// design), and the reseller's own imports. Another reseller's
+// theme is absent from the list and 404s on every action.
+// POST actions: import|activate|delete|export. SubLocked blocks
+// import/activate/delete (export of an own/allowed theme stays).
+
+func (ws *WebServer) resellerThemesView(reseller *database.Reseller) (map[string]any, error) {
+	st, err := ws.loadThemesErr()
+	if err != nil {
+		return nil, err
+	}
+	builtin := []builtinTheme{}
+	for _, t := range builtinThemes {
+		if ws.themeAllowedForReseller(reseller, t.ID) {
+			builtin = append(builtin, t)
+		}
+	}
+	imported := []importedTheme{}
+	for _, t := range st.Imported {
+		if t.OwnerResellerID == reseller.ID ||
+			(t.OwnerResellerID == "" &&
+				ws.themeAllowedForReseller(reseller, t.ID)) {
+			imported = append(imported, t)
+		}
+	}
+	return map[string]any{
+		"builtin": builtin, "imported": imported,
+		"active_id": reseller.SubThemeID, "locked": reseller.SubLocked,
+		"allowed_theme_ids": reseller.AllowedThemeIDs,
+	}, nil
+}
+
+func (ws *WebServer) handleResellerThemes(w http.ResponseWriter, r *http.Request, reseller *database.Reseller) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		view, err := ws.resellerThemesView(reseller)
+		if err != nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = json.NewEncoder(w).Encode(view)
+	case http.MethodPost:
+		var req struct {
+			Action  string `json:"action"` // import|activate|delete|export
+			ID      string `json:"id"`
+			Name    string `json:"name"`
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxThemesBody)).Decode(&req); err != nil {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+			return
+		}
+		if reseller.SubLocked && req.Action != "export" {
+			httpx.WriteJSONError(w, http.StatusForbidden,
+				"تم و دامنهٔ این پنل توسط مدیر قفل شده است")
+			return
+		}
+		st, err := ws.loadThemesErr()
+		if err != nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		switch req.Action {
+		case "import":
+			own := 0
+			for _, t := range st.Imported {
+				if t.OwnerResellerID == reseller.ID {
+					own++
+				}
+			}
+			if own >= maxImportedThemes {
+				httpx.WriteJSONError(w, http.StatusBadRequest,
+					fmt.Sprintf("theme limit reached (%d); delete an old theme first", maxImportedThemes))
+				return
+			}
+			name, css, err := extractImportedCSS(req.Name, req.Content)
+			if err != nil {
+				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			t := importedTheme{
+				ID:   fmt.Sprintf("imp-%d", time.Now().UnixNano()),
+				Name: name, CSS: css, CreatedAt: time.Now().Unix(),
+				OwnerResellerID: reseller.ID,
+			}
+			st.Imported = append(st.Imported, t)
+			if err := ws.saveThemes(st); err != nil {
+				httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "theme": t})
+			return
+		case "activate":
+			// id "" reverts to the panel default / own background.
+			if req.ID != "" && !ws.themeAllowedForReseller(reseller, req.ID) {
+				httpx.WriteJSONError(w, http.StatusNotFound, "theme not found")
+				return
+			}
+			if err := ws.db.MutateReseller(reseller.ID, func(fresh *database.Reseller) error {
+				fresh.SubThemeID = req.ID
+				fresh.SubThemeAssigned = false
+				fresh.UpdatedAt = time.Now().Unix()
+				return nil
+			}); err != nil {
+				httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		case "delete":
+			// Only an own import can be deleted here; a built-in,
+			// an admin theme and another reseller's theme are all
+			// the same 404.
+			found := false
+			out := make([]importedTheme, 0, len(st.Imported))
+			for _, t := range st.Imported {
+				if t.ID == req.ID && t.OwnerResellerID == reseller.ID {
+					found = true
+					continue
+				}
+				out = append(out, t)
+			}
+			if !found {
+				httpx.WriteJSONError(w, http.StatusNotFound, "theme not found")
+				return
+			}
+			st.Imported = out
+			if err := ws.saveThemes(st); err != nil {
+				httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			_ = ws.db.MutateReseller(reseller.ID, func(fresh *database.Reseller) error {
+				if fresh.SubThemeID == req.ID {
+					fresh.SubThemeID = ""
+					fresh.SubThemeAssigned = false
+				}
+				fresh.AllowedThemeIDs = removeString(fresh.AllowedThemeIDs, req.ID)
+				fresh.UpdatedAt = time.Now().Unix()
+				return nil
+			})
+		case "export":
+			for _, t := range st.Imported {
+				if t.ID == req.ID && (t.OwnerResellerID == reseller.ID ||
+					(t.OwnerResellerID == "" &&
+						ws.themeAllowedForReseller(reseller, t.ID))) {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"format": "RMD-THEME-1", "name": t.Name, "css": t.CSS,
+					})
+					return
+				}
+			}
+			for _, t := range builtinThemes {
+				if t.ID == req.ID && ws.themeAllowedForReseller(reseller, t.ID) {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"format": "RMD-THEME-1", "name": t.NameEN, "css": themeCSSFor(t.Style),
+					})
+					return
+				}
+			}
+			httpx.WriteJSONError(w, http.StatusNotFound, "theme not found")
+			return
+		default:
+			httpx.WriteJSONError(w, http.StatusBadRequest, "unknown action")
+			return
+		}
+		fresh, err := ws.db.GetReseller(reseller.ID)
+		if err != nil || fresh == nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, "reseller reload failed")
+			return
+		}
+		view, err := ws.resellerThemesView(fresh)
+		if err != nil {
+			httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		view["ok"] = true
+		_ = json.NewEncoder(w).Encode(view)
+	default:
+		httpx.WriteMethodNotAllowed(w, "GET, HEAD, POST")
+	}
+}
+
+func removeString(in []string, drop string) []string {
+	out := in[:0]
+	for _, v := range in {
+		if v != drop {
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

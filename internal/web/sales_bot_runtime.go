@@ -507,32 +507,43 @@ type salesBotUser struct {
 }
 
 type salesBotOrder struct {
-	ID               string  `json:"id"`
-	Kind             string  `json:"kind"` // new|renewal
-	TelegramUserID   int64   `json:"telegram_user_id"`
-	Username         string  `json:"username,omitempty"`
-	PlanID           string  `json:"plan_id"`
-	Profile          string  `json:"profile"`
-	Price            int64   `json:"price"`
-	Days             int     `json:"days"`
-	Months           int     `json:"duration_months,omitempty"`
-	QuotaGB          float64 `json:"quota_gb"`
-	TrafficReset     string  `json:"traffic_reset,omitempty"`
-	ReceiptText      string  `json:"receipt_text,omitempty"`
-	ReceiptFileID    string  `json:"receipt_file_id,omitempty"`
-	ReceiptKind      string  `json:"receipt_kind,omitempty"`
-	Status           string  `json:"status"` // pending|provisioning|approved|rejected
-	PanelClientID    string  `json:"panel_client_id,omitempty"`
-	DedupeKey        string  `json:"dedupe_key,omitempty"`
-	PreExpiry        int64   `json:"pre_expiry,omitempty"`
-	DecidedBy        string  `json:"decided_by,omitempty"`
-	DecidedAt        int64   `json:"decided_at,omitempty"`
-	ReceiptHash      string  `json:"receipt_hash,omitempty"`
-	RejectReason     string  `json:"reject_reason,omitempty"`
-	ReceiptResubmits int     `json:"receipt_resubmits,omitempty"`
-	TrafficResetDone bool    `json:"traffic_reset_done,omitempty"`
-	CreatedAt        int64   `json:"created_at"`
-	UpdatedAt        int64   `json:"updated_at"`
+	ID             string  `json:"id"`
+	Kind           string  `json:"kind"` // new|renewal
+	TelegramUserID int64   `json:"telegram_user_id"`
+	Username       string  `json:"username,omitempty"`
+	PlanID         string  `json:"plan_id"`
+	Profile        string  `json:"profile"`
+	Price          int64   `json:"price"`
+	Days           int     `json:"days"`
+	Months         int     `json:"duration_months,omitempty"`
+	QuotaGB        float64 `json:"quota_gb"`
+	TrafficReset   string  `json:"traffic_reset,omitempty"`
+	ReceiptText    string  `json:"receipt_text,omitempty"`
+	ReceiptFileID  string  `json:"receipt_file_id,omitempty"`
+	// ReceiptData is a web-uploaded receipt image (data URL,
+	// round 34 reseller wallet self-charge). Never returned in
+	// order views; the admin receipt endpoint streams it.
+	ReceiptData string `json:"receipt_data,omitempty"`
+	// HasReceipt is view-only (set on copies): a receipt image
+	// exists (Telegram file or web upload).
+	HasReceipt bool `json:"has_receipt,omitempty"`
+	// WebResellerID marks a panel order placed from the reseller
+	// web panel (no Telegram buyer): the panel it charges is
+	// this reseller, resolved without a Telegram-id match.
+	WebResellerID    string `json:"web_reseller_id,omitempty"`
+	ReceiptKind      string `json:"receipt_kind,omitempty"`
+	Status           string `json:"status"` // pending|provisioning|approved|rejected
+	PanelClientID    string `json:"panel_client_id,omitempty"`
+	DedupeKey        string `json:"dedupe_key,omitempty"`
+	PreExpiry        int64  `json:"pre_expiry,omitempty"`
+	DecidedBy        string `json:"decided_by,omitempty"`
+	DecidedAt        int64  `json:"decided_at,omitempty"`
+	ReceiptHash      string `json:"receipt_hash,omitempty"`
+	RejectReason     string `json:"reject_reason,omitempty"`
+	ReceiptResubmits int    `json:"receipt_resubmits,omitempty"`
+	TrafficResetDone bool   `json:"traffic_reset_done,omitempty"`
+	CreatedAt        int64  `json:"created_at"`
+	UpdatedAt        int64  `json:"updated_at"`
 	// Shop layer. Kind gains "topup" (wallet charge, no plan) and
 	// Status gains "awaiting_payment" (online payment created, not
 	// yet verified). Price is always the amount the buyer pays;
@@ -3628,6 +3639,9 @@ func (rt *salesBotRuntime) notifyAdminOrder(order *salesBotOrder) bool {
 	}
 	if order.ReceiptText != "" {
 		lines = append(lines, "🧾 رسید: "+sbEsc(sbTruncateRunes(order.ReceiptText, 500)))
+	}
+	if order.ReceiptData != "" {
+		lines = append(lines, "🧾 رسید: عکس در پنل مدیر (بخش سفارش‌ها) قابل مشاهده است")
 	}
 	rows = append(rows, []map[string]any{
 		kbButton("✅ تأیید و ارسال اشتراک", "order:approve:"+order.ID),

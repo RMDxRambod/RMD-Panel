@@ -29,7 +29,9 @@ func resellerPortalAPIAllowed(suffix string) bool {
 		}
 	}
 	switch suffix {
-	case "login", "me", "wallet", "clients", "nodes", "settings", "sales":
+	case "login", "me", "wallet", "clients", "nodes", "settings", "sales",
+		"password", "themes", "wallet/charge", "domain/check",
+		"sales-panel", "sales-panel/export.csv", "sales-panel/receipt":
 		return true
 	}
 	return strings.HasPrefix(suffix, "clients/") || strings.HasPrefix(suffix, "nodes/")
@@ -173,7 +175,22 @@ bot:'ربات فروش شما',botEnabled:'ربات فعال',botToken:'توکن
 botAdmin:'آیدی عددی تلگرام مدیر ربات',cardNumber:'شمارهٔ کارت',cardHolder:'نام صاحب کارت',support:'پشتیبانی (آیدی یا متن)',welcome:'متن خوش‌آمد',rules:'قوانین',faq:'پرسش‌های پرتکرار',
 trialDays:'روز تست رایگان ربات',referral:'درصد کمیسیون زیرمجموعه',banner:'بنر (متن/لینک)',pauseDns:'توقف فروش DNS در ربات',effects:'افکت پیام تلگرام (هر بخش)',reactions:'ری‌اکشن ربات روی پیام کاربر',searchFx:'جست‌وجو…',allCats:'همهٔ دسته‌ها',fxOff:'خاموش',fxDefault:'پیش‌فرض',fxNone:'هیچ‌کدام',fxPreview:'پیش‌نمایش',fxNote:'پیش‌فرض منوی اصلی 🔥 آتش و بقیه خاموش است. اگر تلگرام افکت پریمیوم را رد کند پیام بدون افکت ارسال می‌شود.',saveSettings:'ذخیرهٔ تنظیمات',saved:'ذخیره شد',
 salesUsers:'کاربران ربات',orders:'سفارش‌ها',noOrders:'هنوز سفارشی نیست.',orderKind:'نوع',orderStatus:'وضعیت',price:'مبلغ',buyer:'خریدار (تلگرام)',totalOrders:'مجموع سفارش‌ها',botOff:'ربات فروش فعال نیست؛ از تنظیمات توکن را ثبت و فعالش کنید.',botOn:'ربات فعال است',goSettings:'رفتن به تنظیمات ربات',
-renewal:'تمدید',purchase:'خرید',other:'سایر'},
+renewal:'تمدید',purchase:'خرید',other:'سایر',
+changePassword:'تغییر رمز عبور',currentPassword:'رمز فعلی',newPassword:'رمز جدید (حداقل ۱۰ نویسه، شامل حرف و عدد)',passwordChanged:'رمز عبور تغییر کرد؛ نشست‌های دیگر خارج شدند.',
+logo:'لوگوی صفحهٔ اشتراک',logoHint:'PNG/JPEG/WebP حداکثر ۲۰۰ کیلوبایت؛ روی صفحهٔ اشتراک و لندینگ دامنهٔ شما دیده می‌شود.',logoRemove:'حذف لوگو',logoPending:'لوگوی تازه انتخاب شد؛ با ذخیرهٔ تنظیمات اعمال می‌شود.',
+themes:'تم‌های صفحهٔ اشتراک',themeImport:'ایمپورت تم (فایل CSS/HTML یا متن)',themeName:'نام تم',themeCss:'متن CSS یا HTML',themeActivate:'فعال‌سازی',themeExport:'خروجی',themeDelete:'حذف تم',themeActive:'فعال',themeOwn:'تم شما',themeBuiltin:'داخلی',themeAdmin:'تم مدیر',themeAllowedNote:'فقط تم‌های مجاز برای پنل شما دیده می‌شوند.',themeImported:'تم ایمپورت شد',themeFile:'فایل تم',
+domainStatus:'وضعیت دامنهٔ اشتراک',domainNone:'دامنه‌ای ثبت نشده',domainPending:'در انتظار تأیید',domainVerified:'تأییدشده',domainFailed:'تأیید ناموفق',domainLegacy:'دامنهٔ قدیمی؛ هنوز تأیید نشده ولی فعلاً در لینک استفاده می‌شود. برای تأیید، رکوردها را بسازید و بررسی را بزنید.',
+domainGuide:'برای تأیید مالکیت: یک رکورد CNAME از دامنهٔ خودتان به دامنهٔ همین پنل بسازید و رکورد TXT زیر را اضافه کنید؛ بعد «بررسی دامنه» را بزنید. تا تأیید نشود لینک اشتراک روی این دامنه نمی‌رود.',
+domainTxtName:'نام رکورد TXT',domainTxtValue:'مقدار TXT',domainCheckBtn:'بررسی دامنه',domainChecked:'بررسی انجام شد',checkTxt:'رکورد TXT',checkDns:'اشارهٔ DNS به پنل',checkTls:'گواهی HTTPS',pass:'موفق',fail:'ناموفق',pendingWord:'در انتظار',
+chargeWallet:'شارژ کیف پول پنل',chargeAmount:'مبلغ شارژ (تومان)',chargeMethod:'روش پرداخت',chargeCard:'کارت‌به‌کارت با عکس رسید',chargeOnline:'پرداخت آنلاین',chargeReceipt:'عکس رسید (PNG/JPEG/WebP حداکثر ۶۰۰ کیلوبایت)',chargeSubmit:'ثبت شارژ',chargeManual:'پنل شما دستی است و کیف پول ندارد؛ شارژ ممکن نیست.',chargeNone:'فعلاً روش پرداختی برای شارژ فعال نیست.',chargePending:'سفارش شارژ ثبت شد و منتظر تأیید مدیر است.',chargeCardTo:'مبلغ را به این کارت بزنید:',gateway:'درگاه',
+botPanel:'پنل ربات فروش',plans:'پلن‌های فروش',planName:'نام پلن',planDays:'روز',planMonths:'ماه',planGb:'حجم (گیگ)',planPrice:'قیمت (تومان)',planEnabled:'فعال',planAdd:'افزودن پلن',planInherited:'پلن‌ها از مدیر به ارث می‌رسند؛ با ذخیرهٔ فهرست خالی به ارث برگردید.',plansSave:'ذخیرهٔ پلن‌ها',planRemove:'حذف این پلن',
+paySettings:'تنظیمات پرداخت ربات',payCard:'پرداخت کارت‌به‌کارت',payWallet:'پرداخت از کیف پول خریدار',minChargeBot:'حداقل شارژ کیف پول خریدار (تومان)',gateways:'درگاه‌های پرداخت',gwSave:'ذخیرهٔ درگاه',gwConfigured:'تنظیم‌شده',gwNotConfigured:'تنظیم‌نشده',webhookUrl:'آدرس کال‌بک درگاه',
+approveOrder:'تأیید سفارش',rejectOrder:'رد سفارش',receipt:'مشاهدهٔ رسید',exportCsv:'خروجی CSV سفارش‌ها',pendingOrders:'سفارش‌های در انتظار',
+tickets:'تیکت‌ها',noTickets:'تیکتی نیست.',ticketReply:'پاسخ',ticketClose:'بستن تیکت',ticketOpen:'باز',ticketAnswered:'پاسخ‌داده‌شده',ticketClosed:'بسته',
+broadcast:'پیام همگانی',broadcastText:'متن پیام',broadcastSend:'ارسال همگانی',broadcastDelay:'زمان‌بندی (ساعت بعد؛ خالی یعنی ارسال فوری)',broadcastCancel:'لغو زمان‌بندی',broadcastQueued:'پیام همگانی در صف ارسال قرار گرفت.',scheduled:'زمان‌بندی‌شده‌ها',recipients:'گیرنده',
+coupons:'کوپن‌ها',couponCode:'کد کوپن',couponKind:'نوع',couponPercent:'درصدی',couponFixed:'مبلغ ثابت',couponGift:'هدیه (شارژ کیف پول)',couponValue:'مقدار',couponMaxUses:'حداکثر استفاده (۰ یعنی نامحدود)',couponSave:'ذخیرهٔ کوپن',noCoupons:'کوپنی نیست.',usedCount:'استفاده‌شده',
+botUsers:'کاربران ربات',block:'مسدود',unblock:'رفع مسدودی',blockedTag:'مسدود',walletAdjust:'تعدیل کیف پول خریدار (تومان؛ منفی یعنی کسر)',apply:'اعمال',spent:'خرید',subs:'اشتراک',
+stats:'آمار فروش',revenue:'درآمد',openTickets:'تیکت باز'},
 en:{login:'Panel sign-in',username:'Username',password:'Password',enter:'Sign in',badLogin:'Wrong username or password.',netErr:'Connection failed; try again.',panel:'Your panel',refresh:'Refresh',logout:'Sign out',lang:'فارسی',
 dash:'Dashboard',users:'Users',nodes:'Servers',wallet:'Wallet',settings:'Settings',sales:'Sales & bot',
 servers:'Servers',online:'Online',offline:'Offline',noServer:'No server registered yet',service:'Service status',active:'Active',paused:'Paused',
@@ -213,11 +230,26 @@ bot:'Your sales bot',botEnabled:'Bot enabled',botToken:'Bot token (only to set/r
 botAdmin:'Bot admin Telegram numeric ID',cardNumber:'Card number',cardHolder:'Card holder name',support:'Support (ID or text)',welcome:'Welcome text',rules:'Rules',faq:'FAQ',
 trialDays:'Bot free-trial days',referral:'Referral commission percent',banner:'Banner (text/link)',pauseDns:'Pause DNS sales in the bot',effects:'Telegram message effects (per section)',reactions:'Bot reactions on user messages',searchFx:'Search…',allCats:'All categories',fxOff:'Off',fxDefault:'Default',fxNone:'None',fxPreview:'Preview',fxNote:'Default: fire on the main menu, off elsewhere. If Telegram refuses a Premium effect, the message is sent without it.',saveSettings:'Save settings',saved:'Saved',
 salesUsers:'Bot users',orders:'Orders',noOrders:'No orders yet.',orderKind:'Kind',orderStatus:'Status',price:'Amount',buyer:'Buyer (Telegram)',totalOrders:'Orders total',botOff:'The sales bot is not enabled; register the token and enable it in Settings.',botOn:'Bot is enabled',goSettings:'Go to bot settings',
-renewal:'Renewal',purchase:'Purchase',other:'Other'}
+renewal:'Renewal',purchase:'Purchase',other:'Other',
+changePassword:'Change password',currentPassword:'Current password',newPassword:'New password (min 10 chars, letters + digits)',passwordChanged:'Password changed; other sessions were signed out.',
+logo:'Subscription page logo',logoHint:'PNG/JPEG/WebP up to 200 KB; shown on your subscription page and domain landing.',logoRemove:'Remove logo',logoPending:'New logo selected; it applies when settings are saved.',
+themes:'Subscription page themes',themeImport:'Import theme (CSS/HTML file or text)',themeName:'Theme name',themeCss:'CSS or HTML text',themeActivate:'Activate',themeExport:'Export',themeDelete:'Delete theme',themeActive:'Active',themeOwn:'Your theme',themeBuiltin:'Built-in',themeAdmin:'Admin theme',themeAllowedNote:'Only themes allowed for your panel are shown.',themeImported:'Theme imported',themeFile:'Theme file',
+domainStatus:'Subscription domain status',domainNone:'No domain registered',domainPending:'Awaiting verification',domainVerified:'Verified',domainFailed:'Verification failed',domainLegacy:'Legacy domain; not verified yet but still used in links for now. Add the records and run the check to verify it.',
+domainGuide:'To verify ownership: point a CNAME from your domain to this panel domain and add the TXT record below, then press Check domain. Subscription links do not use this domain until it is verified.',
+domainTxtName:'TXT record name',domainTxtValue:'TXT value',domainCheckBtn:'Check domain',domainChecked:'Check finished',checkTxt:'TXT record',checkDns:'DNS points to panel',checkTls:'HTTPS certificate',pass:'Pass',fail:'Fail',pendingWord:'Pending',
+chargeWallet:'Charge panel wallet',chargeAmount:'Charge amount (Toman)',chargeMethod:'Payment method',chargeCard:'Card-to-card with receipt photo',chargeOnline:'Online payment',chargeReceipt:'Receipt photo (PNG/JPEG/WebP up to 600 KB)',chargeSubmit:'Submit charge',chargeManual:'Your panel is manual and has no wallet; charging is not available.',chargeNone:'No payment method is enabled for charging right now.',chargePending:'Charge order recorded; awaiting admin approval.',chargeCardTo:'Send the amount to this card:',gateway:'Gateway',
+botPanel:'Sales bot panel',plans:'Sales plans',planName:'Plan name',planDays:'Days',planMonths:'Months',planGb:'Volume (GB)',planPrice:'Price (Toman)',planEnabled:'Enabled',planAdd:'Add plan',planInherited:'Plans are inherited from the admin; saving an empty list returns to inherited plans.',plansSave:'Save plans',planRemove:'Remove this plan',
+paySettings:'Bot payment settings',payCard:'Card-to-card payment',payWallet:'Pay from buyer wallet',minChargeBot:'Buyer wallet minimum charge (Toman)',gateways:'Payment gateways',gwSave:'Save gateway',gwConfigured:'Configured',gwNotConfigured:'Not configured',webhookUrl:'Gateway callback URL',
+approveOrder:'Approve order',rejectOrder:'Reject order',receipt:'View receipt',exportCsv:'Export orders CSV',pendingOrders:'Pending orders',
+tickets:'Tickets',noTickets:'No tickets.',ticketReply:'Reply',ticketClose:'Close ticket',ticketOpen:'Open',ticketAnswered:'Answered',ticketClosed:'Closed',
+broadcast:'Broadcast message',broadcastText:'Message text',broadcastSend:'Send broadcast',broadcastDelay:'Schedule (hours later; empty = send now)',broadcastCancel:'Cancel schedule',broadcastQueued:'Broadcast queued for delivery.',scheduled:'Scheduled',recipients:'recipients',
+coupons:'Coupons',couponCode:'Coupon code',couponKind:'Kind',couponPercent:'Percent',couponFixed:'Fixed amount',couponGift:'Gift (wallet credit)',couponValue:'Value',couponMaxUses:'Max uses (0 = unlimited)',couponSave:'Save coupon',noCoupons:'No coupons.',usedCount:'used',
+botUsers:'Bot users',block:'Block',unblock:'Unblock',blockedTag:'Blocked',walletAdjust:'Adjust buyer wallet (Toman; negative deducts)',apply:'Apply',spent:'Spent',subs:'Subscriptions',
+stats:'Sales stats',revenue:'Revenue',openTickets:'Open tickets'}
 };
 var THEMES=[['',''],['liquid-glass-dark','Liquid Glass'],['dashboard-tabs','Dashboard tabs'],['gaming-neon','Gaming neon'],['minimal-white','Minimal white'],['terminal','Terminal'],['live-clock','Live clock'],['big-status','Big status'],['sidebar-pro','Sidebar pro'],['ocean-wave','Ocean wave'],['royal-gold','Royal gold'],['rose-neon','Rose neon'],['liquid-glass-light','Liquid Glass light']];
 var INSTALL_CMD='curl -fsSL https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/install-rmd-node.sh | sudo bash -s -- install';
-var S={lang:localStorage.getItem('reseller_lang')==='en'?'en':'fa',token:localStorage.getItem('reseller_token')||'',tab:'dash',me:null,wallet:null,clients:null,nodes:null,settings:null,sales:null,err:'',msg:'',created:null,join:null,editClient:'',editGw:'',editLogical:'',search:'',busy:false};
+var S={lang:localStorage.getItem('reseller_lang')==='en'?'en':'fa',token:localStorage.getItem('reseller_token')||'',tab:'dash',me:null,wallet:null,clients:null,nodes:null,settings:null,sales:null,themes:null,panel:null,logoData:undefined,logoRemove:false,planDraft:null,err:'',msg:'',created:null,join:null,editClient:'',editGw:'',editLogical:'',search:'',busy:false};
 function t(k){return (L[S.lang]&&L[S.lang][k])||L.fa[k]||k;}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function num(n){return Number(String(n==null?0:n).replace(/,/g,'')).toLocaleString(S.lang==='fa'?'fa-IR':'en-US');}
@@ -227,6 +259,14 @@ function daysLeft(v){if(!v)return null;var ms=(typeof v==='number'?v*1000:new Da
 function api(path,opts){opts=opts||{};opts.headers={'Content-Type':'application/json'};if(S.token)opts.headers['Authorization']='Bearer '+S.token;
   return fetch('/reseller/api/'+path,opts).then(function(r){return r.json().catch(function(){return {};}).then(function(d){return {ok:r.ok,status:r.status,data:d};});});}
 function errText(r){return (r&&r.data&&(r.data.error||r.data.message))||t('failed');}
+function panelAction(action,data,msg){return api('sales-panel',{method:'POST',body:JSON.stringify({action:action,data:data})}).then(function(r){
+  if(r.ok){if(r.data.panel)S.panel=r.data.panel;say(msg||t('done'));return loadAll();}
+  say(errText(r),true);render(true);});}
+function readFileDataURL(file){return new Promise(function(res,rej){var fr=new FileReader();fr.onload=function(){res(fr.result);};fr.onerror=rej;fr.readAsDataURL(file);});}
+function downloadAuthed(path,filename){fetch('/reseller/api/'+path,{headers:{'Authorization':'Bearer '+S.token}}).then(function(r){
+  if(!r.ok)throw new Error('bad');return r.blob();}).then(function(b){var a=document.createElement('a');a.href=URL.createObjectURL(b);
+  if(filename)a.download=filename;else a.target='_blank';document.body.appendChild(a);a.click();a.remove();
+  setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}).catch(function(){say(t('failed'),true);render(true);});}
 function say(m,isErr){S.msg=isErr?'':m;S.err=isErr?m:'';var el=document.getElementById('live');if(el)el.textContent=m;}
 function snapshot(){var o={};document.querySelectorAll('#app input,#app select,#app textarea').forEach(function(el){if(el.id)o[el.id]=el.type==='checkbox'?el.checked:el.value;});return o;}
 function restore(o){Object.keys(o||{}).forEach(function(id){var el=document.getElementById(id);if(!el)return;if(el.type==='checkbox')el.checked=!!o[id];else el.value=o[id];});}
@@ -344,6 +384,26 @@ function usersHtml(){var cs=(S.clients||[]).filter(function(c){return !S.search|
   '<label for="q">'+t('search')+'</label><input id="q" value="'+esc(S.search)+'" data-search="1"></div>'+
   (cs.length?cs.map(clientCard).join(''):'<div class="card muted">'+((S.clients||[]).length?t('noMatch'):t('noUsers'))+'</div>');
   return h;}
+
+function chargeHtml(){var ch=(S.wallet&&S.wallet.charge)||null;if(!ch)return '';
+  var h='<div class="card"><h2>'+t('chargeWallet')+'</h2>';
+  if(ch.manual)return h+'<p class="muted">'+t('chargeManual')+'</p></div>';
+  var gws=ch.gateways||[];
+  if(!ch.card_number&&!gws.length)return h+'<p class="muted">'+t('chargeNone')+'</p></div>';
+  h+='<form data-form="wallet-charge"><div class="row"><span><label for="ch-amount">'+t('chargeAmount')+'</label>'+
+  '<input id="ch-amount" type="number" min="'+(ch.min_charge||0)+'" max="'+(ch.max_charge||0)+'" required></span>'+
+  '<span><label for="ch-method">'+t('chargeMethod')+'</label><select id="ch-method">';
+  if(ch.card_number)h+='<option value="card">'+t('chargeCard')+'</option>';
+  if(gws.length)h+='<option value="online">'+t('chargeOnline')+'</option>';
+  h+='</select></span></div>';
+  if(ch.card_number)h+='<p class="muted">'+t('chargeCardTo')+'</p><code>'+esc(ch.card_number)+'</code>'+
+    (ch.card_holder?'<div class="muted">'+esc(ch.card_holder)+'</div>':'')+
+    '<label for="ch-receipt">'+t('chargeReceipt')+'</label><input id="ch-receipt" type="file" accept="image/png,image/jpeg,image/webp">';
+  if(gws.length)h+='<label for="ch-gateway">'+t('gateway')+'</label><select id="ch-gateway">'+
+    gws.map(function(g){return '<option value="'+esc(g.id)+'">'+esc(S.lang==='fa'?(g.label_fa||g.id):(g.label_en||g.id))+'</option>';}).join('')+'</select>';
+  h+='<div class="muted">'+t('minCharge')+': '+num(ch.min_charge||0)+' '+t('toman')+'</div>'+
+  '<button type="submit" '+(S.busy?'disabled':'')+'>'+t('chargeSubmit')+'</button></form></div>';
+  return h;}
 function walletHtml(){var r=reseller(),w=walletObj(),p=w.prices||{},mode=billingMode();
   var h='<div class="card"><h2>'+t('wallet')+'</h2><div class="grid">'+
   stat(t('model'),modeLabel(mode),r.service_active?t('active'):t('paused'))+
@@ -356,7 +416,7 @@ function walletHtml(){var r=reseller(),w=walletObj(),p=w.prices||{},mode=billing
   if(mode!=='manual'&&p.fixed_hourly!==undefined){h+='<div class="grid">'+
     stat(t('fixedHourly'),num(p.fixed_hourly)+' '+t('perHour'),'')+stat(t('userHourly'),num(p.user_hourly)+' '+t('perHour'),'')+
     stat(t('minCharge'),num(p.min_charge)+' '+t('toman'),'')+stat(t('panelMin'),num(p.panel_min_balance)+' '+t('toman'),'')+'</div>';}
-  h+='</div><div class="card"><h2>'+t('walletTx')+'</h2>';
+  h+='</div>'+chargeHtml()+'<div class="card"><h2>'+t('walletTx')+'</h2>';
   var txs=((S.wallet&&S.wallet.tx)||[]).slice().reverse();
   if(!txs.length)h+='<div class="muted">'+t('noTx')+'</div>';
   else{h+='<div class="scroll"><table><thead><tr><th>'+t('date')+'</th><th>'+t('kind')+'</th><th>'+t('amount')+'</th><th>'+t('after')+'</th></tr></thead><tbody>'+
@@ -504,10 +564,63 @@ function reactionsHtml(s){var cur=s.bot_reactions||{};var vis=fxVisible(TG.react
     vis.map(function(r){return fxOpt(r,val);}).join('')+
     '</select><span class="muted" data-preview-rx="'+sec.key+'">'+t('fxPreview')+': '+(curItem?curItem.emoji+' '+esc(fxName(curItem)):t('fxNone'))+'</span></span>';});
   return h+'</div>';}
+
+function domainCardHtml(s){var st=s.sub_domain_status||'';var d=s.sub_domain||'';
+  var label=!d?t('domainNone'):st==='verified'?t('domainVerified'):st==='pending'?t('domainPending'):st==='failed'?t('domainFailed'):t('domainLegacy');
+  var cls=st==='verified'?'on':(!d?'warn':st==='failed'?'off':'warn');
+  var h='<div class="card"><h2>'+t('domainStatus')+'</h2><span class="tag '+cls+'">'+esc(label)+'</span>'+
+  (d?' <span dir="ltr">'+esc(d)+'</span>':'');
+  var det=s.sub_domain_detail||{};
+  var rows=[['txt',t('checkTxt')],['dns',t('checkDns')],['tls',t('checkTls')]];
+  var shown=rows.filter(function(r){return det[r[0]];});
+  if(shown.length)h+='<div class="muted">'+shown.map(function(r){
+    var v=det[r[0]];return r[1]+': '+(v==='ok'?t('pass'):v==='pending'||v==='issuing'?t('pendingWord'):t('fail'));}).join(' · ')+'</div>';
+  if(d&&st!=='verified'&&s.sub_domain_token){
+    h+='<p class="muted">'+t('domainGuide')+'</p>'+
+    '<div class="muted">'+t('domainTxtName')+':</div><code>_rmd-verify.'+esc(d)+'</code>'+
+    '<div class="muted">'+t('domainTxtValue')+':</div><code>'+esc(s.sub_domain_token)+'</code>'+
+    '<button type="button" class="ghost" data-act="copy" data-v="'+esc(s.sub_domain_token)+'">'+t('copy')+'</button>';}
+  if(d&&!s.sub_locked)h+='<div><button type="button" data-act="domain-check">'+t('domainCheckBtn')+'</button></div>';
+  return h+'</div>';}
+
+function themeListAll(){var th=S.themes;if(!th)return null;
+  var allow=th.allowed_theme_ids||[];
+  var out=(th.builtin||[]).map(function(x){return {id:x.id,name:S.lang==='fa'?x.name_fa:x.name_en,owner:'builtin',allowed:!allow.length||allow.indexOf(x.id)>=0};});
+  (th.imported||[]).forEach(function(x){out.push({id:x.id,name:x.name,owner:x.owner_reseller_id?'reseller':'admin',
+    allowed:!allow.length||allow.indexOf(x.id)>=0});});
+  return out;}
+function themesCardHtml(s){var th=S.themes;if(!th)return '';
+  var h='<div class="card"><h2>'+t('themes')+'</h2><p class="muted">'+t('themeAllowedNote')+'</p>';
+  (themeListAll()||[]).forEach(function(x){
+    var own=x.owner==='reseller';
+    h+='<div class="row" style="border-bottom:1px solid var(--line);padding:6px 0"><span><b>'+esc(x.name||x.id)+'</b> '+
+    '<span class="tag">'+(own?t('themeOwn'):x.owner==='admin'?t('themeAdmin'):t('themeBuiltin'))+'</span>'+
+    (th.active_id===x.id?' <span class="tag on">'+t('themeActive')+'</span>':'')+'</span>'+
+    '<span class="shrink">'+
+    (th.active_id!==x.id&&!th.locked&&x.allowed?'<button type="button" class="ghost" data-act="theme-activate" data-id="'+esc(x.id)+'">'+t('themeActivate')+'</button>':'')+
+    '<button type="button" class="ghost" data-act="theme-export" data-id="'+esc(x.id)+'">'+t('themeExport')+'</button>'+
+    (own&&!th.locked?'<button type="button" class="ghost danger" data-act="theme-delete" data-id="'+esc(x.id)+'">'+t('themeDelete')+'</button>':'')+
+    '</span></div>';});
+  if(!th.locked)h+='<form data-form="theme-import"><h3>'+t('themeImport')+'</h3><div class="row">'+
+    '<span><label for="th-name">'+t('themeName')+'</label><input id="th-name" required></span>'+
+    '<span><label for="th-file">'+t('themeFile')+'</label><input id="th-file" type="file" accept=".css,.html,.htm,text/css,text/html"></span></div>'+
+    '<label for="th-css">'+t('themeCss')+'</label><textarea id="th-css" dir="ltr"></textarea>'+
+    '<button type="submit">'+t('themeImport')+'</button></form>';
+  return h+'</div>';}
+function passwordCardHtml(){return '<div class="card"><h2>'+t('changePassword')+'</h2>'+
+  '<form data-form="password"><label for="pw-cur">'+t('currentPassword')+'</label>'+
+  '<input id="pw-cur" type="password" dir="ltr" autocomplete="current-password" required>'+
+  '<label for="pw-new">'+t('newPassword')+'</label>'+
+  '<input id="pw-new" type="password" dir="ltr" autocomplete="new-password" required minlength="10">'+
+  '<button type="submit">'+t('changePassword')+'</button></form></div>';}
 function settingsHtml(){var s=S.settings||reseller();var locked=!!s.sub_locked;var dis=locked?' disabled':'';
-  var themeOpts=THEMES.map(function(x){var label=x[0]===''?t('themeDefault'):x[1];
-    return '<option value="'+esc(x[0])+'"'+(x[0]===(s.sub_theme_id||'')?' selected':'')+'>'+esc(label)+'</option>';}).join('');
-  if(s.sub_theme_id&&!THEMES.some(function(x){return x[0]===s.sub_theme_id;}))
+  var themeList=themeListAll();
+  var themeOpts='<option value=""'+(!s.sub_theme_id?' selected':'')+'>'+t('themeDefault')+'</option>';
+  if(themeList)themeOpts+=themeList.map(function(x){
+    return '<option value="'+esc(x.id)+'"'+(x.id===s.sub_theme_id?' selected':'')+'>'+esc(x.name||x.id)+'</option>';}).join('');
+  else themeOpts+=THEMES.slice(1).map(function(x){
+    return '<option value="'+esc(x[0])+'"'+(x[0]===(s.sub_theme_id||'')?' selected':'')+'>'+esc(x[1])+'</option>';}).join('');
+  if(s.sub_theme_id&&themeOpts.indexOf('value="'+esc(s.sub_theme_id)+'"')<0)
     themeOpts+='<option value="'+esc(s.sub_theme_id)+'" selected>'+esc(s.sub_theme_id)+'</option>';
   return '<form data-form="settings"><div class="card"><h2>'+t('brand')+'</h2>'+(locked?'<p class="muted">'+t('locked')+'</p>':'')+'<div class="row">'+
   '<span><label for="s-brand">'+t('brandName')+'</label><input id="s-brand" value="'+esc(s.brand_name||'')+'"'+dis+'></span>'+
@@ -518,7 +631,13 @@ function settingsHtml(){var s=S.settings||reseller();var locked=!!s.sub_locked;v
   '<div id="domain-result" class="muted" role="status" aria-live="polite"></div><div class="row">'+
   '<span><label for="s-mode">'+t('themeMode')+'</label><select id="s-mode"'+dis+'><option value="dark"'+(s.sub_theme_mode!=='light'?' selected':'')+'>'+t('dark')+'</option><option value="light"'+(s.sub_theme_mode==='light'?' selected':'')+'>'+t('light')+'</option></select></span>'+
   '<span><label for="s-bg">'+t('bgColor')+'</label><input id="s-bg" type="color" value="'+esc(/^#[0-9a-fA-F]{6}$/.test(s.sub_bg_color||'')?s.sub_bg_color:'#0a0a0c')+'"'+dis+'></span>'+
-  '<span><label for="s-theme">'+t('theme')+'</label><select id="s-theme"'+dis+'>'+themeOpts+'</select></span></div></div>'+
+  '<span><label for="s-theme">'+t('theme')+'</label><select id="s-theme"'+dis+'>'+themeOpts+'</select></span></div>'+
+  '<h3>'+t('logo')+'</h3><p class="muted">'+t('logoHint')+'</p>'+
+  ((S.logoData||s.sub_logo_data)?'<img alt="" style="max-width:120px;max-height:120px;border-radius:10px" src="'+esc(S.logoData||s.sub_logo_data)+'">':'')+
+  (S.logoData?'<div class="muted">'+t('logoPending')+'</div>':'')+
+  '<label for="s-logo">'+t('logo')+'</label><input id="s-logo" type="file" accept="image/png,image/jpeg,image/webp"'+dis+'>'+
+  ((s.has_sub_logo||s.sub_logo_data)&&!locked?'<button type="button" class="ghost danger" data-act="logo-remove">'+t('logoRemove')+'</button>':'')+
+  '</div>'+
   '<div class="card"><h2>'+t('bot')+'</h2><div class="muted">'+(s.has_bot_token?t('hasToken'):t('noToken'))+(s.bot_username?' · <span dir="ltr">@'+esc(s.bot_username)+'</span>':'')+'</div><div class="row">'+
   '<span><label for="s-botenabled">'+t('botEnabled')+'</label><select id="s-botenabled"><option value="1"'+(s.bot_enabled?' selected':'')+'>'+t('active')+'</option><option value="0"'+(!s.bot_enabled?' selected':'')+'>'+t('paused')+'</option></select></span>'+
   '<span><label for="s-pause">'+t('pauseDns')+'</label><select id="s-pause"><option value="0"'+(!s.bot_pause_dns?' selected':'')+'>'+t('active')+'</option><option value="1"'+(s.bot_pause_dns?' selected':'')+'>'+t('paused')+'</option></select></span></div>'+
@@ -535,24 +654,126 @@ function settingsHtml(){var s=S.settings||reseller();var locked=!!s.sub_locked;v
   '<label for="s-rules">'+t('rules')+'</label><textarea id="s-rules">'+esc(s.bot_rules||'')+'</textarea>'+
   '<label for="s-faq">'+t('faq')+'</label><textarea id="s-faq">'+esc(s.bot_faq||'')+'</textarea>'+
   effectsHtml(s)+reactionsHtml(s)+
-  '<button type="submit" '+(S.busy?'disabled':'')+'>'+t('saveSettings')+'</button></div></form>';}
-function salesHtml(){var s=S.sales||{};var orders=s.orders||[];
-  var total=orders.reduce(function(a,o){return a+(o.price||0);},0);
-  var h='<div class="card"><h2>'+t('sales')+'</h2><div class="grid">'+
-  stat(t('bot'),s.bot_enabled?t('botOn'):t('botOff'),s.bot_username?'<span dir="ltr">@'+esc(s.bot_username)+'</span>':'')+
-  stat(t('salesUsers'),num(s.users||0),'')+stat(t('orders'),num(orders.length),t('totalOrders')+': '+num(total)+' '+t('toman'))+'</div>'+
-  (s.bot_enabled?'':'<p class="muted">'+t('botOff')+'</p><button type="button" class="ghost" data-act="tab" data-tab="settings">'+t('goSettings')+'</button>')+'</div>'+
-  '<div class="card"><h2>'+t('orders')+'</h2>';
-  if(!orders.length)h+='<div class="muted">'+t('noOrders')+'</div>';
-  else h+='<div class="scroll"><table><thead><tr><th>'+t('date')+'</th><th>'+t('orderKind')+'</th><th>'+t('orderStatus')+'</th><th>'+t('price')+'</th><th>'+t('buyer')+'</th></tr></thead><tbody>'+
-    orders.slice().reverse().map(function(o){return '<tr><td>'+dateStr(o.created_at)+'</td><td>'+(o.kind==='renewal'?t('renewal'):o.kind?t('purchase'):t('other'))+'</td><td dir="ltr">'+esc(o.status||'')+'</td><td>'+num(o.price||0)+' '+t('toman')+'</td><td dir="ltr">'+esc(o.telegram_user_id||'')+'</td></tr>';}).join('')+
-    '</tbody></table></div>';
+  '<button type="submit" '+(S.busy?'disabled':'')+'>'+t('saveSettings')+'</button></div></form>'+domainCardHtml(s)+themesCardHtml(s)+passwordCardHtml();}
+function planDraft(){if(!S.planDraft){var bot=(S.panel&&S.panel.bot)||{};
+  S.planDraft=JSON.parse(JSON.stringify(bot.plans||[]));}return S.planDraft;}
+function plansHtml(){var plans=planDraft();
+  var h='<div class="card"><h2>'+t('plans')+'</h2><p class="muted">'+t('planInherited')+'</p>'+
+  '<form data-form="plans">';
+  plans.forEach(function(pl,i){
+    h+='<div class="row" style="border-bottom:1px solid var(--line);padding:6px 0">'+
+    '<span><label for="pl-name-'+i+'">'+t('planName')+'</label><input id="pl-name-'+i+'" value="'+esc(pl.name||pl.label_fa||'')+'"></span>'+
+    '<span><label for="pl-days-'+i+'">'+t('planDays')+'</label><input id="pl-days-'+i+'" type="number" min="0" value="'+esc(pl.days||0)+'"></span>'+
+    '<span><label for="pl-months-'+i+'">'+t('planMonths')+'</label><input id="pl-months-'+i+'" type="number" min="0" value="'+esc(pl.months||0)+'"></span>'+
+    '<span><label for="pl-gb-'+i+'">'+t('planGb')+'</label><input id="pl-gb-'+i+'" type="number" min="0" step="any" value="'+esc(pl.traffic_gb||0)+'"></span>'+
+    '<span><label for="pl-price-'+i+'">'+t('planPrice')+'</label><input id="pl-price-'+i+'" type="number" min="0" value="'+esc(pl.price||0)+'"></span>'+
+    '<span><label for="pl-en-'+i+'">'+t('planEnabled')+'</label><select id="pl-en-'+i+'"><option value="1"'+(pl.enabled?' selected':'')+'>'+t('active')+'</option><option value="0"'+(!pl.enabled?' selected':'')+'>'+t('paused')+'</option></select></span>'+
+    '<span class="shrink"><button type="button" class="ghost danger" data-act="plan-remove" data-id="'+i+'">'+t('planRemove')+'</button></span></div>';});
+  h+='<button type="button" class="ghost" data-act="plan-add">'+t('planAdd')+'</button> '+
+  '<button type="submit">'+t('plansSave')+'</button></form></div>';
+  return h;}
+function paySettingsHtml(){var shop=(S.panel&&S.panel.shop)||{};
+  var on=function(v){return v!==false;};
+  var h='<div class="card"><h2>'+t('paySettings')+'</h2><form data-form="pay-settings"><div class="row">'+
+  '<span><label for="pay-card">'+t('payCard')+'</label><select id="pay-card"><option value="1"'+(on(shop.pay_card)?' selected':'')+'>'+t('active')+'</option><option value="0"'+(!on(shop.pay_card)?' selected':'')+'>'+t('paused')+'</option></select></span>'+
+  '<span><label for="pay-wallet">'+t('payWallet')+'</label><select id="pay-wallet"><option value="1"'+(on(shop.pay_wallet)?' selected':'')+'>'+t('active')+'</option><option value="0"'+(!on(shop.pay_wallet)?' selected':'')+'>'+t('paused')+'</option></select></span>'+
+  '<span><label for="pay-min">'+t('minChargeBot')+'</label><input id="pay-min" type="number" min="0" value="'+esc(shop.min_charge||0)+'"></span></div>'+
+  '<button type="submit">'+t('save')+'</button></form></div>';
+  var gws=(S.panel&&S.panel.gateways)||[];
+  h+='<div class="card"><h2>'+t('gateways')+'</h2>';
+  gws.forEach(function(g){
+    h+='<form data-form="gateway" data-id="'+esc(g.id)+'" style="border-bottom:1px solid var(--line);padding:8px 0">'+
+    '<b>'+esc(S.lang==='fa'?(g.label_fa||g.id):(g.label_en||g.id))+'</b> '+
+    '<span class="tag '+(g.configured?'on':'warn')+'">'+(g.configured?t('gwConfigured'):t('gwNotConfigured'))+'</span>'+
+    '<div class="row"><span><label for="gw-en-'+esc(g.id)+'">'+t('planEnabled')+'</label><select id="gw-en-'+esc(g.id)+'">'+
+    '<option value="1"'+(g.enabled?' selected':'')+'>'+t('active')+'</option><option value="0"'+(!g.enabled?' selected':'')+'>'+t('paused')+'</option></select></span>';
+    (g.fields||[]).forEach(function(f){
+      h+='<span><label for="gw-'+esc(g.id)+'-'+esc(f.name)+'">'+esc(S.lang==='fa'?(f.label_fa||f.name):(f.label_en||f.name))+(f.has_value?' ✓':'')+'</label>'+
+      '<input id="gw-'+esc(g.id)+'-'+esc(f.name)+'" dir="ltr" autocomplete="off" '+(f.secret?'type="password"':'')+' value="'+esc(f.value||'')+'"></span>';});
+    h+='</div>'+(g.webhook_url?'<div class="muted">'+t('webhookUrl')+':</div><code>'+esc(g.webhook_url)+'</code>':'')+
+    '<button type="submit" class="ghost">'+t('gwSave')+'</button></form>';});
   return h+'</div>';}
+function panelOrdersHtml(){var orders=(S.panel&&S.panel.orders)||[];
+  var h='<div class="card"><h2>'+t('orders')+'</h2>'+
+  '<button type="button" class="ghost" data-act="export-csv">'+t('exportCsv')+'</button>';
+  if(!orders.length)return h+'<div class="muted">'+t('noOrders')+'</div></div>';
+  h+='<div class="scroll"><table><thead><tr><th>'+t('date')+'</th><th>'+t('orderKind')+'</th><th>'+t('orderStatus')+'</th><th>'+t('price')+'</th><th>'+t('buyer')+'</th><th></th></tr></thead><tbody>'+
+  orders.map(function(o){var pend=o.status==='pending';
+    return '<tr><td>'+dateStr(o.created_at)+'</td><td dir="ltr">'+esc(o.kind||'')+'</td><td dir="ltr">'+esc(o.status||'')+'</td>'+
+    '<td>'+num(o.price||0)+' '+t('toman')+'</td><td dir="ltr">'+esc(o.username||o.telegram_user_id||'')+'</td><td>'+
+    (o.has_receipt?'<button type="button" class="ghost" data-act="receipt" data-id="'+esc(o.id)+'">'+t('receipt')+'</button>':'')+
+    (pend?'<button type="button" class="ghost" data-act="order-decide" data-id="'+esc(o.id)+'" data-v="approve">'+t('approveOrder')+'</button>'+
+    '<button type="button" class="ghost danger" data-act="order-decide" data-id="'+esc(o.id)+'" data-v="reject">'+t('rejectOrder')+'</button>':'')+
+    '</td></tr>';}).join('')+'</tbody></table></div></div>';
+  return h;}
+function ticketsHtml(){var tickets=(S.panel&&S.panel.tickets)||[];
+  var h='<div class="card"><h2>'+t('tickets')+'</h2>';
+  if(!tickets.length)return h+'<div class="muted">'+t('noTickets')+'</div></div>';
+  tickets.forEach(function(tk){
+    var label=tk.status==='open'?t('ticketOpen'):tk.status==='answered'?t('ticketAnswered'):t('ticketClosed');
+    h+='<div style="border-bottom:1px solid var(--line);padding:8px 0"><b>#'+num(tk.id)+'</b> '+
+    '<span class="tag '+(tk.status==='closed'?'off':'warn')+'">'+label+'</span> <span dir="ltr">'+esc(tk.username||tk.telegram_user_id||'')+'</span>'+
+    '<div class="muted">'+dateStr(tk.updated_at)+'</div>'+
+    (tk.messages||[]).map(function(m){return '<div><span class="muted">'+esc(m.from||'')+':</span> '+esc(m.text||'')+'</div>';}).join('');
+    if(tk.status!=='closed')h+='<form data-form="ticket-reply" data-id="'+esc(tk.id)+'"><div class="row">'+
+      '<span><label for="tk-'+esc(tk.id)+'">'+t('ticketReply')+'</label><input id="tk-'+esc(tk.id)+'" required></span>'+
+      '<span class="shrink"><button type="submit" class="ghost">'+t('ticketReply')+'</button></span>'+
+      '<span class="shrink"><button type="button" class="ghost danger" data-act="ticket-close" data-id="'+esc(tk.id)+'">'+t('ticketClose')+'</button></span></div></form>';
+    h+='</div>';});
+  return h+'</div>';}
+function broadcastHtml(){var shop=(S.panel&&S.panel.shop)||{};var sum=(S.panel&&S.panel.summary)||{};
+  var h='<div class="card"><h2>'+t('broadcast')+'</h2><div class="muted">'+num(sum.broadcast_recipients||0)+' '+t('recipients')+'</div>'+
+  '<form data-form="broadcast"><label for="bc-text">'+t('broadcastText')+'</label><textarea id="bc-text" required></textarea>'+
+  '<label for="bc-delay">'+t('broadcastDelay')+'</label><input id="bc-delay" type="number" min="0" placeholder="">'+
+  '<button type="submit">'+t('broadcastSend')+'</button></form>';
+  var sched=(shop.scheduled||[]).filter(function(x){return !x.sent_at;});
+  if(sched.length)h+='<h3>'+t('scheduled')+'</h3>'+sched.map(function(x){
+    return '<div class="row"><span>'+esc(x.text||'')+'<div class="muted">'+dateStr(x.send_at)+'</div></span>'+
+    '<span class="shrink"><button type="button" class="ghost danger" data-act="broadcast-cancel" data-id="'+esc(x.id)+'">'+t('broadcastCancel')+'</button></span></div>';}).join('');
+  return h+'</div>';}
+function couponsHtml(){var coupons=(S.panel&&S.panel.coupons)||[];
+  var h='<div class="card"><h2>'+t('coupons')+'</h2>';
+  if(!coupons.length)h+='<div class="muted">'+t('noCoupons')+'</div>';
+  coupons.forEach(function(c){
+    h+='<div class="row" style="border-bottom:1px solid var(--line);padding:6px 0"><span><b dir="ltr">'+esc(c.code)+'</b> '+
+    '<span class="tag '+(c.enabled?'on':'off')+'">'+(c.enabled?t('active'):t('paused'))+'</span>'+
+    '<div class="muted" dir="ltr">'+esc(c.kind)+' · '+num(c.value)+' · '+num(c.used_count||0)+' '+t('usedCount')+'</div></span>'+
+    '<span class="shrink"><button type="button" class="ghost danger" data-act="coupon-delete" data-id="'+esc(c.code)+'">'+t('del')+'</button></span></div>';});
+  h+='<form data-form="coupon"><div class="row">'+
+  '<span><label for="cp-code">'+t('couponCode')+'</label><input id="cp-code" dir="ltr" required></span>'+
+  '<span><label for="cp-kind">'+t('couponKind')+'</label><select id="cp-kind"><option value="percent">'+t('couponPercent')+'</option><option value="fixed">'+t('couponFixed')+'</option><option value="gift">'+t('couponGift')+'</option></select></span>'+
+  '<span><label for="cp-value">'+t('couponValue')+'</label><input id="cp-value" type="number" min="1" required></span>'+
+  '<span><label for="cp-max">'+t('couponMaxUses')+'</label><input id="cp-max" type="number" min="0" value="0"></span></div>'+
+  '<button type="submit">'+t('couponSave')+'</button></form></div>';
+  return h;}
+function botUsersHtml(){var users=(S.panel&&S.panel.users)||[];
+  var h='<div class="card"><h2>'+t('botUsers')+' ('+num(users.length)+')</h2>';
+  if(!users.length)return h+'<div class="muted">'+t('noUsers')+'</div></div>';
+  h+='<div class="scroll"><table><thead><tr><th>'+t('buyer')+'</th><th>'+t('balance')+'</th><th>'+t('subs')+'</th><th>'+t('spent')+'</th><th></th></tr></thead><tbody>'+
+  users.slice(0,100).map(function(u){
+    return '<tr><td dir="ltr">'+esc(u.username||u.id)+'</td><td>'+num(u.wallet_balance||0)+'</td><td>'+num(u.subs||0)+'</td><td>'+num(u.spent||0)+'</td><td>'+
+    (u.blocked?'<span class="tag off">'+t('blockedTag')+'</span>':'')+
+    '<button type="button" class="ghost" data-act="user-block" data-id="'+esc(u.id)+'" data-v="'+(u.blocked?'0':'1')+'">'+(u.blocked?t('unblock'):t('block'))+'</button>'+
+    '<span class="row"><span><input id="wa-'+esc(u.id)+'" type="number" aria-label="'+t('walletAdjust')+'" placeholder="'+t('walletAdjust')+'"></span>'+
+    '<span class="shrink"><button type="button" class="ghost" data-act="wallet-adjust" data-id="'+esc(u.id)+'">'+t('apply')+'</button></span></span>'+
+    '</td></tr>';}).join('')+'</tbody></table></div></div>';
+  return h;}
+function salesHtml(){var s=S.sales||{};var orders=s.orders||[];
+  var sum=(S.panel&&S.panel.summary)||{};
+  var h='<div class="card"><h2>'+t('botPanel')+'</h2><div class="grid">'+
+  stat(t('bot'),s.bot_enabled?t('botOn'):t('botOff'),s.bot_username?'<span dir="ltr">@'+esc(s.bot_username)+'</span>':'')+
+  stat(t('salesUsers'),num(sum.users!==undefined?sum.users:(s.users||0)),'')+
+  stat(t('pendingOrders'),num(sum.pending||0),'')+
+  stat(t('revenue'),num(sum.revenue||0)+' '+t('toman'),num(sum.approved||0)+' '+t('orders'))+
+  stat(t('openTickets'),num(sum.open_tickets||0),'')+'</div>'+
+  (s.bot_enabled?'':'<p class="muted">'+t('botOff')+'</p><button type="button" class="ghost" data-act="tab" data-tab="settings">'+t('goSettings')+'</button>')+'</div>';
+  if(S.panel)h+=plansHtml()+paySettingsHtml()+panelOrdersHtml()+ticketsHtml()+broadcastHtml()+couponsHtml()+botUsersHtml();
+  return h;}
 function loadAll(){if(!S.token){render();return Promise.resolve();}
-  return Promise.all([api('me'),api('wallet'),api('clients'),api('nodes'),api('settings'),api('sales')]).then(function(rs){
+  return Promise.all([api('me'),api('wallet'),api('clients'),api('nodes'),api('settings'),api('sales'),api('themes'),api('sales-panel')]).then(function(rs){
     if(!rs[0].ok){S.token='';localStorage.removeItem('reseller_token');S.me=null;say(t('badLogin'),true);render();return;}
     S.me=rs[0].data;S.wallet=rs[1].ok?rs[1].data:null;S.clients=rs[2].ok?(rs[2].data.clients||[]):[];S.ipNoPassword=!!(rs[2].ok&&rs[2].data.ip_register_no_password);
-    S.nodes=rs[3].ok?rs[3].data:null;S.settings=rs[4].ok?rs[4].data:null;S.sales=rs[5].ok?rs[5].data:null;
+    S.nodes=rs[3].ok?rs[3].data:null;S.settings=rs[4].ok?rs[4].data:null;S.sales=rs[5].ok?rs[5].data:null;S.themes=rs[6].ok?rs[6].data:null;S.panel=rs[7].ok?rs[7].data:null;S.planDraft=null;
     if(rs.some(function(r){return !r.ok;}))say(t('loadFail'),true);
     render(true);
   }).catch(function(){say(t('netErr'),true);render(true);});}
@@ -578,7 +799,10 @@ document.addEventListener('input',function(e){if(e.target&&e.target.id==='fx-q')
   if(e.target&&e.target.getAttribute&&e.target.getAttribute('data-search')){S.search=e.target.value;
   var pos=e.target.selectionStart;render(true);var q=document.getElementById('q');if(q){q.focus();try{q.setSelectionRange(pos,pos);}catch(_){}}}});
 document.addEventListener('keydown',function(e){if(e.target&&e.target.id==='fx-q'&&e.key==='Enter'){e.preventDefault();}});
-document.addEventListener('change',function(e){if(e.target&&e.target.id==='fx-cat'){fxFilter.cat=e.target.value;fxRefilter();return;}
+document.addEventListener('change',function(e){if(e.target&&e.target.id==='s-logo'){var f=e.target.files[0];if(!f)return;
+  if(f.size>200*1024){say(t('logoHint'),true);render(true);return;}
+  readFileDataURL(f).then(function(d){S.logoData=d;S.logoRemove=false;say(t('logoPending'));render(true);});return;}
+  if(e.target&&e.target.id==='fx-cat'){fxFilter.cat=e.target.value;fxRefilter();return;}
   if(e.target&&e.target.getAttribute&&(e.target.getAttribute('data-fx')||e.target.getAttribute('data-rx')))fxPreviewUpdate();});
 document.addEventListener('submit',function(e){var f=e.target;if(!f.getAttribute||!f.getAttribute('data-form'))return;e.preventDefault();
   var kind=f.getAttribute('data-form'),id=f.getAttribute('data-id')||'';S.busy=true;
@@ -621,7 +845,54 @@ document.addEventListener('submit',function(e){var f=e.target;if(!f.getAttribute
       b.sub_theme_mode=val('s-mode');b.sub_theme_id=val('s-theme');}
     var tok=document.getElementById('s-token').value.trim();if(tok)b.bot_token=tok;
     if(document.getElementById('s-cleartoken').checked)b.clear_bot_token=true;
-    done(api('settings',{method:'PUT',body:JSON.stringify(b)}).then(function(r){return after(r,t('saved'));}));}
+    if(S.logoData)b.sub_logo_data=S.logoData;
+    if(S.logoRemove)b.sub_logo_remove=true;
+    done(api('settings',{method:'PUT',body:JSON.stringify(b)}).then(function(r){if(r.ok){S.logoData=undefined;S.logoRemove=false;}return after(r,t('saved'));}));}
+  else if(kind==='password'){done(api('password',{method:'POST',body:JSON.stringify({
+    current_password:document.getElementById('pw-cur').value,
+    new_password:document.getElementById('pw-new').value})}).then(function(r){return after(r,t('passwordChanged'));}));}
+  else if(kind==='wallet-charge'){var method=val('ch-method');var amount=numVal('ch-amount');
+    var send=function(receipt){var body={method:method,amount:amount};
+      if(method==='card')body.receipt_data=receipt||'';
+      if(method==='online')body.gateway_id=val('ch-gateway');
+      return api('wallet/charge',{method:'POST',body:JSON.stringify(body)}).then(function(r){
+        if(r.ok&&r.data.pay_url){say(t('done'));window.location.href=r.data.pay_url;return;}
+        return after(r,t('chargePending'));});};
+    if(method==='card'){var file=document.getElementById('ch-receipt').files[0];
+      if(!file){say(t('chargeReceipt'),true);S.busy=false;render(true);return;}
+      if(file.size>600*1024){say(t('chargeReceipt'),true);S.busy=false;render(true);return;}
+      done(readFileDataURL(file).then(send));}
+    else done(send(''));}
+  else if(kind==='theme-import'){var tfile=document.getElementById('th-file').files[0];
+    var sendTheme=function(content){return api('themes',{method:'POST',body:JSON.stringify({
+      action:'import',name:val('th-name'),content:content})}).then(function(r){return after(r,t('themeImported'));} );};
+    if(tfile)done(tfile.text().then(sendTheme));
+    else done(sendTheme(val('th-css')));}
+  else if(kind==='plans'){var plans=planDraft().map(function(pl,i){var out=JSON.parse(JSON.stringify(pl));
+      out.name=val('pl-name-'+i);out.label_fa=out.name;out.days=numVal('pl-days-'+i);
+      out.months=numVal('pl-months-'+i);out.traffic_gb=numVal('pl-gb-'+i);
+      out.price=numVal('pl-price-'+i);out.enabled=val('pl-en-'+i)==='1';
+      if(!out.id)out.id='plan-'+Date.now()+'-'+i;
+      if(!out.profile_plan)out.profile_plan='gaming';
+      return out;});
+    done(panelAction('save_plans',{plans:plans}));}
+  else if(kind==='pay-settings'){var shop=JSON.parse(JSON.stringify((S.panel&&S.panel.shop)||{}));
+    shop.pay_card=val('pay-card')==='1';shop.pay_wallet=val('pay-wallet')==='1';
+    shop.min_charge=numVal('pay-min');delete shop.gateways;
+    done(panelAction('save_shop',shop));}
+  else if(kind==='gateway'){var gws=(S.panel&&S.panel.gateways)||[];
+    var g=gws.filter(function(x){return x.id===id;})[0]||{fields:[]};
+    var fields={};(g.fields||[]).forEach(function(f){
+      var el=document.getElementById('gw-'+id+'-'+f.name);
+      if(el&&el.value.trim()!=='')fields[f.name]=el.value.trim();});
+    done(panelAction('save_gateway',{id:id,enabled:val('gw-en-'+id)==='1',fields:fields}));}
+  else if(kind==='ticket-reply'){done(panelAction('ticket_reply',{id:Number(id),text:val('tk-'+id)}));}
+  else if(kind==='broadcast'){var delay=val('bc-delay');
+    if(delay==='')done(panelAction('broadcast_send',{audience:'all',text:val('bc-text')},t('broadcastQueued')));
+    else done(panelAction('broadcast_schedule',{audience:'all',text:val('bc-text'),delay_hours:Number(delay)||0}));}
+  else if(kind==='coupon'){done(panelAction('coupon_save',{code:val('cp-code'),kind:val('cp-kind'),
+    value:numVal('cp-value'),max_uses:numVal('cp-max'),enabled:true}));}
+
 });
 document.addEventListener('click',function(e){var b=e.target.closest?e.target.closest('[data-act]'):null;if(!b||b.disabled)return;
   var act=b.getAttribute('data-act'),id=b.getAttribute('data-id')||'',v=b.getAttribute('data-v')||'';
@@ -656,6 +927,27 @@ document.addEventListener('click',function(e){var b=e.target.closest?e.target.cl
     {method:'POST',body:JSON.stringify({action:'reinstall',new_token:v==='1'})}).then(function(r){after(r);});}
   else if(act==='del-gw'){if(confirm(t('delGwQ')))api('nodes/gateways/'+encodeURIComponent(id),{method:'DELETE'}).then(function(r){after(r);});}
   else if(act==='del-logical'){if(confirm(t('delNodeQ')))api('nodes/logical/'+encodeURIComponent(id),{method:'DELETE'}).then(function(r){after(r);});}
+  else if(act==='logo-remove'){S.logoRemove=true;S.logoData=undefined;say(t('logoRemove'));render(true);}
+  else if(act==='domain-check'){api('domain/check',{method:'POST',body:'{}'}).then(function(r){after(r,t('domainChecked'));});}
+  else if(act==='theme-activate'){api('themes',{method:'POST',body:JSON.stringify({action:'activate',id:id})}).then(function(r){after(r);});}
+  else if(act==='theme-delete'){if(confirm(t('themeDelete')+'?'))api('themes',{method:'POST',body:JSON.stringify({action:'delete',id:id})}).then(function(r){after(r);});}
+  else if(act==='theme-export'){api('themes',{method:'POST',body:JSON.stringify({action:'export',id:id})}).then(function(r){
+    if(!r.ok){say(errText(r),true);render(true);return;}
+    var blob=new Blob([r.data.css||''],{type:'text/css'});var a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);a.download=(r.data.name||id)+'.css';document.body.appendChild(a);a.click();a.remove();
+    setTimeout(function(){URL.revokeObjectURL(a.href);},4000);});}
+  else if(act==='plan-add'){var plans=planDraft();plans.push({id:'',name:'',days:30,months:0,traffic_gb:0,price:0,enabled:true,profile_plan:'gaming'});render(true);}
+  else if(act==='plan-remove'){var plans2=planDraft();plans2.splice(Number(id),1);render(true);}
+  else if(act==='order-decide'){panelAction('order_decide',{id:id,action:v});}
+  else if(act==='receipt'){downloadAuthed('sales-panel/receipt?order='+encodeURIComponent(id),'');}
+  else if(act==='export-csv'){downloadAuthed('sales-panel/export.csv','sales-orders.csv');}
+  else if(act==='ticket-close'){panelAction('ticket_close',{id:Number(id)});}
+  else if(act==='broadcast-cancel'){panelAction('broadcast_cancel',{id:id});}
+  else if(act==='coupon-delete'){if(confirm(t('del')+'?'))panelAction('coupon_delete',{code:id});}
+  else if(act==='user-block'){panelAction('user_block',{user_id:Number(id),blocked:v==='1'});}
+  else if(act==='wallet-adjust'){var delta=Number((document.getElementById('wa-'+id)||{}).value)||0;
+    if(!delta){say(t('walletAdjust'),true);render(true);return;}
+    panelAction('wallet_adjust',{user_id:Number(id),delta:delta});}
   else if(act==='check-domain'){var d=val('s-domain').toLowerCase();var out=document.getElementById('domain-result');
     var valid=/^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(d);
     if(!valid){out.textContent=t('domainBad');out.className='err';return;}

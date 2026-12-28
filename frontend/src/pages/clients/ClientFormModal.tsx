@@ -25,6 +25,7 @@ interface FormValues {
   enabled: boolean
   uuid: string
   node_id: string
+  max_clients: number
 }
 
 const QUICK_DAYS = [7, 30, 90, 180, 365]
@@ -52,9 +53,9 @@ const expiryForDays = (days: number) => toLocalInput(new Date(Date.now() + days 
 // exact expiry, reset cycle, custom policies, note, UUID, secret and traffic
 // reset live under "Advanced". The quick-duration control only rewrites the
 // exact-expiry field when the admin actually picks a duration, so editing a
-// user without touching it never moves their expiry. There is no per-user IP
-// limit in the model (only the registered-IP list), so the IP field is the
-// optional initial/registered address, not a cap.
+// user without touching it never moves their expiry. The device cap
+// (max_clients, round 34 host parity) bounds how many IPs may bind at
+// once; the IP field is the optional initial/registered address.
 export default function ClientFormModal({ open, client, onClose, onCreated, allowedPlans = [] }: { open: boolean; client: ClientRow | null; onClose: () => void; onCreated: (c: ClientRow) => void; allowedPlans?: string[] }) {
   const { t, i18n } = useTranslation()
   const { message, modal } = App.useApp()
@@ -126,6 +127,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
       enabled: client?.enabled ?? true,
       uuid: client?.uuid ?? '',
       node_id: client?.node_id || 'default-internal-node',
+      max_clients: Math.max(1, client?.max_clients || 1),
     })
   }, [open, client, form])
 
@@ -152,6 +154,7 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
         traffic_reset_cycle: v.cycle ?? '',
         custom_policies: v.game_downloads ? [...selectedPolicies, GAME_DOWNLOADS_POLICY] : selectedPolicies,
         profile_plan: 'gaming',
+        max_clients: Math.min(100, Math.max(1, Math.round(v.max_clients || 1))),
       }
       const exp = fromLocalInput(v.expiry)
       if (!client) {
@@ -268,6 +271,14 @@ export default function ClientFormModal({ open, client, onClose, onCreated, allo
         <Space align="start" style={{ display: 'flex', flexWrap: 'wrap' }} styles={{ item: { flex: '1 1 160px' } }}>
           <Form.Item name="traffic" label={t('clients.fTrafficShort')} extra={t('clients.fTrafficShortHint')}>
             <InputNumber {...localeNumberParserProps} min={0} step={1} style={{ width: '100%' }} placeholder={t('clients.unlimited')} />
+          </Form.Item>
+          <Form.Item
+            name="max_clients"
+            label={i18n.language === 'fa' ? 'تعداد دستگاه' : 'Devices'}
+            extra={i18n.language === 'fa' ? 'حداکثر IP هم‌زمان (۱ تا ۱۰۰)' : 'Max simultaneous IPs (1-100)'}
+            rules={[{ type: 'number', min: 1, max: 100, message: i18n.language === 'fa' ? 'بین ۱ تا ۱۰۰' : 'Between 1 and 100' }]}
+          >
+            <InputNumber {...localeNumberParserProps} min={1} max={100} step={1} style={{ width: '100%' }} />
           </Form.Item>
           <Form.Item name="profile_plan" label={t('clients.fProfile')}>
             <Select

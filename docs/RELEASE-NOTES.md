@@ -1,3 +1,17 @@
+# RMD PANEL v1.0.89
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.89
+
+- **آپدیت پنل هاست دیگر Restart دستی در cPanel نمی‌خواهد**: ری‌استارت و اثبات سلامت نسخهٔ تازه خودکار انجام می‌شود (تریگر LiteSpeed و Passenger، پروب سلامت خود پنل و recycle خودکار worker در صورت نیاز) و اگر سلامت اثبات نشود برگشت خودکار امن انجام می‌شود.
+- **DoH/DoT با تک‌نقطه‌دید پنل نود سالم را خراب اعلام نمی‌کند**: شکست مسیر پنل تا نود و split-horizon resolver هاست «نامشخص» با هشدار صریح و قدم بعدی روشن است؛ ready بر پایهٔ تست داخلی تازهٔ خود نود اعلام می‌شود، نه ادعای بررسی بیرونی موفق. خطای گواهی/TLS/پاسخ نامعتبر همچنان قطعی است.
+- **یکدست‌سازی هاست و سرور**: سقف دستگاه فرم مستر سرور، تغییر رمز و لوگوی نماینده، شارژ کیف پول توسط نماینده، تم‌های مجاز و ایمپورت تم نماینده، تأیید واقعی دامنه و دامنهٔ ورود نماینده، پنل وب ربات نماینده و سطح API عمومی در پنل سرور کامل‌تر شد.
+- **دور سی‌وچهارم ممیزی**: بنر هشدار خطای چک آپدیت روی داشبورد هاست، تست بار هم‌زمان heartbeat و ربات و periodic بدون 503، و اصلاح طبقه‌بندی probe در هر دو پنل.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.89: host panel updates restart and prove health automatically (no manual cPanel Restart), with safe automatic rollback. External DoH/DoT probing no longer condemns a healthy node from the panel's single vantage point: panel-to-node path failures and split-horizon resolver answers are inconclusive with an explicit warning and next step, ready rests on the node's fresh internal probe, and certificate/TLS/invalid answers stay definite. Server/host parity: master device cap, reseller password and logo, reseller wallet charging, reseller theme import/allowlist, real domain verification and reseller login domain, reseller sales-bot web panel, and a wider public API. Round 34 audit: update-check failure banner on the host dashboard and a simultaneous heartbeat/bot/periodic load test with no 503. The node install command is unchanged.
+
 # RMD PANEL v1.0.78
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

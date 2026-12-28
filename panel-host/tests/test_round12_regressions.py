@@ -227,12 +227,16 @@ class UpdateJournalLockTest(Round12Base):
                 ok, message = master._apply_panel_update_locked(
                     self.panel, conn, install_dir=install)
                 self.assertFalse(ok)
-                self.assertIn("Restart", message)
+                # Round 34: automatic restart, never manual.
+                self.assertIn("خودکار", message)
+                self.assertNotIn("Restart کنید", message)
                 ok, message = \
                     master._rollback_panel_update_locked(
                         self.panel, conn, install_dir=install)
                 self.assertFalse(ok)
-                self.assertIn("Restart", message)
+                # Round 34: automatic restart, never manual.
+                self.assertIn("خودکار", message)
+                self.assertNotIn("Restart کنید", message)
         finally:
             conn.close()
 

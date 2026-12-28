@@ -124,8 +124,17 @@ type WebServer struct {
 	webhookWorkerRun bool
 	// salesScope is "" for the master bot or a reseller ID while a
 	// reseller bot pass runs under salesBotMu (sales_shop_panel.go).
-	salesScope   string
-	loginLimiter *service.LoginAttemptTracker
+	salesScope string
+	// Round 34 domain-verification seams + rate limit.
+	domainRecordResolver func(name, rtype string) ([]string, error)
+	domainTLSChecker     func(domain string) bool
+	domainCheckMu        sync.Mutex
+	domainChecks         map[string][]int64
+	// Custom-domain host lookup cache (BuildHandler guard).
+	customDomainMu    sync.Mutex
+	customDomainCache map[string]string
+	customDomainAt    int64
+	loginLimiter      *service.LoginAttemptTracker
 	// reauthLimiter bounds password/TOTP guessing on sensitive
 	// re-auth endpoints (backup, admin management, path regen):
 	// a stolen session must not get unlimited guesses.
@@ -536,6 +545,16 @@ func (ws *WebServer) BuildHandler() http.Handler {
 			return
 		}
 
+		// 0b. Host separation (round 34, host parity): a configured
+		//    reseller login domain serves ONLY the neutral reseller
+		//    surface; the panel domain then refuses that surface;
+		//    a verified reseller custom domain serves only that
+		//    reseller's subscription pages. Admin routes are never
+		//    reachable on either name.
+		if ws.hostGuard(w, r, inner, p) {
+			return
+		}
+
 		// 1. Public root: the Matrix landing page (landing.go). Nothing about the
 		//    panel is linked from here.
 		if p == "/" {
@@ -742,6 +761,12 @@ func (ws *WebServer) subscriberSurface() http.Handler {
 	inner := ws.buildAdminMux()
 	return ws.withSecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := cleanRequestPath(r.URL.Path)
+		// Round 34: the login/custom-domain separation holds on
+		// this listener too (no portal on the wrong name, no
+		// master brand on a reseller's domain).
+		if ws.hostGuard(w, r, inner, p) {
+			return
+		}
 		// The sales-bot webhook also lives here: when the subscription
 		// domain is the customer's public name on its own port, the
 		// webhook URL is built on that origin (see salesBotWebhookURL),
@@ -790,6 +815,23 @@ func (ws *WebServer) BuildDoHHandler() http.Handler {
 	inner := ws.buildAdminMux()
 	return ws.withSecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := cleanRequestPath(r.URL.Path)
+		// Round 34: on the reseller login domain only DoH
+		// answers here; on a reseller's custom domain the
+		// master logo/brand assets never do.
+		if host := landingHostKey(r.Host); host != "" &&
+			p != "/dns-query" && !strings.HasPrefix(p, "/dns-query/") {
+			if login := ws.resellerLoginDomain(); login != "" && host == login {
+				http.NotFound(w, r)
+				return
+			}
+			if ws.customDomainOwner(host) != "" &&
+				!(strings.HasPrefix(p, "/sub/") || strings.HasPrefix(p, "/ip/") ||
+					strings.HasPrefix(p, "/api/sub/") || p == "/css/portal.css" ||
+					p == "/js/portal.js" || strings.HasPrefix(p, "/fonts/")) {
+				http.NotFound(w, r)
+				return
+			}
+		}
 		if p == "/dns-query" || strings.HasPrefix(p, "/dns-query/") ||
 			strings.HasPrefix(p, "/sub/") ||
 			strings.HasPrefix(p, "/ip/") ||
@@ -1039,6 +1081,17 @@ func (ws *WebServer) buildAdminMux() http.Handler {
 	mux.HandleFunc("/api/reseller/nodes/", ws.requireReseller(ws.handleResellerNodes))
 	mux.HandleFunc("/api/reseller/settings", ws.requireReseller(ws.handleResellerSettings))
 	mux.HandleFunc("/api/reseller/sales", ws.requireReseller(ws.handleResellerSales))
+	// Round 34 host parity: own password, own themes, panel-wallet
+	// self-charge, domain verification, and the reseller bot web
+	// panel — every one scoped to the session's reseller.
+	mux.HandleFunc("/api/reseller/password", ws.requireReseller(ws.handleResellerPassword))
+	mux.HandleFunc("/api/reseller/themes", ws.requireReseller(ws.handleResellerThemes))
+	mux.HandleFunc("/api/reseller/wallet/charge", ws.requireReseller(ws.handleResellerWalletCharge))
+	mux.HandleFunc("/api/reseller/domain/check", ws.requireReseller(ws.handleResellerDomainCheck))
+	mux.HandleFunc("/api/reseller/sales-panel", ws.requireReseller(ws.handleResellerSalesPanel))
+	mux.HandleFunc("/api/reseller/sales-panel/export.csv", ws.requireReseller(ws.handleResellerSalesPanelExport))
+	mux.HandleFunc("/api/reseller/sales-panel/receipt", ws.requireReseller(ws.handleResellerSalesPanelReceipt))
+	mux.HandleFunc("/api/settings/reseller-domain", ws.requireAdminOnly(ws.handleResellerDomainSetting))
 	mux.HandleFunc("/api/tls/issue", ws.requireAuth(ws.handleTLSSettings))
 	mux.HandleFunc("/api/tls/acme/status", ws.requireAuth(ws.handleACMEStatus))
 
@@ -1146,9 +1199,11 @@ func (ws *WebServer) withSecurityHeaders(next http.Handler) http.Handler {
 			// plus JSON envelope overhead (round 6: the old 32MiB
 			// cap made larger built archives unrestorable via UI).
 			r.Body = http.MaxBytesReader(w, r.Body, 72<<20)
-		case strings.HasSuffix(path, "/api/sales-panel"):
+		case strings.HasSuffix(path, "/api/sales-panel"),
+			strings.HasSuffix(path, "/api/reseller/sales-panel"):
 			r.Body = http.MaxBytesReader(w, r.Body, maxSalesPanelBody)
-		case strings.HasSuffix(path, "/api/settings/themes"):
+		case strings.HasSuffix(path, "/api/settings/themes"),
+			strings.HasSuffix(path, "/api/reseller/themes"):
 			r.Body = http.MaxBytesReader(w, r.Body, maxThemesBody)
 		default:
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
@@ -1371,6 +1426,7 @@ func (ws *WebServer) Start() error {
 		}
 		holder := ws.certHolder
 		ws.certHolderMu.Unlock()
+		ws.loadExtraDomainCerts()
 		ws.httpServer.TLSConfig = &tls.Config{
 			GetCertificate: holder.GetCertificate,
 			MinVersion:     tls.VersionTLS12,
@@ -2281,6 +2337,11 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 			ProfilePlan       string   `json:"profile_plan"`
 			Note              string   `json:"note"`
 			NodeID            string   `json:"node_id"`
+			// Device cap (round 34, host parity): the master form
+			// sends max_clients; client_limit is the host alias.
+			// Absent = the default single-IP behaviour.
+			MaxClients  *int `json:"max_clients"`
+			ClientLimit *int `json:"client_limit"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
@@ -2302,6 +2363,22 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 		if req.ExpiresAt != nil && !req.ExpiresAt.IsZero() {
 			expiresAt = *req.ExpiresAt
 		}
+		maxClients := 0
+		if req.MaxClients != nil && req.ClientLimit != nil &&
+			*req.MaxClients != *req.ClientLimit {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "max_clients and client_limit disagree")
+			return
+		}
+		if req.MaxClients != nil {
+			maxClients = *req.MaxClients
+		} else if req.ClientLimit != nil {
+			maxClients = *req.ClientLimit
+		}
+		if (req.MaxClients != nil || req.ClientLimit != nil) &&
+			(maxClients < 1 || maxClients > 100) {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "max_clients must be between 1 and 100")
+			return
+		}
 		nodeID := req.NodeID
 		if nodeID == "" {
 			// The user form always sends a node; an omitted one means
@@ -2321,6 +2398,7 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 			TrafficResetCycle: req.TrafficResetCycle,
 			CustomPolicies:    req.CustomPolicies,
 			ProfilePlan:       req.ProfilePlan,
+			MaxClients:        maxClients,
 
 			Note: req.Note,
 		})

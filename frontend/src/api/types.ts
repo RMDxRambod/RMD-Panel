@@ -148,6 +148,7 @@ export interface ClientRow {
   traffic_reset_cycle: string
   quota_exceeded?: boolean
   next_traffic_reset?: string
+  max_clients?: number
 }
 
 export interface ClientsResponse {

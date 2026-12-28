@@ -77,14 +77,15 @@ func TestResellerPortalParityPage(t *testing.T) {
 		t.Fatal("portal page lost the honest no-server status")
 	}
 
-	// Allowlist unchanged: parity rides the existing exact
-	// suffixes only, nothing new is reachable through the portal.
-	for _, suffix := range []string{"login", "me", "wallet", "clients", "nodes", "settings", "sales", "clients/x/renew", "nodes/gateways/x/action"} {
+	// Allowlist exact (round 34 added the reseller's own
+	// password/themes/wallet-charge/domain-check/bot-panel
+	// suffixes; nothing admin-shaped is reachable).
+	for _, suffix := range []string{"login", "me", "wallet", "clients", "nodes", "settings", "sales", "clients/x/renew", "nodes/gateways/x/action", "password", "themes", "wallet/charge", "domain/check", "sales-panel", "sales-panel/export.csv", "sales-panel/receipt"} {
 		if !resellerPortalAPIAllowed(suffix) {
 			t.Fatalf("allowlist lost %q", suffix)
 		}
 	}
-	for _, suffix := range []string{"admin", "settings/bot", "themes", "resellers", "payg/settings", "nodes/../settings"} {
+	for _, suffix := range []string{"admin", "settings/bot", "resellers", "payg/settings", "nodes/../settings", "sales-panel/../settings", "themes/x"} {
 		if resellerPortalAPIAllowed(suffix) {
 			t.Fatalf("allowlist unexpectedly allows %q", suffix)
 		}

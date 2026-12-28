@@ -65,6 +65,7 @@ interface ResellerRow {
   allowed_node_ids?: string[]
   telegram_user_id?: string
   sub_theme_id?: string
+  allowed_theme_ids?: string[]
   sub_locked?: boolean
   neon_color?: string
   expires_at?: number
@@ -1455,6 +1456,21 @@ export function Resellers() {
         '/api/settings/themes',
       ),
   })
+  const resellerDomain = useQuery({
+    queryKey: ['reseller-domain'],
+    queryFn: () => request<{ reseller_domain: string; login_url: string }>('/api/settings/reseller-domain'),
+  })
+  const [domainDraft, setDomainDraft] = useState<string | null>(null)
+  const saveResellerDomain = useMutation({
+    mutationFn: (domain: string) => post('/api/settings/reseller-domain', { reseller_domain: domain }),
+    onSuccess: () => {
+      setDomainDraft(null)
+      void qc.invalidateQueries({ queryKey: ['reseller-domain'] })
+      message.success(L(f, 'دامنهٔ ورود نماینده ذخیره شد', 'Reseller login domain saved'))
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+  const resellerLoginURL = resellerDomain.data?.login_url || `${window.location.origin}/reseller/login`
   const themeOptions = [
     { value: '', label: L(f, 'تم پیش‌فرض پنل', 'Panel default theme') },
     ...(themes.data?.builtin ?? []).map((t) => ({ value: t.id, label: f ? t.name_fa : t.name_en })),
@@ -1538,6 +1554,7 @@ export function Resellers() {
         max_users: maxUsers,
         traffic_cap_gb: values.traffic_cap_gb,
         sub_theme_id: values.sub_theme_id ?? '',
+        allowed_theme_ids: Array.isArray(values.allowed_theme_ids) ? values.allowed_theme_ids : [],
         sub_locked: !!values.sub_locked,
         enabled: values.enabled !== false,
       }
@@ -1704,7 +1721,7 @@ export function Resellers() {
     max_users: r.max_users ?? 0, node_mode: r.node_mode,
     allowed_node_ids: r.allowed_node_ids ?? [], billing_mode: r.wallet?.billing_mode ?? r.billing_mode ?? 'legacy',
     telegram_user_id: r.telegram_user_id,
-    sub_theme_id: r.sub_theme_id ?? '', sub_locked: !!r.sub_locked,
+    sub_theme_id: r.sub_theme_id ?? '', allowed_theme_ids: r.allowed_theme_ids ?? [], sub_locked: !!r.sub_locked,
     neon_color: r.neon_color ?? '',
     traffic_cap_gb: r.traffic_cap_bytes ? r.traffic_cap_bytes / 1024 ** 3 : 0,
     // Manual: the real stored term end + an empty optional
@@ -1851,6 +1868,29 @@ export function Resellers() {
             },
           ]}
         />
+      </Card>
+      <Card title={L(f, 'دامنهٔ ورود نماینده‌ها', 'Reseller login domain')} loading={resellerDomain.isLoading}>
+        {resellerDomain.error && !resellerDomain.data && <LoadError error={resellerDomain.error} onRetry={() => void resellerDomain.refetch()} />}
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          <Typography.Text type="secondary">
+            {L(f, 'نماینده‌ها از این دامنهٔ خنثی وارد پنل خودشان می‌شوند؛ روی این دامنه پنل مدیر باز نمی‌شود و روی دامنهٔ مدیر هم ورود نماینده بسته است. رکورد DNS دامنه را به همین سرور اشاره دهید؛ گواهی HTTPS خودکار صادر می‌شود. خالی = ورود از دامنهٔ همین پنل.',
+              'Resellers sign in on this neutral domain; the admin panel does not open there, and reseller sign-in is closed on the admin domain. Point the domain DNS at this server; the HTTPS certificate is issued automatically. Empty = sign in on this panel domain.')}
+          </Typography.Text>
+          <Space wrap>
+            <Input dir="ltr" placeholder="panel.example.com" style={{ width: 280 }}
+              value={domainDraft ?? resellerDomain.data?.reseller_domain ?? ''}
+              onChange={(e) => setDomainDraft(e.target.value)} />
+            <Button type="primary" loading={saveResellerDomain.isPending}
+              onClick={() => saveResellerDomain.mutate((domainDraft ?? resellerDomain.data?.reseller_domain ?? '').trim())}>
+              {L(f, 'ذخیرهٔ دامنهٔ ورود', 'Save login domain')}
+            </Button>
+          </Space>
+          <Space wrap>
+            <Typography.Text type="secondary">{L(f, 'آدرس ورود نماینده:', 'Reseller login address:')}</Typography.Text>
+            <Typography.Text code dir="ltr" style={{ overflowWrap: 'anywhere' }}>{resellerLoginURL}</Typography.Text>
+            <CopyButton text={resellerLoginURL} label={L(f, 'کپی آدرس ورود', 'Copy login address')} />
+          </Space>
+        </Space>
       </Card>
       <Card title={L(f, 'فروش پنل Pay as you go', 'Pay-as-you-go panel sales')} loading={data.isLoading}>
         {data.error && !data.data && <LoadError error={data.error} onRetry={() => void data.refetch()} />}
@@ -2076,6 +2116,10 @@ export function Resellers() {
           <Form.Item name="sub_theme_id" label={L(f, 'تم صفحهٔ اشتراک کاربران نماینده', 'Subscription theme for this reseller')}>
             <Select options={themeOptions} />
           </Form.Item>
+          <Form.Item name="allowed_theme_ids" label={L(f, 'تم‌های مجاز نماینده (خالی = بدون محدودیت)', 'Allowed themes for this reseller (empty = unrestricted)')}
+            extra={L(f, 'نماینده فقط این تم‌ها را در پنل خودش می‌بیند و فعال می‌کند؛ تم خودش هم باید در این فهرست باشد.', 'The reseller only sees and activates these themes; their own imported theme must also be listed.')}>
+            <Select mode="multiple" options={themeOptions.filter((t) => t.value !== '')} />
+          </Form.Item>
           <Form.Item name="sub_locked" label={L(f, 'قفل برند/تم (نماینده نتواند عوض کند)', 'Lock brand/theme (reseller cannot change)')} valuePropName="checked"><Switch /></Form.Item>
           <Form.Item name="enabled" label={L(f, 'فعال', 'Enabled')} valuePropName="checked"><Switch /></Form.Item>
         </Form>
@@ -2101,8 +2145,8 @@ export function Resellers() {
             <div>
               <Typography.Text type="secondary">{L(f, 'آدرس ورود نماینده:', 'Reseller login address:')}</Typography.Text>
               <Space wrap>
-                <Typography.Text code dir="ltr" style={{ overflowWrap: 'anywhere' }}>{`${window.location.origin}/reseller/login`}</Typography.Text>
-                <CopyButton text={`${window.location.origin}/reseller/login`} label={L(f, 'کپی آدرس ورود', 'Copy login address')} />
+                <Typography.Text code dir="ltr" style={{ overflowWrap: 'anywhere' }}>{resellerLoginURL}</Typography.Text>
+                <CopyButton text={resellerLoginURL} label={L(f, 'کپی آدرس ورود', 'Copy login address')} />
               </Space>
             </div>
             <div>

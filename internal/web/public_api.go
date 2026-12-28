@@ -238,7 +238,7 @@ func pubPage[T any](items []T, limit, offset int) ([]T, int) {
 // the dashboard twins. Called from buildAdminMux.
 func (ws *WebServer) registerPublicAPI(mux *http.ServeMux) {
 	for _, prefix := range []string{"/api/v1", "/api/v2"} {
-		for _, res := range []string{"nodes", "resellers", "wallet", "orders", "tickets", "plans", "api-keys", "webhooks"} {
+		for _, res := range []string{"nodes", "gateways", "resellers", "wallet", "wallets", "orders", "tickets", "plans", "api-keys", "webhooks"} {
 			mux.HandleFunc(prefix+"/"+res, ws.handlePublicResource)
 			mux.HandleFunc(prefix+"/"+res+"/", ws.handlePublicResource)
 		}
@@ -299,6 +299,10 @@ func (ws *WebServer) dispatchPublic(w http.ResponseWriter, r *http.Request, iden
 	switch parts[0] {
 	case "nodes":
 		ws.pubNodes(w, r, parts)
+	case "gateways":
+		ws.pubGateways(w, r, parts)
+	case "wallets":
+		ws.pubWallets(w, r, ident, parts)
 	case "resellers":
 		ws.pubResellers(w, r, ident, parts)
 	case "wallet":

@@ -32,6 +32,7 @@ interface ImportedTheme {
   name: string
   css: string
   created_at: number
+  owner_reseller_id?: string
 }
 interface ThemesData {
   builtin: BuiltinTheme[]
@@ -282,16 +283,17 @@ export default function Themes() {
               {(themes.data?.imported ?? []).map((t) => (
                 <div key={t.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', minWidth: 0 }}>
                   <b style={{ flex: '1 1 160px', minWidth: 0, overflowWrap: 'anywhere' }}>{t.name}</b>
+                  {t.owner_reseller_id && <Tag color="purple">{L('Reseller theme', 'تم نماینده')}</Tag>}
                   <Button size="small" aria-expanded={previewFor === t.id} onClick={() => setPreviewFor(previewFor === t.id ? null : t.id)}>
                     {L('Preview', 'پیش‌نمایش')}
                   </Button>
                   {themes.data?.active_id === t.id && <Tag color="green">{L('Active', 'فعال')}</Tag>}
-                  <Popconfirm title={L(`Activate theme “${t.name}”? The subscription portal restyles immediately.`, `تم «${t.name}» فعال شود؟ ظاهر پورتال اشتراک همان لحظه عوض می‌شود.`)} okText={L('Activate', 'فعال‌سازی')} cancelText={L('Cancel', 'انصراف')} disabled={themes.data?.active_id === t.id} onConfirm={() => { if (!act.isPending) act.mutate({ action: 'activate', id: t.id }) }}>
-                    <Button size="small" type="primary" loading={act.isPending} disabled={act.isPending || themes.data?.active_id === t.id} aria-label={`${L('Activate', 'فعال‌سازی')}: ${t.name}`}>
+                  <Popconfirm title={L(`Activate theme “${t.name}”? The subscription portal restyles immediately.`, `تم «${t.name}» فعال شود؟ ظاهر پورتال اشتراک همان لحظه عوض می‌شود.`)} okText={L('Activate', 'فعال‌سازی')} cancelText={L('Cancel', 'انصراف')} disabled={themes.data?.active_id === t.id || !!t.owner_reseller_id} onConfirm={() => { if (!act.isPending) act.mutate({ action: 'activate', id: t.id }) }}>
+                    <Button size="small" type="primary" loading={act.isPending} disabled={act.isPending || themes.data?.active_id === t.id || !!t.owner_reseller_id} aria-label={`${L('Activate', 'فعال‌سازی')}: ${t.name}`}>
                       {themes.data?.active_id === t.id ? L('Active', 'فعال') : L('Activate', 'فعال‌سازی')}
                     </Button>
                   </Popconfirm>
-                  <Button size="small" loading={exporting === t.id} disabled={!!exporting} onClick={() => void exportTheme(t.id, t.name)}>
+                  <Button size="small" loading={exporting === t.id} disabled={!!exporting || !!t.owner_reseller_id} onClick={() => void exportTheme(t.id, t.name)}>
                     {L('Export', 'خروجی')}
                   </Button>
                   <Button
@@ -382,7 +384,7 @@ export default function Themes() {
                   options={[
                     { value: '', label: L('Panel default theme', 'تم پیش‌فرض پنل') },
                     ...(themes.data?.builtin ?? []).map((t) => ({ value: t.id, label: fa ? t.name_fa : t.name_en })),
-                    ...(themes.data?.imported ?? []).map((t) => ({ value: t.id, label: t.name })),
+                    ...(themes.data?.imported ?? []).filter((t) => !t.owner_reseller_id || t.owner_reseller_id === r.reseller_id).map((t) => ({ value: t.id, label: t.name })),
                   ]}
                 />
               </div>

@@ -95,24 +95,41 @@ func TestRound28ExternalInconclusiveOnlyDial(t *testing.T) {
 			t.Fatalf("control TLS failure read inconclusive: %+v", p)
 		}
 	})
-	t.Run("doh_dial_control_ok_conclusive", func(t *testing.T) {
+	// Round 34 host-panel parity: node transport failure with
+	// a fully healthy same-port control is the panel-to-node
+	// path, inconclusive -- one vantage point cannot prove
+	// the node port closed to the world.
+	t.Run("doh_dial_control_ok_panel_to_node_inconclusive", func(t *testing.T) {
 		stubProbeLegs(t, dialErr(), nil)
 		p := ProbeTransportsExternal(context.Background(), "dns.node.example", 0, 8443)
-		if p.DoHInconclusive {
-			t.Fatalf("healthy control read inconclusive: %+v", p)
+		if !p.DoHInconclusive || p.DoHOK || !p.DoHNetworkFailure {
+			t.Fatalf("healthy control + node dial failure not panel-to-node inconclusive: %+v", p)
+		}
+		if !strings.Contains(p.Error, "panel-to-node") ||
+			!strings.Contains(p.Error, "provider-firewall") ||
+			!strings.Contains(p.Error, "Next step:") {
+			t.Fatalf("panel-to-node diagnosis missing: %q", p.Error)
 		}
 	})
 }
 
 func TestRound28ExternalCustomPorts(t *testing.T) {
-	t.Run("dot_custom_same_port_control", func(t *testing.T) {
+	t.Run("dot_custom_explicit_inconclusive", func(t *testing.T) {
+		// Round 34: no same-port control exists for a custom
+		// DoT port (dns.google listens only on 853); dialling
+		// it proved nothing and falsely blamed panel egress.
+		// Explicit inconclusive, no control call -- the DoH
+		// rule below, host-panel parity.
 		calls := stubProbeLegs(t, dialErr(), dialErr())
 		p := ProbeTransportsExternal(context.Background(), "dns.node.example", 8853, 0)
 		if !p.DoTInconclusive {
-			t.Fatalf("custom DoT dial+dial not inconclusive: %+v", p)
+			t.Fatalf("custom DoT dial failure not inconclusive: %+v", p)
 		}
-		if len(*calls) != 2 || (*calls)[1].host != "dns.google" || (*calls)[1].port != 8853 {
-			t.Fatalf("control not same-port: %v", *calls)
+		if !strings.Contains(p.Error, "not externally verifiable") {
+			t.Fatalf("custom DoT verdict not explicit: %q", p.Error)
+		}
+		if len(*calls) != 1 {
+			t.Fatalf("control probed for custom DoT port: %v", *calls)
 		}
 	})
 	t.Run("doh_custom_explicit_inconclusive", func(t *testing.T) {

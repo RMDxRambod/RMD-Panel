@@ -33,6 +33,7 @@ const (
 	ScopeWebhooksWrite  = "webhooks:write"
 	ScopeCacheWrite     = "cache:write"
 	ScopePoliciesWrite  = "policies:write"
+	ScopePlansWrite     = "plans:write"
 	ScopeAdmin          = "admin"
 )
 
@@ -40,7 +41,7 @@ var AllScopes = []string{
 	ScopeRead, ScopeClientsWrite, ScopeResellersWrite, ScopeWalletWrite,
 	ScopeOrdersRead, ScopeOrdersWrite, ScopeTicketsRead, ScopeTicketsWrite,
 	ScopeNodesWrite,
-	ScopeWebhooksWrite, ScopeCacheWrite, ScopePoliciesWrite, ScopeAdmin,
+	ScopeWebhooksWrite, ScopeCacheWrite, ScopePoliciesWrite, ScopePlansWrite, ScopeAdmin,
 }
 
 func ValidScope(s string) bool {
@@ -104,7 +105,14 @@ func RequiredScope(method, path string) string {
 	// through ids/segments merely containing "wallet"
 	// (/resellers/wallet, /resellers/{id}/walletx, .../wallet/extra).
 	if resource == "resellers" && !read {
-		if parts := strings.Split(strings.Trim(rest, "/"), "/"); len(parts) == 3 && parts[2] == "wallet" {
+		parts := strings.Split(strings.Trim(rest, "/"), "/")
+		if len(parts) == 3 && parts[2] == "wallet" {
+			return ScopeWalletWrite
+		}
+		// Host-parity aliases (round 34):
+		// /resellers/{id}/wallet/charge|adjust.
+		if len(parts) == 4 && parts[2] == "wallet" &&
+			(parts[3] == "charge" || parts[3] == "adjust") {
 			return ScopeWalletWrite
 		}
 	}
@@ -118,6 +126,8 @@ func RequiredScope(method, path string) string {
 		"webhooks":  ScopeWebhooksWrite,
 		"cache":     ScopeCacheWrite,
 		"policies":  ScopePoliciesWrite,
+		"plans":     ScopePlansWrite,
+		"wallets":   ScopeWalletWrite,
 	}[resource]
 	if read {
 		// Key/webhook management reads stay admin/webhooks-scoped:

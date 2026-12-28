@@ -3,7 +3,7 @@
 # استفاده:
 #   ./rmd-panel.sh start|stop|restart|status|logs|run
 # روی هاست cPanel: restart علاوه بر پروسهٔ ترمینال، Passenger را هم
-# با tmp/restart.txt ری‌استارت می‌کند تا نسخهٔ تازه روی دامنه بالا بیاید.
+# با tmp/restart.txt و لمس passenger_wsgi.py ری‌استارت می‌کند تا نسخهٔ تازه روی دامنه بالا بیاید.
 # این اسکریپت فقط پروسهٔ خودش (pidfile خودش) را مدیریت می‌کند و به
 # پروژه‌ها و ربات‌های دیگر دست نمی‌زند.
 set -uo pipefail
@@ -77,10 +77,13 @@ cmd_stop() {
 
 cmd_restart() {
   cmd_stop
-  # ری‌استارت Passenger روی cPanel تا دامنه نسخهٔ تازه را سرو کند
+  # ری‌استارت روی cPanel تا دامنه نسخهٔ تازه را سرو کند:
+  # Passenger با tmp/restart.txt و LiteSpeed/lswsgi با لمس
+  # فایل شروع (passenger_wsgi.py) ری‌استارت می‌شود؛ هر دو.
   if [ -f "$PANEL_DIR/passenger_wsgi.py" ]; then
     mkdir -p "$PANEL_DIR/tmp" && touch "$PANEL_DIR/tmp/restart.txt"
-    echo "Passenger هم ری‌استارت شد (tmp/restart.txt)."
+    touch "$PANEL_DIR/passenger_wsgi.py"
+    echo "اپ cPanel هم ری‌استارت شد (restart.txt + passenger_wsgi.py)."
   fi
   cmd_start
 }

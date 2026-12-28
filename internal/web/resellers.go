@@ -132,6 +132,7 @@ type resellerView struct {
 	BotGatewaysJSON  string `json:"bot_gateways_json,omitempty"`
 	BotPlansJSON     string `json:"bot_plans_json,omitempty"`
 	HasBotToken      bool   `json:"has_bot_token"`
+	HasSubLogo       bool   `json:"has_sub_logo"`
 	Wallet           any    `json:"wallet,omitempty"`
 	Users            int    `json:"users"`
 	ServiceActive    bool   `json:"service_active"`
@@ -193,7 +194,8 @@ func (ws *WebServer) viewReseller(r *database.Reseller, now int64) resellerView 
 }
 
 func buildResellerView(r *database.Reseller, wallet *database.ResellerWallet, active bool, users int, prices paygSettings) resellerView {
-	v := resellerView{Reseller: *r, HasBotToken: r.BotToken != "", Users: users}
+	v := resellerView{Reseller: *r, HasBotToken: r.BotToken != "",
+		HasSubLogo: r.SubLogoData != "", Users: users}
 	v.PasswordHash, v.BotToken, v.BotWebhookSecret = "", "", ""
 	v.BotGatewaysJSON, v.BotPlansJSON = "", ""
 	if v.AllowedPlans == nil {
@@ -243,7 +245,11 @@ func (ws *WebServer) viewResellers(all []database.Reseller, now int64) []reselle
 			wallet, _ = ws.ensureResellerWallet(r.ID, database.BillingLegacy, now, 0)
 		}
 		active := database.ResellerServiceActive(r, wallet, now)
-		views = append(views, buildResellerView(r, wallet, active, counts[r.ID], prices))
+		view := buildResellerView(r, wallet, active, counts[r.ID], prices)
+		// The logo data URL belongs on the single-record view,
+		// not repeated for every row of the list.
+		view.SubLogoData = ""
+		views = append(views, view)
 	}
 	return views
 }
@@ -462,7 +468,13 @@ type resellerInput struct {
 	// SubThemeID assigns a subscription theme to this reseller
 	// ("" clears back to the panel theme). Pointer: absent = keep.
 	SubThemeID *string `json:"sub_theme_id"`
-	SubLocked  *bool   `json:"sub_locked"`
+	// AssignedThemeID is the host-panel alias of sub_theme_id
+	// (admin-assigned theme); both set differently is refused.
+	AssignedThemeID *string `json:"assigned_theme_id"`
+	// AllowedThemeIDs is the admin theme allowlist (empty = no
+	// restriction). Pointer: absent = keep.
+	AllowedThemeIDs *[]string `json:"allowed_theme_ids"`
+	SubLocked       *bool     `json:"sub_locked"`
 	// IdempotencyKey makes a manual renewal retry-safe (round 17):
 	// the dashboard sends one key per renewal intent (header
 	// Idempotency-Key or this field); a double-click/retry with
@@ -530,10 +542,24 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 	// like updateReseller — a create must not persist a theme id
 	// that does not exist.
 	themeID := ""
+	if in.SubThemeID != nil && in.AssignedThemeID != nil &&
+		strings.TrimSpace(*in.SubThemeID) != strings.TrimSpace(*in.AssignedThemeID) {
+		return nil, fmt.Errorf("sub_theme_id and assigned_theme_id disagree")
+	}
 	if in.SubThemeID != nil {
 		themeID = strings.TrimSpace(*in.SubThemeID)
-		if themeID != "" && !ws.themeExists(themeID) {
-			return nil, fmt.Errorf("تم پیدا نشد")
+	} else if in.AssignedThemeID != nil {
+		themeID = strings.TrimSpace(*in.AssignedThemeID)
+	}
+	if themeID != "" && !ws.themeExists(themeID) {
+		return nil, fmt.Errorf("تم پیدا نشد")
+	}
+	var allowedThemes []string
+	if in.AllowedThemeIDs != nil {
+		var err error
+		allowedThemes, err = ws.normalizeAllowedThemeIDs(nil, *in.AllowedThemeIDs)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if in.MaxUsers < 0 || in.MaxUsers > maxPanelMaxUsers || in.ExpiresAt < 0 ||
@@ -610,8 +636,9 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 		NodeMode:        nodeMode, AllowedNodeIDs: in.AllowedNodeIDs,
 		TelegramUserID: strings.TrimSpace(in.TelegramUserID),
 		SubThemeMode:   "dark", CreatedAt: now, UpdatedAt: now,
-		SubThemeID: themeID,
-		SubLocked:  in.SubLocked != nil && *in.SubLocked,
+		SubThemeID: themeID, SubThemeAssigned: themeID != "",
+		AllowedThemeIDs: allowedThemes,
+		SubLocked:       in.SubLocked != nil && *in.SubLocked,
 	}
 	if in.TrafficCapGB > 0 {
 		reseller.TrafficCapBytes = trafficGBToBytes(in.TrafficCapGB)
@@ -832,9 +859,26 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 			return fmt.Errorf("حالت صورتحساب نامعتبر است؛ نوع پنل Pay as you go یا دستی است")
 		}
 	}
-	if in.SubThemeID != nil {
-		if themeID := strings.TrimSpace(*in.SubThemeID); themeID != "" && !ws.themeExists(themeID) {
+	if in.SubThemeID != nil && in.AssignedThemeID != nil &&
+		strings.TrimSpace(*in.SubThemeID) != strings.TrimSpace(*in.AssignedThemeID) {
+		return fmt.Errorf("sub_theme_id and assigned_theme_id disagree")
+	}
+	assignedTheme := in.SubThemeID
+	if assignedTheme == nil {
+		assignedTheme = in.AssignedThemeID
+	}
+	if assignedTheme != nil {
+		if themeID := strings.TrimSpace(*assignedTheme); themeID != "" &&
+			!ws.themeValidForReseller(reseller, themeID) {
 			return fmt.Errorf("تم پیدا نشد")
+		}
+	}
+	var allowedThemes []string
+	if in.AllowedThemeIDs != nil {
+		var err error
+		allowedThemes, err = ws.normalizeAllowedThemeIDs(reseller, *in.AllowedThemeIDs)
+		if err != nil {
+			return err
 		}
 	}
 	if (has("max_users") && (in.MaxUsers < 0 || in.MaxUsers > maxPanelMaxUsers)) ||
@@ -968,8 +1012,12 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 	if has("telegram_user_id") {
 		reseller.TelegramUserID = strings.TrimSpace(in.TelegramUserID)
 	}
-	if in.SubThemeID != nil {
-		reseller.SubThemeID = strings.TrimSpace(*in.SubThemeID)
+	if assignedTheme != nil {
+		reseller.SubThemeID = strings.TrimSpace(*assignedTheme)
+		reseller.SubThemeAssigned = reseller.SubThemeID != ""
+	}
+	if in.AllowedThemeIDs != nil {
+		reseller.AllowedThemeIDs = allowedThemes
 	}
 	if in.SubLocked != nil {
 		reseller.SubLocked = *in.SubLocked
@@ -1642,6 +1690,7 @@ func (ws *WebServer) handleResellerWallet(w http.ResponseWriter, r *http.Request
 	}
 	page["wallet"] = walletView(wallet, ws.loadPaygSettings())
 	page["service_active"] = active
+	page["charge"] = ws.walletChargeOptions(reseller)
 	writeJSON(w, http.StatusOK, page)
 }
 
@@ -2162,7 +2211,7 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 		// Present-map semantics: an omitted field keeps its stored
 		// value (traffic limit and note were silently cleared by
 		// the old full-form edit); an explicit zero/empty clears.
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 512<<10))
 		if err != nil {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 			return
@@ -2373,6 +2422,8 @@ type resellerSettingsInput struct {
 	SubThemeMode       string            `json:"sub_theme_mode"`
 	SubBgColor         string            `json:"sub_bg_color"`
 	SubThemeID         string            `json:"sub_theme_id"`
+	SubLogoData        string            `json:"sub_logo_data"`
+	SubLogoRemove      bool              `json:"sub_logo_remove"`
 	BotToken           string            `json:"bot_token"`
 	ClearBotToken      bool              `json:"clear_bot_token"`
 	BotEnabled         *bool             `json:"bot_enabled"`
@@ -2439,9 +2490,19 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 		// explicit errors, never a silent success that kept the
 		// old values. Only fields actually sent count as a brand
 		// change attempt, so a bot-only save under lock still works.
-		if present("sub_theme_id") && in.SubThemeID != "" && !ws.themeExists(in.SubThemeID) {
+		if present("sub_theme_id") && in.SubThemeID != "" &&
+			!ws.themeAllowedForReseller(reseller, in.SubThemeID) {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "تم پیدا نشد")
 			return
+		}
+		logoData := ""
+		if present("sub_logo_data") && strings.TrimSpace(in.SubLogoData) != "" {
+			validated, err := validateImageDataURL(in.SubLogoData, maxResellerLogoBytes)
+			if err != nil {
+				httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			logoData = validated
 		}
 		if present("bot_trial_days") {
 			if err := checkDaysCap(in.BotTrialDays); err != nil {
@@ -2465,7 +2526,9 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 					(present("sub_domain") && strings.ToLower(strings.TrimSpace(in.SubDomain)) != reseller.SubDomain) ||
 					(present("sub_theme_mode") && in.SubThemeMode != reseller.SubThemeMode) ||
 					(present("sub_bg_color") && in.SubBgColor != reseller.SubBgColor) ||
-					(present("sub_theme_id") && in.SubThemeID != reseller.SubThemeID)
+					(present("sub_theme_id") && in.SubThemeID != reseller.SubThemeID) ||
+					(logoData != "" && logoData != reseller.SubLogoData) ||
+					(in.SubLogoRemove && reseller.SubLogoData != "")
 			if brandChanged {
 				httpx.WriteJSONError(w, http.StatusForbidden, "برند اشتراک شما توسط مدیر قفل شده است و قابل تغییر نیست")
 				return
@@ -2482,6 +2545,7 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 		normalizedSubDomain := ""
 		subDomainLocked := false
 		if present("sub_domain") && !reseller.SubLocked {
+			ws.releaseExpiredSubDomainClaims(now)
 			subDomainMu.Lock()
 			subDomainLocked = true
 			host, err := ws.validateResellerSubDomain(reseller.ID, in.SubDomain)
@@ -2503,7 +2567,13 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 				reseller.SubSlogan = in.SubSlogan
 			}
 			if present("sub_domain") {
-				reseller.SubDomain = normalizedSubDomain
+				applySubDomainClaim(reseller, normalizedSubDomain, now)
+			}
+			if logoData != "" {
+				reseller.SubLogoData = logoData
+			}
+			if in.SubLogoRemove {
+				reseller.SubLogoData = ""
 			}
 			if present("sub_theme_mode") {
 				reseller.SubThemeMode = in.SubThemeMode
@@ -2513,6 +2583,7 @@ func (ws *WebServer) handleResellerSettings(w http.ResponseWriter, r *http.Reque
 			}
 			if present("sub_theme_id") {
 				reseller.SubThemeID = in.SubThemeID
+				reseller.SubThemeAssigned = false
 			}
 		}
 		// Round 30 reauth: a token rotation/clear kills the old

@@ -1202,6 +1202,18 @@ func (ws *WebServer) convertManualPanelToPaygLocked(resellerID string, now int64
 // was pointed at the buyer mid-order is a different panel and
 // is refused. A nil result with nil error means: create fresh.
 func (ws *WebServer) resolvePanelOrderTarget(order *salesBotOrder) (*database.Reseller, error) {
+	if order.WebResellerID != "" {
+		// Web-panel charge (round 34): the session reseller is
+		// the target; no Telegram identity is involved.
+		target, err := ws.db.GetReseller(order.WebResellerID)
+		if err != nil || target == nil {
+			return nil, fmt.Errorf("panel not found: the panel this order was placed for no longer exists")
+		}
+		if order.PlanID != "" && order.PlanID != target.ID {
+			return nil, fmt.Errorf("panel moved: order target mismatch")
+		}
+		return target, nil
+	}
 	if order.PlanID != "" {
 		target, err := ws.db.GetReseller(order.PlanID)
 		if err != nil || target == nil {
@@ -1434,11 +1446,12 @@ func (rt *salesBotRuntime) panelDeliveryText(lang string, reseller *database.Res
 	lines := []string{
 		shopText(lang, "🖥 <b>پنل شما آماده است</b>", "🖥 <b>Your panel is ready</b>"), "",
 	}
-	if origin := ws.salesPublicOrigin(); origin != "" {
+	if origin := ws.salesPublicOrigin(); origin != "" || ws.resellerLoginDomain() != "" {
 		// Never hand out the master admin path: resellers sign in
-		// on the neutral reseller surface.
+		// on the neutral reseller surface, on the configured
+		// login domain when one is set (round 34).
 		lines = append(lines, shopText(lang, "آدرس ورود:", "Login address:"),
-			"<code>"+sbEsc(origin+"/reseller/login")+"</code>")
+			"<code>"+sbEsc(ws.resellerLoginURL(origin))+"</code>")
 	}
 	lines = append(lines,
 		fmt.Sprintf("%s: <code>%s</code>", shopText(lang, "نام کاربری", "Username"), sbEsc(reseller.Username)))
@@ -1672,8 +1685,10 @@ func (rt *salesBotRuntime) settlePanelOrder(order *salesBotOrder) error {
 		order.UpdatedAt = rt.now
 		rt.saveState()
 		rt.markEffect("delivery_panel")
-		_ = rt.sendHTML(order.TelegramUserID, rt.panelDeliveryText(lang, reseller, ""),
-			inlineKeyboard(sbMainRow(lang)))
+		if order.TelegramUserID != 0 {
+			_ = rt.sendHTML(order.TelegramUserID, rt.panelDeliveryText(lang, reseller, ""),
+				inlineKeyboard(sbMainRow(lang)))
+		}
 		return nil
 	case "panel", "panel_trial":
 		reseller, password, err := rt.provisionPanel(order, order.Kind == "panel_trial")
