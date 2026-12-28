@@ -291,13 +291,13 @@ func (rt *salesBotRuntime) showSectionEducation(chatID int64, lang, section stri
 		"📚 <b>آموزش استفاده از اشتراک DNS</b>\n\n"+
 			"۱) لینک اشتراک‌تان را باز کنید؛ روی کارت تحویل و در «اشتراک‌های من» هست.\n"+
 			step2FA+
-			"۳) آدرس(های) DNS نمایش‌داده‌شده در لینک را روی کنسول، موبایل یا کامپیوترتان تنظیم کنید؛ اگر Secondary نمایش داده نشده، اشتراک تک‌آدرس است و خانهٔ دوم در همهٔ دستگاه‌ها و شبکه‌ها خالی بماند (Primary تکرار نشود). راهنمای هر دستگاه داخل همان لینک آمده است.\n"+
+			"۳) فقط آدرس Primary نمایش‌داده‌شده در لینک را روی کنسول، موبایل، روتر یا برنامهٔ DNS Changer تنظیم کنید و خانهٔ دوم (Secondary/DNS 2) را همیشه خالی بگذارید؛ Primary را در خانهٔ دوم تکرار نکنید. راهنمای هر دستگاه داخل همان لینک آمده است.\n"+
 			"۴) اگر اینترنت یا آی‌پی‌تان عوض شد، دوباره وارد لینک شوید و آی‌پی جدید را ثبت کنید؛ خودکار جای آی‌پی قدیمی می‌نشیند و حذف دستی لازم نیست.\n\n"+
 			"اگر جایی گیر کردید، از بخش پشتیبانی همین ربات پیام بدهید.",
 		"📚 <b>How to use your DNS subscription</b>\n\n"+
 			"1) Open your subscription link; it is on the delivery card and under My subscriptions.\n"+
 			step2EN+
-			"3) Set the DNS address(es) shown in the link on your console, mobile or PC; if no Secondary is shown the subscription is single-address and the second field stays blank on every device and network (do not repeat the Primary). Per-device steps are inside the link.\n"+
+			"3) Set only the Primary address shown in the link on your console, mobile, router or DNS Changer app and always leave the second field (Secondary/DNS 2) blank; do not repeat the Primary in the second field. Per-device steps are inside the link.\n"+
 			"4) If your connection or IP changes, open the link again and register the new IP; it replaces the old IP automatically and no manual delete is needed.\n\n"+
 			"If you get stuck, message support in this bot.")
 	if rt.ws.ownNodeMissing() {

@@ -62,8 +62,9 @@ type AccessConfig struct {
 type fileConfig struct {
 	Server *struct {
 		PublicIP *string `json:"public_ip"`
-		// SecondaryPublicIP: second address of this same server
-		// for a real DNS pair (round 22).
+		// SecondaryPublicIP: legacy internal second listener
+		// address of this same server; never delivered as a
+		// Secondary (single-DNS delivery, second field blank).
 		SecondaryPublicIP *string `json:"secondary_public_ip"`
 		BindHost          *string `json:"bind_host"`
 		WebPort           *int    `json:"web_port"`

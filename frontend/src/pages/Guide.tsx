@@ -59,11 +59,10 @@ export default function Guide() {
   // certificate + running DoT listener (backend private_dns.go).
   const dot = cfg.private_dns_ready ? (cfg.private_dns_hostname ?? '') : ''
   const doh = cfg.doh_url ?? ''
-  // Secondary is the serving node's distinct second IP from
-  // the backend, or empty for honest single-address delivery
-  // (round 22) — never a repeat of the primary, a public
-  // resolver, or another node's address.
-  const ip2 = cfg.dns_secondary && cfg.dns_secondary !== ip ? cfg.dns_secondary : '' 
+  // Single-DNS delivery: the second field is always empty,
+  // whatever a stored/reported second address says — never a
+  // repeat of the Primary (routers reject the duplicate).
+  const ip2 = ''
   const val: Record<Value, string> = { ip, ip2, dot, doh }
   const label: Record<Value, string> = { ip: t('guide.valIp'), ip2: t('guide.valIp2'), dot: t('guide.valDot'), doh: t('guide.valDoh') }
 

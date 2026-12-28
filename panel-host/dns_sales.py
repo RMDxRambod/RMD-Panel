@@ -8728,20 +8728,24 @@ class DnsSalesBot:
                 "SELECT * FROM gateways WHERE enabled=1 AND "
                 "approval_status='approved'").fetchall()
         else:
+            # Assigned nodes (master or shared by the admin)
+            # plus, in own mode, the reseller's own gateways --
+            # the same union reseller_allowed_node_ids uses, so
+            # a sub-reseller on a shared node sees it online.
+            rows = conn.execute(
+                "SELECT g.* FROM gateways g JOIN nodes n "
+                "ON n.gateway_id=g.id JOIN reseller_nodes rn "
+                "ON rn.node_id=n.id WHERE rn.reseller_id=? "
+                "AND g.enabled=1 AND n.enabled=1 AND "
+                "g.approval_status='approved'",
+                (self.scope,)).fetchall()
             reseller = master.get_reseller(conn, self.scope)
-            if reseller and reseller["node_mode"] == "master":
-                rows = conn.execute(
-                    "SELECT g.* FROM gateways g JOIN nodes n "
-                    "ON n.gateway_id=g.id JOIN reseller_nodes rn "
-                    "ON rn.node_id=n.id WHERE rn.reseller_id=? "
-                    "AND g.enabled=1 AND n.enabled=1 AND "
-                    "g.approval_status='approved'",
-                    (self.scope,)).fetchall()
-            else:
-                rows = conn.execute(
+            if reseller and reseller["node_mode"] == "own":
+                rows = list(rows) + conn.execute(
                     "SELECT * FROM gateways WHERE enabled=1 AND "
                     "approval_status='approved' AND "
-                    "owner_reseller_id=?", (self.scope,)).fetchall()
+                    "owner_reseller_id=?",
+                    (self.scope,)).fetchall()
         seen = {}
         for row in rows:
             seen[row["id"]] = row

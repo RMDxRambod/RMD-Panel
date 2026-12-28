@@ -326,9 +326,11 @@ func sanitizeReportedIPs(raw []string, capIPs int) []string {
 		}
 		seen[canon] = true
 		out = append(out, canon)
-		if len(out) >= capIPs {
-			break
-		}
+	}
+	if len(out) > capIPs {
+		// Newest wins, like every other IP-cap trim: the last
+		// registered address is the one the buyer uses now.
+		out = out[len(out)-capIPs:]
 	}
 	return out
 }

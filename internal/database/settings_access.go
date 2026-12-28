@@ -151,28 +151,16 @@ func (s *ServerSettings) GetPublicIP() string {
 	return s.PublicIP
 }
 
-// GetSecondaryPublicIP returns the configured second address
-// of this same server ("" = none configured).
+// GetSecondaryPublicIP returns the legacy internal second
+// listener address of this same server ("" = none configured).
+// It is never a delivered Secondary: single-DNS delivery hands
+// out only the Primary and the second field always stays blank.
 func (s *ServerSettings) GetSecondaryPublicIP() string {
 	if s == nil {
 		return ""
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.SecondaryPublicIP
-}
-
-// AdvertisedSecondaryIP is the second address delivery may use:
-// only while it really serves in this process (round 22).
-func (s *ServerSettings) AdvertisedSecondaryIP() string {
-	if s == nil {
-		return ""
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if !s.SecondaryServing {
-		return ""
-	}
 	return s.SecondaryPublicIP
 }
 

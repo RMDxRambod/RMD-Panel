@@ -1887,8 +1887,8 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/reseller/clients/"), "/")
 	parts := strings.Split(rest, "/")
 	// Exact arity: <id> or <id>/toggle|renew|reset-traffic|
-	// regenerate-register-secret only.
-	if len(parts) > 2 || (len(parts) == 2 && parts[1] != "toggle" && parts[1] != "renew" && parts[1] != "reset-traffic" && parts[1] != "regenerate-register-secret") {
+	// regenerate-register-secret|ips only.
+	if len(parts) > 2 || (len(parts) == 2 && parts[1] != "toggle" && parts[1] != "renew" && parts[1] != "reset-traffic" && parts[1] != "regenerate-register-secret" && parts[1] != "ips") {
 		httpx.WriteJSONError(w, http.StatusNotFound, "not found")
 		return
 	}
@@ -1904,6 +1904,77 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			return
 		}
 		switch parts[1] {
+		case "ips":
+			// Direct manual IP registration for the reseller's
+			// own user (customer report: sub-resellers could not
+			// register an IP in the panel). This is deliberately
+			// NOT the full client edit: that form re-validates
+			// node assignment, plan, traffic allocation and
+			// billing settlement, so an IP-only change dead-ended
+			// on an unrelated cap (a client whose node is no
+			// longer assigned/listed, a legacy traffic cap, a
+			// settle failure) and the buyer stayed unserved.
+			// Here only ownership, address validity, the
+			// cross-tenant duplicate fence and the device cap
+			// apply. A new address appends; at the cap it
+			// replaces the oldest entry, exactly like buyer
+			// registration, so it never dead-ends on a full cap.
+			var in struct {
+				IP string `json:"ip"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil || strings.TrimSpace(in.IP) == "" {
+				httpx.WriteJSONError(w, http.StatusBadRequest, "IP را وارد کنید")
+				return
+			}
+			ips, err := normalizeClientIPs([]string{in.IP}, 1)
+			if err == nil {
+				err = ws.validateManualClientIPs(ips)
+			}
+			if err != nil || len(ips) != 1 {
+				if err == nil {
+					err = errInvalidClientIP
+				}
+				writeMutateClientErr(w, err)
+				return
+			}
+			ip := ips[0]
+			// Same lock order as create/edit: per-reseller cap
+			// lock, then the cross-tenant IP mutex, held across
+			// duplicate-check + save so two resellers claiming
+			// one address cannot both win.
+			unlock := lockResellerCaps(reseller.ID)
+			resellerClientIPMu.Lock()
+			if found, _ := ws.db.IPOwner(ip, client.ID); found {
+				resellerClientIPMu.Unlock()
+				unlock()
+				writeMutateClientErr(w, errDuplicateClientIP)
+				return
+			}
+			updated, err := ws.mutateOwnClient(reseller, client.ID, func(c *database.Client) error {
+				capIPs := c.MaxClients
+				if capIPs < 1 {
+					capIPs = 1
+				}
+				kept := make([]string, 0, capIPs)
+				for _, cur := range c.AllowedIPs {
+					if cur != ip {
+						kept = append(kept, cur)
+					}
+				}
+				kept = append(kept, ip)
+				if len(kept) > capIPs {
+					kept = kept[len(kept)-capIPs:]
+				}
+				c.AllowedIPs = kept
+				return nil
+			})
+			resellerClientIPMu.Unlock()
+			unlock()
+			if err != nil {
+				writeMutateClientErr(w, err)
+				return
+			}
+			client = updated
 		case "toggle":
 			var in struct {
 				Enabled *bool `json:"enabled"`
@@ -2063,11 +2134,17 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			httpx.WriteJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
-		if bumpFailed(w, ws.bumpGatewayForNodeErr(client.NodeID, now)) {
-			return
-		}
+		// Reload the internal engine before the gateway bump:
+		// the mutation is already saved, so even if notifying
+		// an external node fails (answered 500 below), the
+		// built-in DNS engine must serve the new state — an
+		// IP registration in particular must not stay
+		// unapplied locally because a gateway save failed.
 		if ws.clients != nil {
 			ws.clients.Reload()
+		}
+		if bumpFailed(w, ws.bumpGatewayForNodeErr(client.NodeID, now)) {
+			return
 		}
 		fresh, err := ws.db.GetClient(client.ID)
 		if err != nil || fresh == nil {
@@ -2243,11 +2320,14 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 		if err := ws.bumpGatewayForNodeErr(client.NodeID, now); bumpErr == nil {
 			bumpErr = err
 		}
-		if bumpFailed(w, bumpErr) {
-			return
-		}
+		// Internal engine first (see the action tail above):
+		// a failed external bump must not leave the saved
+		// edit — IPs included — unapplied locally.
 		if ws.clients != nil {
 			ws.clients.Reload()
+		}
+		if bumpFailed(w, bumpErr) {
+			return
 		}
 		fresh, err := ws.db.GetClient(client.ID)
 		if err != nil || fresh == nil {

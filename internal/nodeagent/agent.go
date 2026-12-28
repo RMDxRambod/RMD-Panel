@@ -293,9 +293,10 @@ func (a *Agent) ports() map[string]int {
 // publicIPForSelf is the address the SNI relay treats as itself: the
 // shared gateway public IP (the primary connection's confirmed
 // address in the single-panel shape).
-// secondaryPublicIP is the second address panels may deliver as
-// Secondary DNS: only while plain DNS really serves on the
-// configured secondary bind address of this same host.
+// secondaryPublicIP reports the internal second listener
+// address to the panel only while plain DNS really serves on
+// the configured secondary bind address of this same host.
+// Panels never deliver it as Secondary DNS.
 func (a *Agent) secondaryPublicIP() string {
 	if a.cfg == nil || a.cfg.SecondaryBindIP == "" || a.dnsServer == nil {
 		return ""

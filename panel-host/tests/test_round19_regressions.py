@@ -615,8 +615,14 @@ class Round19HostFrontTest(unittest.TestCase):
         self.assertIn("background:#2563eb", html)
         self.assertIn("color:%s" % master.on_accent_color("#2563eb"),
                       html)
-        m = re.search(r'role="alert" style="color:(#[0-9a-f]{6})',
-                      html)
+        # New prominent notice banner: id + role + tabindex/
+        # autofocus, then the clamped error colour in style.
+        m = re.search(
+            r'id="ip-register-notice" role="alert" '
+            r'tabindex="-1" autofocus '
+            r'style="color:(#[0-9a-f]{6});[^"]*'
+            r'border:2px solid #[0-9a-f]{6}',
+            html)
         self.assertIsNotNone(m, html[:400])
         self.assertGreaterEqual(
             _r19_contrast(m.group(1), "#e8eef7"), 4.5)

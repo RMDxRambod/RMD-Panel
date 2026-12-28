@@ -20,19 +20,16 @@ export default function GeneralTab() {
   const qc = useQueryClient()
   const { data: cfg } = useConfig()
   const [ip, setIp] = useState('')
-  const [secondaryIp, setSecondaryIp] = useState('')
   const [doh, setDoh] = useState('')
   const [idle, setIdle] = useState<number | null>(15)
 
   // Seed each field only when its own stored value changes, so saving one card
   // never discards an unsaved edit in another.
   const storedIp = cfg?.server?.public_ip ?? ''
-  const storedSecondaryIp = cfg?.server?.secondary_public_ip ?? ''
   const storedDoh = cfg?.public_doh_url ?? ''
   const storedIdle = Number(cfg?.server?.session_idle_minutes)
-  const dirty = useRef({ ip: false, secondaryIp: false, doh: false, idle: false })
+  const dirty = useRef({ ip: false, doh: false, idle: false })
   useEffect(() => { if (!dirty.current.ip) setIp(storedIp) }, [storedIp])
-  useEffect(() => { if (!dirty.current.secondaryIp) setSecondaryIp(storedSecondaryIp) }, [storedSecondaryIp])
   useEffect(() => { if (!dirty.current.doh) setDoh(storedDoh) }, [storedDoh])
   useEffect(() => { if (!dirty.current.idle) setIdle(Number.isFinite(storedIdle) && storedIdle > 0 ? storedIdle : 15) }, [storedIdle])
 
@@ -42,11 +39,6 @@ export default function GeneralTab() {
   const saveIp = useMutation({
     mutationFn: () => post('/api/settings', { public_ip: ip.trim() }),
     onSuccess: () => { void message.success(t('settings.general.ipSaved')); void refresh() },
-    onError: onErr,
-  })
-  const saveSecondaryIp = useMutation({
-    mutationFn: () => post('/api/settings', { secondary_public_ip: secondaryIp.trim() }),
-    onSuccess: () => { void message.success(t('settings.general.secondarySaved')); void refresh() },
     onError: onErr,
   })
   const saveDoh = useMutation({
@@ -94,7 +86,6 @@ export default function GeneralTab() {
   }
 
   const ipOk = IPV4.test(ip.trim())
-  const secondaryIpOk = secondaryIp.trim() === '' || (IPV4.test(secondaryIp.trim()) && secondaryIp.trim() !== storedIp)
   const adminPath = cfg?.server?.admin_path ?? ADMIN_BASE.slice(1)
 
   return (
@@ -135,17 +126,9 @@ export default function GeneralTab() {
               </Button>
             </Space.Compact>
           </Form.Item>
-          <Form.Item label={t('settings.general.secondaryIp')} help={t('settings.general.secondaryIpHelp')} validateStatus={secondaryIp && !secondaryIpOk ? 'error' : undefined}>
-            <Space.Compact style={{ width: '100%' }}>
-              <Input dir="ltr" value={secondaryIp} onChange={(e) => { dirty.current.secondaryIp = true; setSecondaryIp(e.target.value) }} placeholder="203.0.113.11" />
-              <Button type="primary" loading={saveSecondaryIp.isPending} disabled={!secondaryIpOk || secondaryIp.trim() === storedSecondaryIp} onClick={() => saveSecondaryIp.mutate()}>
-                {t('shared.save')}
-              </Button>
-            </Space.Compact>
-            <Typography.Text type={cfg?.server?.secondary_serving ? 'success' : 'warning'} style={{ fontSize: 12.5 }}>
-              {cfg?.server?.dns_pair_status === 'pair' ? t('settings.general.secondaryServing') : t('settings.general.secondaryNotServing')}
-            </Typography.Text>
-          </Form.Item>
+          <Typography.Text type="secondary" style={{ fontSize: 12.5, display: 'block', marginBottom: 16 }}>
+            {fa ? 'تحویل DNS تک‌آدرس است: فقط Primary داده می‌شود و خانهٔ دوم (Secondary/DNS 2) در روتر، گوشی، کنسول و DNS Changer همیشه خالی می‌ماند؛ Primary در خانهٔ دوم تکرار نشود.' : 'DNS delivery is single-address: only the Primary is handed out and the second field (Secondary/DNS 2) always stays blank on routers, phones, consoles and DNS Changer apps; never repeat the Primary in it.'}
+          </Typography.Text>
           <Form.Item label={t('settings.general.dohUrl')} help={t('settings.general.dohUrlHelp')} style={{ marginBottom: 0 }}>
             <Space.Compact style={{ width: '100%' }}>
               <Input dir="ltr" value={doh} onChange={(e) => { dirty.current.doh = true; setDoh(e.target.value) }} placeholder="https://doh.example.com/dns-query" />

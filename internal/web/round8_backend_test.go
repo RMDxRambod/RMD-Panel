@@ -104,7 +104,9 @@ func TestRound8ReportedIPsSanitized(t *testing.T) {
 	got := sanitizeReportedIPs([]string{
 		" 1.2.3.4 ", "1.2.3.4", "not-an-ip", "", "2001:0db8:0000::1", "5.6.7.8",
 	}, 2)
-	if len(got) != 2 || got[0] != "1.2.3.4" || got[1] != "2001:db8::1" {
+	// Over-cap trims keep the newest addresses: the last
+	// registered/reported address is the buyer's current one.
+	if len(got) != 2 || got[0] != "2001:db8::1" || got[1] != "5.6.7.8" {
 		t.Fatalf("sanitize = %v", got)
 	}
 	if canonicalNodeIP("evil.example.com") != "" || canonicalNodeIP("1.2.3.4") != "1.2.3.4" {

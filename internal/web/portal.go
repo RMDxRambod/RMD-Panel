@@ -497,14 +497,17 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 	}
 
 	ws.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRegister)
-	if !alreadyPresent {
-		// 1.0.43: a portal IP registration must reach the external
-		// node on its next heartbeat. Without this bump the node
-		// snapshot kept the old (often empty) allowed-IP list, so
-		// the subscriber's DNS/relay was refused at the node (or
-		// fell back direct) and per-client usage stayed 0 B in the
-		// panel even though the account looked registered.
-		ws.bumpNodeGateway(client.NodeID)
+	// A portal IP registration must reach the external node on
+	// its next heartbeat: the heartbeat config cache keys on the
+	// gateway config version, so without this bump the node keeps
+	// the old allowed-IP list and refuses the subscriber even
+	// though the panel shows the IP registered. Bump even when
+	// the address was already present — a repeat registration is
+	// the buyer's retry after an earlier bump/node delivery
+	// failed, and skipping it left that failure permanent. A
+	// failed bump is answered as an error, never a false success.
+	if bumpFailed(w, ws.bumpNodeGatewayErr(client.NodeID)) {
+		return
 	}
 	replacedIPs := []string{}
 	for _, old := range prevIPs {
@@ -696,9 +699,9 @@ type portalData struct {
 
 	ClientIP  string
 	ServerDNS string
-	// ServerDNSSecondary is the serving node's distinct second
-	// IP, or "" for honest single-address delivery (round 22) —
-	// never a repeat, another node, or a public resolver.
+	// ServerDNSSecondary is always "": single-DNS delivery
+	// hands out only the Primary and the second field stays
+	// empty on every device/network.
 	ServerDNSSecondary string
 	// Title is the customer's brand line from the subscription settings
 	// ("RMD PANEL" when they never chose one), shown with their uploaded logo.
@@ -1088,7 +1091,10 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 	// 127.0.0.1. Empty primary renders the not-ready state.
 	primary, secondary := ws.dnsPairForClient(client, data.ServerDNS)
 	data.ServerDNS = safeHostDisplay(primary)
-	data.ServerDNSSecondary = safeHostDisplay(secondary)
+	// Single-DNS delivery: the second field is always empty,
+	// whatever a stored/reported second address says.
+	_ = secondary
+	data.ServerDNSSecondary = ""
 
 	// A reseller-owned client NEVER sees master branding — title,
 	// slogan, neon, theme CSS or logo — even when the reseller
@@ -1649,14 +1655,8 @@ const portalPageHTML = `<!DOCTYPE html>
           <span class="copy-card-val">{{.ServerDNS}}</span>
         </button>
 
-        {{- if .ServerDNSSecondary}}
-        <button type="button" class="copy-card" data-copy="{{.ServerDNSSecondary}}" data-copied="{{.T.CopiedSecondary}}">
-          <span class="copy-card-top"><span>Secondary DNS (IPv4):</span><span class="copy-card-tag"><i class="ico ico-clipboard" aria-hidden="true"></i>{{.T.BtnCopy}}</span></span>
-          <span class="copy-card-val">{{.ServerDNSSecondary}}</span>
-        </button>
-        {{- end}}
       </div>
-      {{- if not .ServerDNSSecondary}}<p class="para">{{.T.SingleDNSNote}}</p>{{end}}
+      <p class="para">{{.T.SingleDNSNote}}</p>
       {{- else}}
       <p class="para">{{.T.EndpointsNotReady}}</p>
       {{- end}}
@@ -1723,7 +1723,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            {{if .ServerDNS}}<div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>{{if .ServerDNSSecondary}}Secondary DNS: <b>{{.ServerDNSSecondary}}</b>{{else}}{{.T.SingleDNSShort}}{{end}}</div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
+            {{if .ServerDNS}}<div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>{{.T.SingleDNSShort}}</div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
           </div>
         </details>
 
@@ -1736,7 +1736,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            {{if .ServerDNS}}<div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>{{if .ServerDNSSecondary}}Secondary DNS: <b>{{.ServerDNSSecondary}}</b>{{else}}{{.T.SingleDNSShort}}{{end}}</div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
+            {{if .ServerDNS}}<div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>{{.T.SingleDNSShort}}</div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
           </div>
         </details>
 
@@ -1749,7 +1749,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            {{if .ServerDNS}}<div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>{{if .ServerDNSSecondary}}Secondary DNS: <b>{{.ServerDNSSecondary}}</b>{{else}}{{.T.SingleDNSShort}}{{end}}</div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
+            {{if .ServerDNS}}<div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>{{.T.SingleDNSShort}}</div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
           </div>
         </details>
 
@@ -1762,7 +1762,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            {{if .ServerDNS}}<div class="snippet">Preferred DNS: <b>{{.ServerDNS}}</b><br>{{if .ServerDNSSecondary}}Alternate DNS: <b>{{.ServerDNSSecondary}}</b>{{else}}{{.T.SingleDNSShort}}{{end}}</div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
+            {{if .ServerDNS}}<div class="snippet">Preferred DNS: <b>{{.ServerDNS}}</b><br>{{.T.SingleDNSShort}}</div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
           </div>
         </details>
 
@@ -1797,7 +1797,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            {{if .ServerDNS}}<div class="snippet">DNS 1: <b>{{.ServerDNS}}</b><br>{{if .ServerDNSSecondary}}DNS 2: <b>{{.ServerDNSSecondary}}</b>{{else}}{{.T.SingleDNSShort}}{{end}}</div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
+            {{if .ServerDNS}}<div class="snippet">DNS 1: <b>{{.ServerDNS}}</b><br>{{.T.SingleDNSShort}}</div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
             <p class="para">{{.T.AndroidChangerNote}}</p>
             <p class="para">{{.T.AndroidLeakNote}}</p>
           </div>
@@ -1812,7 +1812,7 @@ const portalPageHTML = `<!DOCTYPE html>
               <li>{{.}}</li>
               {{- end}}
             </ol>
-            {{if .ServerDNS}}<div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>{{if .ServerDNSSecondary}}Secondary DNS: <b>{{.ServerDNSSecondary}}</b>{{else}}{{.T.SingleDNSShort}}{{end}}</div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
+            {{if .ServerDNS}}<div class="snippet">Primary DNS: <b>{{.ServerDNS}}</b><br>{{.T.SingleDNSShort}}</div>{{else}}<div class="snippet">{{.T.EndpointsNotReady}}</div>{{end}}
           </div>
         </details>
 

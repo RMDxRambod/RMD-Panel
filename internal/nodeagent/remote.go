@@ -422,7 +422,7 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 			seenClients[c.ID] = true
 			if len(c.AllowedIPs) > maxIPsPerClient {
 				out.warnings = append(out.warnings, fmt.Sprintf("tenant %s client %s: %d allowed_ips over limit %d; truncated", id, c.ID, len(c.AllowedIPs), maxIPsPerClient))
-				c.AllowedIPs = c.AllowedIPs[:maxIPsPerClient]
+				c.AllowedIPs = c.AllowedIPs[len(c.AllowedIPs)-maxIPsPerClient:]
 			}
 			ips := make([]string, 0, len(c.AllowedIPs))
 			seenIP := map[string]bool{}
@@ -496,7 +496,7 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 			}
 			if c.MaxClients > 0 && len(c.AllowedIPs) > c.MaxClients {
 				out.warnings = append(out.warnings, fmt.Sprintf("tenant %s client %s: %d allowed_ips exceeds max_clients cap %d; truncated", id, c.ID, len(c.AllowedIPs), c.MaxClients))
-				c.AllowedIPs = c.AllowedIPs[:c.MaxClients]
+				c.AllowedIPs = c.AllowedIPs[len(c.AllowedIPs)-c.MaxClients:]
 			}
 			if strings.TrimSpace(c.ProfilePlan) != "" {
 				plan := matcher.NormalizePlan(c.ProfilePlan)

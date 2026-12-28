@@ -113,11 +113,11 @@ type Server struct {
 	dohServingGen atomic.Int64
 	bindHost      string
 	// extraBindHosts are additional plain-DNS addresses of the
-	// SAME host (round 22 secondary address): a second public IP
-	// assigned to this server, bound on UDP+TCP 53 so it can be
-	// delivered as the Secondary DNS on every network. DoT/DoH
-	// and the SNI relay stay on bindHost; proxied answers still
-	// point at the primary public IP.
+	// SAME host (legacy secondary listener): a second public IP
+	// assigned to this server, bound on UDP+TCP 53 internally
+	// only — never delivered as Secondary DNS. DoT/DoH and the
+	// SNI relay stay on bindHost; proxied answers still point
+	// at the primary public IP.
 	extraBindHosts []string
 	extraServers   []*dns.Server
 	extraConns     []net.PacketConn
@@ -345,10 +345,9 @@ func (s *Server) SetExtraBindHosts(hosts ...string) {
 }
 
 // ExtraBindServing reports whether both UDP and TCP plain-DNS
-// listeners are really bound and serving on host. Only then may
-// a panel deliver that address as Secondary DNS; a configured
-// address that is not assigned to this host yet (bind failed)
-// must never be advertised.
+// listeners are really bound and serving on host. This is an
+// internal listener verdict only; the address is never
+// delivered as Secondary DNS.
 func (s *Server) ExtraBindServing(host string) bool {
 	s.extraMu.Lock()
 	defer s.extraMu.Unlock()
@@ -364,10 +363,9 @@ func (s *Server) extraServeDone(host string) {
 }
 
 // startExtraBindHosts binds UDP+TCP plain DNS on each extra
-// address. Best-effort by design: a secondary address that is
-// not assigned to this host yet must not take the primary DNS
-// down with it — it is logged, left unserved, and
-// ExtraBindServing stays false so nothing advertises it.
+// address. Best-effort by design: a secondary listener address
+// that is not assigned to this host yet must not take the
+// primary DNS down with it — it is logged and left unserved.
 func (s *Server) startExtraBindHosts() {
 	s.tlsMu.Lock()
 	hosts := append([]string(nil), s.extraBindHosts...)
@@ -376,13 +374,13 @@ func (s *Server) startExtraBindHosts() {
 		addr := net.JoinHostPort(host, strconv.Itoa(s.port))
 		pc, err := net.ListenPacket("udp", addr)
 		if err != nil {
-			log.Printf("[DNS] Secondary DNS address %s not serving (UDP bind failed): %v", addr, err)
+			log.Printf("[DNS] Secondary listener address %s not serving (UDP bind failed): %v", addr, err)
 			continue
 		}
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			_ = pc.Close()
-			log.Printf("[DNS] Secondary DNS address %s not serving (TCP bind failed): %v", addr, err)
+			log.Printf("[DNS] Secondary listener address %s not serving (TCP bind failed): %v", addr, err)
 			continue
 		}
 		udpSrv := &dns.Server{PacketConn: pc, Handler: s.handler}

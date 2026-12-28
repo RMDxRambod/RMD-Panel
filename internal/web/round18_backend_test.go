@@ -305,7 +305,8 @@ func TestRound18FrontendStatics(t *testing.T) {
 		}
 	}
 	mini := read("sales_miniapp_page.go")
-	if !strings.Contains(mini, "data-copy-dns") || !strings.Contains(mini, "copyPrimary") || !strings.Contains(mini, "copySecondary") {
-		t.Fatal("mini-app copy buttons missing")
+	if !strings.Contains(mini, "data-copy-dns") || !strings.Contains(mini, "copyPrimary") ||
+		strings.Contains(mini, "copySecondary") {
+		t.Fatal("mini-app copy buttons missing or secondary copy returned")
 	}
 }

@@ -142,7 +142,7 @@ termEnd:'پایان مدت پنل',usersCount:'کاربران شما',userCap:'�
 daysLeft:'روز مانده',expired:'منقضی شده',loading:'در حال بارگذاری…',loadFail:'بارگذاری انجام نشد؛ به‌روزرسانی را بزنید.',
 createUser:'ساخت کاربر جدید',name:'نام کاربر',days:'مدت (روز)',gb:'حجم (گیگ؛ ۰ یعنی نامحدود)',devices:'تعداد دستگاه',plan:'پلن',gaming:'گیمینگ',node:'سرور',defaultNode:'پیش‌فرض',note:'یادداشت',
 create:'ساخت کاربر',created:'کاربر ساخته شد؛ لینک اشتراک و رمز ثبت را به خریدار بدهید:',createdNoPassword:'کاربر ساخته شد؛ لینک اشتراک را به خریدار بدهید:',search:'جست‌وجوی کاربر',noUsers:'هنوز کاربری ندارید.',noMatch:'کاربری با این جست‌وجو پیدا نشد.',
-subLink:'لینک اشتراک',noSubDomain:'دامنهٔ اشتراک خودتان تنظیم نشده؛ از تنظیمات دامنه بگذارید تا لینک ساخته شود',regSecret:'رمز ثبت IP',regIps:'ثبت IP (با کاما جدا کنید؛ خالی یعنی بازنشانی)',regIpsCreate:'ثبت IP دستی (اختیاری؛ با کاما جدا کنید)',regIpsHint:'IP عمومی اینترنت مشتری را وارد کنید، نه آدرس داخلی روتر مثل 192.168؛ خالی بگذارید تا خود مشتری از لینک اشتراک ثبت کند.',ipsList:'IPهای ثبت‌شده',copyLink:'کپی لینک',copySecret:'کپی رمز ثبت',copied:'کپی شد',copyFail:'کپی نشد؛ دستی انتخاب و کپی کنید',
+subLink:'لینک اشتراک',noSubDomain:'دامنهٔ اشتراک خودتان تنظیم نشده؛ از تنظیمات دامنه بگذارید تا لینک ساخته شود',regSecret:'رمز ثبت IP',regIps:'ثبت IP (با کاما جدا کنید؛ خالی یعنی بازنشانی)',regIpsCreate:'ثبت IP دستی (اختیاری؛ با کاما جدا کنید)',regIpsHint:'IP عمومی اینترنت مشتری را وارد کنید، نه آدرس داخلی روتر مثل 192.168؛ خالی بگذارید تا خود مشتری از لینک اشتراک ثبت کند.',ipsList:'IPهای ثبت‌شده',addIp:'ثبت IP دستی',addIpHint:'IP عمومی اینترنت خریدار؛ اگر سقف دستگاه پر باشد جای قدیمی‌ترین IP می‌نشیند',copyLink:'کپی لینک',copySecret:'کپی رمز ثبت',copied:'کپی شد',copyFail:'کپی نشد؛ دستی انتخاب و کپی کنید',
 newSecret:'رمز ثبت تازه',newSecretQ:'رمز ثبت تازه ساخته شود؟ رمز قبلی از کار می‌افتد.',edit:'ویرایش',save:'ذخیره',cancel:'انصراف',del:'حذف',delUserQ:'این کاربر حذف شود؟ لینک اشتراکش از کار می‌افتد و بازگشتی ندارد.',
 renew:'تمدید',renewDays:'تمدید (روز)',enable:'فعال‌سازی',disable:'غیرفعال‌سازی',resetTraffic:'صفرکردن مصرف',resetQ:'مصرف این کاربر صفر شود؟',
 editDays:'مدت از امروز (روز؛ خالی یعنی بدون تغییر)',expiry:'انقضا',used:'مصرف',enabledTag:'فعال',disabledTag:'غیرفعال',quotaTag:'حجم تمام شده',ips:'آی‌پی ثبت‌شده',done:'انجام شد',failed:'انجام نشد؛ دوباره تلاش کنید.',
@@ -182,7 +182,7 @@ termEnd:'Panel term ends',usersCount:'Your users',userCap:'User cap',unlimited:'
 daysLeft:'days left',expired:'Expired',loading:'Loading…',loadFail:'Loading failed; press Refresh.',
 createUser:'Create a new user',name:'User name',days:'Duration (days)',gb:'Volume (GB; 0 = unlimited)',devices:'Devices',plan:'Plan',gaming:'Gaming',node:'Server',defaultNode:'Default',note:'Note',
 create:'Create user',created:'User created; give the subscription link and registration secret to the buyer:',createdNoPassword:'User created; give the subscription link to the buyer:',search:'Search users',noUsers:'No users yet.',noMatch:'No user matches this search.',
-subLink:'Subscription link',noSubDomain:'Your subscription domain is not set; set it in Settings to build the link',regSecret:'IP registration password',regIps:'Register IP (comma-separated; empty resets)',regIpsCreate:'Manual IP registration (optional; comma-separated)',regIpsHint:'Enter the buyer public internet IP, not a router/LAN address like 192.168; leave empty for the buyer to register from the subscription link.',ipsList:'Registered IPs',copyLink:'Copy link',copySecret:'Copy secret',copied:'Copied',copyFail:'Copy failed; select and copy manually',
+subLink:'Subscription link',noSubDomain:'Your subscription domain is not set; set it in Settings to build the link',regSecret:'IP registration password',regIps:'Register IP (comma-separated; empty resets)',regIpsCreate:'Manual IP registration (optional; comma-separated)',regIpsHint:'Enter the buyer public internet IP, not a router/LAN address like 192.168; leave empty for the buyer to register from the subscription link.',ipsList:'Registered IPs',addIp:'Register IP manually',addIpHint:'Buyer public internet IP; at the device cap it replaces the oldest IP',copyLink:'Copy link',copySecret:'Copy secret',copied:'Copied',copyFail:'Copy failed; select and copy manually',
 newSecret:'New registration secret',newSecretQ:'Create a new registration secret? The old one stops working.',edit:'Edit',save:'Save',cancel:'Cancel',del:'Delete',delUserQ:'Delete this user? Their subscription link stops working; there is no undo.',
 renew:'Renew',renewDays:'Renew (days)',enable:'Enable',disable:'Disable',resetTraffic:'Reset usage',resetQ:'Reset this user usage to zero?',
 editDays:'Duration from today (days; empty = unchanged)',expiry:'Expiry',used:'Used',enabledTag:'Enabled',disabledTag:'Disabled',quotaTag:'Volume exhausted',ips:'registered IPs',done:'Done',failed:'Failed; try again.',
@@ -275,8 +275,14 @@ function dashHtml(){var r=reseller(),w=walletObj(),st=serverStatus(),cs=S.client
   return h;}
 function planOptions(sel){var plans=(reseller().allowed_plans||['gaming']).filter(function(p){return p==='gaming';});if(!plans.length)plans=['gaming'];
   return plans.map(function(p){return '<option value="'+esc(p)+'"'+(p===sel?' selected':'')+'>'+t('gaming')+'</option>';}).join('');}
-function nodeOptions(sel){return '<option value="">'+t('defaultNode')+'</option>'+nodeList().map(function(n){
-  return '<option value="'+esc(n.id)+'"'+(n.id===sel?' selected':'')+'>'+esc(n.name||n.id)+' — '+(n.online?t('online'):t('offline'))+'</option>';}).join('');}
+function nodeOptions(sel){var ns=nodeList();var h='<option value="">'+t('defaultNode')+'</option>'+ns.map(function(n){
+  return '<option value="'+esc(n.id)+'"'+(n.id===sel?' selected':'')+'>'+esc(n.name||n.id)+' — '+(n.online?t('online'):t('offline'))+'</option>';}).join('');
+  // Keep the client's current node selected even when it is no
+  // longer in the allowed list: without this the select fell
+  // back to "Default", so an IP-only edit silently moved the
+  // user or dead-ended on the node-assignment cap.
+  if(sel&&!ns.some(function(n){return n.id===sel;}))h+='<option value="'+esc(sel)+'" selected>'+esc(sel)+'</option>';
+  return h;}
 function deviceOptions(sel){var h='';for(var i=1;i<=5;i++)h+='<option value="'+i+'"'+(i===sel?' selected':'')+'>'+num(i)+'</option>';return h;}
 function subLink(c){var d=(S.settings&&S.settings.sub_domain)||reseller().sub_domain||'';
   // No own subscription domain: empty link, never location.origin
@@ -298,6 +304,9 @@ function clientCard(c){var link=subLink(c);var exp=c.expires_at?new Date(c.expir
   '<button type="button" class="ghost" data-act="copy" data-v="'+esc(link)+'">'+t('copyLink')+'</button>'
   :'<div class="muted">'+t('subLink')+': '+t('noSubDomain')+'</div>')+
   ((c.allowed_ips||[]).length?'<div class="muted">'+t('ipsList')+': <span dir="ltr">'+esc((c.allowed_ips||[]).join(', '))+'</span></div>':'')+
+  '<div class="row"><span><label for="ip-'+esc(c.id)+'">'+t('addIp')+'</label><input id="ip-'+esc(c.id)+'" dir="ltr" autocomplete="off" placeholder="1.2.3.4"></span>'+
+  '<span class="shrink"><button type="button" class="ghost" data-act="add-ip" data-id="'+esc(c.id)+'">'+t('addIp')+'</button></span></div>'+
+  '<div class="muted">'+t('addIpHint')+'</div>'+
   (S.ipNoPassword?'':'<div class="muted">'+t('regSecret')+':</div><code>'+esc(c.register_secret||'')+'</code>'+
   '<button type="button" class="ghost" data-act="copy" data-v="'+esc(c.register_secret||'')+'">'+t('copySecret')+'</button>'+
   '<button type="button" class="ghost" data-act="regen" data-id="'+esc(c.id)+'">'+t('newSecret')+'</button>')+
@@ -629,6 +638,9 @@ document.addEventListener('click',function(e){var b=e.target.closest?e.target.cl
   else if(act==='toggle'){api('clients/'+encodeURIComponent(id)+'/toggle',{method:'POST',body:JSON.stringify({enabled:v==='1'})}).then(function(r){after(r);});}
   else if(act==='reset-traffic'){if(confirm(t('resetQ')))api('clients/'+encodeURIComponent(id)+'/reset-traffic',{method:'POST',body:'{}'}).then(function(r){after(r);});}
   else if(act==='del-client'){if(confirm(t('delUserQ')))api('clients/'+encodeURIComponent(id),{method:'DELETE'}).then(function(r){if(S.created&&S.created.id===id)S.created=null;after(r);});}
+  else if(act==='add-ip'){var ip=((document.getElementById('ip-'+id)||{}).value||'').trim();
+    if(!ip){say(t('addIp'),true);return;}
+    api('clients/'+encodeURIComponent(id)+'/ips',{method:'POST',body:JSON.stringify({ip:ip})}).then(function(r){after(r);});}
   else if(act==='edit-client'){S.editClient=id;render();}
   else if(act==='edit-gw'){S.editGw=id;render();}
   else if(act==='edit-logical'){S.editLogical=id;render();}

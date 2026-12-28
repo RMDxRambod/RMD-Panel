@@ -4172,14 +4172,12 @@ func (rt *salesBotRuntime) dnsLines(lang string, dnsClient *database.Client) []s
 		seen[label+"\x00"+value] = true
 		out = append(out, label+":", "<code>"+sbEsc(value)+"</code>")
 	}
-	primary, secondary := rt.ws.dnsPairForClient(dnsClient, rt.ws.settings.GetPublicIP())
+	primary, _ := rt.ws.dnsPairForClient(dnsClient, rt.ws.settings.GetPublicIP())
 	if primary != "" {
 		add("Primary DNS", primary)
-		if secondary != "" {
-			add("Secondary DNS", secondary)
-		} else {
-			out = append(out, singleDNSNote(lang))
-		}
+		// Single-DNS: no Secondary line ever; the note says
+		// plainly that the second field stays empty.
+		out = append(out, singleDNSNote(lang))
 	}
 	add("DoH", rt.ws.dohURLForClient(dnsClient))
 	host := rt.ws.resellerSubDomain(dnsClient)

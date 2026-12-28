@@ -23,10 +23,11 @@ type defaultNodeEngine struct {
 	settings *database.ServerSettings
 }
 
-// syncSecondary publishes the honest secondary verdict (round
-// 22): the configured second address is advertised only while
-// plain DNS really serves there — via its own listener, or via
-// the wildcard primary listener when bind_host is wildcard.
+// syncSecondary records the internal second-listener verdict:
+// whether plain DNS really serves on the legacy second address
+// — via its own listener, or via the wildcard primary listener
+// when bind_host is wildcard. It is never advertised/delivered
+// as a Secondary.
 func (e *defaultNodeEngine) syncSecondary() {
 	if e.settings == nil {
 		return

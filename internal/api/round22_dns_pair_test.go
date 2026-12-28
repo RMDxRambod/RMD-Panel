@@ -38,7 +38,7 @@ func TestRound22APIDeliveryPair(t *testing.T) {
 		t.Fatalf("public resolver leaked = %q/%q", p, s)
 	}
 	if apiPairStatus("203.0.113.10", "") != "single" ||
-		apiPairStatus("203.0.113.10", "203.0.113.11") != "pair" ||
+		apiPairStatus("203.0.113.10", "203.0.113.11") != "single" ||
 		apiPairStatus("", "") != "none" {
 		t.Fatal("apiPairStatus wrong")
 	}

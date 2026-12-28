@@ -436,10 +436,12 @@ func (ws *WebServer) SetDNSPublicIPUpdater(update func(string)) {
 // there is no other route that hands it back.
 type serverSettingsView struct {
 	PublicIP string `json:"public_ip"`
-	// SecondaryPublicIP is the configured second address of
-	// this same server (round 22); SecondaryServing is the
-	// live verdict — configured-but-not-serving is never
-	// advertised and needs a restart after assignment.
+	// SecondaryPublicIP/SecondaryServing are kept only as
+	// always-empty compatibility fields: single-DNS delivery
+	// hands out only the Primary and the second field always
+	// stays blank, so no panel output carries a usable
+	// Secondary address (a legacy internal second listener,
+	// if configured outside the panel, is never delivered).
 	SecondaryPublicIP string `json:"secondary_public_ip"`
 	SecondaryServing  bool   `json:"secondary_serving"`
 	DNSPairStatus     string `json:"dns_pair_status"`
@@ -473,8 +475,8 @@ func (ws *WebServer) settingsView() serverSettingsView {
 	}
 	return serverSettingsView{
 		PublicIP:           s.PublicIP,
-		SecondaryPublicIP:  s.SecondaryPublicIP,
-		SecondaryServing:   s.SecondaryServing,
+		SecondaryPublicIP:  "",
+		SecondaryServing:   false,
 		DNSPairStatus:      status,
 		BindHost:           s.BindHost,
 		WebPort:            s.WebPort,
@@ -2892,24 +2894,16 @@ func (ws *WebServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "public_ip must be this server's own IP, not a public DNS resolver")
 			return
 		}
+		// Single-DNS delivery: the panel no longer accepts a
+		// Secondary address at all. An explicit empty value
+		// clears a legacy stored one; a non-empty value is
+		// refused plainly instead of being stored and later
+		// copied into a device's second field.
 		secondaryIP := ""
-		if req.SecondaryPublicIP != nil {
-			secondaryIP = strings.TrimSpace(*req.SecondaryPublicIP)
-			if secondaryIP != "" {
-				if usableNodeIP(secondaryIP) == "" {
-					httpx.WriteJSONError(w, http.StatusBadRequest, "secondary_public_ip must be a second public IPv4 address of this same server, not a public DNS resolver")
-					return
-				}
-				secondaryIP = usableNodeIP(secondaryIP)
-				effectivePrimary := publicIP
-				if effectivePrimary == "" {
-					effectivePrimary = ws.settings.GetPublicIP()
-				}
-				if secondaryIP == usableNodeIP(effectivePrimary) {
-					httpx.WriteJSONError(w, http.StatusBadRequest, "secondary_public_ip must differ from public_ip — a duplicate secondary is rejected by devices and networks")
-					return
-				}
-			}
+		if req.SecondaryPublicIP != nil &&
+			strings.TrimSpace(*req.SecondaryPublicIP) != "" {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "DNS delivery is single-address: only the Primary is handed out and the second field (Secondary/DNS 2) always stays blank; secondary_public_ip is not accepted (send an empty value to clear a legacy one)")
+			return
 		}
 
 		apiBind := strings.TrimSpace(req.APIBind)

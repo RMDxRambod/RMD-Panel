@@ -149,7 +149,7 @@ curl -X POST https://panel.example.com/ADMIN_PATH/api/v2/resellers/RESELLER_ID/w
 - `POST /api/v1/clients/{id}/reset-traffic`
 - `POST /api/v1/clients/{id}/ips` و `DELETE /api/v1/clients/{id}/ips` — ثبت/حذف IP
 
-پاسخ ساخت کاربر شامل لینک اشتراک، DNS اصلی/فرعی، `dns_pair_status` (`pair`|`single`|`none`؛ حالت `single` یعنی فقط یک آدرس وجود دارد، `dns_secondary` خالی است و خانهٔ دوم در همهٔ دستگاه‌ها و شبکه‌ها خالی می‌ماند) و رمز ثبت IP است تا ربات شما همان را به خریدار تحویل دهد.
+پاسخ ساخت کاربر شامل لینک اشتراک، تنها DNS اصلی (Primary)، `dns_secondary` همیشه خالی و `dns_pair_status` (`single`|`none`؛ خانهٔ دوم در روتر، گوشی، کنسول و DNS Changer همیشه خالی می‌ماند و Primary در آن تکرار نمی‌شود) و رمز ثبت IP است تا ربات شما همان را به خریدار تحویل دهد.
 
 ### نودها
 - `GET /api/v1/nodes` — فهرست نودها با آنلاین/آفلاین و مصرف

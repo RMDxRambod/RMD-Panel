@@ -535,8 +535,11 @@ class MiniappJsTest(unittest.TestCase):
             'b.setAttribute("aria-checked",b===el?"true":"false")',
             js)
         # Confirm sheets focus Cancel (data-autofocus), never the
-        # sensitive confirm button.
-        self.assertGreaterEqual(js.count('data-autofocus="1"'), 6)
+        # sensitive confirm button. Five remain: the mini-app IP
+        # delete/reset confirm sheet was removed with the new
+        # registration design (a new IP auto-replaces the oldest;
+        # there is no buyer delete to confirm).
+        self.assertGreaterEqual(js.count('data-autofocus="1"'), 5)
         for match in re.finditer(r"<button[^>]*>", js):
             tag = match.group(0)
             if "confirm" in tag and "onclick" in tag:

@@ -916,10 +916,10 @@ func main() {
 	// port answers /dns-query and the public portal routes, and never the
 	// admin namespace (Mantis v2.1.0 finding #1).
 	dnsServer := dns.NewServer(dnsHandler, tlsConfig, webServer.BuildDoHHandler(), serverSettings.BindHost, dnsSettings.Port, dnsSettings.DoTPort, dnsSettings.DoHPort)
-	// Round 22: a second address of this same server gets its
-	// own plain-DNS listener (best-effort) so delivery can be a
-	// real pair on every network. With a wildcard bind_host the
-	// primary listener already covers it.
+	// A legacy second address of this same server gets its
+	// own plain-DNS listener (best-effort) internally only;
+	// it is never delivered as a Secondary. With a wildcard
+	// bind_host the primary listener already covers it.
 	if sec := serverSettings.GetSecondaryPublicIP(); sec != "" {
 		bind := serverSettings.BindHost
 		if bind != "" && bind != "0.0.0.0" && bind != "::" && bind != sec {

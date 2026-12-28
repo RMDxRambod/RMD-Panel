@@ -96,10 +96,11 @@ curl -X POST https://panel.example.com/ADMIN_PATH/api/v2/resellers/RESELLER_ID/w
   `POST /clients/{id}/renew|toggle|regenerate-uuid|regenerate-secret|reset-traffic`
   (v2: `POST /clients/{id}/actions/{action}`), list pagination `?limit=&offset=`
   (v2 clients: `?limit=&cursor=` → `{items,next_cursor}`),
-  `POST|DELETE /clients/{id}/ips`. Create returns subscription URL, primary/secondary DNS,
-  `dns_pair_status` (`pair`|`single`|`none`; `single` = only one
-  address exists, `dns_secondary` empty, second field stays blank
-  on every device/network) and the IP-registration password.
+  `POST|DELETE /clients/{id}/ips`. Create returns subscription URL, the
+  single Primary DNS, `dns_secondary` (always empty) and
+  `dns_pair_status` (`single`|`none`; the second field always
+  stays blank on every device/network — never repeat the
+  Primary) and the IP-registration password.
 - Nodes: `GET /nodes`, `GET /nodes/{id}` (online state, usage)
 - Resellers: `GET|POST /resellers`, `GET|PUT /resellers/{id}` (incl. assigned theme
   and `max_users`, the per-panel user cap — a non-negative integer, **0 =

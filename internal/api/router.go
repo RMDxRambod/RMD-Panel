@@ -1230,24 +1230,23 @@ type clientWire struct {
 	SubscriptionURL string `json:"subscription_url"`
 	DNSPrimary      string `json:"dns_primary"`
 	DNSSecondary    string `json:"dns_secondary"`
-	// DNSPairStatus: pair | single | none (round 22). "single"
-	// means only one address exists — dns_secondary is empty
-	// and must stay blank on every device/network.
+	// DNSPairStatus: single | none. "single" means only the
+	// Primary is delivered — dns_secondary is always empty and
+	// the second field must stay blank on every device/network.
 	DNSPairStatus string `json:"dns_pair_status"`
 	IPPassword    string `json:"ip_password"`
 	Username      string `json:"username"`
 	ClientLimit   int    `json:"client_limit"`
 }
 
-// apiPairStatus names the honest delivery state (round 22).
+// apiPairStatus names the honest delivery state: "single" (the
+// one delivered address; dns_secondary always empty, second
+// field stays blank) or "none" — never "pair".
 func apiPairStatus(primary, secondary string) string {
 	if primary == "" {
 		return "none"
 	}
-	if secondary == "" || secondary == primary {
-		return "single"
-	}
-	return "pair"
+	return "single"
 }
 
 // apiPublicResolverIPs mirrors internal/web's public-resolver set

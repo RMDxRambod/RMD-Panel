@@ -140,15 +140,15 @@ type ServerSettings struct {
 	mu sync.RWMutex
 
 	PublicIP string `json:"public_ip"`
-	// SecondaryPublicIP is an optional SECOND IPv4 address of
-	// this same server (round 22): plain DNS also serves there
-	// so the built-in node can deliver a real pair on every
-	// network. Empty = single-address delivery, honestly.
+	// SecondaryPublicIP is a legacy optional SECOND IPv4
+	// address of this same server: plain DNS may also serve
+	// there internally, but it is never delivered as a
+	// Secondary. Delivery is always single-address and the
+	// second field always stays blank.
 	SecondaryPublicIP string `json:"secondary_public_ip,omitempty"`
-	// SecondaryServing is runtime-only: true only while the
-	// secondary listener (or the wildcard primary listener)
-	// really serves that address in this process. A configured
-	// but not-yet-serving address is never advertised.
+	// SecondaryServing is runtime-only internal listener
+	// state. It never makes the address a delivered
+	// Secondary.
 	SecondaryServing bool   `json:"-"`
 	BindHost         string `json:"bind_host"`
 	WebPort          int    `json:"web_port"`

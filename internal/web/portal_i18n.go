@@ -133,12 +133,11 @@ type portalText struct {
 	PolicyNone string
 
 	// Endpoints card.
-	CardEndpoints   string
-	HintTapCopy     string
-	CopiedPrimary   string
-	CopiedSecondary string
-	SingleDNSNote   string
-	SingleDNSShort  string
+	CardEndpoints  string
+	HintTapCopy    string
+	CopiedPrimary  string
+	SingleDNSNote  string
+	SingleDNSShort string
 	// EndpointsNotReady replaces the copy cards when no usable
 	// plain-DNS address may be advertised (round 18): an honest
 	// "not ready" instead of 127.0.0.1 or a hostname.
@@ -334,8 +333,7 @@ var portalFa = portalText{
 	CardEndpoints:     "آدرس‌های اختصاصی سرور DNS شما",
 	HintTapCopy:       "روی هر آدرس بزنید تا کپی شود",
 	CopiedPrimary:     "Primary DNS کپی شد!",
-	CopiedSecondary:   "Secondary DNS کپی شد!",
-	SingleDNSNote:     "این اشتراک فعلاً فقط یک آدرس DNS دارد (تک‌آدرس، نه جفت کامل). در همهٔ دستگاه‌ها و شبکه‌ها فقط Primary را وارد کنید و خانهٔ دوم را خالی بگذارید؛ Primary را تکرار نکنید و DNS عمومی یا آدرس دیگری نگذارید. اگر دستگاه یا شبکه‌ای خانهٔ دوم خالی را قبول نمی‌کند، فروشنده/مدیر باید آدرس دوم همان سرور را فعال کند.",
+	SingleDNSNote:     "این اشتراک فقط یک آدرس DNS دارد. در همهٔ دستگاه‌ها و شبکه‌ها (روتر، گوشی، کنسول و برنامهٔ DNS Changer) فقط Primary/DNS 1 را وارد کنید و خانهٔ دوم (Secondary/DNS 2) را همیشه خالی بگذارید؛ Primary را در خانهٔ دوم تکرار نکنید و DNS عمومی یا آدرس دیگری نگذارید. اگر برنامه یا روتر خانهٔ دوم را خودکار با همان آدرس یا DNS عمومی پر کرده است، آن را پاک کنید.",
 	SingleDNSShort:    "Secondary: خالی بگذارید (تک‌آدرس)",
 	EndpointsNotReady: "آدرس DNS هنوز آماده نیست؛ کمی بعد دوباره سر بزنید یا به فروشنده پیام بدهید.",
 
@@ -376,7 +374,7 @@ var portalFa = portalText{
 		"گزینهٔ Set Up Internet Connection را بزنید و نوع اتصال خود (Wi-Fi یا LAN) را انتخاب کنید.",
 		"حالت Custom را انتخاب کنید تا تنظیمات دستی باز شود.",
 		"مقدار IP Address را روی Automatic و DHCP Host Name را روی Do Not Specify بگذارید.",
-		"در DNS Settings گزینهٔ Manual را انتخاب کنید و مقدار(های) زیر را وارد کنید؛ اگر Secondary نمایش داده نشده، خانهٔ دوم را خالی بگذارید و Primary را تکرار نکنید.",
+		"در DNS Settings گزینهٔ Manual را انتخاب کنید و فقط Primary زیر را وارد کنید و خانهٔ دوم (Secondary) را همیشه خالی بگذارید؛ Primary را در خانهٔ دوم تکرار نکنید.",
 		"MTU را روی Automatic و Proxy Server را روی Do Not Use بگذارید و در پایان Test Internet Connection را بزنید.",
 	},
 	XboxTitle: "تنظیم DNS روی Xbox",
@@ -384,30 +382,30 @@ var portalFa = portalText{
 		"دکمهٔ Xbox را بزنید و وارد Settings شوید.",
 		"مسیر General ➔ Network settings ➔ Advanced settings را باز کنید.",
 		"گزینهٔ DNS settings را انتخاب کرده و روی Manual بگذارید.",
-		"مقدار(های) زیر را وارد کنید؛ اگر Secondary نمایش داده نشده، خانهٔ دوم را خالی بگذارید و Primary را تکرار نکنید و ذخیره کنید.",
+		"فقط Primary زیر را وارد کنید و خانهٔ دوم (Secondary) را همیشه خالی بگذارید؛ Primary را در خانهٔ دوم تکرار نکنید و ذخیره کنید.",
 	},
 	SwitchTitle: "تنظیم DNS روی Nintendo Switch",
 	SwitchSteps: []string{
 		"مسیر System Settings ➔ Internet ➔ Internet Settings را باز کنید.",
 		"شبکهٔ وای‌فای متصل را انتخاب کنید و Change Settings را بزنید.",
-		"مقدار DNS Settings را روی Manual بگذارید و مقدار(های) زیر را وارد کنید؛ اگر Secondary نمایش داده نشده، خانهٔ دوم را خالی بگذارید و Primary را تکرار نکنید.",
+		"مقدار DNS Settings را روی Manual بگذارید و فقط Primary زیر را وارد کنید و خانهٔ دوم (Secondary) را همیشه خالی بگذارید؛ Primary را در خانهٔ دوم تکرار نکنید.",
 	},
 	WinTitle: "تنظیم DNS روی ویندوز ۱۰ و ۱۱",
 	WinSteps: []string{
 		"وارد Settings ➔ Network & Internet شوید.",
 		"روی کانکشن فعال (Wi-Fi یا Ethernet) بزنید و در بخش DNS server assignment دکمهٔ Edit را انتخاب کنید.",
 		"حالت را از Automatic به Manual تغییر دهید و کلید IPv4 را روشن کنید.",
-		"مقدار(های) زیر را وارد کنید؛ اگر Secondary نمایش داده نشده، خانهٔ دوم را خالی بگذارید و Primary را تکرار نکنید و Save را بزنید.",
+		"فقط Primary زیر را وارد کنید و خانهٔ دوم (Secondary) را همیشه خالی بگذارید؛ Primary را در خانهٔ دوم تکرار نکنید و Save را بزنید.",
 	},
 	RouterTitle: "تنظیم DNS روی مودم و روتر",
 	RouterSteps: []string{
 		"با مرورگر وارد پنل مودم شوید (معمولاً ۱۹۲.۱۶۸.۱.۱ یا ۱۹۲.۱۶۸.۰.۱).",
 		"به بخش WAN یا Internet یا DHCP بروید و گزینهٔ DNS را از Automatic به Manual/Static تغییر دهید.",
-		"مقدار(های) زیر را وارد کنید؛ اگر Secondary نمایش داده نشده، خانهٔ دوم را خالی بگذارید و Primary را تکرار نکنید، ذخیره کنید و یک بار مودم را ری‌استارت کنید. از این پس همهٔ دستگاه‌های خانه بدون تنظیم جداگانه از این DNS استفاده می‌کنند.",
+		"فقط Primary زیر را وارد کنید و خانهٔ دوم (Secondary) را همیشه خالی بگذارید؛ Primary را در خانهٔ دوم تکرار نکنید، ذخیره کنید و یک بار مودم را ری‌استارت کنید. از این پس همهٔ دستگاه‌های خانه بدون تنظیم جداگانه از این DNS استفاده می‌کنند.",
 	},
 	AppleTitle: "تنظیم DNS روی iOS و macOS",
 	ApplePhone: "آیفون و آیپد: مسیر Settings ➔ Wi-Fi ➔ آیکن (i) کنار نام شبکه ➔ Configure DNS ➔ Manual را باز کنید، " +
-		"همهٔ آدرس‌های قبلی را با Delete پاک کنید و با Add Server آدرس زیر را اضافه کنید.",
+		"همهٔ آدرس‌های قبلی را با Delete پاک کنید و با Add Server فقط همین یک آدرس را اضافه کنید؛ آدرس دومی اضافه نکنید.",
 	AppleMac:        "مک: مسیر System Settings ➔ Network ➔ Details ➔ تب DNS را باز کنید، با دکمهٔ (+) آدرس زیر را اضافه کنید و OK را بزنید.",
 	AndroidTitle:    "تنظیم DNS روی اندروید",
 	AndroidNoDomain: "برای گوشی شما روش دوم را استفاده کنید.",
@@ -432,10 +430,10 @@ var portalFa = portalText{
 	AndroidWifiTitle: "وای‌فای",
 	AndroidWifiSteps: []string{
 		"Private DNS بالا روی وای‌فای هم کار می‌کند و لازم نیست برای هر شبکه جدا تنظیمش کنی.",
-		"اگر Private DNS آماده نیست، برای همان شبکهٔ وای‌فای: Settings ➔ Wi-Fi ➔ نگه‌داشتن نام شبکه ➔ Modify network ➔ Advanced، گزینهٔ IP settings را Static کن و DNS 1 زیر را بنویس؛ DNS 2 فقط اگر نمایش داده شده، وگرنه خالی بماند.",
+		"اگر Private DNS آماده نیست، برای همان شبکهٔ وای‌فای: Settings ➔ Wi-Fi ➔ نگه‌داشتن نام شبکه ➔ Modify network ➔ Advanced، گزینهٔ IP settings را Static کن و DNS 1 زیر را بنویس؛ DNS 2 را همیشه خالی بگذارید و DNS 1 را در آن تکرار نکنید.",
 		"تنظیم DNS وای‌فای فقط روی همان شبکه اثر دارد و با عوض‌کردن شبکه یا روشن‌کردن دیتای سیم‌کارت اعمال نمی‌شود.",
 	},
-	AndroidChangerNote:  "تفاوت DNS Changer و DNS وای‌فای: برنامهٔ DNS Changer یک VPN محلی روی گوشی می‌سازد و روی دیتا و وای‌فای هر دو اثر می‌گذارد، ولی باتری و سرعت را تحت‌تأثیر می‌گذارد و با VPN واقعی تداخل دارد. DNS وای‌فای فقط تنظیم همان شبکه است، برنامه‌ای اجرا نمی‌کند و روی دیتای سیم‌کارت اثری ندارد. Private DNS خود اندروید بدون برنامه و روی هر دو اینترنت کار می‌کند.",
+	AndroidChangerNote:  "تفاوت DNS Changer و DNS وای‌فای: برنامهٔ DNS Changer یک VPN محلی روی گوشی می‌سازد و روی دیتا و وای‌فای هر دو اثر می‌گذارد، ولی باتری و سرعت را تحت‌تأثیر می‌گذارد و با VPN واقعی تداخل دارد. DNS وای‌فای فقط تنظیم همان شبکه است، برنامه‌ای اجرا نمی‌کند و روی دیتای سیم‌کارت اثری ندارد. Private DNS خود اندروید بدون برنامه و روی هر دو اینترنت کار می‌کند. در برنامهٔ DNS Changer فقط DNS 1 را همین آدرس بگذارید و DNS 2 را همیشه خالی بگذارید؛ اگر برنامه DNS 2 را خودکار با همان آدرس یا DNS عمومی پر کرده، پاکش کنید.",
 	AndroidLeakNote:     "سرور نمی‌تواند گوشی را مجبور کند همهٔ ترافیکش از این DNS بگذرد: اگر VPN روشن باشد، مرورگر DNS امن (DoH) خودش را داشته باشد، یا شبکه IPv6 بدهد، بخشی از درخواست‌ها ممکن است از جای دیگری بروند. تست این صفحه فقط آخرین کوئری دیده‌شده را نشان می‌دهد، نه عبور همهٔ ترافیک.",
 	CardDNSTest:         "تست اتصال DNS",
 	BtnDNSTest:          "تست دوباره",
@@ -544,8 +542,7 @@ var portalEn = portalText{
 	CardEndpoints:     "Your dedicated DNS endpoints",
 	HintTapCopy:       "tap any address to copy it",
 	CopiedPrimary:     "Primary DNS copied.",
-	CopiedSecondary:   "Secondary DNS copied.",
-	SingleDNSNote:     "This subscription currently has only one DNS address (single-address, not a full pair). On every device and network enter only the Primary and leave the second field blank; do not repeat the Primary and do not enter a public DNS or any other address. If a device or network will not accept a blank second field, the seller/admin must enable a second address on the same server.",
+	SingleDNSNote:     "This subscription has only one DNS address. On every device and network (router, phone, console and DNS Changer apps) enter only the Primary/DNS 1 and always leave the second field (Secondary/DNS 2) blank; do not repeat the Primary in the second field and do not enter a public DNS or any other address. If an app or router auto-filled the second field with the same address or a public DNS, clear it.",
 	SingleDNSShort:    "Secondary: leave blank (single address)",
 	EndpointsNotReady: "Your DNS address is not ready yet; check back shortly or message your seller.",
 
@@ -586,7 +583,7 @@ var portalEn = portalText{
 		"Choose Set Up Internet Connection and pick how you connect (Wi-Fi or LAN).",
 		"Choose Custom so the manual settings appear.",
 		"Leave IP Address on Automatic and DHCP Host Name on Do Not Specify.",
-		"Under DNS Settings choose Manual and enter the value(s) below; if no Secondary is shown, leave the second field blank and do not repeat the Primary.",
+		"Under DNS Settings choose Manual, enter only the Primary below and always leave the second field (Secondary) blank; do not repeat the Primary in the second field.",
 		"Leave MTU on Automatic and Proxy Server on Do Not Use, then run Test Internet Connection.",
 	},
 	XboxTitle: "Setting the DNS on an Xbox",
@@ -594,30 +591,30 @@ var portalEn = portalText{
 		"Press the Xbox button and open Settings.",
 		"Go to General ➔ Network settings ➔ Advanced settings.",
 		"Open DNS settings and switch it to Manual.",
-		"Enter the value(s) below as the primary (and secondary, only if shown) IPv4 DNS; if no Secondary is shown, leave the second field blank and do not repeat the Primary, then save.",
+		"Enter only the Primary below as the Primary IPv4 DNS and always leave the Secondary IPv4 DNS field blank; do not repeat the Primary in the second field, then save.",
 	},
 	SwitchTitle: "Setting the DNS on a Nintendo Switch",
 	SwitchSteps: []string{
 		"Go to System Settings ➔ Internet ➔ Internet Settings.",
 		"Select the Wi-Fi network you are on and choose Change Settings.",
-		"Set DNS Settings to Manual and enter the value(s) below; if no Secondary is shown, leave the second field blank and do not repeat the Primary.",
+		"Set DNS Settings to Manual, enter only the Primary below and always leave the second field (Secondary) blank; do not repeat the Primary in the second field.",
 	},
 	WinTitle: "Setting the DNS on Windows 10 / 11",
 	WinSteps: []string{
 		"Open Settings ➔ Network & Internet.",
 		"Click the connection you are using (Wi-Fi or Ethernet) and press Edit next to DNS server assignment.",
 		"Change Automatic to Manual and turn the IPv4 switch on.",
-		"Enter the value(s) below as Preferred DNS (and Alternate DNS only if shown); if no Secondary is shown, leave Alternate blank and do not repeat the Primary, then press Save.",
+		"Enter only the Primary below as Preferred DNS and always leave Alternate DNS blank; do not repeat the Primary in the second field, then press Save.",
 	},
 	RouterTitle: "Setting the DNS on a modem or router",
 	RouterSteps: []string{
 		"Open your modem's admin page in a browser (usually 192.168.1.1 or 192.168.0.1).",
 		"Find the WAN, Internet or DHCP section and change DNS from Automatic to Manual/Static.",
-		"Enter the value(s) below (leave the second field blank if no Secondary is shown; do not repeat the Primary), save, and restart the modem once. Every device in the house then uses this DNS with no setup of its own.",
+		"Enter only the Primary below and always leave the second field (Secondary) blank — do not repeat the Primary in it (routers reject the duplicate) — then save and restart the modem once. Every device in the house then uses this DNS with no setup of its own.",
 	},
 	AppleTitle: "Setting the DNS on iOS and macOS",
 	ApplePhone: "iPhone and iPad: go to Settings ➔ Wi-Fi ➔ the (i) icon next to your network ➔ Configure DNS ➔ Manual, " +
-		"delete the addresses already listed, then use Add Server to add the address below.",
+		"delete the addresses already listed, then use Add Server to add only this one address; do not add a second server.",
 	AppleMac:        "Mac: go to System Settings ➔ Network ➔ Details ➔ the DNS tab, add the address below with the (+) button, and press OK.",
 	AndroidTitle:    "Setting the DNS on Android",
 	AndroidNoDomain: "Use option 2 for your phone.",
@@ -642,10 +639,10 @@ var portalEn = portalText{
 	AndroidWifiTitle: "Wi-Fi",
 	AndroidWifiSteps: []string{
 		"The Private DNS above also works on Wi-Fi; you do not set it per network.",
-		"If Private DNS is not ready, for that Wi-Fi network only: Settings ➔ Wi-Fi ➔ long-press the network ➔ Modify network ➔ Advanced, set IP settings to Static and enter DNS 1 below; DNS 2 only if shown, otherwise leave it blank.",
+		"If Private DNS is not ready, for that Wi-Fi network only: Settings ➔ Wi-Fi ➔ long-press the network ➔ Modify network ➔ Advanced, set IP settings to Static and enter DNS 1 below and always leave DNS 2 blank; do not repeat DNS 1 in DNS 2.",
 		"Wi-Fi DNS settings affect only that network and do not apply to mobile data or another network.",
 	},
-	AndroidChangerNote:  "DNS Changer vs Wi-Fi DNS: a DNS Changer app creates a local VPN on the phone and affects both mobile data and Wi-Fi, but costs battery/speed and conflicts with a real VPN. Wi-Fi DNS is only that network's setting, runs no app, and does nothing on mobile data. Android's own Private DNS needs no app and works on both.",
+	AndroidChangerNote:  "DNS Changer vs Wi-Fi DNS: a DNS Changer app creates a local VPN on the phone and affects both mobile data and Wi-Fi, but costs battery/speed and conflicts with a real VPN. Wi-Fi DNS is only that network's setting, runs no app, and does nothing on mobile data. Android's own Private DNS needs no app and works on both. In a DNS Changer app set only DNS 1 to this address and always leave DNS 2 blank; if the app auto-filled DNS 2 with the same address or a public DNS, clear it.",
 	AndroidLeakNote:     "The server cannot force the phone to send all traffic through this DNS: an active VPN, the browser's own secure DNS (DoH), or IPv6 on the network can send some requests elsewhere. This test only shows the last query seen, not that all traffic passes here.",
 	CardDNSTest:         "DNS connection test",
 	BtnDNSTest:          "Test again",

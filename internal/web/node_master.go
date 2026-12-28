@@ -269,11 +269,18 @@ func (ws *WebServer) bumpGatewayForNodeErr(nodeID string, now int64) error {
 		return nil
 	}
 	node, err := ws.db.GetLogicalNode(nodeID)
-	if err != nil {
+	if err != nil && !errors.Is(err, database.ErrLogicalNodeNotFound) {
 		return err
 	}
 	if node == nil {
-		return fmt.Errorf("logical node not found")
+		// The logical node is gone (deleted while the client
+		// still points at it): there is no single gateway to
+		// bump, but an external node may still serve the old
+		// snapshot carrying this client. Bump every gateway so
+		// each re-pulls and drops the orphan, instead of
+		// failing the mutation (an IP registration then looked
+		// refused and the internal engine never reloaded).
+		return ws.bumpAllGatewayConfigsErr(now)
 	}
 	return ws.bumpGatewayConfigErr(node.GatewayID, now)
 }
@@ -449,10 +456,10 @@ type gatewayView struct {
 	DotCertExpiresAt        int64         `json:"dot_cert_expires_at,omitempty"`
 	DotDNSRecord            *dotDNSRecord `json:"dot_dns_record,omitempty"`
 	DotGuide                string        `json:"dot_guide,omitempty"`
-	// DNS pair contract (round 22): the exact Primary/Secondary
-	// delivery would hand out for this gateway and its honest
-	// state — pair | single | none. Secondary is never a
-	// duplicate, another node, or a public resolver.
+	// DNS delivery contract: the exact Primary delivery would
+	// hand out for this gateway and its honest state —
+	// single | none. DNSSecondary is always empty (the second
+	// field always stays blank).
 	DNSPrimary    string `json:"dns_primary"`
 	DNSSecondary  string `json:"dns_secondary"`
 	DNSPairStatus string `json:"dns_pair_status"`
@@ -497,6 +504,13 @@ func (ws *WebServer) viewGatewayNodes(g *database.Gateway, now int64, preloaded 
 	}
 	gc := *g
 	ws.sanitizeGuideDNS(&gc)
+	// Single-DNS delivery: no panel output hands out a second
+	// address. The node-reported secondary listener address
+	// stays an internal record (primary choice / own-IP
+	// validation); it is never rendered as a usable
+	// Secondary in admin or reseller gateway views.
+	gc.LastReportedSecondaryIP = ""
+	gc.GuideSecondary = ""
 	v := gatewayView{Gateway: gc}
 	v.CredentialHash, v.PrevCredentialHash, v.ProvisionalCredentialHash = "", "", ""
 	v.ProvisionalCredential, v.PendingCredential = "", ""
@@ -874,10 +888,26 @@ func (ws *WebServer) gatewayConfigErrBoundary(g *database.Gateway, now int64) (m
 					expires = c.ExpiresAt.Unix()
 					noteBoundary(expires)
 				}
+				// The capped (newest-wins) address list is
+				// computed once and shared by users[] and
+				// tenants[].clients[] so the two views of the
+				// same snapshot can never disagree.
+				capIPs := c.MaxClients
+				ips := c.AllowedIPs
+				limit := 16
+				if capIPs > 0 {
+					limit = capIPs
+				}
+				if len(ips) > limit {
+					ips = ips[len(ips)-limit:]
+				}
+				if ips == nil {
+					ips = []string{}
+				}
 				users = append(users, map[string]any{
 					"user_id": c.ID, "username": c.Name, "node_id": node.ID,
 					"tenant_id": node.TenantID, "plan": "gaming",
-					"registered_ip": strings.Join(c.AllowedIPs, ","),
+					"registered_ip": strings.Join(ips, ","),
 					"max_clients":   c.MaxClients, "expires_at": expires,
 					"enabled": c.Enabled, "effective_enabled": effective,
 					"reseller_id": c.OwnerResellerID, "note": c.Note,
@@ -886,18 +916,6 @@ func (ws *WebServer) gatewayConfigErrBoundary(g *database.Gateway, now int64) (m
 					"traffic_reset_cycle": c.TrafficResetCycle,
 					"usage_reset_at":      c.TrafficManualResetAt,
 				})
-				capIPs := c.MaxClients
-				ips := c.AllowedIPs
-				limit := 16
-				if capIPs > 0 {
-					limit = capIPs
-				}
-				if len(ips) > limit {
-					ips = ips[:limit]
-				}
-				if ips == nil {
-					ips = []string{}
-				}
 				policies := c.CustomPolicies
 				if policies == nil {
 					policies = []string{}

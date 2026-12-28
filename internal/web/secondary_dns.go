@@ -192,8 +192,8 @@ func sanitizeSecondaryDNS(primary, secondary, alternateIP string) string {
 // Honest single-address copy (round 22), shared by the bot
 // delivery card and any surface without its own bundle.
 const (
-	singleDNSNoteFA = "این اشتراک فقط یک آدرس DNS دارد (تک‌آدرس). در همهٔ دستگاه‌ها و شبکه‌ها فقط Primary را وارد کنید و خانهٔ دوم را همیشه خالی بگذارید؛ Primary را تکرار نکنید و DNS عمومی یا آدرس دیگری نگذارید."
-	singleDNSNoteEN = "This subscription has only one DNS address (single-address). On every device and network enter only the Primary and always leave the second field blank; do not repeat the Primary and do not enter a public DNS or any other address."
+	singleDNSNoteFA = "این اشتراک فقط یک آدرس DNS دارد (تک‌آدرس). در روتر، گوشی، کنسول و برنامهٔ DNS Changer فقط Primary/DNS 1 را وارد کنید و خانهٔ دوم (Secondary/DNS 2) را همیشه خالی بگذارید؛ Primary را در خانهٔ دوم تکرار نکنید و DNS عمومی یا آدرس دیگری نگذارید. اگر خانهٔ دوم خودکار پر شده، پاکش کنید."
+	singleDNSNoteEN = "This subscription has only one DNS address. On the router, phone, console and DNS Changer apps enter only the Primary/DNS 1 and always leave the second field (Secondary/DNS 2) blank; do not repeat the Primary in the second field and do not enter a public DNS or any other address. Clear any auto-filled second field."
 )
 
 func singleDNSNote(lang string) string {
@@ -204,16 +204,15 @@ func singleDNSNote(lang string) string {
 }
 
 // dnsPairStatus names the honest delivery state for API/UI:
-// "pair" (two distinct addresses of the same node), "single"
-// (only one address exists — do not claim a pair), "none".
+// "single" (the one delivered address; the second field always
+// stays empty) or "none". It never reports "pair": single-DNS
+// delivery hands out no Secondary at all, whatever a stored or
+// reported second address says.
 func dnsPairStatus(primary, secondary string) string {
 	if primary == "" {
 		return "none"
 	}
-	if secondary == "" || secondary == primary {
-		return "single"
-	}
-	return "pair"
+	return "single"
 }
 
 // dnsPairResolver resolves Primary/Secondary for many clients

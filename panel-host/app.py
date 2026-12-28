@@ -14808,31 +14808,24 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                esc(gw["guide_doh_url"]), esc(derived_doh),
                "Public IP" if en else "IP عمومی",
                esc(shown_public_ip), esc(derived_ip),
-               "Secondary is only the distinct second address "
-               "of THIS node, reported while plain DNS really "
-               "serves there; otherwise delivery is honestly "
-               "single-address on every device/network (second "
-               "field blank, primary never repeated, no public "
-               "resolver, no other node). To enable a real "
-               "pair: add a second public IPv4 to this same "
-               "node server, set secondary_bind_ip in its "
-               "node.json (plus secondary_public_ip behind "
-               "NAT), open UDP+TCP 53, restart the node; the "
-               "next heartbeat then delivers it. Typed values "
-               "that are not proven addresses of this node are "
-               "rejected."
+               "Delivery is single-DNS on every device/network: "
+               "Secondary always stays empty, the Primary is "
+               "never repeated into the second field, and no "
+               "public resolver or other node's address is "
+               "handed out. If a buyer's router/app rejects a "
+               "blank second field, they must set the single "
+               "DNS on the device itself; that router/app "
+               "cannot be set up with a single-DNS "
+               "subscription. Typed values that are not proven "
+               "addresses of this node are rejected."
                if en else
-               "Secondary فقط آدرس دوم متفاوت همین نود است که "
-               "وقتی DNS ساده واقعاً روی آن سرویس می‌دهد گزارش "
-               "می‌شود؛ وگرنه تحویل در همهٔ دستگاه‌ها و شبکه‌ها "
-               "صادقانه تک‌آدرس است (خانهٔ دوم خالی، Primary "
-               "هرگز تکرار نمی‌شود، ریزالور عمومی و نود دیگر "
-               "داده نمی‌شود). برای جفت واقعی: یک IPv4 عمومی "
-               "دوم به همین سرور نود اضافه کنید، در node.json "
-               "نود secondary_bind_ip (و پشت NAT، "
-               "secondary_public_ip) را تنظیم کنید، UDP+TCP "
-               "پورت ۵۳ را باز کنید و نود را ری‌استارت کنید؛ "
-               "heartbeat بعدی آن را تحویل می‌دهد. مقدار تایپ‌شده‌ای "
+               "تحویل در همهٔ دستگاه‌ها و شبکه‌ها تک‌DNS است: "
+               "Secondary همیشه خالی می‌ماند، Primary هرگز در "
+               "خانهٔ دوم تکرار نمی‌شود و ریزالور عمومی یا آدرس "
+               "نود دیگر داده نمی‌شود. اگر روتر/برنامهٔ خریدار "
+               "خانهٔ دوم خالی را قبول نکرد، باید همان تک‌DNS "
+               "را روی خود دستگاه تنظیم کند؛ آن روتر/برنامه با "
+               "اشتراک تک‌DNS قابل تنظیم نیست. مقدار تایپ‌شده‌ای "
                "که آدرس اثبات‌شدهٔ همین نود نباشد رد می‌شود.",
                "Save guide" if en else "ذخیرهٔ راهنما"))
     steps = (
@@ -14846,9 +14839,11 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         "<li>Windows: Settings → Network → DNS server assignment "
         "→ Manual → Primary (Alternate only if Secondary is "
         "shown), DoH template if offered.</li>"
-        "<li>Router/console: DNS 1 = Primary, DNS 2 = Secondary "
-        "only if shown; otherwise leave DNS 2 blank on every "
-        "network and never repeat the Primary.</li>"
+        "<li>Router/console: DNS 1 = Primary, DNS 2 stays "
+        "blank on every network; never repeat the Primary in "
+        "both fields and never add a public DNS. If the "
+        "router rejects a blank DNS 2, set the single DNS on "
+        "the device itself instead.</li>"
         "<li>Register the device IP from the subscription link "
         "first, then test a game.</li></ol>" if en else
         "<ol><li>اندروید روی دیتای سیم‌کارت: تنظیمات ← شبکه و "
@@ -14861,9 +14856,11 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         "Primary (Secondary فقط اگر نمایش داده شده) (DoH با پروفایل/اپ).</li>"
         "<li>ویندوز: تنظیمات ← شبکه ← DNS ← دستی ← "
         "Primary (Alternate فقط اگر Secondary نمایش داده شده) و قالب DoH اگر بود.</li>"
-        "<li>مودم/کنسول: DNS 1 = Primary و DNS 2 = Secondary "
-        "فقط اگر نمایش داده شده؛ وگرنه در همهٔ شبکه‌ها DNS 2 "
-        "خالی بماند و Primary تکرار نشود.</li>"
+        "<li>مودم/کنسول: DNS 1 = Primary و DNS 2 در همهٔ "
+        "شبکه‌ها خالی بماند؛ Primary در هر دو خانه تکرار "
+        "نشود و DNS عمومی گذاشته نشود. اگر روتر خانهٔ دوم "
+        "خالی را قبول نکرد، همان تک‌DNS روی خود دستگاه "
+        "تنظیم شود.</li>"
         "<li>اول IP دستگاه را از لینک اشتراک ثبت کنید، بعد بازی "
         "را تست کنید.</li></ol>")
     guide_card = (
@@ -17788,8 +17785,8 @@ def _gateway_field(gateway, key):
 # honestly labelled single-address on every device/network --
 # never a repeat of the primary, never another node's
 # address, never a public resolver.
-SINGLE_DNS_NOTE_FA = "این اشتراک فعلاً فقط یک آدرس DNS دارد (تک‌آدرس، نه جفت کامل). در همهٔ دستگاه‌ها و شبکه‌ها فقط Primary را وارد کنید و خانهٔ دوم را خالی بگذارید؛ Primary را تکرار نکنید و DNS عمومی یا آدرس دیگری نگذارید. اگر دستگاه یا شبکه‌ای خانهٔ دوم خالی را قبول نمی‌کند، فروشنده/مدیر باید آدرس دوم همان سرور را فعال کند."
-SINGLE_DNS_NOTE_EN = "This subscription currently has only one DNS address (single-address, not a full pair). On every device and network enter only the Primary and leave the second field blank; do not repeat the Primary and do not enter a public DNS or any other address. If a device or network will not accept a blank second field, the seller/admin must enable a second address on the same server."
+SINGLE_DNS_NOTE_FA = "این اشتراک فقط یک آدرس DNS دارد (تک‌DNS، نه جفت کامل). در همهٔ دستگاه‌ها و شبکه‌ها فقط Primary را در خانهٔ اول وارد کنید و خانهٔ دوم (DNS 2 / Secondary) را خالی بگذارید؛ Primary را در هر دو خانه نزنید (بعضی روترها خطا می‌دهند که نباید یکی باشند) و DNS عمومی یا آدرس دیگری هم نگذارید، چون بازی ممکن است از همان مسیر دیگر برود و کار نکند. اگر روتر یا برنامه‌ای خانهٔ دوم خالی را قبول نکرد، راه درست این است: DNS را روی خود دستگاه (کنسول/گوشی/کامپیوتر) با همان تک‌DNS تنظیم کنید؛ تنظیم روی آن روتر/برنامه با این اشتراک ممکن نیست، مگر فروشنده/مدیر یک آدرس دوم واقعی و متفاوت از همان سرور بدهد."
+SINGLE_DNS_NOTE_EN = "This subscription has only one DNS address (single DNS, not a full pair). On every device and network enter only the Primary in the first field and leave the second field (DNS 2 / Secondary) blank; do not put the Primary in both fields (some routers reject identical values) and do not enter a public DNS or any other address, because the game may then take that other path and stop working. If a router or app will not accept a blank second field, the correct fix is to set this single DNS on the device itself (console/phone/PC); that router/app cannot be set up with this subscription unless the seller/admin provides a real, different second address of the same server."
 
 
 def single_dns_note(en=False):
@@ -19457,12 +19454,17 @@ def gateway_config(conn, gateway, now=None, app=None,
         for node in gateway_nodes:
             node_enabled = bool(node["enabled"])
             raw_users = users_by_node.get(node["id"], [])
-            if owner_id:
-                # A reseller gateway only ever receives that
-                # reseller's own users, even if legacy/admin data
-                # points another account at one of its nodes.
-                raw_users = [u for u in raw_users
-                             if u["reseller_id"] == owner_id]
+            # Every user row on this gateway's nodes is delivered
+            # to the node, including a sub-reseller's users on a
+            # node the admin shared with them. The old owner
+            # filter silently dropped those users from the
+            # heartbeat config: their IP showed as registered in
+            # the panel/subscription page, but the tenant/client
+            # never reached the node, so DNS never answered for
+            # them and no game worked -- while the node owner's
+            # own users on the same node worked. Who may create
+            # a user on a node is enforced on the creation paths
+            # (allowed-node check), not by starving the node.
             users = [_assigned_user_config(
                 user, node, enabled, now,
                 resellers.get(user["reseller_id"]),
@@ -22028,7 +22030,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.83"
+PANEL_VERSION = "1.0.84"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -24971,18 +24973,49 @@ def reseller_node_mode(reseller):
 
 
 def reseller_allowed_node_ids(conn, reseller_id):
+    """Nodes this reseller may create/edit users on.
+
+    Two sources, unioned: nodes the admin explicitly assigned
+    (reseller_nodes -- a master node, or another reseller's own
+    node shared with this sub-reseller by the admin) and, in
+    "own" mode, the reseller's own gateways. The assigned list
+    used to be filtered to master gateways only, so a
+    sub-reseller assigned the parent reseller's node could not
+    create a user or register an IP for them in the panel at
+    all ("node is not assigned to you"), while the parent's
+    own users on the same node worked. Assignment stays
+    admin-controlled: nothing here grants a node the admin
+    did not assign (or the reseller does not own)."""
     reseller = get_reseller(conn, reseller_id)
-    if reseller is not None and reseller_node_mode(reseller) == "own":
-        return [r["id"] for r in conn.execute(
-            "SELECT n.id FROM nodes n JOIN gateways g "
-            "ON g.id=n.gateway_id WHERE g.owner_reseller_id=? "
-            "ORDER BY g.rowid,n.rowid", (reseller_id,)).fetchall()]
-    return [r["node_id"] for r in conn.execute(
+    ids = [r["node_id"] for r in conn.execute(
         "SELECT rn.node_id FROM reseller_nodes rn "
         "JOIN nodes n ON n.id=rn.node_id "
         "JOIN gateways g ON g.id=n.gateway_id "
-        "WHERE rn.reseller_id=? AND g.owner_reseller_id=''",
+        "WHERE rn.reseller_id=? ORDER BY g.rowid,n.rowid",
         (reseller_id,)).fetchall()]
+    if reseller is not None and reseller_node_mode(reseller) == "own":
+        for r in conn.execute(
+                "SELECT n.id FROM nodes n JOIN gateways g "
+                "ON g.id=n.gateway_id WHERE g.owner_reseller_id=? "
+                "ORDER BY g.rowid,n.rowid",
+                (reseller_id,)).fetchall():
+            if r["id"] not in ids:
+                ids.append(r["id"])
+    return ids
+
+
+def assignable_node_rows(conn):
+    """Every logical node the admin may assign to a reseller:
+    master nodes plus reseller-owned nodes (sharing a parent
+    reseller's node with a sub-reseller is an explicit admin
+    assignment, labelled with the owner in the form)."""
+    return conn.execute(
+        "SELECT n.*, g.name AS gateway_name, "
+        "g.owner_reseller_id, "
+        "COALESCE(r.username,'') AS owner_username "
+        "FROM nodes n JOIN gateways g ON g.id=n.gateway_id "
+        "LEFT JOIN resellers r ON r.id=g.owner_reseller_id "
+        "ORDER BY g.rowid,n.rowid").fetchall()
 
 
 def master_node_rows(conn):
@@ -25945,14 +25978,23 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
     node_boxes = []
     selected_nodes = set(v.get("node_ids") or [])
     node_mode = v.get("node_mode") or "master"
-    for node in master_node_rows(conn):
+    for node in assignable_node_rows(conn):
+        # A reseller-owned node can be shared with a
+        # sub-reseller by ticking it here; label the owner so
+        # the admin sees whose server it is.
+        owner_note = ""
+        if node["owner_reseller_id"]:
+            owner_note = " · %s: %s" % (
+                "node owner" if en else "مالک نود",
+                node["owner_username"]
+                or node["owner_reseller_id"][:8])
         node_boxes.append(
             '<label class="check"><input type="checkbox" name="node_ids" '
-            'value="%s"%s><span>%s · %s (%s)</span></label>'
+            'value="%s"%s><span>%s · %s (%s)%s</span></label>'
             % (esc(node["id"]),
                " checked" if node["id"] in selected_nodes else "",
                esc(node["gateway_name"]), esc(node["name"]),
-               esc(node["tenant_id"])))
+               esc(node["tenant_id"]), esc(owner_note)))
     prices = payg_prices(conn)
     mode = v.get("billing_mode") or ""
     # Panel type first, neither model pre-selected on create: the
@@ -26301,9 +26343,9 @@ def parse_reseller_form(app, req, conn, existing=None):
     if node_mode not in ("master", "own"):
         return None, ("Node source is not valid." if en else
                       "منبع نود معتبر نیست.")
-    master_ids = {n["id"] for n in master_node_rows(conn)}
+    assignable_ids = {n["id"] for n in assignable_node_rows(conn)}
     node_ids = [n for n in (req.form_multi.get("node_ids") or [])
-                if n in master_ids]
+                if n in assignable_ids]
     bot_username = (form.get("bot_username") or "").strip()
     if bot_username and not re.match(r"^@?[A-Za-z0-9_]{3,64}$",
                                      bot_username):
@@ -30801,8 +30843,12 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "Primary) را دقیقاً IP نود بالای همین صفحه بگذار"
           + (": " + primary if primary else "") + ".",
           "خانهٔ دوم (DNS 2 / Secondary) را همیشه خالی "
-          "بگذار؛ DNS اول را تکرار نکن و DNS عمومی یا آدرس "
-          "دیگری نگذار. این اشتراک تک‌DNS است.",
+          "بگذار؛ DNS اول را در هر دو خانه نزن و DNS عمومی یا "
+          "آدرس دیگری نگذار. این اشتراک تک‌DNS است. اگر "
+          "برنامه خانهٔ دوم خالی را قبول نکرد، آن برنامه با "
+          "این اشتراک درست کار نمی‌کند؛ از برنامه‌ای استفاده "
+          "کن که تک‌DNS قبول می‌کند، یا Private DNS بالای "
+          "همین صفحه را اگر نمایش داده شده بزن.",
           "ذخیره کن و Start را بزن؛ اگر گوشی اجازهٔ اتصال "
           "خواست، تأیید کن.",
           "یک سایت یا بازی باز کن، حدود ۳۰ ثانیه صبر کن و "
@@ -30816,9 +30862,13 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "IP shown above as the first DNS (DNS 1 / Primary)"
           + (": " + primary if primary else "") + ".",
           "Always leave the second field (DNS 2 / "
-          "Secondary) empty; do not repeat the first DNS "
-          "and do not enter a public DNS or any other "
-          "address. This subscription is single-DNS.",
+          "Secondary) empty; do not put the first DNS in "
+          "both fields and do not enter a public DNS or any "
+          "other address. This subscription is single-DNS. "
+          "If the app will not accept a blank second field, "
+          "that app cannot work correctly with this "
+          "subscription; use an app that accepts a single "
+          "DNS, or the Private DNS hostname above if shown.",
           "Save and tap Start; confirm if the phone asks "
           "for connection permission.",
           "Open a site or game, wait about 30 seconds, and "
@@ -30942,30 +30992,42 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "صفحهٔ تنظیمات روتر را باز کن؛ آدرس و رمز ورود معمولاً "
           "روی برچسب خود روتر نوشته شده.",
           "در بخش اینترنت (Internet/WAN) یا DHCP، DNS اصلی "
-          "بالای همین آموزش را وارد کن؛ اگر DNS فرعی خالی است "
-          "خانهٔ دوم را خالی بگذار، همان DNS اصلی را تکرار نکن "
-          "و DNS عمومی یا آدرس دیگری نگذار؛ این اشتراک در آن "
-          "حالت تک‌آدرس است، نه جفت کامل.",
+          "بالای همین آموزش را فقط در خانهٔ اول وارد کن و "
+          "خانهٔ دوم را خالی بگذار؛ همان DNS را در هر دو خانه "
+          "نزن (روتر خطا می‌دهد که نباید یکی باشند) و DNS "
+          "عمومی یا آدرس دیگری هم نگذار؛ این اشتراک تک‌DNS "
+          "است، نه جفت کامل.",
           "ذخیره کن و روتر را یک بار ری‌استارت کن.",
-          "روی یکی از دستگاه‌ها بازی را تست کن؛ اگر نشد، DNS را "
-          "روی خود همان دستگاه طبق آموزش خودش بگذار."],
+          "روی یکی از دستگاه‌ها بازی را تست کن؛ اگر روتر خانهٔ "
+          "دوم خالی را قبول نکرد، DNS را روی خود همان دستگاه "
+          "طبق آموزش خودش بگذار؛ آن روتر با این اشتراک تک‌DNS "
+          "قابل تنظیم نیست، مگر فروشنده آدرس دوم واقعی و "
+          "متفاوت همان سرور را بدهد."],
          ["Register your IP on this page over your home internet; "
           "every device behind the router shares that IP.",
           "Open the router settings page; its address and login "
           "are usually printed on the router label.",
           "In Internet/WAN or DHCP, enter the primary DNS "
-          "shown above; if no secondary is shown, leave the "
-          "second field empty instead of repeating the primary "
-          "or entering a public DNS/other address; the "
-          "subscription is then single-address, not a full pair.",
+          "shown above in the first field only and leave the "
+          "second field empty; do not put the same DNS in both "
+          "fields (routers reject identical values) and do not "
+          "enter a public DNS or any other address; this "
+          "subscription is single-DNS, not a full pair.",
           "Save and restart the router once.",
-          "Test a game on one device; if it does not work, set "
-          "the DNS on that device itself using its own steps."],
-         "بعضی اینترنت‌ها اجازهٔ تغییر DNS روتر را نمی‌دهند؛ در "
-         "آن صورت تنظیم روی خود دستگاه (کنسول/گوشی/کامپیوتر) "
-         "راه درست است.",
-         "Some providers lock the router DNS; in that case set "
-         "the DNS on the device itself (console/phone/PC)."),
+          "Test a game on one device; if the router will not "
+          "accept a blank second field, set the DNS on that "
+          "device itself using its own steps; that router "
+          "cannot be set up with this single-DNS subscription "
+          "unless the seller provides a real, different second "
+          "address of the same server."],
+         "بعضی اینترنت‌ها اجازهٔ تغییر DNS روتر را نمی‌دهند و "
+         "بعضی روترها خانهٔ دوم خالی را قبول نمی‌کنند؛ در هر دو "
+         "حالت تنظیم روی خود دستگاه (کنسول/گوشی/کامپیوتر) "
+         "راه درست است، نه تکرار DNS اول و نه DNS عمومی.",
+         "Some providers lock the router DNS and some routers "
+         "reject a blank second field; in both cases set the "
+         "DNS on the device itself (console/phone/PC) -- never "
+         "repeat the first DNS and never add a public DNS."),
         ("tv", "تلویزیون هوشمند", "Smart TV",
          ["با همان اینترنتی که تلویزیون به آن وصل است، در همین "
           "صفحه IP را ثبت کن.",
@@ -36852,7 +36914,15 @@ def handle_api_node_heartbeat(app, req, conn):
         for row in gateway_users:
             by_username.setdefault(row[1], []).append(row)
         applied_now = fields["applied_config_version"]
-        stale = applied_now is not None and \
+        # The node-reported allowed_ips only ever describe the
+        # config the node last applied. Without an applied
+        # version we cannot tell whether that report predates a
+        # panel-side IP registration, so it must not overwrite
+        # registered_ip (it used to silently revert a fresh
+        # registration to the node's old list, and the buyer
+        # then never matched on the node). Same for a stale
+        # applied version.
+        stale = applied_now is None or \
             applied_now < int(gateway["config_version"])
         usage_updates = []
         ip_updates = []
@@ -36882,8 +36952,11 @@ def handle_api_node_heartbeat(app, req, conn):
             if reported_ips is not None and entry["user_id"] \
                     and not stale:
                 cap = int(row[2] or 0)
-                ips = reported_ips[:cap] if cap > 1 \
-                    else reported_ips[:1]
+                # cap 0 = uncapped (admin users): keep the
+                # node's list up to the 16-IP ceiling instead
+                # of truncating it to one address.
+                ips = reported_ips[:cap] if cap > 0 \
+                    else reported_ips[:16]
                 kept = []
                 for _ip in ips:
                     _owner = ip_owners.get((row[6], _ip))
@@ -40411,14 +40484,15 @@ def _rest_reseller_values(app, conn, data, existing, now):
         or "master").strip()
     if node_mode not in ("master", "own"):
         return None, "node_mode must be master or own"
-    master_ids = {n["id"] for n in master_node_rows(conn)}
+    assignable_ids = {n["id"] for n in assignable_node_rows(conn)}
     if "node_ids" in data:
         raw_ids = data.get("node_ids") or []
         if not isinstance(raw_ids, list):
             return None, "node_ids must be a list"
-        node_ids = [str(n) for n in raw_ids if str(n) in master_ids]
+        node_ids = [str(n) for n in raw_ids
+                    if str(n) in assignable_ids]
         if len(node_ids) != len(raw_ids):
-            return None, "node_ids contains an unknown master node"
+            return None, "node_ids contains an unknown node"
     elif existing:
         node_ids = reseller_allowed_node_ids(conn, existing["id"])
     else:
@@ -40769,8 +40843,13 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
                 "status": "conflict",
                 "error": "node is disabled or pending approval"})
         if gateway is not None and gateway["owner_reseller_id"] \
-                and (reseller is None or
-                     gateway["owner_reseller_id"] != reseller["id"]):
+                and (reseller is None or (
+                    gateway["owner_reseller_id"] != reseller["id"]
+                    and node["id"] not in reseller_allowed_node_ids(
+                        conn, reseller["id"]))):
+            # A reseller-owned node takes its owner's users, plus
+            # a sub-reseller's users when the admin assigned the
+            # node to that sub-reseller (shared node).
             return json_respond(req, 403, {
                 "status": "forbidden",
                 "error": "reseller-owned node; pass that "
