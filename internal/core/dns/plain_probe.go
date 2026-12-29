@@ -6,6 +6,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -43,11 +44,44 @@ func (p PlainDNSProbe) Inconclusive() bool {
 
 var plainProbeTimeout = 3 * time.Second
 
-// plainProbeControlAddr is the known-healthy plain-DNS
+// plainProbeControlAddr is the first known-healthy plain-DNS
 // control endpoint (pinned anycast, same operator as the
 // DoH control leg). It is a probe control only, never a
 // delivered DNS address.
 var plainProbeControlAddr = "1.1.1.1:53"
+
+// plainProbeControlAddrs: round 47 multi-control. Round 45
+// already proved shared hosts filter the famous resolver
+// IPs, yet the plain probe still trusted a single control:
+// filtering 1.1.1.1 alone made the plain path "unverified
+// from outside" forever. The control leg is healthy when
+// ANY control answers (probed in parallel, same timeout).
+var plainProbeControlAddrs = []string{
+	"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53",
+}
+
+// plainProbeControlHealthy reports whether any control
+// endpoint answers a real query on proto.
+func plainProbeControlHealthy(ctx context.Context, proto string) bool {
+	var wg sync.WaitGroup
+	results := make(chan bool, len(plainProbeControlAddrs))
+	for _, addr := range plainProbeControlAddrs {
+		wg.Add(1)
+		go func(addr string) {
+			defer wg.Done()
+			_, err := plainProbeExchange(ctx, proto, addr)
+			results <- err == nil
+		}(addr)
+	}
+	wg.Wait()
+	close(results)
+	for ok := range results {
+		if ok {
+			return true
+		}
+	}
+	return false
+}
 
 // plainProbeExchange is the test seam: one real DNS exchange.
 var plainProbeExchange = func(ctx context.Context, proto, addr string) (string, error) {
@@ -103,12 +137,13 @@ func ProbePlainDNSExternal(ctx context.Context, ip string, port int) PlainDNSPro
 		// control leg decides. Control healthy + node leg
 		// failed is a definite not-ready; control failed too
 		// is inconclusive with a warning, never definite.
-		if _, cerr := plainProbeExchange(ctx, leg.proto, plainProbeControlAddr); cerr != nil {
+		if !plainProbeControlHealthy(ctx, leg.proto) {
 			*leg.inc = true
 			errs = append(errs, fmt.Sprintf(
-				"plain DNS %s %s: %v (control %s probe to %s also failed: %v, panel outbound %s 53 appears blocked, external plain-DNS verification inconclusive / از این پنل قابل راستی‌آزمایی نیست؛ هشدار: مسیر ساده از بیرون تأیید نشده است)",
+				"plain DNS %s %s: %v (control %s probes to %s all failed, panel outbound %s 53 appears blocked, external plain-DNS verification inconclusive / از این پنل قابل راستی‌آزمایی نیست؛ هشدار: مسیر ساده از بیرون تأیید نشده است)",
 				strings.ToUpper(leg.proto), addr, err,
-				strings.ToUpper(leg.proto), plainProbeControlAddr, cerr,
+				strings.ToUpper(leg.proto),
+				strings.Join(plainProbeControlAddrs, ", "),
 				strings.ToUpper(leg.proto)))
 			continue
 		}

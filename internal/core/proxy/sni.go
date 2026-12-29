@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -777,10 +778,17 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 
 	var hostname string
 	var err error
+	isXMPP := false
 	if isTLS {
 		hostname, err = ExtractSNI(buf[:n])
 	} else {
 		hostname, err = ExtractHTTPHost(buf[:n])
+		if err != nil {
+			// Round 47: plain game chat is XMPP, not HTTP.
+			if xmppHost, xmppErr := ExtractXMPPHost(buf[:n]); xmppErr == nil {
+				hostname, err, isXMPP = xmppHost, nil, true
+			}
+		}
 	}
 	if err != nil || hostname == "" {
 		// This used to return in complete silence: no counter, no log line. That
@@ -886,8 +894,25 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	// the name. The old code string-matched the hostname and handed the name to
 	// the dialer, so any name that resolved to a private address — DNS rebinding,
 	// or simply "internal.corp.example" — turned the relay into an SSRF pivot.
+	// Round 47: an XMPP to= is a service domain, not necessarily
+	// a host with an A record (Epic: prod.ol.epicgames.com ->
+	// SRV xmpp-service-prod...). Follow _xmpp-client SRV to the
+	// real host/port; policy above already judged the to= name.
+	dialHost, dialPort := hostname, listenPort
+	if isXMPP {
+		srvCtx, srvCancel := context.WithTimeout(ctx, handshakeTimeout)
+		_, srvs, srvErr := net.DefaultResolver.LookupSRV(
+			srvCtx, "xmpp-client", "tcp", hostname)
+		srvCancel()
+		if srvErr == nil && len(srvs) > 0 && srvs[0].Target != "." {
+			dialHost = strings.TrimSuffix(srvs[0].Target, ".")
+			if srvs[0].Port > 0 {
+				dialPort = int(srvs[0].Port)
+			}
+		}
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-	_, addrs, err := s.guard.resolveWith(dialCtx, hostname, lookupIP)
+	_, addrs, err := s.guard.resolveWith(dialCtx, dialHost, lookupIP)
 	cancel()
 	if err != nil {
 		s.refused.Add(1)
@@ -901,7 +926,7 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	if dial == nil {
 		dial = s.dialVetted
 	}
-	targetConn, err := dial(ctx, addrs, listenPort)
+	targetConn, err := dial(ctx, addrs, dialPort)
 	if err != nil {
 		return
 	}
@@ -1290,7 +1315,15 @@ func tuneTCP(conn net.Conn) {
 // need, so readHandshake can stop instead of blocking for the full deadline.
 func handshakeComplete(buf []byte, isTLS bool) bool {
 	if !isTLS {
-		return bytes.Contains(buf, []byte("\r\n\r\n")) || bytes.Contains(buf, []byte("\n\n"))
+		if bytes.Contains(buf, []byte("\r\n\r\n")) || bytes.Contains(buf, []byte("\n\n")) {
+			return true
+		}
+		// XMPP stream header (round 47): complete at the closing
+		// '>' of <stream:stream ...>, no blank line ever comes.
+		if i := bytes.Index(buf, []byte("<stream:stream")); i >= 0 {
+			return bytes.IndexByte(buf[i:], '>') >= 0
+		}
+		return false
 	}
 	// Round 26: complete only when the handshake payload (hsLen
 	// from the first record) has fully arrived, across however

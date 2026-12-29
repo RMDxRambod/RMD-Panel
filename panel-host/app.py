@@ -2998,6 +2998,11 @@ def _migrate_db_inner(conn):
             ("probe_reported_at", "INTEGER NOT NULL DEFAULT 0"),
             ("firewall_ok", "INTEGER NOT NULL DEFAULT 0"),
             ("firewall_error", "TEXT NOT NULL DEFAULT ''"),
+            # Round 47: warning-severity backend problem
+            # (ports opened by another backend); kept apart
+            # from firewall_error so a working node is not
+            # shown with a hard red firewall error.
+            ("firewall_warning", "TEXT NOT NULL DEFAULT ''"),
             # Round 44: structured per-listener state (parity
             # with the server panel; was dropped on the floor).
             ("transport_listeners_json",
@@ -8699,13 +8704,27 @@ def process_auto_update(app, conn, opener=None):
         _short_backoff()
         raise
     if not status.get("available"):
-        if status.get("check_failed"):
-            _short_backoff()
-        return False
+        # Round 47: GitHub cut now, but a prefetched verified
+        # zip is cached -- apply from cache, no network.
+        cached = _cached_update_status(app)
+        if not cached or str(cached.get("version")) in \
+                _blacklisted_versions(conn):
+            if status.get("check_failed"):
+                _short_backoff()
+            return False
     # A cached available update still applies even when the
     # latest check failed; that is a real apply attempt and
     # takes the full slot (busy excepted, below).
     ok, message = apply_panel_update(app, conn, opener=opener)
+    if not ok and ("دانلود" in str(message)
+                   or "download" in str(message).lower()):
+        # Round 47: GitHub cut mid-download (partial bytes are
+        # cached for resume) retries soon, not in 6 hours.
+        _short_backoff()
+        set_setting(conn, "auto_update_last_result",
+                    "failed: " + message[:300])
+        conn.commit()
+        return False
     if not ok and ("در حال انجام است" in str(message)
                    or "already running" in str(message)):
         # Another update/rollback holds the lock: this attempt
@@ -18942,6 +18961,8 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         gateway, "probe_error") or "")
     firewall_error = str(_gateway_raw_field(
         gateway, "firewall_error") or "")
+    firewall_warning = str(_gateway_raw_field(
+        gateway, "firewall_warning") or "")
     ext_checked = int(_gateway_raw_field(
         gateway, "external_probe_checked_at") or 0)
     ext_fresh = now - 420 < ext_checked <= now + 300
@@ -18977,6 +18998,10 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                 parts.append(chunk)
         if firewall_error and firewall_error not in parts:
             parts.append(firewall_error)
+        if firewall_warning:
+            warn = "هشدار فایروال: " + firewall_warning
+            if warn not in parts:
+                parts.append(warn)
         # Round 44: structured listener state (bind address,
         # defer/bind/extra errors) in the admin diagnosis.
         try:
@@ -22641,7 +22666,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.1.2"
+PANEL_VERSION = "1.1.3"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22686,7 +22711,7 @@ class _UpdateDownloadError(OSError):
 
     def __init__(self, message, cause=None, received=0, total=None,
                  attempts=0, url="", sha_mismatch=False,
-                 download_deadline=False):
+                 download_deadline=False, partial=b""):
         super().__init__(message)
         self.cause = cause
         self.received = int(received or 0)
@@ -22698,6 +22723,12 @@ class _UpdateDownloadError(OSError):
         # Retrying another candidate URL would just trickle
         # again under the same lock, so callers stop here.
         self.download_deadline = bool(download_deadline)
+        # Round 47: bytes received before the failure, so the
+        # caller can persist them and the next attempt resumes
+        # with HTTP Range instead of starting from zero when
+        # GitHub is cut/slow from the host. Empty when the
+        # bytes are unusable (sha mismatch / oversize).
+        self.partial = bytes(partial or b"")
 
 
 def _is_transient_download_error(exc):
@@ -22805,6 +22836,26 @@ _UPDATE_DOWNLOAD_MIN_BPS = 4096.0
 _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 30.0
 
 
+def _read_resp_chunk(resp, size):
+    """One network chunk, returned as soon as bytes arrive.
+
+    Round 47 (critical): HTTPResponse.read(n) blocks until n
+    bytes or EOF, so a trickling GitHub (1 byte every 19s,
+    under the socket timeout) wedged the download loop for
+    minutes: deadline, min-throughput and lease heartbeat
+    only ran after read() returned, which is exactly how the
+    live update lock stuck for 10+ minutes. read1() returns
+    with the first buffered data, so every check runs.
+    """
+    read1 = getattr(resp, "read1", None)
+    if callable(read1):
+        try:
+            return read1(size)
+        except TypeError:
+            pass
+    return resp.read(size)
+
+
 def _download_update_bytes(url, max_bytes, opener=None,
                            expected_sha256="", max_attempts=4,
                            backoff_seconds=0.5, chunk_size=65536,
@@ -22812,7 +22863,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
                            overall_deadline_seconds=None,
                            min_throughput_bps=None,
                            throughput_window_seconds=None,
-                           deadline_at=None):
+                           deadline_at=None, initial=b""):
     """Download an official GitHub update asset with retries,
     validated HTTP Range resume, chunked progress leases, and
     optional SHA-256 verification.
@@ -22857,7 +22908,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 % (float(overall_deadline_seconds), received),
                 received=received, total=total,
                 attempts=attempt, url=url,
-                download_deadline=True)
+                download_deadline=True, partial=bytes(buf))
         if now - _checkpoints[-1][0] >= 1.0:
             _checkpoints.append((now, _received_call[0]))
         # Keep one checkpoint at/before the window start.
@@ -22878,7 +22929,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
                        float(min_throughput_bps), received),
                     received=received, total=total,
                     attempts=attempt, url=url,
-                    download_deadline=True)
+                    download_deadline=True, partial=bytes(buf))
 
     def _open_with_range(offset):
         req_headers = {
@@ -22899,7 +22950,15 @@ def _download_update_bytes(url, max_bytes, opener=None,
         except TypeError:
             return opener(url)
 
-    buf = bytearray()
+    # Round 47: resume from bytes a previous attempt already
+    # received (persisted by the caller). The first request
+    # then carries Range: bytes=<len>- and the existing
+    # 206/200/416 handling validates the resume.
+    buf = bytearray(initial or b"")
+    if len(buf) > max_bytes:
+        raise _UpdateDownloadError(
+            "update payload exceeds max size",
+            received=len(buf), url=url)
     total_size = None
     last_exc = None
     attempts = 0
@@ -22974,7 +23033,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
                     read_size = remaining if single_shot else min(
                         chunk_size, remaining)
                     try:
-                        chunk = resp.read(read_size)
+                        chunk = _read_resp_chunk(resp, read_size)
                     except _http.IncompleteRead as inc:
                         partial = getattr(inc, "partial", b"") or b""
                         if partial:
@@ -22992,6 +23051,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
                             received=len(buf), total=total_size,
                             attempts=attempt, url=url)
                     _touch_update_lock()
+                    _assert_update_fence()
                     _check_progress(attempt, len(buf),
                                     total_size)
                     if single_shot:
@@ -23017,6 +23077,8 @@ def _download_update_bytes(url, max_bytes, opener=None,
                         received=len(payload), total=total_size,
                         attempts=attempt, url=url, sha_mismatch=True)
             return payload
+        except _UpdateFenced:
+            raise
         except _UpdateDownloadError:
             raise
         except _urlerr.HTTPError as exc:
@@ -23052,7 +23114,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
         % (err_name, err_detail, attempts, len(buf),
            total_size if total_size is not None else "?"),
         cause=last_exc, received=len(buf), total=total_size,
-        attempts=attempts, url=url)
+        attempts=attempts, url=url, partial=bytes(buf))
 
 
 
@@ -23066,10 +23128,17 @@ def _fetch_update_bytes(url, limit, opener=None, attempts=3):
         min_throughput_bps=1024.0)
 
 
-def _download_update_zip(status, opener=None):
+def _download_update_zip(status, opener=None, initial=b""):
     """Download the official zip via candidate URLs, pinned
-    by the expected SHA256 when known (round 37)."""
+    by the expected SHA256 when known (round 37).
+
+    Round 47: ``initial`` carries bytes a previous attempt
+    already received; they resume via HTTP Range and also
+    carry across candidate URLs, so a host whose GitHub
+    connection drops mid-zip makes progress on every try
+    instead of restarting from zero forever."""
     last = None
+    partial = bytes(initial or b"")
     # Round 46: one shared overall deadline across every
     # candidate URL, so three trickling candidates cannot
     # hold the update lock for three budgets.
@@ -23081,14 +23150,209 @@ def _download_update_zip(status, opener=None):
                 url, 50 * 1024 * 1024, opener=opener,
                 expected_sha256=(status or {}).get("sha256") or "",
                 max_attempts=4, backoff_seconds=0.5, timeout=20,
-                deadline_at=_deadline_at)
+                deadline_at=_deadline_at, initial=partial)
         except _UpdateDownloadError as exc:
             last = exc
-            if exc.sha_mismatch or exc.download_deadline or \
+            if exc.partial:
+                partial = exc.partial
+            if exc.sha_mismatch:
+                # Round 47: a short/HTML 200 from one
+                # candidate (proxy/WAF/clean cut) must not
+                # kill the canonical/mirror candidates.
+                partial = b""
+                continue
+            if exc.download_deadline or \
                     "exceeds max size" in str(exc):
                 raise
     raise last or _UpdateDownloadError(
         "no usable update zip URL")
+
+
+# --- Round 47: persistent update zip cache -------------------
+# Live failure: GitHub is cut/slow from the shared host, so
+# the in-panel update wedged behind its lock for 10+ minutes
+# and only a manual cPanel upload + Restart completed it.
+# The zip is now downloaded OUTSIDE the update lock, cached
+# on disk keyed by version+sha256, prefetched in the
+# background as soon as a check finds a new release (while
+# GitHub happens to answer), and partial bytes persist so
+# the next attempt resumes. Applying from cache needs no
+# network at all; the lock is held only for backup/sync.
+
+def _update_cache_dir(app):
+    return os.path.join(_update_data_dir(app), "update-cache")
+
+
+def _update_cache_paths(app, status):
+    version = re.sub(r"[^0-9A-Za-z._-]", "_",
+                     str((status or {}).get("version") or ""))
+    sha = str((status or {}).get("sha256") or "").lower()
+    if not version or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        return "", "", ""
+    base = os.path.join(
+        _update_cache_dir(app), "%s-%s" % (version, sha[:16]))
+    return base + ".zip", base + ".part", base + ".json"
+
+
+def _read_update_cache(app, status):
+    """Cached zip payload when it verifies against the
+    pinned sha256, else None. A corrupt cache is dropped,
+    never applied."""
+    zip_path, _part, _meta = _update_cache_paths(app, status)
+    if not zip_path:
+        return None
+    try:
+        with open(zip_path, "rb") as fh:
+            payload = fh.read(50 * 1024 * 1024 + 1)
+    except OSError:
+        return None
+    if len(payload) > 50 * 1024 * 1024 or \
+            hashlib.sha256(payload).hexdigest() != \
+            str(status.get("sha256") or "").lower():
+        try:
+            os.remove(zip_path)
+        except OSError:
+            pass
+        return None
+    return payload
+
+
+def _write_update_cache_file(path, payload):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp-%s-%d" % (path, secrets.token_hex(4),
+                            threading.get_ident())
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _atomic_replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _download_update_zip_cached(app, status, opener=None):
+    """Cache-first zip download with persistent resume.
+
+    Raises _UpdateDownloadError exactly like
+    _download_update_zip; partial bytes are persisted before
+    re-raising so the next click/auto attempt resumes."""
+    cached = _read_update_cache(app, status)
+    if cached is not None:
+        return cached
+    zip_path, part_path, meta_path = _update_cache_paths(
+        app, status)
+    initial = b""
+    if part_path:
+        try:
+            with open(part_path, "rb") as fh:
+                initial = fh.read(50 * 1024 * 1024 + 1)
+            if len(initial) > 50 * 1024 * 1024:
+                initial = b""
+                os.remove(part_path)
+        except OSError:
+            initial = b""
+    try:
+        payload = _download_update_zip(
+            status, opener=opener, initial=initial)
+    except _UpdateDownloadError as exc:
+        if part_path and exc.partial and \
+                not exc.sha_mismatch:
+            # Keep the longest partial seen; a shorter one
+            # from a parallel worker must not rewind progress.
+            try:
+                if len(exc.partial) > len(initial):
+                    _write_update_cache_file(
+                        part_path, exc.partial)
+            except OSError:
+                pass
+        elif part_path and exc.sha_mismatch:
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        raise
+    if zip_path:
+        try:
+            _write_update_cache_file(zip_path, payload)
+            _write_update_cache_file(meta_path, json.dumps({
+                "version": status.get("version"),
+                "sha256": status.get("sha256"),
+                "zip_url": status.get("zip_url") or "",
+            }).encode("utf-8"))
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+            _prune_update_cache(app, keep=zip_path)
+        except OSError:
+            # Cache write failure must not fail an update
+            # whose payload is already verified in memory.
+            logger.warning("update zip cache write failed",
+                           exc_info=True)
+    return payload
+
+
+def _prune_update_cache(app, keep=""):
+    """Keep only the newest cached zip (one backup rule)."""
+    cache_dir = _update_cache_dir(app)
+    try:
+        names = os.listdir(cache_dir)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(cache_dir, name)
+        if path == keep or path == keep[:-4] + ".json":
+            continue
+        if name.endswith((".zip", ".part", ".json")):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def _cached_update_status(app):
+    """Newest cached release meta (version+sha) or None.
+
+    Lets an apply proceed from cache when GitHub is fully
+    cut at click time but a previous check/prefetch already
+    fetched and verified the zip."""
+    cache_dir = _update_cache_dir(app)
+    try:
+        names = sorted(os.listdir(cache_dir))
+    except OSError:
+        return None
+    best = None
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(cache_dir, name),
+                      encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        version = str(meta.get("version") or "")
+        sha = str(meta.get("sha256") or "").lower()
+        if not version or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            continue
+        if _version_tuple(version) <= _version_tuple(PANEL_VERSION):
+            continue
+        status = {"version": version, "sha256": sha,
+                  "zip_url": str(meta.get("zip_url") or ""),
+                  "available": True, "blacklisted": False}
+        if _read_update_cache(app, status) is None:
+            continue
+        if best is None or _version_tuple(version) > \
+                _version_tuple(best["version"]):
+            best = status
+    return best
 
 
 def fetch_panel_update(opener=None, error_out=None):
@@ -23210,18 +23474,43 @@ def _kick_update_check(app):
         lock = app._update_check_lock = threading.Lock()
     with lock:
         now = time.monotonic()
-        if getattr(app, "_update_check_running", False) or \
-                now - getattr(app, "_update_check_kicked_at", 0) < 300:
+        kicked = getattr(app, "_update_check_kicked_at", 0)
+        # Round 47: a check thread wedged in a trickling fetch
+        # must not kill background checks in this worker
+        # forever; after 10 minutes a fresh check may start
+        # (run token stops the wedged thread clearing it).
+        if getattr(app, "_update_check_running", False) and \
+                now - kicked < 600:
+            return False
+        if not getattr(app, "_update_check_running", False) and \
+                now - kicked < 300:
             return False
         app._update_check_running = True
         app._update_check_kicked_at = now
+        _check_token = object()
+        app._update_check_token = _check_token
 
     def _thread():
         conn = None
         try:
             conn = app.db(
                 busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
-            panel_update_status(app, conn, force=True)
+            status = panel_update_status(app, conn, force=True)
+            # Round 47 prefetch: while GitHub happens to
+            # answer, pull the verified zip into the
+            # persistent cache (outside any lock, partial
+            # bytes kept for resume). A later click -- or a
+            # later GitHub outage -- then applies from cache
+            # with no network and no cPanel upload.
+            if status.get("available") and \
+                    status.get("sha256") and \
+                    not status.get("blacklisted"):
+                try:
+                    _download_update_zip_cached(app, status)
+                except Exception:
+                    logger.warning(
+                        "update zip prefetch failed; partial "
+                        "bytes kept for resume", exc_info=True)
         except Exception:
             logger.exception("background update check failed")
             if conn is not None:
@@ -23236,7 +23525,9 @@ def _kick_update_check(app):
                 except Exception:
                     pass
             with lock:
-                app._update_check_running = False
+                if getattr(app, "_update_check_token",
+                           None) is _check_token:
+                    app._update_check_running = False
 
     try:
         threading.Thread(target=_thread, daemon=True).start()
@@ -23445,6 +23736,13 @@ def _sync_staged_panel(staging, install_dir, protect=(),
         _write_sync_journal(journal_path, {
             "state": "syncing", "backup_path": backup_path or "",
             "install_dir": os.path.abspath(install_dir),
+            # Round 47: carry target version+deadline so a
+            # manual Extract of the target is recognised
+            # (not rolled back) and a mid-sync death
+            # blacklists the target like pending_health.
+            "version": str((journal_final or {}).get(
+                "version") or ""),
+            "deadline": int(time.time()) + 20 * 60,
             "files": sorted(staged), "started_at": int(time.time())})
     for src, rel in plan:
         _assert_update_fence()
@@ -23788,8 +24086,22 @@ def _recover_update_journal_locked(app, install_dir, conn=None,
             # running code is the target only after a restart).
             return _confirm_pending_health_locked(
                 app, conn, journal, install_dir, target)
-        deadline = int(journal.get("deadline") or 0)
-        if deadline and app.now() > deadline:
+        # Round 47: corrupt/zero/far-future deadline must
+        # not wedge updates forever (ValueError every apply,
+        # or "within window" for eternity). Cap at
+        # started_at+20m; unreadable means expired.
+        try:
+            deadline = int(journal.get("deadline") or 0)
+        except (TypeError, ValueError):
+            deadline = 0
+        try:
+            _started = int(journal.get("started_at") or 0)
+        except (TypeError, ValueError):
+            _started = 0
+        if _started:
+            deadline = min(deadline, _started + 20 * 60) \
+                if deadline else _started + 20 * 60
+        if not deadline or app.now() > deadline:
             # Round 34: one last automatic attempt before the
             # rollback -- touch the restart triggers and probe
             # the panel's own public /healthz. A new worker may
@@ -23841,7 +24153,21 @@ def _recover_update_journal_locked(app, install_dir, conn=None,
                 "اثبات سلامت نسخه تازه، آپدیت دیگری شروع "
                 "نمی‌شود و اگر اثبات نشود خودکار به نسخه "
                 "قبلی برمی‌گردد." % (target or "?"))
-    # syncing (or unknown state): died mid-sync -> roll back.
+    # syncing (or unknown state): died mid-sync -> roll back,
+    # unless the tree on disk already IS the target (manual
+    # Extract after the wedge): rolling that back undoes a
+    # healthy manual update (round 47).
+    _target = str(journal.get("version") or "")
+    if _target:
+        try:
+            _disk = _staged_panel_version(install_dir)
+        except Exception:
+            _disk = ""
+        if _disk and _version_tuple(_disk) >= \
+                _version_tuple(_target):
+            return _supersede_pending_health_locked(
+                app, conn, journal, _target,
+                running_version=_disk)
     return _rollback_from_journal(app, conn, journal, install_dir)
 
 
@@ -25377,6 +25703,88 @@ def _update_disk_shortfall(app, install_dir, payload):
     return ""
 
 
+def _update_download_error_message(exc):
+    if exc.sha_mismatch:
+        return ("SHA256 زیپ با چک‌سام رسمی یکی نیست؛ "
+                "آپدیت متوقف شد و چیزی تغییر نکرد.")
+    if "exceeds max size" in str(exc):
+        return "حجم زیپ غیرعادی است؛ آپدیت متوقف شد."
+    cause = (type(exc.cause).__name__ if exc.cause
+             else type(exc).__name__)
+    resumed = ("؛ بخش دریافت‌شده نگه داشته شد و تلاش بعدی "
+               "از همان‌جا ادامه می‌دهد" if exc.partial else "")
+    return (
+        "دانلود زیپ رسمی بعد از %d تلاش ناموفق بود "
+        "(علت: %s، دریافت‌شده: %d از %s بایت)؛ چیزی "
+        "تغییر نکرد%s. کمی بعد دوباره تلاش کنید؛ نیازی "
+        "به آپلود دستی در cPanel نیست."
+        % (exc.attempts, cause, exc.received,
+           exc.total if exc.total is not None else "نامشخص",
+           resumed))
+
+
+def _prepare_panel_update(app, conn, opener=None,
+                          install_dir=None):
+    """Phase 1 (NO update lock): resolve the target release
+    and get its verified zip into the persistent cache.
+
+    Round 47: this used to run under _update_lock, so a host
+    whose GitHub connection is cut/slow held the lock for the
+    whole download budget (live: 10+ minutes of «آپدیت دیگری
+    در حال انجام است», freed only by manual cPanel upload).
+    Downloading is not a mutation; only backup/sync need the
+    lock. Returns (status, payload, error_message)."""
+    status = panel_update_status(app, conn, force=True,
+                                 opener=opener)
+    if status.get("blacklisted"):
+        return None, None, (
+            "نسخه %s قبلاً خراب نصب شد و در لیست سیاه "
+            "است؛ آپدیت خودکار آن را دوباره نصب "
+            "نمی‌کند. برای تلاش دستی، اول آن را از "
+            "لیست سیاه در همین صفحه بردارید."
+            % status.get("version"))
+    if not status.get("available") or not status.get("sha256"):
+        # GitHub cut at click time (or checksum fetch cut):
+        # a previously prefetched, sha-verified cache still
+        # applies with no network at all.
+        cached = _cached_update_status(app)
+        if cached and str(cached.get("version")) not in \
+                _blacklisted_versions(conn):
+            status = cached
+        elif status.get("check_failed") and \
+                not status.get("available"):
+            return None, None, (
+                "بررسی نسخهٔ تازه ناموفق بود (دریافت از "
+                "GitHub انجام نشد) و زیپ آماده‌ای هم در "
+                "کش نیست؛ معلوم نیست آپدیتی هست یا نه. "
+                "کمی بعد دوباره تلاش کنید؛ بررسی دوره‌ای "
+                "به‌محض وصل‌شدن GitHub زیپ را خودکار "
+                "دانلود و آماده می‌کند.")
+        elif not status.get("available"):
+            return None, None, "نسخه تازه‌ای نیست؛ پنل به‌روز است."
+        else:
+            return None, None, (
+                "چک‌سام رسمی پیدا نشد؛ آپدیت خودکار "
+                "انجام نشد. کمی بعد دوباره تلاش کنید.")
+    install_dir = install_dir or os.path.dirname(
+        os.path.abspath(__file__))
+    if not os.access(install_dir, os.W_OK):
+        return None, None, (
+            "پوشه پنل قابل نوشتن نیست؛ آپدیت خودکار "
+            "روی این هاست ممکن نیست.")
+    try:
+        payload = _download_update_zip_cached(
+            app, status, opener=opener)
+    except _UpdateDownloadError as exc:
+        return None, None, _update_download_error_message(exc)
+    except Exception as exc:
+        return None, None, (
+            "دانلود زیپ رسمی ناموفق بود (%s: %s)؛ "
+            "چیزی تغییر نکرد."
+            % (type(exc).__name__, exc))
+    return status, payload, ""
+
+
 def apply_panel_update(app, conn, opener=None, install_dir=None,
                        probe_host=""):
     """Download, verify, back up, install, rollback on failure.
@@ -25388,15 +25796,28 @@ def apply_panel_update(app, conn, opener=None, install_dir=None,
     fails is blacklisted so it is not retried automatically, and
     a failed rollback is reported as such, never as success.
     Returns (ok, message).
+
+    Round 47: two phases. Resolve+download runs outside the
+    update lock (cache-first, persistent resume, prefetch);
+    the lock covers only journal recovery + backup + sync, so
+    a cut/slow GitHub can never wedge the panel behind the
+    lock or force a manual cPanel upload/Restart. A pending
+    journal still goes straight to the locked recovery path.
     """
-    import hashlib
-    import shutil
-    import tempfile
+    if probe_host:
+        _remember_probe_host(app, conn, probe_host)
+    status = payload = None
+    if not os.path.exists(_update_journal_path(app)):
+        status, payload, error = _prepare_panel_update(
+            app, conn, opener=opener, install_dir=install_dir)
+        if error:
+            return False, error
     try:
         with _update_lock(app):
             return _apply_panel_update_locked(
                 app, conn, opener=opener, install_dir=install_dir,
-                probe_host=probe_host)
+                probe_host=probe_host, status=status,
+                payload=payload)
     except _UpdateBusy:
         return False, ("آپدیت یا برگشت دیگری همین حالا در حال "
                        "انجام است؛ چند لحظه بعد دوباره تلاش کنید.")
@@ -25405,7 +25826,8 @@ def apply_panel_update(app, conn, opener=None, install_dir=None,
 
 
 def _apply_panel_update_locked(app, conn, opener=None,
-                               install_dir=None, probe_host=""):
+                               install_dir=None, probe_host="",
+                               status=None, payload=None):
     import hashlib
     import shutil
     import tempfile
@@ -25420,51 +25842,36 @@ def _apply_panel_update_locked(app, conn, opener=None,
     if recover_error:
         return False, recover_error
     _touch_update_lock()
-    status = panel_update_status(app, conn, force=True,
-                                 opener=opener)
-    if status.get("blacklisted"):
-        return False, ("نسخه %s قبلاً خراب نصب شد و در لیست سیاه "
-                       "است؛ آپدیت خودکار آن را دوباره نصب "
-                       "نمی‌کند. برای تلاش دستی، اول آن را از "
-                       "لیست سیاه در همین صفحه بردارید."
-                       % status.get("version"))
-    if status.get("check_failed") and not status.get("available"):
-        return False, ("بررسی نسخهٔ تازه ناموفق بود (دریافت از "
-                       "GitHub انجام نشد)؛ معلوم نیست آپدیتی هست "
-                       "یا نه. اتصال را بررسی و دوباره تلاش کنید.")
-    if not status.get("available"):
-        return False, "نسخه تازه‌ای نیست؛ پنل به‌روز است."
-    if not status.get("sha256"):
-        return False, ("چک‌سام رسمی پیدا نشد؛ آپدیت خودکار "
-                       "انجام نشد. از راهنمای دستی استفاده کنید.")
+    if status is None:
+        # Direct/legacy entry (pending journal at click time):
+        # resolve + download here, cache-first with resume.
+        status, payload, error = _prepare_panel_update(
+            app, conn, opener=opener, install_dir=install_dir)
+        if error:
+            return False, error
+    else:
+        # Prepared outside the lock: re-prove under it, since
+        # another worker may have applied/blacklisted meanwhile.
+        if str(status.get("version") or "") in \
+                _blacklisted_versions(conn):
+            return False, (
+                "نسخه %s قبلاً خراب نصب شد و در لیست سیاه "
+                "است؛ آپدیت خودکار آن را دوباره نصب نمی‌کند."
+                % status.get("version"))
+        if _version_tuple(status.get("version")) <= \
+                _version_tuple(PANEL_VERSION):
+            return False, "نسخه تازه‌ای نیست؛ پنل به‌روز است."
+        if payload is None:
+            try:
+                payload = _download_update_zip_cached(
+                    app, status, opener=opener)
+            except _UpdateDownloadError as exc:
+                return False, _update_download_error_message(exc)
     install_dir = install_dir or os.path.dirname(
         os.path.abspath(__file__))
     if not os.access(install_dir, os.W_OK):
         return False, ("پوشه پنل قابل نوشتن نیست؛ آپدیت خودکار "
-                       "روی این هاست ممکن نیست. از راهنمای "
-                       "دستی استفاده کنید.")
-    _touch_update_lock()
-    try:
-        payload = _download_update_zip(status, opener=opener)
-    except _UpdateDownloadError as exc:
-        if exc.sha_mismatch:
-            return False, ("SHA256 زیپ با چک‌سام رسمی یکی نیست؛ "
-                           "آپدیت متوقف شد و چیزی تغییر نکرد.")
-        if "exceeds max size" in str(exc):
-            return False, "حجم زیپ غیرعادی است؛ آپدیت متوقف شد."
-        cause = (type(exc.cause).__name__ if exc.cause
-                 else type(exc).__name__)
-        return False, (
-            "دانلود زیپ رسمی بعد از %d تلاش ناموفق بود "
-            "(علت: %s، دریافت‌شده: %d از %s بایت)؛ چیزی "
-            "تغییر نکرد. کمی بعد دوباره تلاش کنید یا آپدیت "
-            "را دستی انجام دهید."
-            % (exc.attempts, cause, exc.received,
-               exc.total if exc.total is not None else "نامشخص"))
-    except Exception as exc:
-        return False, ("دانلود زیپ رسمی ناموفق بود (%s: %s)؛ "
-                       "چیزی تغییر نکرد."
-                       % (type(exc).__name__, exc))
+                       "روی این هاست ممکن نیست.")
     _touch_update_lock()
     if len(payload) > 50 * 1024 * 1024:
         return False, "حجم زیپ غیرعادی است؛ آپدیت متوقف شد."
@@ -25825,9 +26232,19 @@ def _kick_panel_rollback(app):
     run_token = object()
     with lock:
         if getattr(app, "_panel_update_running", False):
-            return False, ("آپدیت یا برگشت دیگری همین حالا در "
-                           "حال انجام است؛ چند لحظه بعد دوباره "
-                           "تلاش کنید.")
+            # Round 47: same wedged escape as _kick_panel_update;
+            # a stuck rollback thread must not refuse forever.
+            started = getattr(
+                app, "_panel_update_started_at", 0) or 0
+            stale = _update_cfg_seconds(
+                app, "update_lock_stale_seconds", 300, 5, 3600)
+            wedged = started and \
+                time.monotonic() - started > stale and \
+                _update_lock_stale(app)
+            if not wedged:
+                return False, ("آپدیت یا برگشت دیگری همین حالا در "
+                               "حال انجام است؛ چند لحظه بعد دوباره "
+                               "تلاش کنید.")
         app._panel_update_running = True
         app._panel_update_run_token = run_token
         app._panel_update_started_at = time.monotonic()
@@ -34678,9 +35095,12 @@ def _clean_theme_css(css, inline=False):
                 "image-set", "-webkit-image-set", "image",
                 "cross-fade", "-webkit-cross-fade"):
             end = _css_skip_balanced(tokens, i + 1)
+            # Round 47: var() can substitute a custom
+            # property holding an external URL string.
             hostile = any(
-                (k2 == "string" or k2 == "url") and
-                _theme_url_kind(v2)
+                (k2 == "function" and v2.lower() == "var") or
+                ((k2 == "string" or k2 == "url") and
+                 _theme_url_kind(v2))
                 for k2, _r2, v2 in tokens[i + 1:end])
             if hostile:
                 out.append("none")
@@ -37538,6 +37958,11 @@ def parse_node_fields(req):
         firewall_error = (firewall_error[:1024]
                           if isinstance(firewall_error, str)
                           else "")
+        firewall_warning = transports.get(
+            "firewall_warning", "")
+        firewall_warning = (firewall_warning[:1024]
+                            if isinstance(firewall_warning, str)
+                            else "")
         probe_checked = _node_int_field(transports, "probe_checked_at")
         if probe_checked == "invalid":
             probe_checked = 0
@@ -37663,6 +38088,8 @@ def parse_node_fields(req):
             "probe_error": probe_error.strip()[:1024],
             "firewall_ok": bool(transports.get("firewall_ok")),
             "firewall_error": firewall_error.strip()[:1024],
+            "firewall_warning":
+                firewall_warning.strip()[:1024],
         }
     del fields["_agent_usage"]
     users_usage = []
@@ -39461,6 +39888,10 @@ def _release_external_probe_claim(db_path, gid, token):
 # call the plain path ready on DoH/DoT evidence alone.
 
 _PLAIN_PROBE_CONTROL_IP = "1.1.1.1"
+# Round 47 multi-control (Go parity): shared hosts filter
+# famous resolver IPs (round 45), so one control alone made
+# the plain path "unverified" forever. Healthy = any answer.
+_PLAIN_PROBE_CONTROL_IPS = ("1.1.1.1", "8.8.8.8", "9.9.9.9")
 _PLAIN_PROBE_IN_FLIGHT = set()
 _PLAIN_PROBE_LOCK = threading.Lock()
 # Round 46 (503 fix): the plain probe originally had only a
@@ -39791,20 +40222,27 @@ def _external_plain_dns_probe(ip, port=53):
             continue
         except Exception as exc:
             leg_error = exc
-        try:
-            _plain_dns_exchange(
-                proto, _PLAIN_PROBE_CONTROL_IP, 53)
-        except Exception as control_exc:
+        control_ok = False
+        control_exc = None
+        for control_ip in _PLAIN_PROBE_CONTROL_IPS:
+            try:
+                _plain_dns_exchange(proto, control_ip, 53)
+                control_ok = True
+                break
+            except Exception as exc:
+                control_exc = exc
+        if not control_ok:
             result[proto + "_inconclusive"] = True
             errors.append(
-                "plain DNS %s %s:%d: %s (control %s probe "
-                "to %s:53 also failed: %s, panel outbound "
+                "plain DNS %s %s:%d: %s (control %s probes "
+                "to %s:53 all failed: %s, panel outbound "
                 "%s 53 appears blocked, external plain-DNS "
                 "verification inconclusive / از این پنل "
                 "قابل راستی‌آزمایی نیست؛ هشدار: مسیر ساده "
                 "از بیرون تأیید نشده است)" % (
                     proto.upper(), ip, port, leg_error,
-                    proto.upper(), _PLAIN_PROBE_CONTROL_IP,
+                    proto.upper(),
+                    ", ".join(_PLAIN_PROBE_CONTROL_IPS),
                     control_exc, proto.upper()))
             continue
         errors.append(
@@ -40790,7 +41228,8 @@ def _record_gateway_report(conn, gateway, fields, now):
             "UPDATE gateways SET doh_running=0,dot_running=0,"
             "transports_available=0,doh_probe_ok=0,dot_probe_ok=0,"
             "probe_checked_at=0,probe_error='',firewall_ok=0,"
-            "firewall_error='',transport_listeners_json='[]',"
+            "firewall_error='',firewall_warning='',"
+            "transport_listeners_json='[]',"
             "plain_dns_json='',"
             "cert_not_after=NULL,"
             "acme_status=''," + _EXTERNAL_PROBE_RESET_SQL
@@ -40845,6 +41284,7 @@ def _record_gateway_report(conn, gateway, fields, now):
             "doh_probe_ok=?,dot_probe_ok=?,probe_checked_at=?,"
             "probe_reported_at=?,"
             "probe_error=?,firewall_ok=?,firewall_error=?,"
+            "firewall_warning=?,"
             "transport_listeners_json=?,plain_dns_json=?,"
             "doh_port=CASE WHEN ?>0 THEN ? ELSE doh_port END,"
             "dot_port=CASE WHEN ?>0 THEN ? ELSE dot_port END,"
@@ -40862,6 +41302,7 @@ def _record_gateway_report(conn, gateway, fields, now):
              t.get("probe_error", ""),
              1 if t.get("firewall_ok") else 0,
              t.get("firewall_error", ""),
+             t.get("firewall_warning", ""),
              json.dumps(t.get("listeners") or []),
              json.dumps(t["plain_dns"])
              if t.get("plain_dns") else "",

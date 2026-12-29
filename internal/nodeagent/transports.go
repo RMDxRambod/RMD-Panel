@@ -1022,12 +1022,11 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 		fw := a.cfg.loadFirewallStatus()
 		rep.FirewallOK = fw.OK
 		rep.FirewallError = fw.Error
-		if rep.FirewallError == "" && fw.Warning != "" {
-			// Round 31: OK via another backend with a broken
-			// ufw is reported with its explicit warning, not
-			// silently clean.
-			rep.FirewallError = fw.Warning
-		}
+		// Round 47: warning keeps its own field/severity;
+		// stuffing it into firewall_error made panels show a
+		// working node (iptables opened the ports, ufw merely
+		// inactive) as a hard firewall error.
+		rep.FirewallWarning = fw.Warning
 		if fw.OK && fw.CheckedAt > a.firewallSeenAt {
 			a.firewallSeenAt = fw.CheckedAt
 			if a.dnsServer != nil {

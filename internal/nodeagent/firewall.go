@@ -399,6 +399,13 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 	// ports answered from outside, so ready never lit. It
 	// stays a hard error only when nothing else opened them.
 	ufwProblem := ""
+	// Round 47: an INACTIVE manager (firewalld not running)
+	// blocks nothing, exactly like inactive ufw; failing to
+	// record its permanent rules is a warning when another
+	// backend really opened the ports, a hard error only
+	// when nothing else did. An ACTIVE backend failure stays
+	// hard: its chain may still drop the packet.
+	firewalldInactiveProblem := ""
 	if len(applyRules) > 0 {
 		if _, err := e.lookPath("ufw"); err == nil {
 			opened, recorded, problem := e.ensureUFW(ctx, applyRules, &st)
@@ -448,16 +455,21 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 					activeOK++
 				}
 			case "not running":
+				var failures []string
 				for _, r := range applyRules {
 					if _, err := e.runCmd(ctx, "firewall-cmd", "--permanent",
 						"--add-port="+r.spec()); err != nil {
-						ferr := fmt.Errorf("ثبت قانون دائمی %s در firewalld خاموش ناموفق بود: %v", r.label(), err)
-						errs = append(errs, ferr)
-						noteFailure(r, ferr)
+						failures = append(failures, fmt.Sprintf(
+							"ثبت قانون دائمی %s در firewalld خاموش ناموفق بود: %v",
+							r.label(), err))
 					}
 				}
-				st.Backends = append(st.Backends, "firewalld (not running, rule recorded)")
-				recordedInactive = append(recordedInactive, "firewalld")
+				if len(failures) > 0 {
+					firewalldInactiveProblem = strings.Join(failures, "؛ ")
+				} else {
+					st.Backends = append(st.Backends, "firewalld (not running, rule recorded)")
+					recordedInactive = append(recordedInactive, "firewalld")
+				}
 			default:
 				ferr := fmt.Errorf("تشخیص وضعیت firewalld ناموفق بود: %v (%s)؛ در حال اجرا بودنش مشخص نیست و OK اعلام نمی‌شود", runErr, out)
 				errs = append(errs, ferr)
@@ -590,6 +602,16 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 		}
 	}
 
+	if firewalldInactiveProblem != "" {
+		if activeOK > 0 && len(errs) == 0 {
+			warnings = append(warnings, firewalldInactiveProblem+
+				"؛ بااین‌حال firewalld خاموش است و چیزی را نمی‌بندد و بک‌اند دیگری پورت‌ها را باز کرده، پس وضعیت OK است و این فقط هشدار است")
+		} else {
+			ferr := fmt.Errorf("%s", firewalldInactiveProblem)
+			errs = append(errs, ferr)
+			plainErrs = append(plainErrs, firewalldInactiveProblem)
+		}
+	}
 	if ufwProblem != "" {
 		if activeOK > 0 && len(errs) == 0 {
 			// Another backend really opened the ports (rule

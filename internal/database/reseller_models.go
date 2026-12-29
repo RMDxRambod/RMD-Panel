@@ -386,6 +386,9 @@ type Gateway struct {
 	ExternalDoTFailStreak int    `json:"external_dot_fail_streak,omitempty"`
 	FirewallOK            bool   `json:"firewall_ok,omitempty"`
 	FirewallError         string `json:"firewall_error,omitempty"`
+	// Round 47: warning-severity backend problem (ports
+	// opened by another backend); never a hard error.
+	FirewallWarning       string `json:"firewall_warning,omitempty"`
 	// TransportListenersJSON is the node's structured DoT/DoH
 	// listener state from its last heartbeat (round 42): real
 	// bind address(es), cert hostname/status, defer reason and

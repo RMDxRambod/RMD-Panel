@@ -1154,6 +1154,7 @@ type nodeReport struct {
 		ProbeError     string `json:"probe_error"`
 		FirewallOK     bool   `json:"firewall_ok"`
 		FirewallError  string `json:"firewall_error"`
+		FirewallWarning string `json:"firewall_warning"`
 		// Round 42 structured per-listener state.
 		Listeners []nodeTransportListener `json:"listeners"`
 		// Plain UDP/TCP 53 path report (listener, plain
@@ -1211,6 +1212,7 @@ func sanitizeNodeReport(rep *nodeReport) {
 	rep.Transports.Error = capNodeString(rep.Transports.Error, nodeReportErrorCap)
 	rep.Transports.ProbeError = capNodeString(rep.Transports.ProbeError, nodeReportErrorCap)
 	rep.Transports.FirewallError = capNodeString(rep.Transports.FirewallError, nodeReportErrorCap)
+	rep.Transports.FirewallWarning = capNodeString(rep.Transports.FirewallWarning, nodeReportErrorCap)
 	// Round 42: at most the two real transports, every string
 	// capped, address/error lists bounded.
 	if len(rep.Transports.Listeners) > 4 {
@@ -1531,6 +1533,7 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	g.ProbeError = capNodeString(rep.Transports.ProbeError, nodeReportErrorCap)
 	g.FirewallOK = rep.Transports.FirewallOK
 	g.FirewallError = capNodeString(rep.Transports.FirewallError, nodeReportErrorCap)
+	g.FirewallWarning = capNodeString(rep.Transports.FirewallWarning, nodeReportErrorCap)
 	// Round 42: structured listener state, stored verbatim
 	// (sanitized above). An older node omitting it clears the
 	// field rather than leaving a stale bind address behind.

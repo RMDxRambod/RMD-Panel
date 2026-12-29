@@ -22,6 +22,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(
@@ -187,7 +188,20 @@ class Round4Test(unittest.TestCase):
     def test_update_lock_blocks_apply_and_rollback(self):
         conn = self.conn()
         with master._update_lock(self.panel):
-            ok, msg = master.apply_panel_update(self.panel, conn)
+            # Round 47: resolve+download runs outside the
+            # lock; with an update available the apply phase
+            # still refuses behind a fresh lease.
+            with mock.patch.object(
+                    master, "panel_update_status",
+                    return_value={"version": "9.9.9",
+                                  "available": True,
+                                  "sha256": "a" * 64,
+                                  "zip_url": ""}), \
+                    mock.patch.object(
+                        master, "_download_update_zip_cached",
+                        return_value=b"PK"):
+                ok, msg = master.apply_panel_update(
+                    self.panel, conn)
             self.assertFalse(ok)
             self.assertIn("در حال انجام", msg)
             ok, msg = master.rollback_panel_update(

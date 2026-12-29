@@ -193,6 +193,12 @@ type TransportReport struct {
 	// panel shows the exact failure instead of a false ready.
 	FirewallOK    bool   `json:"firewall_ok"`
 	FirewallError string `json:"firewall_error,omitempty"`
+	// Round 47: a backend problem that did NOT keep the
+	// ports closed (another backend opened them) rides as a
+	// warning with its own severity, never inside
+	// firewall_error where panels rendered it as a hard red
+	// error (live: inactive ufw beside a working iptables).
+	FirewallWarning string `json:"firewall_warning,omitempty"`
 	// Round 42 structured per-listener state: real bind
 	// address(es), certificate hostname/status, defer reason
 	// and bind error side by side for DoT and DoH, so an ACME

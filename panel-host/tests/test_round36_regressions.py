@@ -196,8 +196,22 @@ class UpdateLockLeaseTest(Round36Base):
                     pass
             conn = self.conn()
             try:
-                ok, msg = master.apply_panel_update(
-                    self.panel, conn)
+                # Round 47: resolve+download runs outside the
+                # lock; a fresh lease still blocks the apply
+                # phase itself when an update is available.
+                with mock.patch.object(
+                        master, "panel_update_status",
+                        return_value={
+                            "version": "9.9.9",
+                            "available": True,
+                            "sha256": "a" * 64,
+                            "zip_url": ""}), \
+                        mock.patch.object(
+                            master,
+                            "_download_update_zip_cached",
+                            return_value=b"PK"):
+                    ok, msg = master.apply_panel_update(
+                        self.panel, conn)
                 self.assertFalse(ok)
                 self.assertIn("در حال انجام", msg)
             finally:

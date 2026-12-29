@@ -2809,7 +2809,7 @@ update)
     if [ "${dl_timeout}" -lt 10 ]; then
         fail "update time budget exhausted before downloading the installer; nothing ran, ask for the update again"
     fi
-    curl -fsSL --connect-timeout 15 --max-time "${dl_timeout}" \
+    curl -fsSL --retry 3 --retry-delay 2 --retry-max-time "${dl_timeout}" --connect-timeout 15 --max-time "${dl_timeout}" \
         --speed-limit 1024 --speed-time 30 --proto '=https' \
         --max-filesize 1048576 \
         -o "${work}/SHA256SUMS.txt" "${base}/SHA256SUMS.txt" \
@@ -2819,7 +2819,7 @@ update)
     if [ "${dl_timeout}" -lt 10 ]; then
         fail "update time budget exhausted before downloading the installer; nothing ran, ask for the update again"
     fi
-    curl -fsSL --connect-timeout 15 --max-time "${dl_timeout}" \
+    curl -fsSL --retry 3 --retry-delay 2 --retry-max-time "${dl_timeout}" --connect-timeout 15 --max-time "${dl_timeout}" \
         --speed-limit 1024 --speed-time 30 --proto '=https' \
         --max-filesize 1048576 \
         -o "${work}/install-rmd-panel.sh" "${base}/install-rmd-panel.sh" \
@@ -3440,18 +3440,34 @@ while [ "${_dl_attempt}" -lt 3 ]; do
             DOWNLOAD_URL="${RELEASE_URL//\{arch\}/${ARCH}}" ;;
     esac
     info "در حال دانلود پنل (${ARCH}${_dl_tag:+، ریلیز ${_dl_tag}})…"
-    curl -fL --retry 3 --retry-max-time "${_dl_budget}" \
+    # Round 47: resume (-C -) so a cut/slow GitHub connection
+    # continues from the bytes already on disk across curl
+    # retries and attempts instead of restarting from zero.
+    # The pinned sha256 below still decides acceptance; a
+    # mismatch truncates before the next attempt.
+    if ! curl -fL -C - --retry 3 --retry-max-time "${_dl_budget}" \
         --connect-timeout 15 --max-time "${_dl_budget}" \
         --max-filesize 268435456 \
         --speed-limit 1024 --speed-time 60 \
         --proto '=https' --tlsv1.2 \
-        -o "${TMP_BIN}" "${DOWNLOAD_URL}" \
-        || die "دانلود پنل ناموفق بود. اینترنت سرور را بررسی کنید و دوباره اجرا کنید."
+        -o "${TMP_BIN}" "${DOWNLOAD_URL}"; then
+        # A complete file from a previous attempt makes the
+        # resume request fail at EOF; the checksum decides.
+        if [ -s "${TMP_BIN}" ] && \
+            [ "$(sha256sum "${TMP_BIN}" | awk '{print $1}')" = "${EXPECTED_SHA}" ]; then
+            ACTUAL_SHA="${EXPECTED_SHA}"
+            break
+        fi
+        die "دانلود پنل ناموفق بود. اینترنت سرور را بررسی کنید و دوباره اجرا کنید."
+    fi
     [ -s "${TMP_BIN}" ] || die "فایل دانلودشده خالی است؛ دوباره اجرا کنید."
     ACTUAL_SHA="$(sha256sum "${TMP_BIN}" | awk '{print $1}')"
     [ "${ACTUAL_SHA}" = "${EXPECTED_SHA}" ] && break
     if [ "${_dl_attempt}" -lt 3 ]; then
         warn "checksum باینری با ریلیز این نصب‌کننده نمی‌خواند (ممکن است ریلیز تازه وسط دانلود منتشر شده باشد)؛ تلاش دوبارهٔ یکدست…"
+        # Round 47: never resume onto bytes that failed the
+        # pinned checksum.
+        : > "${TMP_BIN}"
         sleep 2
     fi
 done

@@ -80,6 +80,8 @@ func classifyUFWFailure(out string, err error) string {
 	lower := strings.ToLower(out + " " + fmt.Sprint(err))
 	raw := truncateFirewallOut(out)
 	switch {
+	case strings.Contains(lower, "invalid position"):
+		return fmt.Sprintf("ufw قانون را در موقعیت خواسته‌شده ثبت نکرد (%s)؛ معمولاً لیست قانون‌های ذخیره‌شده خالی است و insert 1 روی لیست خالی نامعتبر است؛ قدم بعدی: نود را آپدیت کنید تا اول append شود", raw)
 	case strings.Contains(lower, "ufw.lock") &&
 		(strings.Contains(lower, "read-only") ||
 			strings.Contains(lower, "permission denied")):
@@ -113,18 +115,64 @@ func classifyUFWFailure(out string, err error) string {
 	}
 }
 
+// ufwAddedRuleCount counts stored user rules from
+// `ufw show added` (works while inactive, unlike status).
+// known=false when the listing cannot be read.
+func (e *firewallEnsurer) ufwAddedRuleCount(ctx context.Context) (int, bool) {
+	out, err := e.runCmd(ctx, "ufw", "show", "added")
+	if err != nil {
+		return 0, false
+	}
+	count := 0
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "ufw ") {
+			count++
+		}
+	}
+	return count, true
+}
+
 // ensureUFW applies the ufw side. opened = ufw itself now
 // opens the ports; recorded = rules stored on an inactive
 // ufw (opens nothing now); problem = explicit Persian cause +
 // next step when anything about ufw could not be proven or
 // applied. The caller decides warning vs hard error from
 // whether another backend really opened the ports.
+//
+// Round 47 live failure (Turkey node): ufw inactive with an
+// EMPTY stored rule list, and every rule was recorded with
+// `ufw insert 1 allow ...` — insert position 1 does not exist
+// in an empty list, so ufw refused ("ثبت قانون UDP 53 در ufw
+// غیرفعال ناموفق بود") even though inactive ufw blocks
+// nothing and a plain append would have recorded fine. Head
+// insertion is only for beating an earlier deny, which needs
+// a non-empty list; with no stored rules there is no deny to
+// beat, so append. The first append makes the list non-empty
+// and later rules insert at the head as before.
 func (e *firewallEnsurer) ensureUFW(ctx context.Context, rules []fwRule, st *firewallStatus) (opened, recorded bool, problem string) {
 	allow := func(insertHead bool, r fwRule) (string, error) {
 		if insertHead {
 			return e.runCmd(ctx, "ufw", "insert", "1", "allow", r.spec())
 		}
 		return e.runCmd(ctx, "ufw", "allow", r.spec())
+	}
+	// allowHead records at the head when a stored list exists
+	// to insert into; on a provably empty list it appends
+	// (insert 1 would fail) and remembers the list now has a
+	// rule so the next one can head-insert.
+	storedCount, storedKnown := -1, false
+	allowHead := func(r fwRule) (string, error) {
+		if storedCount < 0 {
+			storedCount, storedKnown = e.ufwAddedRuleCount(ctx)
+		}
+		if storedKnown && storedCount == 0 {
+			out, err := allow(false, r)
+			if err == nil {
+				storedCount = 1
+			}
+			return out, err
+		}
+		return allow(true, r)
 	}
 	out, runErr := e.runCmd(ctx, "ufw", "status")
 	lower := strings.ToLower(out)
@@ -136,10 +184,27 @@ func (e *firewallEnsurer) ensureUFW(ctx context.Context, rules []fwRule, st *fir
 		// order cannot be read — head insertion is the safe
 		// side and never deletes the user's rule).
 		numbered, numErr := e.runCmd(ctx, "ufw", "status", "numbered")
+		// Round 47: insert 1 into an empty rule list fails;
+		// with no stored rules there is no deny to beat.
+		numberedRules := 0
+		for _, line := range strings.Split(numbered, "\n") {
+			if ufwNumberedRe.MatchString(strings.TrimSpace(line)) {
+				numberedRules++
+			}
+		}
 		var failures []string
 		for _, r := range rules {
-			insertHead := numErr != nil || ufwDenyBeforeAllowRule(numbered, r)
-			if o, err := allow(insertHead, r); err != nil {
+			insertHead := (numErr != nil || ufwDenyBeforeAllowRule(numbered, r)) &&
+				!(numErr == nil && numberedRules == 0)
+			apply := allow
+			if insertHead {
+				// allowHead appends instead when the stored
+				// list is provably empty (insert 1 fails).
+				apply = func(_ bool, r fwRule) (string, error) {
+					return allowHead(r)
+				}
+			}
+			if o, err := apply(insertHead, r); err != nil {
 				failures = append(failures, fmt.Sprintf(
 					"بازکردن %s در ufw ناموفق بود: %s؛ دستی بزنید: sudo ufw insert 1 allow %s",
 					r.label(), classifyUFWFailure(o, err), r.spec()))
@@ -155,7 +220,7 @@ func (e *firewallEnsurer) ensureUFW(ctx context.Context, rules []fwRule, st *fir
 		// not win the day ufw is enabled; opens nothing now.
 		var failures []string
 		for _, r := range rules {
-			if o, err := allow(true, r); err != nil {
+			if o, err := allowHead(r); err != nil {
 				failures = append(failures, fmt.Sprintf(
 					"ثبت قانون %s در ufw غیرفعال ناموفق بود: %s",
 					r.label(), classifyUFWFailure(o, err)))
@@ -184,7 +249,7 @@ func (e *firewallEnsurer) ensureUFW(ctx context.Context, rules []fwRule, st *fir
 		}
 		var failures []string
 		for _, r := range rules {
-			if o, err := allow(true, r); err != nil {
+			if o, err := allowHead(r); err != nil {
 				failures = append(failures, fmt.Sprintf(
 					"اعمال allow برای %s هم ناموفق بود: %s؛ دستی بزنید: sudo ufw insert 1 allow %s",
 					r.label(), classifyUFWFailure(o, err), r.spec()))

@@ -44,6 +44,12 @@ type UpdateState struct {
 	PreviousVersion string `json:"previous_version,omitempty"`
 	TargetVersion   string `json:"target_version,omitempty"`
 	StartedAt       int64  `json:"started_at,omitempty"`
+	// Phase: "downloading" from snapshot until the installer
+	// swaps the binary (its state write omits phase = swapped).
+	// Round 47: the health window must start at swap, not at
+	// snapshot -- a daemon restart during a >10min download
+	// otherwise rolled back a healthy in-flight update.
+	Phase           string `json:"phase,omitempty"`
 	Healthy         bool   `json:"healthy,omitempty"`
 	RolledBack      bool   `json:"rolled_back,omitempty"`
 	// FailedVersion is the release that was rolled back. The
@@ -534,7 +540,7 @@ func (c *Checker) snapshotPrevious(target string) error {
 	}
 	return c.saveState(UpdateState{
 		PreviousVersion: c.current, TargetVersion: target,
-		StartedAt:      time.Now().Unix(),
+		StartedAt:      time.Now().Unix(), Phase: "downloading",
 		PreviousSHA256: hex.EncodeToString(hash.Sum(nil)),
 	})
 }
@@ -710,6 +716,11 @@ func (c *Checker) CurrentVersion() string { return c.current }
 // was started, never confirmed healthy, and the window has passed.
 func DecideRollback(st UpdateState, now time.Time) bool {
 	if st.TargetVersion == "" || st.Healthy || st.RolledBack || st.StartedAt == 0 {
+		return false
+	}
+	if st.Phase == "downloading" {
+		// Binary not swapped yet; the old version is still
+		// the running one and there is nothing to roll back.
 		return false
 	}
 	// A start time far in the future is corrupt state (or a broken

@@ -472,6 +472,16 @@ func SanitizeThemeCSS(css string) string {
 			end := cssSkipBalanced(tokens, i+1)
 			hostile := false
 			for _, inner := range tokens[i+1 : end] {
+				// Round 47: var() inside an image function can
+				// substitute a custom property holding an
+				// external URL string the tokenizer never sees
+				// here (--x:"https://evil/x.png" +
+				// image-set(var(--x) 1x)).
+				if inner.kind == "function" &&
+					strings.ToLower(inner.value) == "var" {
+					hostile = true
+					break
+				}
 				if (inner.kind == "string" || inner.kind == "url") &&
 					themeURLKind(inner.value) != "" {
 					hostile = true

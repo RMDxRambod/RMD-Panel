@@ -15,6 +15,7 @@ var (
 	ErrNoSNI         = errors.New("proxy: ClientHello carries no server_name extension")
 	ErrNoHostHeader  = errors.New("proxy: request carries no usable Host header")
 	ErrHostAmbiguous = errors.New("proxy: request carries conflicting Host headers")
+	ErrNoXMPPTo      = errors.New("proxy: XMPP stream header carries no to attribute")
 )
 
 const (
@@ -295,4 +296,39 @@ func stripPort(authority string) string {
 		return authority[:strings.IndexByte(authority, ':')]
 	}
 	return authority
+}
+
+// ExtractXMPPHost returns the to= domain of an XMPP stream header
+// (round 47). Game chat (Fortnite/Epic, Riot legacy) opens
+// <stream:stream to='prod.ol.epicgames.com' ...> on plain 5222:
+// no Host header, no blank line, so the HTTP parser found no
+// destination and the relay dropped chat/party after the
+// handshake timeout while DNS had already rewritten the name
+// here. The to= domain is the service identity; the caller
+// resolves its _xmpp-client SRV to the real host.
+func ExtractXMPPHost(data []byte) (string, error) {
+	text := string(data)
+	start := strings.Index(text, "<stream:stream")
+	if start < 0 {
+		return "", ErrNoXMPPTo
+	}
+	rest := text[start:]
+	end := strings.IndexByte(rest, '>')
+	if end < 0 {
+		return "", fmt.Errorf("%w: stream header incomplete", ErrNoXMPPTo)
+	}
+	tag := rest[:end]
+	for _, quote := range []byte{'\'', '"'} {
+		marker := "to=" + string(quote)
+		if i := strings.Index(tag, marker); i >= 0 {
+			value := tag[i+len(marker):]
+			if j := strings.IndexByte(value, quote); j > 0 {
+				host := strings.ToLower(strings.TrimSpace(value[:j]))
+				if host != "" && !strings.ContainsAny(host, " /<>@") {
+					return host, nil
+				}
+			}
+		}
+	}
+	return "", ErrNoXMPPTo
 }

@@ -206,6 +206,13 @@ var forcedDirectGroups = []forcedDirectGroup{
 			"game.clashofclans.com",
 			"gamea.clashofclans.com",
 			"game.clashroyaleapp.com",
+			// Round 47: same game.* raw-TCP shape for the other
+			// wildcarded Supercell zones; a name that does not
+			// exist costs nothing, a real one was a black hole.
+			"game.clashroyale.com",
+			"game.squadbustersgame.com",
+			"game.haydaygame.com",
+			"game.boombeach.com",
 
 			// EA's Blaze redirector: every EA title's online session
 			// starts by dialing <title>.gosredirector.ea.com on TCP

@@ -2539,12 +2539,20 @@ fetch_binary() {
                 url="${RELEASE_URL//\{arch\}/${ARCH}}" ;;
         esac
         info "در حال دانلود باینری نود (${ARCH}${tag:+، ریلیز ${tag}})…"
-        if ! curl -fL --retry 3 --retry-max-time "${dl_budget}" \
+        # Round 47: resume (-C -) across retries/attempts so
+        # a cut GitHub connection continues from disk bytes;
+        # the pinned checksum still decides acceptance.
+        if ! curl -fL -C - --retry 3 --retry-max-time "${dl_budget}" \
                 --connect-timeout 15 --max-time "${dl_budget}" \
                 --max-filesize 268435456 \
                 --speed-limit 1024 --speed-time 60 \
                 --proto '=https' --tlsv1.2 \
                 -o "${TMP_BIN}" "${url}"; then
+            if [ -s "${TMP_BIN}" ] && \
+                [ "$(sha256sum "${TMP_BIN}" | awk '{print $1}')" = "${RELEASE_SHA256}" ]; then
+                actual="${RELEASE_SHA256}"
+                break
+            fi
             die "دانلود باینری ناموفق بود. اینترنت سرور را بررسی کنید؛ چیزی روی سرور تغییر نکرد."
         fi
         [ -s "${TMP_BIN}" ] || die "فایل دانلودشده خالی است؛ چیزی نصب نشد."
@@ -2552,6 +2560,7 @@ fetch_binary() {
         [ "${actual}" = "${RELEASE_SHA256}" ] && break
         if [ "${attempt}" -lt 3 ]; then
             warn "checksum باینری با ریلیز این نصب‌کننده نمی‌خواند (ممکن است ریلیز تازه وسط دانلود منتشر شده باشد)؛ تلاش دوبارهٔ یکدست…"
+            : > "${TMP_BIN}"
             sleep 2
         fi
     done
