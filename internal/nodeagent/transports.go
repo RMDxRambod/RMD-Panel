@@ -555,6 +555,19 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 		if t.ACMESeq > a.acmeSeqApplied {
 			a.acmeSeqApplied = t.ACMESeq
 		}
+		// Persist the accepted seq BEFORE issuance starts
+		// (round 48 CI failure): the seq used to reach disk
+		// only inside issueACME after the pair was written,
+		// so a restart landing in that window re-read the
+		// pre-request state (seq 0), treated the same seq as
+		// a brand-new explicit request, and re-issued for a
+		// domain whose valid pair was already on disk. A
+		// restart after acceptance now sees the seq consumed;
+		// if the pair never landed, renewDue (not covering /
+		// expiring) or the domain mismatch still re-drives
+		// issuance, and a failed attempt already consumed the
+		// seq via finishACME's backoff record.
+		a.saveACMEStateLocked()
 	}
 	go a.issueACME(domain, strings.TrimSpace(t.ACMEEmail), t.ACMESeq)
 }
@@ -628,17 +641,21 @@ func (a *Agent) finishACME(success bool, issuedDomain string, issuedSeq int64) {
 	if issuedSeq > a.acmeSeqApplied {
 		a.acmeSeqApplied = issuedSeq
 	}
+	if domain != "" && seq > a.acmeSeqApplied {
+		// The remembered explicit request is accepted now;
+		// its seq must be in the state saved below, before
+		// its issuance starts, or a restart in between
+		// re-reads the old seq and re-issues the same
+		// request (round 48, same window as the direct
+		// explicit path in applyTransportsForLocked).
+		a.acmeSeqApplied = seq
+	}
 	if success {
 		a.acmeDomain = issuedDomain
 	}
 	a.mu.Unlock()
 	a.saveACMEState()
 	if domain != "" {
-		a.mu.Lock()
-		if seq > a.acmeSeqApplied {
-			a.acmeSeqApplied = seq
-		}
-		a.mu.Unlock()
 		go a.issueACME(domain, email, seq)
 	}
 }
@@ -687,6 +704,15 @@ func (a *Agent) issueACME(domain, email string, seq int64) {
 	// race detector caught this one writing unlocked
 	// against heartbeat/test reads (round 37).
 	cfg, notAfter := a.loadACMETransportCert()
+	// loadACMETransportCert also publishes "issued:<domain>"
+	// (round 35: a stored pair found at prepare must report
+	// issued). Here that would break the persist-before-
+	// issued invariant below: status read as issued while
+	// the seq state was still only in memory, so a restart
+	// in that window re-issued the same seq (round 48 CI
+	// failure). Stay "issuing:" until the state is saved;
+	// the error path overwrites this either way.
+	a.acmeStatus = "issuing:" + domain
 	a.mu.Unlock()
 	if cfg == nil {
 		a.setACMEError(fmt.Errorf("issued pair did not load"))
