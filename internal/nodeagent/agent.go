@@ -53,6 +53,13 @@ type Agent struct {
 
 	table      atomic.Pointer[routingTable]
 	refusedDNS atomic.Uint64
+	// plainActivity is the gateway-wide unsampled plain-DNS
+	// (UDP/TCP 53) record: last query and last REFUSED source.
+	// Reported verbatim only to a single panel; on a
+	// multi-panel gateway the per-tenant records are reported
+	// instead so one buyer's source IP never reaches another
+	// panel (same isolation as the global usage counters).
+	plainActivity dns.PlainActivityTracker
 	// Pre-route / refused-response global ceilings (round 12),
 	// lazily built by allowPreRoute/allowRefused.
 	preRouteLimiter atomic.Pointer[globalRateLimiter]
@@ -567,8 +574,8 @@ func (a *Agent) prepare() error {
 	// Round 42: ask the root firewall helper at boot, before
 	// any panel heartbeat directive arrives (the panel may be
 	// unreachable after a reboot that reset runtime firewall
-	// rules). The request follows the persisted desired
-	// state only, so both-off/corrupt desired writes nothing.
+	// rules). The plain DNS path is always wanted; ensure()
+	// itself honours the persisted DoH/DoT desired state.
 	if a.requestFirewallHelper() {
 		a.firewallReqAt = time.Now()
 	}

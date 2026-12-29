@@ -248,7 +248,7 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 		"doh_ready":                   contract.DoHReady,
 		"external_verification":       contract.ExternalVerification,
 		"private_dns_warning":         contract.Warning,
-		"dns_test":                    ws.dnsTestForClient(client, clientIP, contract),
+		"dns_test":                    ws.dnsTestForClientLang(client, clientIP, contract, r.URL.Query().Get("lang")),
 		"traffic_used_bytes":          view.TrafficUsedBytes,
 		"traffic_limit_gb":            view.TrafficLimitGB,
 		"expires_at":                  view.ExpiresAt,
@@ -763,6 +763,11 @@ type portalData struct {
 	TestCurrentIP  string
 	TestRegistered bool
 	TestAPIPath    string
+	// Plain-path verdict + refused diagnosis + exact next
+	// steps (private_dns.go dnsTestForClient).
+	TestPlainVerified bool
+	TestDiagnosis     string
+	TestNextSteps     []string
 
 	Name  string
 	ID    string
@@ -1171,12 +1176,15 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 		data.CertStatusLabel = t.CertStatusMissing
 	}
 	if client != nil {
-		test := ws.dnsTestForClient(client, clientIP, contract)
+		test := ws.dnsTestForClientLang(client, clientIP, contract, lang)
 		data.TestSeen = test.Seen
 		data.TestLastSeen = test.LastSeenAt
 		data.TestProtocol = test.Protocol
 		data.TestCurrentIP = test.CurrentIP
 		data.TestRegistered = test.IPRegistered
+		data.TestPlainVerified = test.PlainDNSVerified
+		data.TestDiagnosis = test.Diagnosis
+		data.TestNextSteps = test.NextSteps
 		data.TestAPIPath = "/api/sub/" + client.Token
 	}
 
@@ -1703,7 +1711,9 @@ const portalPageHTML = `<!DOCTYPE html>
       <div class="split"><span>{{.T.DNSTestProtocol}}</span><span class="split-strong mono" id="dns-test-protocol">{{.TestProtocol}}</span></div>
       <div class="split"><span>{{.T.DNSTestCurrentIP}}</span><span class="split-strong mono" id="dns-test-ip">{{.TestCurrentIP}}</span></div>
       <p class="para" id="dns-test-registered" data-registered="{{.T.DNSTestRegistered}}" data-unregistered="{{.T.DNSTestUnregistered}}">{{if .TestRegistered}}{{.T.DNSTestRegistered}}{{else}}{{.T.DNSTestUnregistered}}{{end}}</p>
-      <div class="split"><span>{{.T.DNSTestTransports}}</span><span class="split-strong mono" id="dns-test-transports">DoT: {{if .DoTReady}}✓{{else}}—{{end}} · DoH: {{if .DoHReady}}✓{{else}}—{{end}}</span></div>
+      <div class="split"><span>{{.T.DNSTestTransports}}</span><span class="split-strong mono" id="dns-test-transports">DoT: {{if .DoTReady}}✓{{else}}—{{end}} · DoH: {{if .DoHReady}}✓{{else}}—{{end}} · DNS Changer: {{if .TestPlainVerified}}✓{{else}}—{{end}}</span></div>
+      <p class="para" id="dns-test-diagnosis">{{.TestDiagnosis}}</p>
+      <ol class="para" id="dns-test-next">{{range .TestNextSteps}}<li>{{.}}</li>{{end}}</ol>
       <div class="hint"><i class="ico ico-warn" aria-hidden="true"></i>{{.T.DNSTestScope}}</div>
     </div>
 

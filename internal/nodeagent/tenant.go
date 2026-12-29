@@ -79,6 +79,11 @@ type tenantRuntime struct {
 	// during staging -- a plain field was a data race.
 	upstreamSem atomic.Pointer[upstreamSemBox]
 
+	// plainActivity survives handler rebuilds (config applies):
+	// the tenant's unsampled plain-DNS last-query/last-refused
+	// record reported to its own panel only.
+	plainActivity dns.PlainActivityTracker
+
 	relayBytes atomic.Uint64
 	// usageLedger persists this logical node's relayed bytes by local
 	// day/month/total, in this tenant's own data directory.
@@ -287,6 +292,7 @@ func rateLimitFor(cfg *InstanceConfig, remote RemoteTenant) int {
 
 func (t *tenantRuntime) newHandler(m *matcher.Matcher, pool *upstream.UpstreamPool, rateLimitQPS int, prev *dns.Handler) *dns.Handler {
 	h := dns.NewHandler(tenantAccess{t}, t.cache, m, pool, t.stats, t.cfg.PublicIP)
+	h.SetPlainActivityTracker(&t.plainActivity)
 	h.SetRateLimit(rateLimitQPS)
 	// Handler replacement (pool/rate-limit/matcher swap) inherits
 	// the global in-flight budget and this tenant's slice of it.

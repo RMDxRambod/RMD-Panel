@@ -158,8 +158,10 @@ func TestFirewallIptablesIdempotentExactRule(t *testing.T) {
 	// Second run with unrestricted ACCEPTs already ahead of
 	// every blocker in -S INPUT adds nothing (round 31).
 	listing := "-P INPUT DROP\n" +
-		"-A INPUT -p tcp -m tcp --dport 853 -m comment --comment rmd-node-dot-doh -j ACCEPT\n" +
-		"-A INPUT -p tcp -m tcp --dport 8443 -m comment --comment rmd-node-dot-doh -j ACCEPT\n"
+		"-A INPUT -p udp -m udp --dport 53 -m comment --comment rmd-node-dns -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 53 -m comment --comment rmd-node-dns -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 853 -m comment --comment rmd-node-dns -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 8443 -m comment --comment rmd-node-dns -j ACCEPT\n"
 	f2 := &fakeFirewall{
 		tools: map[string]bool{"iptables": true, "ip6tables": true},
 		outputs: map[string]string{
@@ -224,7 +226,10 @@ func TestFirewallNoToolHonestError(t *testing.T) {
 	}
 }
 
-func TestFirewallDisabledTransportsTouchNothing(t *testing.T) {
+func TestFirewallDisabledTransportsStillOpenPlainOnly(t *testing.T) {
+	// DoH/DoT off (or --disable-extra-ports) must never open
+	// 853/8443, but the plain UDP+TCP 53 path is the main
+	// subscriber path and is always opened.
 	f := &fakeFirewall{tools: map[string]bool{"ufw": true},
 		outputs: map[string]string{"ufw status": "Status: active"}}
 	cfg := firewallTestConfig(t)
@@ -232,21 +237,36 @@ func TestFirewallDisabledTransportsTouchNothing(t *testing.T) {
 	if err := firewallTestEnsurer(f).ensure(context.Background(), cfg); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.calls) != 0 {
-		t.Fatalf("firewall touched with transports disabled: %v", f.calls)
+	joined := strings.Join(f.calls, "\n")
+	for _, want := range []string{"ufw allow 53/udp", "ufw allow 53/tcp"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("plain rule missing %q in calls:\n%s", want, joined)
+		}
+	}
+	for _, banned := range []string{"853", "8443"} {
+		if strings.Contains(joined, banned) {
+			t.Fatalf("transport port %s touched with transports disabled:\n%s", banned, joined)
+		}
+	}
+	if st := cfg.loadFirewallStatus(); !st.OK || !st.PlainOK || st.PlainPort != 53 {
+		t.Fatalf("plain status not persisted ok: %+v", st)
 	}
 	// Both transports switched off in the panel: same.
+	f2 := &fakeFirewall{tools: map[string]bool{"ufw": true},
+		outputs: map[string]string{"ufw status": "Status: active"}}
 	cfg2 := firewallTestConfig(t)
 	raw := []byte(`{"doh":false,"dot":false}`)
 	if err := os.WriteFile(filepath.Join(cfg2.DataDir,
 		"transports-desired.json"), raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := firewallTestEnsurer(f).ensure(context.Background(), cfg2); err != nil {
+	if err := firewallTestEnsurer(f2).ensure(context.Background(), cfg2); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.calls) != 0 {
-		t.Fatalf("firewall touched with both transports off: %v", f.calls)
+	joined2 := strings.Join(f2.calls, "\n")
+	if !strings.Contains(joined2, "ufw allow 53/udp") ||
+		strings.Contains(joined2, "853") || strings.Contains(joined2, "8443") {
+		t.Fatalf("both-off must open plain only:\n%s", joined2)
 	}
 }
 

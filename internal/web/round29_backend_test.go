@@ -203,8 +203,15 @@ func TestRound29InconclusiveWarningSurfaces(t *testing.T) {
 	if v, w := gatewayExternalVerification(&gw, true); v != "verified" || w != "" {
 		t.Fatalf("verified basis = %q/%q", v, w)
 	}
-	if strings.Contains(ws.dotGuideText(&gw, now), "تأیید نشده") {
-		t.Fatal("verified guide carries unverified warning")
+	// DoT verified carries no DoT warning; the plain 53 path
+	// is a separate verdict and honestly stays unverified
+	// here (no plain report/probe on this fixture).
+	guide = ws.dotGuideText(&gw, now)
+	if strings.Contains(guide, "راستی‌آزمایی خارجی از این پنل ممکن نبود") {
+		t.Fatal("verified guide carries DoT unverified warning")
+	}
+	if !strings.Contains(guide, "DNS ساده از بیرون تأیید نشده") {
+		t.Fatal("guide hides the unverified plain path")
 	}
 }
 

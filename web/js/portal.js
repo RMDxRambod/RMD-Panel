@@ -569,6 +569,7 @@
 
   function runDNSTest(btn, quiet) {
     var url = btn.getAttribute('data-test');
+    if (url) url += (url.indexOf('?') >= 0 ? '&' : '?') + 'lang=' + (FA ? 'fa' : 'en');
     if (!url || btn.disabled || btn.getAttribute('aria-busy') === 'true') return;
     var card = document.getElementById('dns-test-card');
     btn.disabled = true;
@@ -608,7 +609,18 @@
           reg.textContent = t.ip_registered ? reg.getAttribute('data-registered') : reg.getAttribute('data-unregistered');
         }
         var tr = document.getElementById('dns-test-transports');
-        if (tr) tr.textContent = 'DoT: ' + (t.dot_ready ? '✓' : '—') + ' · DoH: ' + (t.doh_ready ? '✓' : '—');
+        if (tr) tr.textContent = 'DoT: ' + (t.dot_ready ? '✓' : '—') + ' · DoH: ' + (t.doh_ready ? '✓' : '—') + ' · DNS Changer: ' + (t.plain_dns_verified ? '✓' : '—');
+        var diag = document.getElementById('dns-test-diagnosis');
+        if (diag) diag.textContent = t.diagnosis || '';
+        var next = document.getElementById('dns-test-next');
+        if (next) {
+          next.textContent = '';
+          (t.next_steps || []).forEach(function (step) {
+            var li = document.createElement('li');
+            li.textContent = step;
+            next.appendChild(li);
+          });
+        }
         dnsTestError('');
         // Clear verdict popup/toast: silently updating the card
         // left the buyer unsure whether the test passed at all.

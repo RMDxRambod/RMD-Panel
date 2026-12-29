@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,11 +22,16 @@ import (
 // the node lifecycle (installer install/reinstall, the staged
 // update applier, and the root helper reacting to a transport
 // enable request) call EnsureTransportFirewall. It adds ONLY the
-// exact inbound TCP rules for the configured DoT/DoH ports:
-// no flush, no rule deletion, no default-policy change, no other
-// port, no other service. Every backend is idempotent, and a
-// failure is persisted and reported to the panel instead of a
-// false "ready".
+// exact inbound rules for the configured DoT/DoH TCP ports and
+// for the plain DNS path (UDP+TCP on the DNS port, the main
+// DNS Changer path — it used to depend on the operator opening
+// 53 by hand while only 853/8443 were automated): no flush, no
+// rule deletion, no default-policy change, no other port, no
+// other service. Every backend is idempotent, and a failure is
+// persisted and reported to the panel instead of a false
+// "ready". When another service already owns the plain DNS
+// port, the plain rules are skipped and that owner is reported
+// honestly instead of opening the port for the other service.
 
 type firewallStatus struct {
 	OK    bool   `json:"ok"`
@@ -47,6 +53,58 @@ type firewallStatus struct {
 	Ports     []int    `json:"ports,omitempty"`
 	Backends  []string `json:"backends,omitempty"`
 	CheckedAt int64    `json:"checked_at"`
+	// PlainOK/PlainError/PlainPort: the plain UDP+TCP DNS
+	// path verdict, separate from the DoT/DoH one. A status
+	// written before plain rules existed has PlainPort 0 and
+	// reads stale (plain opening unproven), never plain-OK.
+	PlainOK    bool     `json:"plain_ok"`
+	PlainError string   `json:"plain_error,omitempty"`
+	PlainPort  int      `json:"plain_port,omitempty"`
+	Rules      []string `json:"rules,omitempty"`
+}
+
+// fwRule is one exact inbound accept: protocol + port.
+type fwRule struct {
+	proto string // "tcp" | "udp"
+	port  int
+}
+
+func (r fwRule) spec() string { return fmt.Sprintf("%d/%s", r.port, r.proto) }
+func (r fwRule) label() string {
+	return strings.ToUpper(r.proto) + " " + strconv.Itoa(r.port)
+}
+
+// plainDNSPort is the node's plain DNS port (default 53).
+func (c *InstanceConfig) plainDNSPort() int {
+	if c != nil && c.DNSPort >= 1 && c.DNSPort <= 65535 {
+		return c.DNSPort
+	}
+	return StandardDNSPort
+}
+
+// firewallRules is the exact rule set: plain UDP+TCP always
+// (the main subscriber path, wanted even when DoH/DoT are
+// switched off), plus the desired DoT/DoH TCP ports.
+func (c *InstanceConfig) firewallRules(transportPorts []int) []fwRule {
+	plain := c.plainDNSPort()
+	rules := []fwRule{{"udp", plain}, {"tcp", plain}}
+	seen := map[fwRule]bool{rules[0]: true, rules[1]: true}
+	for _, p := range transportPorts {
+		r := fwRule{"tcp", p}
+		if !seen[r] {
+			seen[r] = true
+			rules = append(rules, r)
+		}
+	}
+	return rules
+}
+
+func joinRules(rules []fwRule) string {
+	parts := make([]string, len(rules))
+	for i, r := range rules {
+		parts[i] = r.label()
+	}
+	return strings.Join(parts, " و ")
 }
 
 type transportsDesired struct {
@@ -137,6 +195,11 @@ type firewallEnsurer struct {
 	// readFile means the bounded real read.
 	readFile    func(string) ([]byte, error)
 	ufwConfPath string
+	// portOwner (plain-path preflight): who owns proto/port on
+	// bindIP right now, when that can be proven (ss). known=
+	// false means unproven; the rules are then applied as
+	// before. Nil in tests = preflight skipped.
+	portOwner func(ctx context.Context, proto string, port int, bindIP string) (owner string, known bool)
 }
 
 func (e *firewallEnsurer) readUFWConf() ([]byte, error) {
@@ -156,15 +219,72 @@ func (e *firewallEnsurer) runCmd(ctx context.Context, name string, args ...strin
 	return e.run(ctx, name, args...)
 }
 
-// EnsureTransportFirewall opens the exact DoT/DoH TCP ports in
-// the host firewall and persists the outcome for heartbeat
-// reporting. It must run as root (installer / root helper).
+// EnsureTransportFirewall opens the exact plain-DNS
+// (UDP+TCP) and DoT/DoH TCP ports in the host firewall and
+// persists the outcome for heartbeat reporting. It must run
+// as root (installer / root helper). The install command
+// that reaches it is unchanged.
 func EnsureTransportFirewall(ctx context.Context, cfg *InstanceConfig) error {
 	e := &firewallEnsurer{
 		run: defaultFirewallRunner, lookPath: exec.LookPath,
 		euid: os.Geteuid, now: time.Now,
 	}
+	e.portOwner = e.ssPortOwner
 	return e.ensure(ctx, cfg)
+}
+
+// ssPortOwner proves who listens on proto/port at bindIP via
+// `ss -lntup`. Only a proven foreign owner counts: ss missing
+// or unparseable is known=false and never blocks the rules.
+func (e *firewallEnsurer) ssPortOwner(ctx context.Context, proto string, port int, bindIP string) (string, bool) {
+	if _, err := e.lookPath("ss"); err != nil {
+		return "", false
+	}
+	out, err := e.runCmd(ctx, "ss", "-lntup")
+	if err != nil {
+		return "", false
+	}
+	return parseSSPortOwner(out, proto, port, bindIP)
+}
+
+// ourProcessNames are the node binaries that may legitimately
+// own the plain DNS port.
+var ourProcessNames = map[string]bool{
+	"rmd-node": true, "whiteprivatedns": true,
+}
+
+var ssUsersRe = regexp.MustCompile(`users:\(\("([^"]+)"`)
+
+// parseSSPortOwner finds the listening owner of proto/port on
+// bindIP (or a wildcard bind covering it) in `ss -lntup`
+// output. A stub resolver on 127.0.0.53 does not own a public
+// bindIP and is not reported; a wildcard bindIP makes every
+// owner of the port relevant.
+func parseSSPortOwner(out, proto string, port int, bindIP string) (string, bool) {
+	wildcardBind := bindIP == "" || bindIP == "0.0.0.0" || bindIP == "::"
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 || !strings.EqualFold(fields[0], proto) {
+			continue
+		}
+		local := fields[4]
+		host, portText, err := net.SplitHostPort(local)
+		if err != nil || portText != strconv.Itoa(port) {
+			continue
+		}
+		host = strings.Trim(host, "[]")
+		covers := wildcardBind || host == bindIP ||
+			host == "0.0.0.0" || host == "::" || host == "*"
+		if !covers {
+			continue
+		}
+		m := ssUsersRe.FindStringSubmatch(line)
+		if m == nil {
+			continue // owner unproven on this line
+		}
+		return m[1], true
+	}
+	return "", false
 }
 
 func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error {
@@ -174,19 +294,37 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 	// stopped at the first active manager: a host running
 	// ufw AND a native nft input chain with policy drop (or
 	// raw iptables rules beside firewalld) reported OK while
-	// one layer still refused 853/8443. A detection-tool
+	// one layer still refused the ports. A detection-tool
 	// failure is an explicit error, never read as "inactive".
+	// The rule set is the plain UDP+TCP DNS path (always)
+	// plus the desired DoT/DoH TCP ports; PlainOK tracks the
+	// plain verdict separately so a DoT/DoH failure never
+	// reads as a plain-path failure and vice versa.
 	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	ports, portsErr := cfg.transportPorts()
-	st := firewallStatus{Ports: ports, CheckedAt: e.now().Unix()}
+	plainPort := cfg.plainDNSPort()
+	rules := cfg.firewallRules(ports)
+	st := firewallStatus{Ports: ports, PlainPort: plainPort,
+		CheckedAt: e.now().Unix()}
+	for _, r := range rules {
+		st.Rules = append(st.Rules, r.spec())
+	}
 	var warnings []string
+	plainApplied := false
+	var plainErrs []string
 	finish := func(err error) error {
 		st.OK = err == nil
 		if err != nil {
 			st.Error = err.Error()
 		}
 		st.Warning = strings.Join(warnings, "؛ ")
+		st.PlainOK = len(plainErrs) == 0 && err == nil ||
+			len(plainErrs) == 0 && plainApplied
+		if len(plainErrs) > 0 {
+			st.PlainOK = false
+			st.PlainError = strings.Join(plainErrs, "؛ ")
+		}
 		// Round 29: a status-write failure is never swallowed
 		// — claiming OK while the heartbeat keeps reporting
 		// the previous (failed) status is a false ready.
@@ -204,15 +342,48 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 	}
 	if portsErr != nil {
 		// Corrupt desired file: error, no firewall change.
+		plainErrs = append(plainErrs, portsErr.Error())
 		return finish(portsErr)
 	}
-	if len(ports) == 0 {
-		return finish(nil)
-	}
 	if e.euid() != 0 {
-		return finish(fmt.Errorf(
-			"بازکردن فایروال برای پورت‌های TCP %s به دسترسی root نیاز دارد؛ نصب/آپدیت/نصب مجدد نود را با sudo اجرا کنید یا همین پورت‌ها را در فایروال سرور باز کنید",
-			joinPorts(ports)))
+		err := fmt.Errorf(
+			"بازکردن فایروال برای %s به دسترسی root نیاز دارد؛ نصب/آپدیت/نصب مجدد نود را با sudo اجرا کنید یا همین پورت‌ها را در فایروال سرور باز کنید",
+			joinRules(rules))
+		plainErrs = append(plainErrs, err.Error())
+		return finish(err)
+	}
+
+	// Plain-port preflight: if another service provably owns
+	// UDP/TCP on the DNS port at our bind address, opening
+	// the firewall would open it for THAT service and the
+	// node listener could not bind anyway. Skip only the
+	// plain rules, name the owner, touch nothing of theirs.
+	applyRules := rules
+	if e.portOwner != nil {
+		var foreign []string
+		for _, proto := range []string{"udp", "tcp"} {
+			if owner, known := e.portOwner(ctx, proto, plainPort, cfg.BindIP); known &&
+				!ourProcessNames[owner] {
+				foreign = append(foreign, fmt.Sprintf(
+					"%s %d دست سرویس دیگری است (%s) و نود روی آن bind نمی‌شود؛ قانون فایروال مسیر ساده زده نشد تا پورت برای آن سرویس باز نشود؛ آن سرویس را متوقف کنید یا BindIP/پورت DNS نود را عوض کنید",
+					strings.ToUpper(proto), plainPort, owner))
+			}
+		}
+		if len(foreign) > 0 {
+			plainErrs = append(plainErrs, foreign...)
+			applyRules = nil
+			for _, r := range rules {
+				if r.port != plainPort {
+					applyRules = append(applyRules, r)
+				}
+			}
+		}
+	}
+	isPlain := func(r fwRule) bool { return r.port == plainPort }
+	noteFailure := func(r fwRule, err error) {
+		if isPlain(r) {
+			plainErrs = append(plainErrs, err.Error())
+		}
 	}
 
 	var errs []error
@@ -228,63 +399,75 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 	// ports answered from outside, so ready never lit. It
 	// stays a hard error only when nothing else opened them.
 	ufwProblem := ""
-	if _, err := e.lookPath("ufw"); err == nil {
-		opened, recorded, problem := e.ensureUFW(ctx, ports, &st)
-		if opened {
-			activeOK++
+	if len(applyRules) > 0 {
+		if _, err := e.lookPath("ufw"); err == nil {
+			opened, recorded, problem := e.ensureUFW(ctx, applyRules, &st)
+			if opened {
+				activeOK++
+			}
+			if recorded {
+				recordedInactive = append(recordedInactive, "ufw")
+			}
+			ufwProblem = problem
 		}
-		if recorded {
-			recordedInactive = append(recordedInactive, "ufw")
-		}
-		ufwProblem = problem
 	}
 
 	// --- firewalld ---
-	if _, err := e.lookPath("firewall-cmd"); err == nil {
-		out, runErr := e.runCmd(ctx, "firewall-cmd", "--state")
-		switch strings.TrimSpace(out) {
-		case "running":
-			ok := true
-			for _, p := range ports {
-				spec := fmt.Sprintf("%d/tcp", p)
-				// Runtime + permanent, never --reload (a reload
-				// would drop other services' runtime-only rules).
-				if _, err := e.runCmd(ctx, "firewall-cmd",
-					"--add-port="+spec); err != nil {
-					ok = false
-					errs = append(errs, fmt.Errorf(
-						"بازکردن TCP %d در firewalld ناموفق بود: %v؛ دستی بزنید: sudo firewall-cmd --add-port=%s && sudo firewall-cmd --permanent --add-port=%s",
-						p, err, spec, spec))
-					continue
+	if len(applyRules) > 0 {
+		if _, err := e.lookPath("firewall-cmd"); err == nil {
+			out, runErr := e.runCmd(ctx, "firewall-cmd", "--state")
+			switch strings.TrimSpace(out) {
+			case "running":
+				ok := true
+				for _, r := range applyRules {
+					spec := r.spec()
+					// Runtime + permanent, never --reload (a reload
+					// would drop other services' runtime-only rules).
+					if _, err := e.runCmd(ctx, "firewall-cmd",
+						"--add-port="+spec); err != nil {
+						ok = false
+						ferr := fmt.Errorf(
+							"بازکردن %s در firewalld ناموفق بود: %v؛ دستی بزنید: sudo firewall-cmd --add-port=%s && sudo firewall-cmd --permanent --add-port=%s",
+							r.label(), err, spec, spec)
+						errs = append(errs, ferr)
+						noteFailure(r, ferr)
+						continue
+					}
+					if _, err := e.runCmd(ctx, "firewall-cmd",
+						"--permanent", "--add-port="+spec); err != nil {
+						ok = false
+						ferr := fmt.Errorf(
+							"ثبت دائمی %s در firewalld ناموفق بود: %v؛ دستی بزنید: sudo firewall-cmd --permanent --add-port=%s",
+							r.label(), err, spec)
+						errs = append(errs, ferr)
+						noteFailure(r, ferr)
+					}
 				}
-				if _, err := e.runCmd(ctx, "firewall-cmd",
-					"--permanent", "--add-port="+spec); err != nil {
-					ok = false
-					errs = append(errs, fmt.Errorf(
-						"ثبت دائمی TCP %d در firewalld ناموفق بود: %v؛ دستی بزنید: sudo firewall-cmd --permanent --add-port=%s",
-						p, err, spec))
+				if ok {
+					st.Backends = append(st.Backends, "firewalld")
+					activeOK++
 				}
-			}
-			if ok {
-				st.Backends = append(st.Backends, "firewalld")
-				activeOK++
-			}
-		case "not running":
-			for _, p := range ports {
-				if _, err := e.runCmd(ctx, "firewall-cmd", "--permanent",
-					fmt.Sprintf("--add-port=%d/tcp", p)); err != nil {
-					errs = append(errs, fmt.Errorf("ثبت قانون دائمی TCP %d در firewalld خاموش ناموفق بود: %v", p, err))
+			case "not running":
+				for _, r := range applyRules {
+					if _, err := e.runCmd(ctx, "firewall-cmd", "--permanent",
+						"--add-port="+r.spec()); err != nil {
+						ferr := fmt.Errorf("ثبت قانون دائمی %s در firewalld خاموش ناموفق بود: %v", r.label(), err)
+						errs = append(errs, ferr)
+						noteFailure(r, ferr)
+					}
 				}
+				st.Backends = append(st.Backends, "firewalld (not running, rule recorded)")
+				recordedInactive = append(recordedInactive, "firewalld")
+			default:
+				ferr := fmt.Errorf("تشخیص وضعیت firewalld ناموفق بود: %v (%s)؛ در حال اجرا بودنش مشخص نیست و OK اعلام نمی‌شود", runErr, out)
+				errs = append(errs, ferr)
+				plainErrs = append(plainErrs, ferr.Error())
 			}
-			st.Backends = append(st.Backends, "firewalld (not running, rule recorded)")
-			recordedInactive = append(recordedInactive, "firewalld")
-		default:
-			errs = append(errs, fmt.Errorf("تشخیص وضعیت firewalld ناموفق بود: %v (%s)؛ در حال اجرا بودنش مشخص نیست و OK اعلام نمی‌شود", runErr, out))
 		}
 	}
 
 	// --- raw iptables / ip6tables ---
-	{
+	if len(applyRules) > 0 {
 		for _, tool := range []string{"iptables", "ip6tables"} {
 			if _, err := e.lookPath(tool); err != nil {
 				continue
@@ -302,25 +485,27 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 				if tool == "ip6tables" && ip6Unsupported(listing) {
 					continue
 				}
-				errs = append(errs, fmt.Errorf(
+				ferr := fmt.Errorf(
 					"خواندن زنجیره INPUT در %s ناموفق بود: %v (%s)؛ ترتیب قوانین مشخص نیست و OK اعلام نمی‌شود؛ دستی بررسی کنید: sudo %s -S INPUT",
-					tool, listErr, truncateFirewallOut(listing), tool))
+					tool, listErr, truncateFirewallOut(listing), tool)
+				errs = append(errs, ferr)
+				plainErrs = append(plainErrs, ferr.Error())
 				continue
 			}
 			ok := true
-			for _, p := range ports {
-				if iptablesPortOpen(listing, p) {
+			for _, r := range applyRules {
+				if iptablesRuleOpen(listing, r) {
 					continue // unrestricted ACCEPT ahead of blockers
 				}
-				args := []string{"-p", "tcp", "--dport",
-					fmt.Sprint(p), "-m", "comment", "--comment",
-					"rmd-node-dot-doh", "-j", "ACCEPT"}
+				args := []string{"-p", r.proto, "--dport",
+					fmt.Sprint(r.port), "-m", "comment", "--comment",
+					"rmd-node-dns", "-j", "ACCEPT"}
 				out, err := e.runCmd(ctx, tool,
 					append([]string{"--wait", "5", "-I", "INPUT", "1"}, args...)...)
 				if err != nil {
 					// xt_comment may be missing: retry without it,
 					// still at the chain head (position is the fix).
-					plain := []string{"-p", "tcp", "--dport", fmt.Sprint(p), "-j", "ACCEPT"}
+					plain := []string{"-p", r.proto, "--dport", fmt.Sprint(r.port), "-j", "ACCEPT"}
 					if out2, err2 := e.runCmd(ctx, tool, append([]string{"--wait", "5", "-I", "INPUT", "1"}, plain...)...); err2 == nil {
 						err = nil
 					} else {
@@ -332,9 +517,11 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 						continue
 					}
 					ok = false
-					errs = append(errs, fmt.Errorf(
-						"بازکردن TCP %d در %s ناموفق بود: %v (%s)؛ دستی بزنید: sudo %s -I INPUT 1 -p tcp --dport %d -j ACCEPT",
-						p, tool, err, truncateFirewallOut(out), tool, p))
+					ferr := fmt.Errorf(
+						"بازکردن %s در %s ناموفق بود: %v (%s)؛ دستی بزنید: sudo %s -I INPUT 1 -p %s --dport %d -j ACCEPT",
+						r.label(), tool, err, truncateFirewallOut(out), tool, r.proto, r.port)
+					errs = append(errs, ferr)
+					noteFailure(r, ferr)
 				}
 			}
 			if ok {
@@ -345,53 +532,59 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 	}
 
 	// --- native nftables ---
-	if _, err := e.lookPath("nft"); err == nil {
-		out, err := e.runCmd(ctx, "nft", "list", "ruleset")
-		if err != nil {
-			errs = append(errs, fmt.Errorf(
-				"خواندن قوانین nftables ناموفق بود: %v؛ پورت‌های TCP %s را در فایروال سرور باز کنید",
-				err, joinPorts(ports)))
-		} else {
-			// Only native input chains: ufw/firewalld-owned
-			// chains are covered by their manager rules above
-			// and are never edited directly.
-			allChains := nftInputChains(out)
-			var chains []nftChain
-			for _, ch := range allChains {
-				if nftManagerOwnedChain(ch) {
-					continue
-				}
-				chains = append(chains, ch)
-			}
-			if len(allChains) == 0 {
-				// nft filters nothing inbound here.
-				st.Backends = append(st.Backends, "nftables (no input chain)")
-				activeOK++
-			} else if len(chains) == 0 {
-				// Only manager-owned chains: the manager
-				// result above decides; nft adds nothing.
-				st.Backends = append(st.Backends, "nftables (manager chains only)")
+	if len(applyRules) > 0 {
+		if _, err := e.lookPath("nft"); err == nil {
+			out, err := e.runCmd(ctx, "nft", "list", "ruleset")
+			if err != nil {
+				ferr := fmt.Errorf(
+					"خواندن قوانین nftables ناموفق بود: %v؛ %s را در فایروال سرور باز کنید",
+					err, joinRules(applyRules))
+				errs = append(errs, ferr)
+				plainErrs = append(plainErrs, ferr.Error())
 			} else {
-				ok := true
-				for _, ch := range chains {
-					for _, p := range ports {
-						if nftRulePresent(out, ch, p) {
-							continue
-						}
-						if _, err := e.runCmd(ctx, "nft", "insert", "rule",
-							ch.family, ch.table, ch.chain,
-							"tcp", "dport", fmt.Sprint(p),
-							"accept", "comment", `"rmd-node-dot-doh"`); err != nil {
-							ok = false
-							errs = append(errs, fmt.Errorf(
-								"بازکردن TCP %d در nftables ناموفق بود: %v؛ دستی بزنید: sudo nft insert rule %s %s %s tcp dport %d accept",
-								p, err, ch.family, ch.table, ch.chain, p))
+				// Only native input chains: ufw/firewalld-owned
+				// chains are covered by their manager rules above
+				// and are never edited directly.
+				allChains := nftInputChains(out)
+				var chains []nftChain
+				for _, ch := range allChains {
+					if nftManagerOwnedChain(ch) {
+						continue
+					}
+					chains = append(chains, ch)
+				}
+				if len(allChains) == 0 {
+					// nft filters nothing inbound here.
+					st.Backends = append(st.Backends, "nftables (no input chain)")
+					activeOK++
+				} else if len(chains) == 0 {
+					// Only manager-owned chains: the manager
+					// result above decides; nft adds nothing.
+					st.Backends = append(st.Backends, "nftables (manager chains only)")
+				} else {
+					ok := true
+					for _, ch := range chains {
+						for _, r := range applyRules {
+							if nftRulePresentProto(out, ch, r.proto, r.port) {
+								continue
+							}
+							if _, err := e.runCmd(ctx, "nft", "insert", "rule",
+								ch.family, ch.table, ch.chain,
+								r.proto, "dport", fmt.Sprint(r.port),
+								"accept", "comment", `"rmd-node-dns"`); err != nil {
+								ok = false
+								ferr := fmt.Errorf(
+									"بازکردن %s در nftables ناموفق بود: %v؛ دستی بزنید: sudo nft insert rule %s %s %s %s dport %d accept",
+									r.label(), err, ch.family, ch.table, ch.chain, r.proto, r.port)
+								errs = append(errs, ferr)
+								noteFailure(r, ferr)
+							}
 						}
 					}
-				}
-				if ok {
-					st.Backends = append(st.Backends, "nftables")
-					activeOK++
+					if ok {
+						st.Backends = append(st.Backends, "nftables")
+						activeOK++
+					}
 				}
 			}
 		}
@@ -406,19 +599,34 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 				"؛ بااین‌حال بک‌اند دیگری قانون ACCEPT را سر chain زده و پورت‌ها بازند، پس وضعیت OK است و این فقط هشدار است")
 		} else {
 			errs = append([]error{fmt.Errorf("%s", ufwProblem)}, errs...)
+			plainErrs = append(plainErrs, ufwProblem)
 		}
 	}
+	// The plain rules really landed when at least one backend
+	// opened everything asked of it and no plain failure was
+	// recorded; a transport-only failure then keeps PlainOK.
+	plainApplied = activeOK > 0 && len(plainErrs) == 0 &&
+		len(applyRules) > 0
 	if len(errs) > 0 {
 		return finish(errors.Join(errs...))
 	}
+	if len(plainErrs) > 0 {
+		// Plain preflight refused (foreign owner) while the
+		// transport rules applied cleanly.
+		return finish(fmt.Errorf("%s", strings.Join(plainErrs, "؛ ")))
+	}
 	if activeOK == 0 {
 		if len(recordedInactive) > 0 {
-			return finish(fmt.Errorf("%s غیرفعال است و قانون فقط ثبت شد؛ ورودی TCP %s هنوز از این مسیر باز نشده است؛ اگر فایروال ارائه‌دهنده فعال است همین پورت‌ها را همان‌جا باز کنید",
-				strings.Join(recordedInactive, " و "), joinPorts(ports)))
+			err := fmt.Errorf("%s غیرفعال است و قانون فقط ثبت شد؛ ورودی %s هنوز از این مسیر باز نشده است؛ اگر فایروال ارائه‌دهنده فعال است همین پورت‌ها را همان‌جا باز کنید",
+				strings.Join(recordedInactive, " و "), joinRules(applyRules))
+			plainErrs = append(plainErrs, err.Error())
+			return finish(err)
 		}
-		return finish(fmt.Errorf(
-			"ابزار فایروال روی این سرور پیدا نشد (ufw/firewalld/iptables/nftables نیست)؛ اگر فایروال ارائه‌دهنده فعال است ورودی TCP %s را همان‌جا باز کنید، وگرنه DoT/DoH از بیرون وصل نمی‌شود",
-			joinPorts(ports)))
+		err := fmt.Errorf(
+			"ابزار فایروال روی این سرور پیدا نشد (ufw/firewalld/iptables/nftables نیست)؛ اگر فایروال ارائه‌دهنده فعال است ورودی %s را همان‌جا باز کنید، وگرنه DNS ساده و DoT/DoH از بیرون وصل نمی‌شود",
+			joinRules(applyRules))
+		plainErrs = append(plainErrs, err.Error())
+		return finish(err)
 	}
 	return finish(nil)
 }
@@ -481,6 +689,13 @@ func nftInputChains(ruleset string) []nftChain {
 // decorations on an otherwise bare accept still count
 // (round 27), as do port sets and ranges containing the port.
 func nftRulePresent(ruleset string, ch nftChain, port int) bool {
+	return nftRulePresentProto(ruleset, ch, "tcp", port)
+}
+
+// nftRulePresentProto is nftRulePresent for one protocol:
+// a "udp dport 53 accept" never opens TCP 53 and a
+// "tcp dport 53 drop" never blocks UDP 53.
+func nftRulePresentProto(ruleset string, ch nftChain, proto string, port int) bool {
 	inTable, inChain := false, false
 	policyDrop := false
 	for _, line := range strings.Split(ruleset, "\n") {
@@ -507,9 +722,9 @@ func nftRulePresent(ruleset string, ch nftChain, port int) bool {
 		}
 		// An unrestricted accept ahead of every blocker is
 		// the only "present" (round 29/31 ordering).
-		if nftRuleMatchesPort(rule, port) &&
+		if nftRuleMatchesProtoPort(rule, proto, port) &&
 			nftRuleVerdict(rule) == "accept" &&
-			nftAcceptUnrestricted(rule, port) {
+			nftAcceptUnrestrictedProto(rule, proto, port) {
 			return true
 		}
 		// Blockers ahead of that accept (round 31): a
@@ -522,16 +737,17 @@ func nftRulePresent(ruleset string, ch nftChain, port int) bool {
 		// present, the caller inserts at the chain head.
 		// A rule selecting OTHER ports (dport present, not
 		// matching, negated or not) never blocks this one.
-		if nftRuleBlocksPort(rule, port, policyDrop) {
+		if nftRuleBlocksProtoPort(rule, proto, port, policyDrop) {
 			return false
 		}
 	}
 	return false
 }
 
-// nftRuleBlocksPort reports whether one nft rule, sitting
-// ahead of an accept for port, can keep the port closed.
-func nftRuleBlocksPort(rule string, port int, policyDrop bool) bool {
+// nftRuleBlocksProtoPort reports whether one nft rule,
+// sitting ahead of an accept for proto/port, can keep it
+// closed.
+func nftRuleBlocksProtoPort(rule, proto string, port int, policyDrop bool) bool {
 	bare := nftCommentRe.ReplaceAllString(rule, "")
 	fields := strings.Fields(bare)
 	jump := false
@@ -546,26 +762,37 @@ func nftRuleBlocksPort(rule string, port int, policyDrop bool) bool {
 			fields[len(fields)-1] == "return") {
 		return false
 	}
-	if nftRuleMatchesPort(rule, port) {
+	if nftRuleMatchesProtoPort(rule, proto, port) {
 		return true
 	}
 	// Generic blocker: no dport selector at all. A selector
-	// for other ports (including `tcp dport != 853 drop` and
-	// `udp dport 853 drop`) does not block this port.
+	// for other ports or the other protocol (including
+	// `tcp dport != 853 drop` and `udp dport 853 drop` for a
+	// TCP rule) does not block this one.
 	return !strings.Contains(bare, "dport")
 }
 
-// nftRuleMatchesPort: the rule selects tcp dport == port
-// (single, set member, or range containing it).
-func nftRuleMatchesPort(rule string, port int) bool {
-	m := nftDportRe.FindStringSubmatch(rule)
+// nftRuleMatchesProtoPort: the rule selects proto dport ==
+// port (single, set member, or range containing it).
+func nftRuleMatchesProtoPort(rule, proto string, port int) bool {
+	m := nftDportRe(proto).FindStringSubmatch(rule)
 	if m == nil {
 		return false
 	}
 	return nftPortSpecContains(m[1], port)
 }
 
-var nftDportRe = regexp.MustCompile(`\btcp dport (\{[^}]*\}|\d+(?:-\d+)?)(?:\s|$)`)
+var (
+	nftTCPDportRe = regexp.MustCompile(`\btcp dport (\{[^}]*\}|\d+(?:-\d+)?)(?:\s|$)`)
+	nftUDPDportRe = regexp.MustCompile(`\budp dport (\{[^}]*\}|\d+(?:-\d+)?)(?:\s|$)`)
+)
+
+func nftDportRe(proto string) *regexp.Regexp {
+	if proto == "udp" {
+		return nftUDPDportRe
+	}
+	return nftTCPDportRe
+}
 
 func nftPortSpecContains(spec string, port int) bool {
 	spec = strings.TrimSpace(strings.Trim(spec, "{}"))
@@ -605,16 +832,16 @@ var (
 	nftLogRe     = regexp.MustCompile(`\blog\b(?:\s+prefix\s+"[^"]*")?(?:\s+level\s+\S+)?`)
 )
 
-// nftAcceptUnrestricted: after removing counter/log/comment
-// decorations, the rule is exactly "tcp dport <spec> accept".
-// Any other match expression (saddr, iifname, ct state, ...)
-// restricts it.
-func nftAcceptUnrestricted(rule string, port int) bool {
+// nftAcceptUnrestrictedProto: after removing
+// counter/log/comment decorations, the rule is exactly
+// "<proto> dport <spec> accept". Any other match expression
+// (saddr, iifname, ct state, ...) restricts it.
+func nftAcceptUnrestrictedProto(rule, proto string, port int) bool {
 	rule = nftCommentRe.ReplaceAllString(rule, "")
 	rule = nftLogRe.ReplaceAllString(rule, "")
 	rule = strings.ReplaceAll(rule, "counter", "")
 	rule = strings.Join(strings.Fields(rule), " ")
-	m := regexp.MustCompile(`^tcp dport (\{[^}]*\}|\d+(?:-\d+)?) accept$`).FindStringSubmatch(rule)
+	m := regexp.MustCompile(`^` + proto + ` dport (\{[^}]*\}|\d+(?:-\d+)?) accept$`).FindStringSubmatch(rule)
 	return m != nil && nftPortSpecContains(m[1], port)
 }
 
@@ -652,8 +879,12 @@ func (c *InstanceConfig) loadFirewallStatusAt(now time.Time) firewallStatus {
 	}
 	stale := func(reason string) firewallStatus {
 		st.OK = false
+		st.PlainOK = false
 		st.Stale = true
 		st.Error = reason
+		if st.PlainError == "" {
+			st.PlainError = reason
+		}
 		return st
 	}
 	switch {
@@ -671,6 +902,13 @@ func (c *InstanceConfig) loadFirewallStatusAt(now time.Time) firewallStatus {
 	if portsErr != nil {
 		return stale(fmt.Sprintf("وضعیت فایروال قابل اعتماد نیست و OK اعلام نمی‌شود: %v / firewall status cannot be trusted and is not reported OK: %v", portsErr, portsErr))
 	}
+	// A pre-plain-path status (PlainPort 0 / PlainOK false)
+	// proves nothing about UDP+TCP on the DNS port: stale
+	// until the helper re-runs and covers the plain rules.
+	if st.PlainPort != c.plainDNSPort() || !st.PlainOK {
+		st.PlainOK = false
+		return stale(fmt.Sprintf("وضعیت فایروال کهنه است: آخرین OK بازبودن DNS ساده (UDP و TCP %d) را ثابت نمی‌کند و OK اعلام نمی‌شود؛ helper ریشه باید دوباره اجرا شود / firewall status is stale: the last OK does not prove plain DNS (UDP+TCP %d) is open and is not reported OK; the root helper must run again", c.plainDNSPort(), c.plainDNSPort()))
+	}
 	covered := map[int]bool{}
 	for _, port := range st.Ports {
 		covered[port] = true
@@ -684,21 +922,22 @@ func (c *InstanceConfig) loadFirewallStatusAt(now time.Time) firewallStatus {
 }
 
 // requestFirewallHelper writes the root-helper request file
-// when the persisted desired state wants a transport open
-// (round 42). It never changes the desired state itself: a
-// missing desired file is the fresh-install default (both
-// on), a corrupt one or both-off writes nothing, so calling
-// it at boot or on an empty transports directive is safe and
-// cannot open ports an admin switched off. The daemon itself
-// is unprivileged and never touches firewall tools.
+// (round 42). The plain DNS path is always wanted, so this
+// is unconditional; it never changes the desired state
+// itself and ensure() still refuses to open a transport
+// port an admin switched off (a corrupt desired file
+// changes nothing). The daemon itself is unprivileged and
+// never touches firewall tools.
 func (a *Agent) requestFirewallHelper() bool {
-	if a == nil || a.cfg == nil || a.transportsDisabled || a.cfg.TransportsDisabled {
+	if a == nil || a.cfg == nil {
 		return false
 	}
-	ports, err := a.cfg.transportPorts()
-	if err != nil || len(ports) == 0 {
-		return false
-	}
+	// The plain UDP+TCP DNS path is always wanted, even with
+	// DoH/DoT switched off or --disable-extra-ports, so the
+	// helper is always requested. It cannot open a transport
+	// port an admin switched off: ensure() reads the desired
+	// state itself and a corrupt desired file changes
+	// nothing at all.
 	if err := os.MkdirAll(a.cfg.DataDir, 0o700); err != nil {
 		return false
 	}
@@ -734,8 +973,7 @@ func (a *Agent) persistTransportsDesired(dohOn, dotOn bool) {
 	if st := a.cfg.loadFirewallStatus(); !st.OK && st.CheckedAt > 0 {
 		retryAfter = 2 * time.Minute
 	}
-	if (dohOn || dotOn) &&
-		(changed || time.Since(a.firewallReqAt) > retryAfter) {
+	if changed || time.Since(a.firewallReqAt) > retryAfter {
 		if a.requestFirewallHelper() {
 			a.firewallReqAt = time.Now()
 		}

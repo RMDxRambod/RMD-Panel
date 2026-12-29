@@ -2960,7 +2960,11 @@ def _migrate_db_inner(conn):
             ("acme_seq", "INTEGER NOT NULL DEFAULT 0"),
             ("acme_status", "TEXT NOT NULL DEFAULT ''"),
             ("recent_queries_json", "TEXT NOT NULL DEFAULT '[]'"),
-            ("recent_queries_at", "INTEGER")):
+            ("recent_queries_at", "INTEGER"),
+            # Plain UDP/TCP 53 report + panel external probe
+            # verdict (JSON; admin diagnosis only).
+            ("plain_dns_json", "TEXT NOT NULL DEFAULT ''"),
+            ("plain_probe_json", "TEXT NOT NULL DEFAULT ''")):
         if gateway_cols and name not in gateway_cols:
             conn.execute("ALTER TABLE gateways ADD COLUMN %s %s"
                          % (name, definition))
@@ -19114,6 +19118,12 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
         # A buyer who got the healthy derived URL does not need
         # the manual-address saga; the admin always sees it.
         doh_status = _ov_note + doh_status
+    # Plain UDP/TCP 53 verdict beside (never replaced by)
+    # the DoH/DoT verdicts. Diagnosis is admin-only: it
+    # carries subscriber source IPs.
+    (plain_verified, plain_inconclusive, plain_status,
+     plain_diagnosis) = _plain_dns_verdict(
+        gateway, now, en=en, admin_detail=admin_detail)
     public_ip = _own_dns_value(
         _gateway_field(gateway, "guide_public_ip"))
     if _parse_ip_loose(public_ip) is None or \
@@ -19153,6 +19163,10 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
             "doh_url_is_override": doh_override,
             # Round 29: fresh inconclusive external verdicts,
             # surfaced as an explicit warning in the DNS test.
+            "plain_dns_verified": plain_verified,
+            "plain_dns_inconclusive": plain_inconclusive,
+            "plain_dns_status": plain_status,
+            "plain_dns_diagnosis": plain_diagnosis,
             "dot_inconclusive": bool(ext_fresh and ext_dot_inc
                                      and dot_port == 853),
             "doh_inconclusive": bool(ext_fresh and ext_doh_inc),
@@ -20712,7 +20726,8 @@ def _parse_acme_form(req, en):
 
 
 def _transports_panel_html(lang, gateway, now, csrf, action_base,
-                           reseller_id=None, conn=None):
+                           reseller_id=None, conn=None,
+                           admin_detail=False):
     """DoH/DoT + ACME controls for one node, shared verbatim by
     the admin node page and the owning reseller's node page.
 
@@ -20724,6 +20739,15 @@ def _transports_panel_html(lang, gateway, now, csrf, action_base,
     guide = gateway_guide(gateway, conn=conn,
                           reseller_id=reseller_id,
                           now=now, lang=lang, admin_detail=True)
+    # The plain-DNS diagnosis carries subscriber IPs (same
+    # class as the admin-only live query log): only the real
+    # admin page shows it; the owning reseller gets the
+    # public plain status. DoH/DoT detail above keeps its
+    # existing owner-visible contract.
+    plain_line = ((guide.get("plain_dns_diagnosis")
+                   or guide.get("plain_dns_status") or "")
+                  if admin_detail else
+                  (guide.get("plain_dns_status") or ""))
 
     def _row(label, desired, running, ready):
         # "Running" alone read as success while the external
@@ -20765,6 +20789,16 @@ def _transports_panel_html(lang, gateway, now, csrf, action_base,
              guide["doh_ready"]),
         _row("DoT", guide["dot_enabled"], guide["dot_running"],
              guide["dot_ready"]),
+        '<span><b>%s</b> <span class="badge %s">%s</span></span>'
+        % (("Plain DNS (DNS Changer)" if en
+            else "DNS ساده (DNS Changer)"),
+           "b-active" if guide.get("plain_dns_verified")
+           else "b-pending",
+           ("Verified from outside" if en
+            else "از بیرون تأیید شده")
+           if guide.get("plain_dns_verified")
+           else ("Not verified from outside" if en
+                 else "از بیرون تأیید نشده")),
     ]
     if not _gateway_raw_field(gateway, "transports_available") \
             and not (guide["doh_ready"] or guide["dot_ready"]):
@@ -20859,7 +20893,7 @@ def _transports_panel_html(lang, gateway, now, csrf, action_base,
         '<h3>%s</h3><div style="display:flex;gap:14px;'
         'flex-wrap:wrap;align-items:center">%s</div>'
         '<p class="muted small">%s</p>'
-        '<p class="muted small">%s<br>%s<br>%s</p>%s%s'
+        '<p class="muted small">%s<br>%s<br>%s<br>%s</p>%s%s'
         '<form method="post" action="%s/acme-set" '
         'style="display:flex;gap:8px;flex-wrap:wrap">%s'
         '<input type="text" name="acme_domain" dir="ltr" '
@@ -20884,6 +20918,7 @@ def _transports_panel_html(lang, gateway, now, csrf, action_base,
            esc(("Private DNS: " if en else "Private DNS: ")
                + guide["private_dns_status"]),
            esc("DoH: " + guide["doh_status"]),
+           esc(plain_line),
            esc(guide["cert_status"]),
            shared_html + (
                alert_html("info" if (shared or old_dead_end)
@@ -22060,7 +22095,8 @@ def handle_nodes(app, req, conn):
         # never see query logs).
         transports_html = _transports_panel_html(
             lang, gw, now, csrf,
-            "/admin/nodes/gateways/%s" % gid, conn=conn)
+            "/admin/nodes/gateways/%s" % gid, conn=conn,
+            admin_detail=True)
         recent_queries = []
         try:
             recent_queries = json.loads(
@@ -22406,7 +22442,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.99"
+PANEL_VERSION = "1.1.0"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -37329,7 +37365,71 @@ def parse_node_fields(req):
                     "extra_bind_errors":
                         _cap_list("extra_bind_errors", 1024),
                 })
+        plain_dns = None
+        raw_plain = transports.get("plain_dns")
+        if isinstance(raw_plain, dict):
+            def _plain_ip(key):
+                value = normalize_ip(
+                    str(raw_plain.get(key) or "").strip())
+                try:
+                    ipaddress.ip_address(value)
+                except Exception:
+                    return ""
+                return value
+
+            def _plain_int(key):
+                value = raw_plain.get(key)
+                if isinstance(value, bool) or not isinstance(
+                        value, (int, float)):
+                    return 0
+                return int(min(max(value, 0), 2 ** 63 - 1))
+
+            def _plain_text(key, cap):
+                value = raw_plain.get(key, "")
+                return (value.strip()[:cap]
+                        if isinstance(value, str) else "")
+
+            plain_port = _plain_int("port")
+            if not 1 <= plain_port <= 65535:
+                plain_port = 53
+            plain_dns = {
+                "udp_listening": bool(
+                    raw_plain.get("udp_listening")),
+                "tcp_listening": bool(
+                    raw_plain.get("tcp_listening")),
+                "port": plain_port,
+                "bind_address": _plain_text("bind_address", 64),
+                "bind_error": _plain_text("bind_error", 1024),
+                "firewall_ok": bool(raw_plain.get("firewall_ok")),
+                "firewall_error": _plain_text(
+                    "firewall_error", 1024),
+                "scope": _plain_text("scope", 16)
+                if _plain_text("scope", 16) in ("gateway", "tenant")
+                else "",
+                "last_query_at": _plain_int("last_query_at"),
+                "last_query_ip": _plain_ip("last_query_ip"),
+                "last_query_protocol": _plain_text(
+                    "last_query_protocol", 8)
+                if _plain_text("last_query_protocol", 8)
+                in ("UDP", "TCP") else "",
+                "refused_count": _plain_int("refused_count"),
+                "last_refused_at": _plain_int("last_refused_at"),
+                "last_refused_ip": _plain_ip("last_refused_ip"),
+                "last_refused_protocol": _plain_text(
+                    "last_refused_protocol", 8)
+                if _plain_text("last_refused_protocol", 8)
+                in ("UDP", "TCP") else "",
+            }
+            for _at_key, _ip_key, _proto_key in (
+                    ("last_query_at", "last_query_ip",
+                     "last_query_protocol"),
+                    ("last_refused_at", "last_refused_ip",
+                     "last_refused_protocol")):
+                if not plain_dns[_at_key]:
+                    plain_dns[_ip_key] = ""
+                    plain_dns[_proto_key] = ""
         fields["transports"] = {
+            "plain_dns": plain_dns,
             "listeners": listeners,
             "doh_running": bool(transports.get("doh_running")),
             "dot_running": bool(transports.get("dot_running")),
@@ -39069,6 +39169,497 @@ def _release_external_probe_claim(db_path, gid, token):
         conn.close()
 
 
+# --- Plain DNS (UDP/TCP 53) path -------------------------------------------
+# The main subscriber path is plain DNS in DNS Changer, but
+# readiness used to prove only DoH/DoT from outside and the
+# node firewall helper opened only 853/8443. The node now
+# reports listener state, the plain firewall outcome and the
+# unsampled last-query/last-REFUSED activity in heartbeat
+# (transports.plain_dns); this panel probes UDP+TCP 53 itself
+# against the gateway's proven IP. A REFUSED answer proves
+# the listener (the panel IP is not a registered subscriber);
+# a failed same-protocol control leg makes the verdict
+# inconclusive with a warning, never definite. No surface may
+# call the plain path ready on DoH/DoT evidence alone.
+
+_PLAIN_PROBE_CONTROL_IP = "1.1.1.1"
+_PLAIN_PROBE_IN_FLIGHT = set()
+_PLAIN_PROBE_LOCK = threading.Lock()
+_PLAIN_DNS_RCODE_NAMES = {
+    0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN",
+    4: "NOTIMP", 5: "REFUSED"}
+
+
+def _plain_dns_report(gateway):
+    try:
+        raw = json.loads(
+            _gateway_raw_field(gateway, "plain_dns_json") or "{}")
+    except Exception:
+        return None
+    return raw if isinstance(raw, dict) and raw else None
+
+
+def _plain_dns_probe_stored(gateway):
+    try:
+        raw = json.loads(
+            _gateway_raw_field(gateway, "plain_probe_json") or "{}")
+    except Exception:
+        return None
+    return raw if isinstance(raw, dict) and raw else None
+
+
+def _plain_dns_verdict(gateway, now, en=False, admin_detail=False):
+    """(verified, inconclusive, status, diagnosis).
+
+    verified only on a fresh external UDP+TCP success;
+    diagnosis (admin only) carries listener/firewall/last
+    query/last REFUSED with the exact refused source IP so
+    "registered IP != query source IP" is visible. A buyer
+    never sees another buyer's source IP: status is generic
+    and diagnosis is empty without admin_detail.
+    """
+    rep = _plain_dns_report(gateway)
+    probe = _plain_dns_probe_stored(gateway)
+    port = 53
+    if rep:
+        try:
+            port = int(rep.get("port") or 53)
+        except (TypeError, ValueError):
+            port = 53
+        if not 1 <= port <= 65535:
+            port = 53
+    heartbeat_at = 0
+    try:
+        heartbeat_at = int(_gateway_raw_field(
+            gateway, "last_heartbeat_at") or 0)
+    except (TypeError, ValueError):
+        heartbeat_at = 0
+    heartbeat_fresh = bool(
+        heartbeat_at and now - 180 <= heartbeat_at <= now + 300)
+    probe_at = 0
+    if probe:
+        try:
+            probe_at = int(probe.get("checked_at") or 0)
+        except (TypeError, ValueError):
+            probe_at = 0
+    probe_fresh = bool(probe and now - 420 < probe_at <= now + 300)
+    verified = bool(probe_fresh and probe.get("udp_ok")
+                    and probe.get("tcp_ok"))
+    inconclusive = bool(
+        probe_fresh and not verified
+        and (probe.get("udp_inconclusive")
+             or probe.get("tcp_inconclusive")))
+    if verified:
+        status = (
+            "Plain DNS (UDP and TCP %d) is verified from "
+            "outside: this panel sent a real query and both "
+            "legs answered (REFUSED for the panel's "
+            "unregistered IP proves the listener is alive "
+            "and enforcing registration)." % port if en else
+            "DNS ساده (UDP و TCP %d) از بیرون تأیید شده است: "
+            "پنل کوئری واقعی فرستاد و هر دو مسیر جواب دادند "
+            "(جواب REFUSED برای IP ثبت‌نشدهٔ پنل یعنی "
+            "listener زنده است و ثبت IP را اعمال می‌کند)."
+            % port)
+    elif rep and heartbeat_fresh and not (
+            rep.get("udp_listening")
+            and rep.get("tcp_listening")):
+        down = " و ".join(
+            name for name, key in (
+                ("UDP", "udp_listening"),
+                ("TCP", "tcp_listening"))
+            if not rep.get(key))
+        status = (
+            "Plain DNS is NOT verified from outside: the %s "
+            "%d listener is not up on the node%s; the port "
+            "may belong to another service or the node is "
+            "not bound." % (
+                down, port,
+                (" (" + str(rep.get("bind_error")) + ")")
+                if admin_detail and rep.get("bind_error")
+                else "") if en else
+            "DNS ساده از بیرون تأیید نشده است: listener %s "
+            "%d روی نود بالا نیست%s؛ ممکن است پورت دست "
+            "سرویس دیگری باشد یا نود bind نشده باشد." % (
+                down, port,
+                (" (" + str(rep.get("bind_error")) + ")")
+                if admin_detail and rep.get("bind_error")
+                else ""))
+    elif inconclusive:
+        status = (
+            "Warning: plain DNS is NOT verified from "
+            "outside; the external check from this panel "
+            "was inconclusive (cannot be verified from this "
+            "panel, panel egress to port 53 appears "
+            "blocked) and plain-path readiness is not "
+            "proven; it may still work from the customer's "
+            "network." if en else
+            "هشدار: DNS ساده از بیرون تأیید نشده است؛ "
+            "بررسی خارجی از این پنل قطعی نبود (از این پنل "
+            "قابل راستی‌آزمایی نیست، خروجی پنل به پورت 53 "
+            "ظاهراً بسته است) و آماده‌بودن مسیر ساده ثابت "
+            "نشده است؛ ممکن است از شبکهٔ مشتری کار کند.")
+        if admin_detail and probe.get("error"):
+            status += " " + str(probe["error"])
+    elif probe_fresh:
+        status = (
+            "Plain DNS is NOT verified from outside: this "
+            "panel's external UDP/TCP %d test failed." % port
+            if en else
+            "DNS ساده از بیرون تأیید نشده است: تست خارجی "
+            "UDP/TCP %d این پنل ناموفق بود." % port)
+        if admin_detail and probe.get("error"):
+            status += " " + str(probe["error"])
+    elif rep and heartbeat_fresh and rep.get("udp_listening") \
+            and rep.get("tcp_listening"):
+        status = (
+            "Plain DNS is NOT verified from outside yet: "
+            "the node reports UDP and TCP %d listening but "
+            "no fresh external test from this panel has "
+            "succeeded (waiting for the connection test); "
+            "plain-path readiness is not proven." % port
+            if en else
+            "DNS ساده از بیرون تأیید نشده است: نود listener "
+            "UDP و TCP %d را بالا گزارش می‌دهد ولی تست "
+            "خارجی تازه‌ای از این پنل موفق نشده است (در "
+            "انتظار تست اتصال)؛ آماده‌بودن مسیر ساده ثابت "
+            "نشده است." % port)
+    else:
+        status = (
+            "Plain DNS is NOT verified from outside: no "
+            "fresh node report about the plain UDP/TCP 53 "
+            "path; plain-path readiness is not proven."
+            if en else
+            "DNS ساده از بیرون تأیید نشده است: گزارش "
+            "تازه‌ای از نود دربارهٔ مسیر ساده (UDP/TCP 53) "
+            "نیست؛ آماده‌بودن مسیر ساده ثابت نشده است.")
+    diagnosis = ""
+    if admin_detail:
+        parts = [status]
+        if rep:
+            parts.append(
+                "listener: UDP=%s TCP=%s port=%d bind=%s" % (
+                    bool(rep.get("udp_listening")),
+                    bool(rep.get("tcp_listening")), port,
+                    rep.get("bind_address") or "—"))
+            if rep.get("firewall_ok"):
+                parts.append(
+                    "Plain firewall: UDP/TCP rules open "
+                    "(root helper)" if en else
+                    "فایروال مسیر ساده: قانون UDP/TCP باز "
+                    "است (helper ریشه)")
+            elif rep.get("firewall_error"):
+                parts.append(
+                    ("Plain firewall: " if en else
+                     "فایروال مسیر ساده: ")
+                    + str(rep["firewall_error"]))
+            else:
+                parts.append(
+                    "Plain firewall: UDP/TCP opening not "
+                    "proven" if en else
+                    "فایروال مسیر ساده: بازبودن UDP/TCP "
+                    "ثابت نشده است")
+            if rep.get("last_query_at"):
+                parts.append(
+                    ("Last plain query: %s from %s (%s)"
+                     if en else
+                     "آخرین کوئری ساده: %s از %s (%s)") % (
+                        fmt_ts(int(rep["last_query_at"]), "en"
+                               if en else "fa"),
+                        rep.get("last_query_ip") or "—",
+                        rep.get("last_query_protocol") or "—"))
+            else:
+                parts.append(
+                    "Last plain query: none seen yet" if en
+                    else "آخرین کوئری ساده: هنوز کوئری‌ای "
+                    "دیده نشده است")
+            if rep.get("last_refused_at"):
+                parts.append(
+                    ("Last REFUSED (unregistered IP): %s "
+                     "from %s (%s), total refused since node "
+                     "start: %s — this is the query source "
+                     "IP; compare it with the customer's "
+                     "registered IP, if they differ the "
+                     "registration was made on another "
+                     "network" if en else
+                     "آخرین REFUSED (IP ثبت‌نشده): %s از %s "
+                     "(%s)، تعداد کل refused از شروع نود: %s "
+                     "— این IP مبدأ کوئری است؛ با IP "
+                     "ثبت‌شدهٔ مشتری مقایسه کنید، اگر یکی "
+                     "نیست ثبت IP با شبکه‌ای که کوئری از آن "
+                     "آمده یکی نیست") % (
+                        fmt_ts(int(rep["last_refused_at"]),
+                               "en" if en else "fa"),
+                        rep.get("last_refused_ip") or "—",
+                        rep.get("last_refused_protocol")
+                        or "—",
+                        rep.get("refused_count") or 0))
+            elif rep.get("refused_count"):
+                parts.append(
+                    ("Total refused since node start: %s"
+                     if en else
+                     "تعداد کل refused از شروع نود: %s")
+                    % rep["refused_count"])
+            if rep.get("scope") == "tenant":
+                parts.append(
+                    "Activity scope: this panel's tenants "
+                    "only (multi-panel node; another "
+                    "panel's customer IP never appears here)"
+                    if en else
+                    "دامنهٔ گزارش فعالیت: فقط tenantهای "
+                    "همین پنل (نود چندپنلی است؛ IP مشتری "
+                    "پنل دیگر اینجا نمی‌آید)")
+        diagnosis = "؛ ".join(parts)
+    return verified, inconclusive, status, diagnosis
+
+
+def _plain_dns_wire_query():
+    """One real DNS query (example.com A) as wire bytes."""
+    import os as _os
+    txid = int.from_bytes(_os.urandom(2), "big")
+    header = txid.to_bytes(2, "big") + b"\x01\x00\x00\x01" \
+        + b"\x00\x00\x00\x00\x00\x00"
+    question = b"\x07example\x03com\x00\x00\x01\x00\x01"
+    return txid, header + question
+
+
+def _plain_dns_exchange(proto, ip, port, timeout=3.0):
+    """Send one query; return rcode name. Raises on failure.
+
+    Any DNS response counts, REFUSED included: the panel IP
+    is not a registered subscriber, so REFUSED proves the
+    listener is alive and enforcing registration.
+    """
+    import socket
+    txid, wire = _plain_dns_wire_query()
+    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    if proto == "udp":
+        sock = socket.socket(family, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(timeout)
+            sock.connect((ip, port))
+            sock.send(wire)
+            data = sock.recv(4096)
+        finally:
+            sock.close()
+    else:
+        sock = socket.create_connection((ip, port), timeout)
+        try:
+            sock.settimeout(timeout)
+            sock.sendall(len(wire).to_bytes(2, "big") + wire)
+            head = b""
+            while len(head) < 2:
+                chunk = sock.recv(2 - len(head))
+                if not chunk:
+                    raise OSError("empty DNS response")
+                head += chunk
+            length = int.from_bytes(head, "big")
+            if length < 12 or length > 65535:
+                raise OSError("bad DNS response length")
+            data = b""
+            while len(data) < length:
+                chunk = sock.recv(length - len(data))
+                if not chunk:
+                    raise OSError("truncated DNS response")
+                data += chunk
+        finally:
+            sock.close()
+    if len(data) < 12 or int.from_bytes(data[0:2], "big") != txid \
+            or not data[2] & 0x80:
+        raise OSError("not a DNS response to the probe query")
+    return _PLAIN_DNS_RCODE_NAMES.get(data[3] & 0x0F,
+                                      "RCODE%d" % (data[3] & 0x0F))
+
+
+def _external_plain_dns_probe(ip, port=53):
+    """Panel-side UDP+TCP plain probe with control legs."""
+    result = {"udp_ok": False, "tcp_ok": False,
+              "udp_inconclusive": False,
+              "tcp_inconclusive": False,
+              "udp_rcode": "", "tcp_rcode": "",
+              "checked_at": int(time.time()), "error": "",
+              "ip": ip}
+    if not _is_public_probe_ip(ip):
+        result["udp_inconclusive"] = True
+        result["tcp_inconclusive"] = True
+        result["error"] = (
+            "plain DNS external probe inconclusive: no "
+            "proven public node IP to dial (cannot be "
+            "verified from this panel) / پروب خارجی DNS "
+            "ساده قطعی نیست: IP عمومی اثبات‌شده‌ای از نود "
+            "برای تست نیست (از این پنل قابل راستی‌آزمایی "
+            "نیست)")
+        return result
+    errors = []
+    for proto in ("udp", "tcp"):
+        try:
+            result[proto + "_rcode"] = _plain_dns_exchange(
+                proto, ip, port)
+            result[proto + "_ok"] = True
+            continue
+        except Exception as exc:
+            leg_error = exc
+        try:
+            _plain_dns_exchange(
+                proto, _PLAIN_PROBE_CONTROL_IP, 53)
+        except Exception as control_exc:
+            result[proto + "_inconclusive"] = True
+            errors.append(
+                "plain DNS %s %s:%d: %s (control %s probe "
+                "to %s:53 also failed: %s, panel outbound "
+                "%s 53 appears blocked, external plain-DNS "
+                "verification inconclusive / از این پنل "
+                "قابل راستی‌آزمایی نیست؛ هشدار: مسیر ساده "
+                "از بیرون تأیید نشده است)" % (
+                    proto.upper(), ip, port, leg_error,
+                    proto.upper(), _PLAIN_PROBE_CONTROL_IP,
+                    control_exc, proto.upper()))
+            continue
+        errors.append(
+            "plain DNS %s %s:%d did not answer a real "
+            "query: %s (control %s probe succeeded, so "
+            "this panel can reach %s 53 and the node path "
+            "is at fault: check the node UDP/TCP %d "
+            "listener and node/provider firewall rules "
+            "for %s %d / مسیر سادهٔ %s روی نود جواب "
+            "نداد؛ listener و فایروال نود/ارائه‌دهنده "
+            "برای %s %d را بررسی کنید)" % (
+                proto.upper(), ip, port, leg_error,
+                proto.upper(), proto.upper(), port,
+                proto.upper(), port, proto.upper(),
+                proto.upper(), port))
+    result["error"] = "; ".join(errors)
+    return result
+
+
+def _apply_plain_probe_verdict(conn, gateway_id, result):
+    """Store the verdict with hysteresis (2 kept, 3rd drops)."""
+    row = conn.execute(
+        "SELECT plain_probe_json, server_ip, "
+        "last_reported_ip, last_reported_secondary_ip, "
+        "enabled, approval_status FROM gateways WHERE id=?",
+        (gateway_id,)).fetchone()
+    if row is None:
+        return
+    try:
+        prev = json.loads(row["plain_probe_json"] or "{}")
+    except Exception:
+        prev = {}
+    if not isinstance(prev, dict):
+        prev = {}
+    # The gateway must not have moved/disabled mid-probe.
+    proven = {_is_public_probe_ip(row[key]) for key in (
+        "server_ip", "last_reported_ip",
+        "last_reported_secondary_ip")}
+    if result.get("ip") not in proven \
+            or not _transport_flag(row["enabled"]) \
+            or (row["approval_status"] or "") != "approved":
+        return
+    verified = bool(result.get("udp_ok")
+                    and result.get("tcp_ok"))
+    inconclusive = bool(
+        not verified and (result.get("udp_inconclusive")
+                          or result.get("tcp_inconclusive")))
+    prev_verified = bool(prev.get("udp_ok")
+                         and prev.get("tcp_ok"))
+    streak = int(prev.get("fail_streak") or 0)
+    stored = dict(result)
+    if verified:
+        stored["fail_streak"] = 0
+    elif inconclusive:
+        stored["fail_streak"] = streak
+    elif prev_verified and prev.get("ip") == result.get("ip") \
+            and streak < 2:
+        stored["udp_ok"] = prev.get("udp_ok")
+        stored["tcp_ok"] = prev.get("tcp_ok")
+        stored["udp_rcode"] = prev.get("udp_rcode") or ""
+        stored["tcp_rcode"] = prev.get("tcp_rcode") or ""
+        stored["fail_streak"] = streak + 1
+    else:
+        stored["fail_streak"] = (
+            streak + 1 if prev.get("ip") == result.get("ip")
+            else 1)
+    conn.execute(
+        "UPDATE gateways SET plain_probe_json=? WHERE id=?",
+        (json.dumps(stored), gateway_id))
+
+
+def _maybe_plain_dns_probe(app, gateway, fields, now):
+    """Schedule the plain probe after a heartbeat.
+
+    No hostname/certificate gate (unlike DoT/DoH): the plain
+    path is the main path and must be verified even on a
+    node with no Private DNS domain. Only a proven public
+    IP of this gateway is dialled.
+    """
+    if (_row_value(gateway, "approval_status") or "") \
+            != "approved":
+        return
+    if not _transport_flag(_row_value(gateway, "enabled")):
+        return
+    proven_ips = []
+    for candidate in (
+            [(fields.get("server_ip") or "").strip()]
+            + _gateway_proven_ips(gateway)
+            + [(fields.get("secondary_public_ip")
+                or "").strip()]):
+        vetted = _is_public_probe_ip(candidate)
+        if vetted and vetted not in proven_ips:
+            proven_ips.append(vetted)
+    if not proven_ips:
+        return
+    ip = proven_ips[0]
+    stored = _plain_dns_probe_stored(gateway) or {}
+    try:
+        checked = int(stored.get("checked_at") or 0)
+    except (TypeError, ValueError):
+        checked = 0
+    if stored.get("ip") == ip and now - 60 < checked <= now + 300:
+        return
+    gid = gateway["id"]
+    db_path = str(app.cfg.get("db_path") or "")
+    if not db_path or db_path == ":memory:":
+        return
+    with _PLAIN_PROBE_LOCK:
+        if gid in _PLAIN_PROBE_IN_FLIGHT:
+            return
+        _PLAIN_PROBE_IN_FLIGHT.add(gid)
+    port = 53
+    rep = _plain_dns_report(gateway)
+    transports = fields.get("transports") or {}
+    plain = transports.get("plain_dns") \
+        if isinstance(transports, dict) else None
+    for source in (plain, rep):
+        if isinstance(source, dict) and source.get("port"):
+            try:
+                candidate = int(source["port"])
+            except (TypeError, ValueError):
+                continue
+            if 1 <= candidate <= 65535:
+                port = candidate
+                break
+
+    def _run():
+        try:
+            result = _external_plain_dns_probe(ip, port)
+            conn = sqlite3.connect(db_path, timeout=10)
+            conn.execute("PRAGMA busy_timeout=10000")
+            conn.row_factory = sqlite3.Row
+            try:
+                _apply_plain_probe_verdict(conn, gid, result)
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            logger.exception(
+                "plain DNS probe failed for gateway %s", gid)
+        finally:
+            with _PLAIN_PROBE_LOCK:
+                _PLAIN_PROBE_IN_FLIGHT.discard(gid)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def _maybe_external_transport_probe(app, gateway, fields, now):
     transports = fields.get("transports") or {}
     # Round 46: an empty reported hostname falls back to the
@@ -39753,6 +40344,7 @@ def _record_gateway_report(conn, gateway, fields, now):
             "transports_available=0,doh_probe_ok=0,dot_probe_ok=0,"
             "probe_checked_at=0,probe_error='',firewall_ok=0,"
             "firewall_error='',transport_listeners_json='[]',"
+            "plain_dns_json='',"
             "cert_not_after=NULL,"
             "acme_status=''," + _EXTERNAL_PROBE_RESET_SQL
             + " WHERE id=?", (gateway["id"],))
@@ -39806,7 +40398,7 @@ def _record_gateway_report(conn, gateway, fields, now):
             "doh_probe_ok=?,dot_probe_ok=?,probe_checked_at=?,"
             "probe_reported_at=?,"
             "probe_error=?,firewall_ok=?,firewall_error=?,"
-            "transport_listeners_json=?,"
+            "transport_listeners_json=?,plain_dns_json=?,"
             "doh_port=CASE WHEN ?>0 THEN ? ELSE doh_port END,"
             "dot_port=CASE WHEN ?>0 THEN ? ELSE dot_port END,"
             "cert_not_after=COALESCE(?,cert_not_after),"
@@ -39824,6 +40416,8 @@ def _record_gateway_report(conn, gateway, fields, now):
              1 if t.get("firewall_ok") else 0,
              t.get("firewall_error", ""),
              json.dumps(t.get("listeners") or []),
+             json.dumps(t["plain_dns"])
+             if t.get("plain_dns") else "",
              fields.get("doh_port") or 0, fields.get("doh_port") or 0,
              fields.get("dot_port") or 0, fields.get("dot_port") or 0,
              t["cert_not_after"], t["acme_status"], t["acme_status"],
@@ -40286,6 +40880,7 @@ def handle_api_node_heartbeat(app, req, conn):
     approval = gateway["approval_status"] or "awaiting_join"
     _record_gateway_report(conn, gateway, fields, now)
     _maybe_external_transport_probe(app, gateway, fields, now)
+    _maybe_plain_dns_probe(app, gateway, fields, now)
     if credential_kind == "provisional" and \
             gateway["provisional_credential_enc"]:
         # The provisional credential has been collected and
@@ -41267,6 +41862,24 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
         if last is None or (at or 0) >= (last["at"] or 0):
             last = candidate
     seen = last is not None
+    # Fresh REFUSED from this buyer's OWN current/registered
+    # IP (unsampled node report): the exact cause is an IP
+    # mismatch or a registration not yet synced. Another
+    # buyer's refused IP is never read into this result.
+    refused_seen = False
+    plain_rep = _plain_dns_report(gateway) if gateway else None
+    if plain_rep and plain_rep.get("last_refused_at"):
+        try:
+            refused_at = int(plain_rep["last_refused_at"])
+        except (TypeError, ValueError):
+            refused_at = 0
+        refused_ip = normalize_ip(
+            str(plain_rep.get("last_refused_ip") or ""))
+        own_ips = {current_ip} | set(registered)
+        if refused_at and now - DNS_TEST_FRESH_SECONDS \
+                <= refused_at <= now + DNS_TEST_CLOCK_SKEW_SECONDS \
+                and refused_ip and refused_ip in own_ips:
+            refused_seen = True
     if seen and ip_registered and node_online:
         title = ("A connection sign was seen" if en else
                  "نشانهٔ اتصال دیده شد")
@@ -41276,6 +41889,11 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
                  if en else
                  "کوئری دیده شد، ولی موارد زیر را بررسی کن")
         verdict = "seen_with_issues"
+    elif refused_seen:
+        title = ("Your query reached the node but was refused"
+                 if en else
+                 "کوئری تو به نود رسید ولی رد شد")
+        verdict = "refused"
     else:
         title = ("No query from you has been seen yet" if en
                  else "هنوز کوئری از تو دیده نشده است")
@@ -41316,7 +41934,49 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
     ]
     # An inconclusive external verdict is warned about in the
     # DNS test result itself, in plain words.
+    # Plain DNS Changer path, said honestly beside Private
+    # DNS: verified only on the panel's external UDP+TCP
+    # probe, never on DoH/DoT evidence.
+    lines.append(
+        ("Plain DNS (DNS Changer) is verified from "
+         "outside." if en else
+         "DNS ساده (DNS Changer) از بیرون تأیید شده است.")
+        if guide.get("plain_dns_verified") else
+        ("Plain DNS (DNS Changer) is not verified from "
+         "outside yet; if the steps below do not connect "
+         "you, message the seller." if en else
+         "DNS ساده (DNS Changer) هنوز از بیرون تأیید نشده "
+         "است؛ اگر با قدم‌های زیر وصل نشدی به فروشنده "
+         "پیام بده."))
+    if refused_seen:
+        lines.append(
+            ("Cause: your query reached the node but was "
+             "refused (REFUSED) because the query source "
+             "IP does not match the IP registered on the "
+             "subscription, or the registration has not "
+             "synced to the node yet. Register your IP on "
+             "this page over the same internet you will "
+             "use, wait about 30-60 seconds, then test "
+             "again." if en else
+             "علت: کوئری تو به نود رسید ولی رد شد "
+             "(REFUSED) چون IP مبدأ کوئری با IP ثبت‌شده "
+             "روی اشتراک یکی نیست یا ثبت IP هنوز به نود "
+             "نرسیده است (سینک). با همان اینترنتی که "
+             "استفاده می‌کنی در همین صفحه IP را ثبت کن، "
+             "حدود ۳۰ تا ۶۰ ثانیه صبر کن و دوباره تست "
+             "بزن."))
     warnings = []
+    if guide.get("plain_dns_inconclusive"):
+        warnings.append(
+            "Warning: the plain DNS (DNS Changer) path "
+            "could not be verified from this panel (the "
+            "outside check was inconclusive); it is not "
+            "proven ready and may still work from your "
+            "network." if en else
+            "هشدار: مسیر ساده (DNS Changer) از این پنل "
+            "قابل راستی‌آزمایی نبود (بررسی بیرونی قطعی "
+            "نبود)؛ آماده‌بودنش ثابت نشده است و ممکن است "
+            "از شبکهٔ تو کار کند.")
     if guide.get("dot_inconclusive") or \
             guide.get("doh_inconclusive"):
         warnings.append(
@@ -41404,6 +42064,13 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
              "دوم را همیشه خالی بگذار و Start را بزن."
              % (_primary or "IP نود بالای همین صفحه")))
         next_steps.append(
+            "Wait about 30-60 seconds for the IP "
+            "registration to sync to the node, open a site "
+            "or game, then test again." if en else
+            "حدود ۳۰ تا ۶۰ ثانیه صبر کن تا ثبت IP به نود "
+            "برسد (سینک)، یک سایت یا بازی باز کن و دوباره "
+            "تست بزن.")
+        next_steps.append(
             "Turn off any VPN and the browser's own DNS "
             "setting for the test; other apps and phone "
             "settings can send some requests another way."
@@ -41451,6 +42118,11 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
         if guide["doh_ready"] else (
             "Secure DNS connection is not ready yet." if en
             else "اتصال امن DNS هنوز آماده نیست."),
+        "plain_dns_verified": bool(
+            guide.get("plain_dns_verified")),
+        "plain_dns_inconclusive": bool(
+            guide.get("plain_dns_inconclusive")),
+        "refused_seen": refused_seen,
         "dot_inconclusive": bool(guide.get("dot_inconclusive")),
         "doh_inconclusive": bool(guide.get("doh_inconclusive")),
         "warnings": warnings,

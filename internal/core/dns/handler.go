@@ -46,6 +46,13 @@ type Handler struct {
 	publicIP     atomic.Value // string; read on every proxied query, changed by an operator save
 	totalQueries atomic.Uint64
 	accessDenied atomic.Uint64
+	// plain is the unsampled plain-DNS (UDP/TCP 53) activity
+	// record: last query + last unregistered-source REFUSED
+	// with exact source IP. The query log samples REFUSED
+	// 1-in-128; this record never does. Shared per tenant via
+	// SetPlainActivityTracker so config applies (which rebuild
+	// handlers) do not reset it.
+	plain atomic.Pointer[PlainActivityTracker]
 
 	quota QuotaEnforcer
 
@@ -251,6 +258,7 @@ func NewHandler(
 		tcLog:          logsample.New(128),
 		proxyFailLog:   logsample.New(128),
 	}
+	h.plain.Store(&PlainActivityTracker{})
 	h.limiter.Store(newRateLimiter(defaultRateLimitQPS))
 	h.SetPublicIP(publicIP)
 	if q, ok := access.(QuotaEnforcer); ok {
@@ -325,6 +333,20 @@ func (h *Handler) RateLimited() uint64 {
 // because their source address was not registered in private mode.
 func (h *Handler) AccessDenied() uint64 {
 	return h.accessDenied.Load()
+}
+
+// SetPlainActivityTracker shares one plain-DNS activity
+// record across every handler rebuilt for the same tenant.
+func (h *Handler) SetPlainActivityTracker(t *PlainActivityTracker) {
+	if t != nil {
+		h.plain.Store(t)
+	}
+}
+
+// PlainActivity is this handler's unsampled plain-DNS
+// activity snapshot (last query / last refused source).
+func (h *Handler) PlainActivity() PlainDNSActivity {
+	return h.plain.Load().Snapshot()
 }
 
 // RateLimitQPS is the per-source limit in effect, or 0 when limiting is off.
@@ -577,6 +599,7 @@ func (h *Handler) processQuery(r *dns.Msg, clientIP string, preRateLimited bool,
 		if len(protocol) > 0 && protocol[0] != "" {
 			proto = normalizeProto(protocol[0])
 		}
+		h.plain.Load().RecordQuery(clientIP, proto, time.Now())
 		if proto == "UDP" {
 			return nil
 		}
@@ -598,6 +621,10 @@ func (h *Handler) processQuery(r *dns.Msg, clientIP string, preRateLimited bool,
 	if len(protocol) > 0 && protocol[0] != "" {
 		proto = normalizeProto(protocol[0])
 	}
+	// Unsampled plain-path activity (see PlainDNSActivity):
+	// recorded on arrival, before rate limiting, so the
+	// diagnosis sees the query even when it is then dropped.
+	h.plain.Load().RecordQuery(clientIP, proto, start)
 
 	// peerIP is the immediate transport peer, NOT the header-resolved client
 	// address. The rate limiter's loopback exemption keys on it (v2.1.0 fix for
@@ -654,6 +681,12 @@ func (h *Handler) processQuery(r *dns.Msg, clientIP string, preRateLimited bool,
 			accountName = client.Name
 		} else if !h.access.IsAllowAll() {
 			denied := h.accessDenied.Add(1)
+			// Every unregistered-source refusal is recorded
+			// unsampled (the log line below stays 1-in-128):
+			// the panel diagnosis and the subscription test
+			// compare this exact source IP with the
+			// registered IP instead of guessing.
+			h.plain.Load().RecordRefused(clientIP, proto, start)
 			m := new(dns.Msg)
 			m.SetRcode(r, dns.RcodeRefused)
 			// RFC 8914 Extended DNS Error, so a client that sent OPT learns WHY the

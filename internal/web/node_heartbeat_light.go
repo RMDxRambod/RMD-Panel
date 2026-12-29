@@ -256,10 +256,16 @@ func gatewayReportMaterialChange(before, after *database.Gateway) bool {
 		g.DiskPercent, g.DiskFreeMB = 0, 0
 		g.UptimeSeconds, g.StatsJSON, g.UsageBytes = 0, "", 0
 		g.RecentQueriesJSON, g.RecentQueriesAt = "", 0
+		g.PlainDNSJSON = ""
+		g.PlainProbeJSON = ""
 		g.LastClientCount, g.LastErrorAt = 0, 0
 		// Pointer fields compare by value, not address (a fresh
 		// load allocates new bools every time).
 		g.DoHEnabled, g.DoTEnabled = nil, nil
+	}
+	if plainReportMaterialKey(before.PlainDNSJSON) !=
+		plainReportMaterialKey(after.PlainDNSJSON) {
+		return true
 	}
 	if boolOrDefault(before.DoHEnabled, true) != boolOrDefault(after.DoHEnabled, true) ||
 		boolOrDefault(before.DoTEnabled, true) != boolOrDefault(after.DoTEnabled, true) {

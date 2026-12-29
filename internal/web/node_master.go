@@ -463,6 +463,15 @@ type gatewayView struct {
 	DNSPrimary    string `json:"dns_primary"`
 	DNSSecondary  string `json:"dns_secondary"`
 	DNSPairStatus string `json:"dns_pair_status"`
+	// Plain UDP/TCP 53 verdict: verified only on a fresh
+	// external UDP+TCP success from this panel, never on
+	// DoH/DoT evidence. PlainDNSStatus is the honest
+	// status/diagnosis text; PlainDNS is the structured
+	// node report (admin only, stripped for other roles).
+	PlainDNSVerified     bool            `json:"plain_dns_verified"`
+	PlainDNSInconclusive bool            `json:"plain_dns_inconclusive,omitempty"`
+	PlainDNSStatus       string          `json:"plain_dns_status,omitempty"`
+	PlainDNS             *plainDNSReport `json:"plain_dns,omitempty"`
 }
 
 // viewGatewayForRole is viewGateway with the operator redaction:
@@ -484,6 +493,9 @@ func (ws *WebServer) viewGatewayForRoleNodes(g *database.Gateway, now int64, rol
 		v.RecentQueries = nil
 		v.RecentQueriesJSON = ""
 		v.TransportListenersJSON = ""
+		v.PlainDNS = nil
+		v.PlainDNSJSON = ""
+		v.PlainProbeJSON = ""
 		v.StatsJSON = ""
 		v.PublicKey, v.KeyFingerprint, v.InstanceID = "", "", ""
 		v.UpdateURL, v.UpdateSHA256, v.ACMEEmail = "", "", ""
@@ -626,6 +638,17 @@ func (ws *WebServer) viewGatewayNodes(g *database.Gateway, now int64, preloaded 
 		v.DNSPrimary, v.DNSSecondary = gatewayDNSPair(&probe)
 	}
 	v.DNSPairStatus = dnsPairStatus(v.DNSPrimary, v.DNSSecondary)
+	if !isInternalGateway(g) {
+		v.PlainDNSVerified, v.PlainDNSInconclusive, v.PlainDNSStatus =
+			plainDNSVerdict(g, now)
+		if rep, ok := gatewayPlainReport(g); ok {
+			repCopy := rep
+			v.PlainDNS = &repCopy
+		}
+		// Admin diagnosis detail rides the status text; the
+		// structured report above carries the same facts.
+		v.PlainDNSStatus = plainDNSDiagnosis(g, now)
+	}
 	v.CanBenchmark = canBenchmarkGateway(g)
 	v.Benchmark = benchmarkViewFor(g, now)
 	if v.Benchmark != nil {
@@ -708,6 +731,11 @@ func (ws *WebServer) nodeViewsForReseller(reseller *database.Reseller) []map[str
 				entry["dot_external_verification"] = verification
 				entry["dot_warning"] = warning
 			}
+			plainVerified, plainInconclusive, plainStatus :=
+				plainDNSVerdict(g, now)
+			entry["plain_dns_verified"] = plainVerified
+			entry["plain_dns_inconclusive"] = plainInconclusive
+			entry["plain_dns_status"] = plainStatus
 			entry["dot_shared"] = g.TransportShared
 			entry["dot_cert_status"] = ws.gatewayDotCertStatus(g, now)
 			if !isInternalGateway(g) {
@@ -1128,6 +1156,9 @@ type nodeReport struct {
 		FirewallError  string `json:"firewall_error"`
 		// Round 42 structured per-listener state.
 		Listeners []nodeTransportListener `json:"listeners"`
+		// Plain UDP/TCP 53 path report (listener, plain
+		// firewall, unsampled activity).
+		PlainDNS *plainDNSReport `json:"plain_dns"`
 	} `json:"transports"`
 }
 
@@ -1248,6 +1279,13 @@ func sanitizeNodeReport(rep *nodeReport) {
 		}
 	}
 	rep.RecentQueries = sanitizeRecentQueries(rep.RecentQueries)
+	// Plain report: validated/capped; ReceivedAt is stamped
+	// by the panel at record time, not by the node.
+	if rep.Transports.PlainDNS != nil {
+		rep.Transports.PlainDNS = sanitizePlainDNSReport(
+			rep.Transports.PlainDNS, time.Now().Unix())
+		rep.Transports.PlainDNS.ReceivedAt = 0
+	}
 }
 
 // sanitizeRecentQueries caps the query-log batch: at most 50
@@ -1503,6 +1541,18 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	} else {
 		g.TransportListenersJSON = ""
 	}
+	// Plain report stored verbatim (sanitized above); an
+	// older node omitting it clears the field rather than
+	// leaving a stale listener/activity claim behind.
+	if rep.Transports.PlainDNS != nil {
+		stored := *rep.Transports.PlainDNS
+		stored.ReceivedAt = now
+		if raw, err := json.Marshal(stored); err == nil {
+			g.PlainDNSJSON = string(raw)
+		}
+	} else {
+		g.PlainDNSJSON = ""
+	}
 	if p := rep.Ports["doh"]; p >= 1 && p <= 65535 {
 		g.DoHPort = p
 	}
@@ -1711,6 +1761,7 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 			if credential != "" {
 				_ = ws.recordGatewayReportLocked(gateway, &rep, now)
 				ws.maybeExternalTransportProbe(gateway)
+				ws.maybePlainDNSProbe(gateway)
 				fresh, ok := ws.reloadGateway(w, gateway.ID)
 				if !ok {
 					return
@@ -1913,6 +1964,7 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	ws.maybeExternalTransportProbe(gateway)
+	ws.maybePlainDNSProbe(gateway)
 	fresh, ok := ws.reloadGateway(w, gateway.ID)
 	if !ok {
 		return

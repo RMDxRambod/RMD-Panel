@@ -119,13 +119,12 @@ func classifyUFWFailure(out string, err error) string {
 // next step when anything about ufw could not be proven or
 // applied. The caller decides warning vs hard error from
 // whether another backend really opened the ports.
-func (e *firewallEnsurer) ensureUFW(ctx context.Context, ports []int, st *firewallStatus) (opened, recorded bool, problem string) {
-	allow := func(insertHead bool, p int) (string, error) {
+func (e *firewallEnsurer) ensureUFW(ctx context.Context, rules []fwRule, st *firewallStatus) (opened, recorded bool, problem string) {
+	allow := func(insertHead bool, r fwRule) (string, error) {
 		if insertHead {
-			return e.runCmd(ctx, "ufw", "insert", "1", "allow",
-				fmt.Sprintf("%d/tcp", p))
+			return e.runCmd(ctx, "ufw", "insert", "1", "allow", r.spec())
 		}
-		return e.runCmd(ctx, "ufw", "allow", fmt.Sprintf("%d/tcp", p))
+		return e.runCmd(ctx, "ufw", "allow", r.spec())
 	}
 	out, runErr := e.runCmd(ctx, "ufw", "status")
 	lower := strings.ToLower(out)
@@ -138,12 +137,12 @@ func (e *firewallEnsurer) ensureUFW(ctx context.Context, ports []int, st *firewa
 		// side and never deletes the user's rule).
 		numbered, numErr := e.runCmd(ctx, "ufw", "status", "numbered")
 		var failures []string
-		for _, p := range ports {
-			insertHead := numErr != nil || ufwDenyBeforeAllow(numbered, p)
-			if o, err := allow(insertHead, p); err != nil {
+		for _, r := range rules {
+			insertHead := numErr != nil || ufwDenyBeforeAllowRule(numbered, r)
+			if o, err := allow(insertHead, r); err != nil {
 				failures = append(failures, fmt.Sprintf(
-					"بازکردن TCP %d در ufw ناموفق بود: %s؛ دستی بزنید: sudo ufw insert 1 allow %d/tcp",
-					p, classifyUFWFailure(o, err), p))
+					"بازکردن %s در ufw ناموفق بود: %s؛ دستی بزنید: sudo ufw insert 1 allow %s",
+					r.label(), classifyUFWFailure(o, err), r.spec()))
 			}
 		}
 		if len(failures) > 0 {
@@ -155,11 +154,11 @@ func (e *firewallEnsurer) ensureUFW(ctx context.Context, ports []int, st *firewa
 		// Record at the head so a deny recorded earlier does
 		// not win the day ufw is enabled; opens nothing now.
 		var failures []string
-		for _, p := range ports {
-			if o, err := allow(true, p); err != nil {
+		for _, r := range rules {
+			if o, err := allow(true, r); err != nil {
 				failures = append(failures, fmt.Sprintf(
-					"ثبت قانون TCP %d در ufw غیرفعال ناموفق بود: %s",
-					p, classifyUFWFailure(o, err)))
+					"ثبت قانون %s در ufw غیرفعال ناموفق بود: %s",
+					r.label(), classifyUFWFailure(o, err)))
 			}
 		}
 		if len(failures) > 0 {
@@ -184,11 +183,11 @@ func (e *firewallEnsurer) ensureUFW(ctx context.Context, ports []int, st *firewa
 			enabled, known = parseUFWConfEnabled(raw)
 		}
 		var failures []string
-		for _, p := range ports {
-			if o, err := allow(true, p); err != nil {
+		for _, r := range rules {
+			if o, err := allow(true, r); err != nil {
 				failures = append(failures, fmt.Sprintf(
-					"اعمال allow برای TCP %d هم ناموفق بود: %s؛ دستی بزنید: sudo ufw insert 1 allow %d/tcp",
-					p, classifyUFWFailure(o, err), p))
+					"اعمال allow برای %s هم ناموفق بود: %s؛ دستی بزنید: sudo ufw insert 1 allow %s",
+					r.label(), classifyUFWFailure(o, err), r.spec()))
 			}
 		}
 		if len(failures) > 0 {
@@ -220,32 +219,48 @@ var ufwNumberedRe = regexp.MustCompile(
 	`^\[\s*\d+\]\s+(\S+)(?:\s+\(v6\))?\s+(ALLOW|DENY|REJECT|LIMIT)\s+(IN|OUT|FWD)\b\s*(.*)$`)
 
 // ufwToMatchesPort: the numbered rule's To column selects the
-// port ("853/tcp", "853", a range "8000:9000/tcp", or the
-// generic "Anywhere").
+// TCP port ("853/tcp", "853", a range "8000:9000/tcp", or the
+// generic "Anywhere"). Kept for the TCP callers/tests.
 func ufwToMatchesPort(to string, port int) bool {
+	return ufwToMatchesRule(to, fwRule{"tcp", port})
+}
+
+// ufwToMatchesRule is ufwToMatchesPort for one proto+port: a
+// bare "53" (no /proto) selects both protocols, "53/udp"
+// selects UDP only and must never read as opening TCP 53.
+func ufwToMatchesRule(to string, r fwRule) bool {
 	to = strings.ToLower(strings.TrimSpace(to))
 	if to == "anywhere" {
 		return true
 	}
-	to = strings.TrimSuffix(to, "/tcp")
+	if strings.HasSuffix(to, "/tcp") || strings.HasSuffix(to, "/udp") {
+		if !strings.HasSuffix(to, "/"+r.proto) {
+			return false
+		}
+		to = strings.TrimSuffix(to, "/"+r.proto)
+	}
 	if lo, hi, ok := strings.Cut(to, ":"); ok {
 		loN, err1 := strconv.Atoi(lo)
 		hiN, err2 := strconv.Atoi(hi)
-		return err1 == nil && err2 == nil && port >= loN && port <= hiN
+		return err1 == nil && err2 == nil && r.port >= loN && r.port <= hiN
 	}
 	n, err := strconv.Atoi(to)
-	return err == nil && n == port
+	return err == nil && n == r.port
 }
 
 // ufwDenyBeforeAllow reports whether a DENY/REJECT for the
-// port sits ahead of the first ALLOW for it (per address
+// TCP port sits ahead of the first ALLOW for it (per address
 // family) in `ufw status numbered` output — the shape where
 // a plain appended allow never opens the port.
 func ufwDenyBeforeAllow(numbered string, port int) bool {
+	return ufwDenyBeforeAllowRule(numbered, fwRule{"tcp", port})
+}
+
+func ufwDenyBeforeAllowRule(numbered string, r fwRule) bool {
 	allowSeen := map[bool]bool{} // v6 -> allow already ahead
 	for _, line := range strings.Split(numbered, "\n") {
 		m := ufwNumberedRe.FindStringSubmatch(strings.TrimSpace(line))
-		if m == nil || m[3] != "IN" || !ufwToMatchesPort(m[1], port) {
+		if m == nil || m[3] != "IN" || !ufwToMatchesRule(m[1], r) {
 			continue
 		}
 		v6 := strings.Contains(line, "(v6)")
@@ -299,6 +314,14 @@ func splitIPTablesLine(line string) []string {
 // traffic to port (generic rules with no dport select it
 // too)? Negated selectors select everything EXCEPT the port.
 func iptablesRulePortMatch(tokens []string, port int) bool {
+	return iptablesRuleMatch(tokens, fwRule{"tcp", port})
+}
+
+// iptablesRuleMatch is iptablesRulePortMatch for one
+// proto+port: a "-p udp --dport 53" rule selects UDP 53
+// only, never TCP 53.
+func iptablesRuleMatch(tokens []string, r fwRule) bool {
+	port := r.port
 	protoOK := true // no -p = all protocols
 	dportSeen, dportMatch := false, false
 	for i := 0; i < len(tokens); i++ {
@@ -307,8 +330,8 @@ func iptablesRulePortMatch(tokens []string, port int) bool {
 		case "-p":
 			if i+1 < len(tokens) {
 				p := strings.ToLower(tokens[i+1])
-				protoOK = (p == "tcp" || p == "all") && !negated ||
-					negated && p != "tcp" && p != "all"
+				protoOK = (p == r.proto || p == "all") && !negated ||
+					negated && p != r.proto && p != "all"
 			}
 		case "--dport", "--destination-port":
 			dportSeen = true
@@ -350,23 +373,29 @@ func iptablesRuleTarget(tokens []string) string {
 	return ""
 }
 
-// iptablesAcceptUnrestricted: the rule is a bare TCP dport
-// ACCEPT (comment/counter decorations allowed). A source-,
-// interface- or state-restricted accept does not open the
-// port to customers.
+// iptablesAcceptUnrestricted: the rule is a bare dport
+// ACCEPT for the rule's protocol (comment/counter
+// decorations allowed). A source-, interface- or
+// state-restricted accept does not open the port to
+// customers.
 func iptablesAcceptUnrestricted(tokens []string, port int) bool {
+	return iptablesAcceptUnrestrictedRule(tokens, fwRule{"tcp", port})
+}
+
+func iptablesAcceptUnrestrictedRule(tokens []string, r fwRule) bool {
 	if iptablesRuleTarget(tokens) != "ACCEPT" ||
-		!iptablesRulePortMatch(tokens, port) {
+		!iptablesRuleMatch(tokens, r) {
 		return false
 	}
 	for i := 0; i < len(tokens); i++ {
 		switch tokens[i] {
-		case "-A", "INPUT", "-p", "tcp", "all", "-m", "--dport",
+		case "-A", "INPUT", "-p", "tcp", "udp", "all", "-m", "--dport",
 			"--destination-port", "--dports", "-j", "--jump",
 			"ACCEPT":
 			// value tokens are skipped by the cases below
 			if tokens[i] == "-m" && i+1 < len(tokens) &&
-				tokens[i+1] != "tcp" && tokens[i+1] != "comment" &&
+				tokens[i+1] != "tcp" && tokens[i+1] != "udp" &&
+				tokens[i+1] != "comment" &&
 				tokens[i+1] != "multiport" {
 				return false
 			}
@@ -414,6 +443,10 @@ var iptablesNonTerminatingTargets = map[string]bool{
 // another chain that may drop it, or RETURN under a DROP
 // policy). Anything else means insert at the head.
 func iptablesPortOpen(listing string, port int) bool {
+	return iptablesRuleOpen(listing, fwRule{"tcp", port})
+}
+
+func iptablesRuleOpen(listing string, r fwRule) bool {
 	policyDrop := false
 	for _, line := range strings.Split(listing, "\n") {
 		tokens := splitIPTablesLine(strings.TrimSpace(line))
@@ -424,10 +457,10 @@ func iptablesPortOpen(listing string, port int) bool {
 		if len(tokens) < 2 || tokens[0] != "-A" || tokens[1] != "INPUT" {
 			continue
 		}
-		if iptablesAcceptUnrestricted(tokens, port) {
+		if iptablesAcceptUnrestrictedRule(tokens, r) {
 			return true
 		}
-		if !iptablesRulePortMatch(tokens, port) {
+		if !iptablesRuleMatch(tokens, r) {
 			continue
 		}
 		switch target := iptablesRuleTarget(tokens); {

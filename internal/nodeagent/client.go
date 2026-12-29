@@ -198,6 +198,36 @@ type TransportReport struct {
 	// and bind error side by side for DoT and DoH, so an ACME
 	// certificate error can never mask a bind/defer cause.
 	Listeners []TransportListenerReport `json:"listeners,omitempty"`
+	// PlainDNS is the plain UDP/TCP 53 path report: real
+	// listener state, firewall outcome for 53/udp+53/tcp, and
+	// the unsampled last-query / last-REFUSED activity. The
+	// plain path is the main subscriber path (DNS Changer);
+	// DoH/DoT readiness alone never proved it.
+	PlainDNS *PlainDNSReport `json:"plain_dns,omitempty"`
+}
+
+// PlainDNSReport mirrors dns.PlainListenerStatus +
+// dns.PlainDNSActivity on the heartbeat wire, plus the plain
+// firewall outcome. Scope is "gateway" when the activity
+// record is the whole gateway's (single panel) and "tenant"
+// when it is only this panel's tenants' (multi-panel: another
+// buyer's source IP is never reported to this panel).
+type PlainDNSReport struct {
+	UDPListening        bool   `json:"udp_listening"`
+	TCPListening        bool   `json:"tcp_listening"`
+	Port                int    `json:"port"`
+	BindAddress         string `json:"bind_address,omitempty"`
+	BindError           string `json:"bind_error,omitempty"`
+	FirewallOK          bool   `json:"firewall_ok"`
+	FirewallError       string `json:"firewall_error,omitempty"`
+	Scope               string `json:"scope,omitempty"`
+	LastQueryAt         int64  `json:"last_query_at,omitempty"`
+	LastQueryIP         string `json:"last_query_ip,omitempty"`
+	LastQueryProtocol   string `json:"last_query_protocol,omitempty"`
+	RefusedCount        uint64 `json:"refused_count,omitempty"`
+	LastRefusedAt       int64  `json:"last_refused_at,omitempty"`
+	LastRefusedIP       string `json:"last_refused_ip,omitempty"`
+	LastRefusedProtocol string `json:"last_refused_protocol,omitempty"`
 }
 
 // TransportListenerReport mirrors dns.TransportListenerStatus

@@ -35,7 +35,7 @@ func writeFirewallStatus42(t *testing.T, cfg *InstanceConfig, st firewallStatus)
 func TestRound42StaleFirewallStatusNeverOK(t *testing.T) {
 	now := time.Now()
 	fresh := firewallStatus{OK: true, Ports: []int{853, 8443},
-		CheckedAt: now.Unix()}
+		PlainOK: true, PlainPort: 53, CheckedAt: now.Unix()}
 	cfg := firewallTestConfig(t)
 	writeFirewallStatus42(t, cfg, fresh)
 	if st := cfg.loadFirewallStatus(); !st.OK || st.Stale {
@@ -52,7 +52,9 @@ func TestRound42StaleFirewallStatusNeverOK(t *testing.T) {
 			CheckedAt: now.Add(time.Hour).Unix()}},
 		{"no stamp", firewallStatus{OK: true, Ports: []int{853, 8443}}},
 		{"wrong ports", firewallStatus{OK: true, Ports: []int{853},
-			CheckedAt: now.Unix()}},
+			PlainOK: true, PlainPort: 53, CheckedAt: now.Unix()}},
+		{"pre-plain status", firewallStatus{OK: true,
+			Ports: []int{853, 8443}, CheckedAt: now.Unix()}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -80,34 +82,38 @@ func TestRound42FirewallHelperRequestBootAndEmptyTransports(t *testing.T) {
 	}
 
 	// Both transports off in the persisted desired state:
-	// nothing is written (never re-open what admin closed).
+	// the request IS written for the plain UDP+TCP 53 path
+	// (ensure() itself never re-opens 853/8443).
 	cfg2 := firewallTestConfig(t)
 	raw, _ := json.Marshal(transportsDesired{DoH: false, DoT: false})
 	if err := os.WriteFile(cfg2.transportsDesiredPath(), raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	agent2 := &Agent{cfg: cfg2}
-	if agent2.requestFirewallHelper() {
-		t.Fatal("helper request written with both transports off")
+	if !agent2.requestFirewallHelper() {
+		t.Fatal("helper request not written for plain path with both transports off")
 	}
-	if _, err := os.Stat(cfg2.firewallRequestPath()); !os.IsNotExist(err) {
-		t.Fatalf("request file exists with both off: %v", err)
+	if _, err := os.Stat(cfg2.firewallRequestPath()); err != nil {
+		t.Fatalf("request file missing with both off: %v", err)
 	}
 
-	// Corrupt desired state: nothing is written.
+	// Corrupt desired state: the request is written and
+	// ensure() reports the corrupt file without changing
+	// any rule.
 	cfg3 := firewallTestConfig(t)
 	if err := os.WriteFile(cfg3.transportsDesiredPath(),
 		[]byte("{corrupt"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if (&Agent{cfg: cfg3}).requestFirewallHelper() {
-		t.Fatal("helper request written with corrupt desired state")
+	if !(&Agent{cfg: cfg3}).requestFirewallHelper() {
+		t.Fatal("helper request not written with corrupt desired state")
 	}
 
-	// Transports disabled on the node: nothing is written.
+	// Transports disabled on the node: plain path still
+	// requests the helper.
 	cfg4 := firewallTestConfig(t)
-	if (&Agent{cfg: cfg4, transportsDisabled: true}).requestFirewallHelper() {
-		t.Fatal("helper request written with transports disabled")
+	if !(&Agent{cfg: cfg4, transportsDisabled: true}).requestFirewallHelper() {
+		t.Fatal("helper request not written for plain path with transports disabled")
 	}
 
 	// Empty transports directive (nil) still writes the

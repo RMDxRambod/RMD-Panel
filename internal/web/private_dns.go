@@ -521,10 +521,42 @@ type dnsTestResult struct {
 	// externally proven when it is not.
 	ExternalVerification string `json:"external_verification,omitempty"`
 	Warning              string `json:"private_dns_warning,omitempty"`
-	Scope                string `json:"scope"` // always "last_query_only"
+	// Plain UDP/TCP 53 path: verified only on the panel's
+	// fresh external probe; inconclusive carries the
+	// warning in Diagnosis. RefusedSeen means a fresh
+	// REFUSED from this buyer's own current/registered IP
+	// was reported by the node — the exact cause (IP
+	// mismatch / not yet synced) is in Diagnosis, and
+	// NextSteps is the precise next action when no fresh
+	// query was seen. Another buyer's refused IP is never
+	// shown: matching is by this buyer's own addresses.
+	PlainDNSVerified     bool     `json:"plain_dns_verified"`
+	PlainDNSInconclusive bool     `json:"plain_dns_inconclusive,omitempty"`
+	RefusedSeen          bool     `json:"refused_seen,omitempty"`
+	Diagnosis            string   `json:"diagnosis,omitempty"`
+	NextSteps            []string `json:"next_steps,omitempty"`
+	Scope                string   `json:"scope"` // always "last_query_only"
 }
 
 func (ws *WebServer) dnsTestForClient(client *database.Client, currentIP string, contract privateDNSContract) dnsTestResult {
+	return ws.dnsTestForClientLang(client, currentIP, contract, "")
+}
+
+// dnsTestForClientLang renders Diagnosis/NextSteps in one
+// language ("fa"/"en"); "" keeps the bilingual API text. The
+// portal first paint and its refresh pass the page language
+// so an English portal never shows Persian (and vice versa).
+func (ws *WebServer) dnsTestForClientLang(client *database.Client, currentIP string, contract privateDNSContract, lang string) dnsTestResult {
+	pick := func(fa, en string) string {
+		switch lang {
+		case "fa":
+			return fa
+		case "en":
+			return en
+		default:
+			return fa + " / " + en
+		}
+	}
 	out := dnsTestResult{
 		CurrentIP:            currentIP,
 		IPRegistered:         portalIPBound(client.AllowedIPs, currentIP),
@@ -585,6 +617,47 @@ func (ws *WebServer) dnsTestForClient(client *database.Client, currentIP string,
 		out.Protocol = best.Protocol
 		out.SourceIP = best.ClientIP
 		out.MatchedBy = best.MatchedBy
+	}
+	// Plain-path verdict + refused diagnosis + exact next
+	// steps. Fresh means the same 10-minute window the
+	// portal uses for a seen query.
+	now := time.Now().Unix()
+	if g := ws.clientGateway(client); g != nil {
+		verified, inconclusive, _ := plainDNSVerdict(g, now)
+		out.PlainDNSVerified = verified
+		out.PlainDNSInconclusive = inconclusive
+		if rep, ok := gatewayPlainReport(g); ok &&
+			rep.LastRefusedAt > now-600 && rep.LastRefusedAt <= now+300 {
+			refusedIP := normalizeSeenIPWeb(rep.LastRefusedIP)
+			own := map[string]bool{}
+			for _, ip := range ips {
+				if n := normalizeSeenIPWeb(ip); n != "" {
+					own[n] = true
+				}
+			}
+			if refusedIP != "" && own[refusedIP] {
+				out.RefusedSeen = true
+				if out.IPRegistered && refusedIP == normalizeSeenIPWeb(currentIP) {
+					out.Diagnosis = pick("کوئری شما به نود رسید ولی رد شد (REFUSED): IP فعلی شما ثبت شده است، پس یا ثبت IP هنوز به نود نرسیده (سینک) یا اشتراک/نود فعال نیست.", "Your query reached the node but was refused (REFUSED): your current IP is registered, so the registration has not synced to the node yet, or the subscription/node is not active.")
+				} else {
+					out.Diagnosis = pick("کوئری شما به نود رسید ولی رد شد (REFUSED) چون IP مبدأ کوئری با IP ثبت‌شده روی اشتراک یکی نیست: با همان اینترنتی که استفاده می‌کنید (دیتا یا وای‌فای) در همین صفحه «ثبت IP من» را بزنید.", "Your query reached the node but was refused (REFUSED) because the query source IP does not match the IP registered on the subscription: tap Register my IP on this page over the same internet you will use.")
+				}
+			}
+		}
+	}
+	if !out.Seen {
+		if out.Diagnosis == "" {
+			out.Diagnosis = pick("هنوز کوئری تازه‌ای از IP/حساب شما دیده نشده است.", "No fresh query from your IP/account has been seen yet.")
+		}
+		out.NextSteps = []string{
+			pick("با همان اینترنتی که استفاده می‌کنید (برای دیتا: وای‌فای خاموش) همین لینک اشتراک را باز کنید و «ثبت IP من» را بزنید.", "Open this subscription link on the same internet you will use (Wi-Fi off for mobile data) and tap Register my IP."),
+			pick("در DNS Changer فقط DNS اول را IP نود بالای همین صفحه بگذارید، خانهٔ دوم (Secondary) را همیشه خالی بگذارید و Start را بزنید؛ Private DNS گوشی روی «خودکار» (Automatic) باشد و VPN خاموش باشد.", "In DNS Changer put only the node IP above as the first DNS, always leave the second (Secondary) field empty, and tap Start; keep the phone Private DNS on Automatic and turn any VPN off."),
+			pick("حدود ۳۰ تا ۶۰ ثانیه صبر کنید تا ثبت IP به نود برسد (سینک)، یک سایت یا بازی باز کنید و دوباره تست بزنید.", "Wait about 30-60 seconds for the IP registration to sync to the node, open a site or game, then test again."),
+		}
+		if out.PlainDNSInconclusive {
+			out.NextSteps = append(out.NextSteps,
+				pick("هشدار: مسیر ساده (DNS Changer) از این پنل بیرونی تأیید نشده است (بررسی قطعی نبود)؛ اگر بعد از این قدم‌ها وصل نشد به فروشنده پیام بدهید.", "Warning: the plain DNS Changer path is not verified from this panel (the outside check was inconclusive); if it still does not connect after these steps, message the seller."))
+		}
 	}
 	return out
 }

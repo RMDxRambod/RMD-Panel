@@ -362,6 +362,23 @@ func (g *gatewayDNSHandler) serve(w dns.ResponseWriter, r *dns.Msg, proto string
 	if clientIP == "" {
 		clientIP = w.RemoteAddr().String()
 	}
+	// Plain path activity, unsampled: proto "" is plain
+	// UDP/TCP 53 (DoT arrives tagged). The network names the
+	// leg. Recorded before routing so a refused unknown
+	// source is visible with its exact IP — the diagnosis
+	// "registered IP != query source IP" depends on it.
+	plainProto := ""
+	if proto == "" {
+		switch w.RemoteAddr().Network() {
+		case "udp", "udp4", "udp6":
+			plainProto = "UDP"
+		case "tcp", "tcp4", "tcp6":
+			plainProto = "TCP"
+		}
+	}
+	if plainProto != "" {
+		g.agent.plainActivity.RecordQuery(clientIP, plainProto, time.Now())
+	}
 	domain := ""
 	if r != nil && len(r.Question) == 1 {
 		domain = strings.TrimSuffix(strings.ToLower(r.Question[0].Name), ".")
@@ -369,6 +386,9 @@ func (g *gatewayDNSHandler) serve(w dns.ResponseWriter, r *dns.Msg, proto string
 	tenant, state, outcome := g.agent.table.Load().route(clientIP, domain)
 	if outcome != routeOK || tenant == nil {
 		g.agent.refusedDNS.Add(1)
+		if plainProto != "" {
+			g.agent.plainActivity.RecordRefused(clientIP, plainProto, time.Now())
+		}
 		if !g.agent.allowRefused() {
 			return
 		}

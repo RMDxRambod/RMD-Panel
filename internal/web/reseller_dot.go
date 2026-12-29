@@ -110,8 +110,16 @@ func gatewayNodeIP(g *database.Gateway) string {
 func (ws *WebServer) dotGuideText(g *database.Gateway, now int64) string {
 	host := ws.gatewayDotHostname(g)
 	ip := gatewayNodeIP(g)
+	// The plain UDP/TCP 53 path is the main subscriber path:
+	// its honest external verdict rides every guide, beside
+	// (never replaced by) the Private DNS verdict.
+	_, _, plainStatus := plainDNSVerdict(g, now)
+	plainLine := ""
+	if plainStatus != "" {
+		plainLine = " " + plainStatus
+	}
 	if host == "" {
-		return "برای Private DNS یک hostname جدا از دامنهٔ اشتراک انتخاب کنید (مثلاً dot.example.com)، برای آن رکورد A به IP همین نود بسازید و بعد همین‌جا ثبتش کنید؛ صدور و تمدید گواهی و فعال‌سازی DoT روی خود نود انجام می‌شود و به دسترسی مستقیم به سرور نود نیاز نیست."
+		return "برای Private DNS یک hostname جدا از دامنهٔ اشتراک انتخاب کنید (مثلاً dot.example.com)، برای آن رکورد A به IP همین نود بسازید و بعد همین‌جا ثبتش کنید؛ صدور و تمدید گواهی و فعال‌سازی DoT روی خود نود انجام می‌شود و به دسترسی مستقیم به سرور نود نیاز نیست." + plainLine
 	}
 	if ws.gatewayDotReady(g, now) {
 		guide := fmt.Sprintf("Private DNS آماده است: hostname مشترک این نود «%s» است و مشتری‌ها همین نام را در تنظیمات Private DNS وارد می‌کنند.", host)
@@ -120,7 +128,7 @@ func (ws *WebServer) dotGuideText(g *database.Gateway, now int64) string {
 			// check must say it is not verified from outside.
 			guide += " " + warning
 		}
-		return guide
+		return guide + plainLine
 	}
 	record := "رکورد A آن را به IP همین نود اشاره دهید"
 	if ip != "" {
@@ -134,7 +142,7 @@ func (ws *WebServer) dotGuideText(g *database.Gateway, now int64) string {
 	if _, warning := gatewayExternalVerification(g, false); warning != "" {
 		guide += " " + warning
 	}
-	return guide
+	return guide + plainLine
 }
 
 // validateDoTHostname checks a proposed DoT hostname for one

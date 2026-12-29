@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"whiteprivatedns/internal/core/dns"
 	"whiteprivatedns/internal/service/acme"
 )
 
@@ -1033,17 +1034,19 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 				a.dnsServer.KickTransportProbe()
 			}
 		}
-		if !disabled {
-			addPart(fw.Error)
-			// Round 42: a stale/failed firewall status
-			// re-asks the root helper (throttled), even when
-			// no transports directive arrives to do it.
-			if !fw.OK && (rep.DoHEnabled || rep.DoTEnabled) &&
-				time.Since(a.firewallReqAt) > 2*time.Minute &&
-				a.requestFirewallHelper() {
-				a.firewallReqAt = time.Now()
-			}
+		// The plain path is wanted even with DoH/DoT disabled,
+		// so its firewall failure is always reported and the
+		// helper always re-asked (throttled).
+		addPart(fw.Error)
+		// Round 42: a stale/failed firewall status
+		// re-asks the root helper (throttled), even when
+		// no transports directive arrives to do it.
+		if !fw.OK &&
+			time.Since(a.firewallReqAt) > 2*time.Minute &&
+			a.requestFirewallHelper() {
+			a.firewallReqAt = time.Now()
 		}
+		rep.PlainDNS = a.plainDNSReportLocked(conn, fw)
 	}
 	rep.Error = strings.Join(parts, "; ")
 	// Ready only with a valid, unexpired certificate: an expired
@@ -1052,6 +1055,85 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 		rep.DoHRunning, rep.DoTRunning, rep.Available = false, false, false
 		rep.DoHProbeOK, rep.DoTProbeOK = false, false
 	}
+	return rep
+}
+
+// plainDNSReportLocked snapshots the plain UDP/TCP path for
+// one panel: real listener state, plain firewall verdict,
+// and the unsampled last-query/last-REFUSED activity. On a
+// multi-panel gateway only this connection's tenants'
+// activity is reported (scope "tenant") so one buyer's
+// source IP never reaches another panel; single-panel nodes
+// report the gateway record (scope "gateway"), which is the
+// only place an unregistered source refused at routing is
+// visible. Caller holds agent.mu (tenant map).
+func (a *Agent) plainDNSReportLocked(conn *panelConnection, fw firewallStatus) *PlainDNSReport {
+	rep := &PlainDNSReport{
+		Port:          a.cfg.plainDNSPort(),
+		FirewallOK:    fw.PlainOK,
+		FirewallError: fw.PlainError,
+	}
+	if rep.FirewallError == "" && !fw.PlainOK {
+		rep.FirewallError = fw.Error
+	}
+	if a.dnsServer != nil {
+		st := a.dnsServer.PlainListenerStatus()
+		rep.UDPListening = st.UDPListening
+		rep.TCPListening = st.TCPListening
+		rep.Port = st.Port
+		rep.BindAddress = st.BindAddress
+		rep.BindError = st.BindError
+	}
+	var act dns.PlainDNSActivity
+	if a.multiPanel() && conn != nil {
+		rep.Scope = "tenant"
+		var parts []dns.PlainDNSActivity
+		for _, key := range conn.tenantKeys {
+			if tenant, ok := a.tenants[key]; ok {
+				parts = append(parts, tenant.plainActivity.Snapshot())
+			}
+		}
+		act = dns.MergePlainActivity(parts...)
+	} else {
+		rep.Scope = "gateway"
+		act = a.plainActivity.Snapshot()
+		// Tenant-handler refusals (default/allow-all routing
+		// then access denied) are in the tenant records;
+		// merge this connection's so nothing is hidden.
+		if conn != nil {
+			var parts []dns.PlainDNSActivity
+			for _, key := range conn.tenantKeys {
+				if tenant, ok := a.tenants[key]; ok {
+					parts = append(parts, tenant.plainActivity.Snapshot())
+				}
+			}
+			merged := dns.MergePlainActivity(parts...)
+			// Refused counts would double-count a refusal
+			// recorded at both layers; the gateway count is
+			// authoritative for routed refusals, so keep the
+			// larger count and the newest last-refused.
+			if merged.RefusedCount > act.RefusedCount {
+				act.RefusedCount = merged.RefusedCount
+			}
+			if merged.LastRefusedAt > act.LastRefusedAt {
+				act.LastRefusedAt = merged.LastRefusedAt
+				act.LastRefusedIP = merged.LastRefusedIP
+				act.LastRefusedProtocol = merged.LastRefusedProtocol
+			}
+			if merged.LastQueryAt > act.LastQueryAt {
+				act.LastQueryAt = merged.LastQueryAt
+				act.LastQueryIP = merged.LastQueryIP
+				act.LastQueryProtocol = merged.LastQueryProtocol
+			}
+		}
+	}
+	rep.LastQueryAt = act.LastQueryAt
+	rep.LastQueryIP = act.LastQueryIP
+	rep.LastQueryProtocol = act.LastQueryProtocol
+	rep.RefusedCount = act.RefusedCount
+	rep.LastRefusedAt = act.LastRefusedAt
+	rep.LastRefusedIP = act.LastRefusedIP
+	rep.LastRefusedProtocol = act.LastRefusedProtocol
 	return rep
 }
 

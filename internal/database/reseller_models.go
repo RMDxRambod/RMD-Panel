@@ -398,6 +398,15 @@ type Gateway struct {
 	// (admin-only display; never sent to resellers or buyers).
 	RecentQueriesJSON string `json:"recent_queries_json,omitempty"`
 	RecentQueriesAt   int64  `json:"recent_queries_at,omitempty"`
+	// PlainDNSJSON is the node's plain UDP/TCP 53 report
+	// (listener, plain firewall, unsampled last-query /
+	// last-REFUSED activity) from its last heartbeat.
+	// Admin diagnosis only; cleared from non-admin views
+	// because it carries subscriber source IPs.
+	PlainDNSJSON string `json:"plain_dns_json,omitempty"`
+	// PlainProbeJSON is this panel's external plain-DNS
+	// probe verdict (UDP+TCP to the proven node IP).
+	PlainProbeJSON string `json:"plain_probe_json,omitempty"`
 
 	GuidePrimary   string `json:"guide_primary,omitempty"`
 	GuideSecondary string `json:"guide_secondary,omitempty"`

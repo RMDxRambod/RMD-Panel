@@ -127,6 +127,16 @@ type Server struct {
 	dotServingGen atomic.Int64
 	dohServeGen   atomic.Int64
 	dohServingGen atomic.Int64
+	// Plain UDP/TCP listener serve state, same generation
+	// guard as DoT/DoH: the heartbeat plain-DNS report must
+	// say "listening" only while the serve goroutine really
+	// runs, never from a socket bound once and since dead.
+	plainServeGen   atomic.Int64
+	udpServingGen   atomic.Int64
+	tcpServingGen   atomic.Int64
+	plainMu         sync.Mutex
+	plainUDPBindErr string
+	plainTCPBindErr string
 	// dotBindErr/dohBindErr are the last bind failures of the
 	// TLS listeners (round 36), guarded by tlsMu like the
 	// listener fields. A rebind/ensure bind failure used to
@@ -319,8 +329,10 @@ func (s *Server) start(strict bool) error {
 	udpAddr := s.addr(s.port)
 	pc, err := net.ListenPacket("udp", udpAddr)
 	if err != nil {
+		s.setPlainBindErr(true, fmt.Errorf("bind DNS UDP %s: %w", udpAddr, err))
 		return fail(fmt.Errorf("bind DNS UDP %s: %w", udpAddr, err))
 	}
+	s.setPlainBindErr(true, nil)
 	s.udpConn = pc
 	s.udpServer = &dns.Server{PacketConn: pc, Handler: s.handler}
 	// Capture the server in a local for the closure (v2.1.0 B-05 remediation):
@@ -329,7 +341,10 @@ func (s *Server) start(strict bool) error {
 	// down during startup error handling. The local never changes, so the
 	// goroutine is immune to whatever happens to the field afterwards.
 	udpSrv := s.udpServer
+	udpGen := s.plainServeGen.Add(1)
 	go func() {
+		s.udpServingGen.Store(udpGen)
+		defer s.udpServingGen.CompareAndSwap(udpGen, 0)
 		log.Printf("[DNS] Starting UDP listener on %s", udpAddr)
 		if err := udpSrv.ActivateAndServe(); err != nil {
 			log.Printf("[DNS] UDP server stopped: %v", err)
@@ -339,6 +354,7 @@ func (s *Server) start(strict bool) error {
 	tcpAddr := s.addr(s.port)
 	tcpLn, err := net.Listen("tcp", tcpAddr)
 	if err != nil {
+		s.setPlainBindErr(false, fmt.Errorf("bind DNS TCP %s: %w", tcpAddr, err))
 		// The UDP goroutine holds its own reference, so shutting down through
 		// the captured server is safe and the field is simply left pointing at
 		// the (now shut-down) server instead of being nilled under it.
@@ -355,8 +371,12 @@ func (s *Server) start(strict bool) error {
 		WriteTimeout:  streamWriteTimeout,
 		MaxTCPQueries: -1,
 	}
+	s.setPlainBindErr(false, nil)
 	tcpSrv := s.tcpServer
+	tcpGen := s.plainServeGen.Add(1)
 	go func() {
+		s.tcpServingGen.Store(tcpGen)
+		defer s.tcpServingGen.CompareAndSwap(tcpGen, 0)
 		log.Printf("[DNS] Starting TCP listener on %s (idle %s)", tcpAddr, tcpIdleTimeout)
 		if err := tcpSrv.ActivateAndServe(); err != nil {
 			log.Printf("[DNS] TCP server stopped: %v", err)
@@ -1071,6 +1091,43 @@ func (s *Server) closeDoHLocked() {
 	s.dohExtraServing, s.dohExtraBindErrs = nil, nil
 }
 
+// PlainListenerStatus reports the real plain UDP/TCP
+// listener state for the heartbeat plain-DNS report.
+func (s *Server) PlainListenerStatus() PlainListenerStatus {
+	udpGen := s.udpServingGen.Load()
+	tcpGen := s.tcpServingGen.Load()
+	s.plainMu.Lock()
+	bindErr := s.plainUDPBindErr
+	if s.plainTCPBindErr != "" {
+		if bindErr != "" {
+			bindErr += "; "
+		}
+		bindErr += s.plainTCPBindErr
+	}
+	s.plainMu.Unlock()
+	return PlainListenerStatus{
+		UDPListening: udpGen != 0,
+		TCPListening: tcpGen != 0,
+		Port:         s.port,
+		BindAddress:  s.addr(s.port),
+		BindError:    bindErr,
+	}
+}
+
+func (s *Server) setPlainBindErr(udp bool, err error) {
+	s.plainMu.Lock()
+	defer s.plainMu.Unlock()
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	if udp {
+		s.plainUDPBindErr = msg
+	} else {
+		s.plainTCPBindErr = msg
+	}
+}
+
 // Running reports whether the plain-DNS listeners are up.
 func (s *Server) Running() bool {
 	s.tlsMu.Lock()
@@ -1365,6 +1422,8 @@ func (s *Server) Stop() {
 	s.extraServing = nil
 	s.extraMu.Unlock()
 	s.udpServer, s.tcpServer = nil, nil
+	s.udpServingGen.Store(0)
+	s.tcpServingGen.Store(0)
 	// The TLS listeners' fields are mutated under tlsMu (RebindTLS); shutdown
 	// reads them under the same lock so a concurrent rebind cannot leave a
 	// freshly rebound listener that nothing ever closes.
