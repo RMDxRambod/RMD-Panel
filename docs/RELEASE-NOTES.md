@@ -1,3 +1,16 @@
+# RMD PANEL v1.0.94
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.0.94
+
+- **هشدار خرابی ufw روی نود ریشه‌ای اصلاح شد**: یونیت helper نود مسیر `/run/ufw.lock` را در ReadWritePaths نداشت و با ProtectSystem=strict هر فراخوانی ufw با «read-only file system» شکست می‌خورد؛ حالا مسیر قفل ufw هم writable است و علت دقیق با قدم بعدی گزارش می‌شود. نود را از داخل پنل آپدیت یا نصب مجدد کنید تا یونیت تازه ساخته شود.
+- **fallback تست بیرونی DoH روی 8443 برگشت**: نبود کنترل هم‌پورت معتبر روی 8443 دیگر fallback آی‌پی عمومی تأییدشدهٔ نود در حالت split-horizon را خاموش نمی‌کند؛ موفقیت fallback همچنان «تأیید بیرونی نشده» است و ready دروغین ساخته نمی‌شود.
+- **عقب‌ماندن نسخهٔ تنظیمات نود**: نودی که نسخهٔ اعمال‌شده‌اش از پنل عقب است همیشه snapshot کامل می‌گیرد، نه پاسخ «بدون تغییر» با شمارهٔ نسخهٔ تازه.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.0.94: the node helper unit now includes /run/ufw.lock in ReadWritePaths, so ufw no longer fails with "read-only file system" under ProtectSystem=strict (update/reinstall the node from the panel to rebuild the unit). The DoH 8443 split-horizon fallback to the node's verified public IP is restored (no valid same-port control on 8443 never disabled it; fallback success stays unverified, no fake ready). A node whose applied config version lags the panel always receives the full snapshot instead of an "unchanged" stub carrying the new version number. The node install command is unchanged.
+
 # RMD PANEL v1.0.93
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

@@ -995,7 +995,7 @@ func controlCannotVerify(cerr error) bool {
 // node path is not-ready, not inconclusive -- the old shape
 // advertised a refused 8443 as ready DoH.
 func runExternalLeg(leg func(func(context.Context) error) error,
-	label, host string, port int, standard bool, fallbackIP string,
+	label, host string, port int, standard, fallbackAllowed bool, fallbackIP string,
 	fn func(context.Context, string, int) error,
 	control func() error) externalLegVerdict {
 	// Per-leg note/dialed state: a DoT split-horizon note can
@@ -1003,11 +1003,17 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 	note := ""
 	var dialed []string
 	fb := ""
-	if standard {
+	if fallbackAllowed {
 		// The split-horizon fallback is dialled only on the
-		// standard ports (DoT 853, DoH 8443/443): a custom
-		// port plus a self-reported address would otherwise
-		// be a port-scan oracle against that address.
+		// standard transport ports (DoT 853, DoH 8443/443): a
+		// custom port plus a self-reported address would
+		// otherwise be a port-scan oracle against that
+		// address. Round 41: fallback permission is separate
+		// from same-port-control existence -- 8443 has no
+		// valid control endpoint (round 40) but is still a
+		// standard DoH port, and conflating the two silently
+		// disabled the split-horizon fallback for every
+		// 8443 node (host-panel parity).
 		fb = fallbackIP
 	}
 	err := leg(func(c context.Context) error {
@@ -1136,7 +1142,7 @@ func ProbeTransportsExternalWithFallback(ctx context.Context, host string, dotPo
 			}
 		}
 		v := runExternalLeg(leg, "DoT", host, dotPort,
-			dotPort == 853, fallbackIP, getProbeDoT(), control)
+			dotPort == 853, dotPort == 853, fallbackIP, getProbeDoT(), control)
 		probe.DoTOK, probe.DoTInconclusive, probe.DoTNetworkFailure =
 			v.ok, v.inconclusive, v.network
 		if v.msg != "" {
@@ -1160,7 +1166,8 @@ func ProbeTransportsExternalWithFallback(ctx context.Context, host string, dotPo
 			}
 		}
 		v := runExternalLeg(leg, "DoH", host, dohPort,
-			standard, fallbackIP, getProbeDoH(), control)
+			standard, dohPort == 8443 || dohPort == 443,
+			fallbackIP, getProbeDoH(), control)
 		probe.DoHOK, probe.DoHInconclusive, probe.DoHNetworkFailure =
 			v.ok, v.inconclusive, v.network
 		if v.msg != "" {

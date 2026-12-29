@@ -3363,6 +3363,10 @@ HELPER
     # extra paths are exactly what the official installer child
     # of a panel reinstall writes (this instance's units, the rmd
     # CLI, the instance system user); nothing else is writable.
+    # /run/ufw.lock in ReadWritePaths (round 41): ufw takes its
+    # own lock there; without it every ufw call in the helper
+    # failed "read-only file system" and the panel kept warning
+    # about a broken ufw while iptables had the ports open.
     # TimeoutStartSec=2400 (rounds 16-18): worst case is flock
     # wait 240s + installer+SHA256SUMS download 180s (one
     # deadline, counted in the same budget) + reinstall run
@@ -3393,7 +3397,7 @@ TimeoutStartSec=2400s
 TimeoutStopSec=660s
 SyslogIdentifier=rmd-node-${INST_NAME}-update
 ProtectSystem=strict
-ReadWritePaths=$(systemd_escape_path "${INST_DIR_REAL}") $(systemd_escape_path "${INST_ETC_REAL}") /run/lock /etc/systemd/system -/usr/local/bin -/etc/passwd -/etc/group -/etc/shadow -/etc/gshadow -/etc/ufw -/etc/firewalld -/run/dbus -/run/xtables.lock
+ReadWritePaths=$(systemd_escape_path "${INST_DIR_REAL}") $(systemd_escape_path "${INST_ETC_REAL}") /run/lock /etc/systemd/system -/usr/local/bin -/etc/passwd -/etc/group -/etc/shadow -/etc/gshadow -/etc/ufw -/etc/firewalld -/run/dbus -/run/xtables.lock -/run/ufw.lock
 ProtectHome=true
 PrivateTmp=true
 

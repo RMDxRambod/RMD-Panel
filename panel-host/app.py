@@ -19590,7 +19590,7 @@ def _gateway_config_cache_put(conn, gateway, hash_value,
             int(valid_until), dict(stub), fingerprint)
 
 def gateway_config(conn, gateway, now=None, app=None,
-                   known_hash=""):
+                   known_hash="", applied_version=None):
     """The gateway's assigned, versioned config (heartbeat answer).
 
     Routing data (tenant, plan, SNI domains, registered user IPs and
@@ -19607,6 +19607,15 @@ def gateway_config(conn, gateway, now=None, app=None,
     approval = gateway["approval_status"] or "awaiting_join"
     approved = approval == "approved"
     enabled = bool(gateway["enabled"]) and approved
+    # Round 41: a node whose applied version lags the panel
+    # version must always receive the full snapshot, never an
+    # "unchanged" stub -- the stub carried the NEW version
+    # number, the node dropped its hash and waited another
+    # heartbeat for the real config, and the panel kept
+    # showing applied < current (live: 44 vs 46).
+    if applied_version is not None and \
+            int(applied_version) < int(gateway["config_version"] or 0):
+        known_hash = ""
     if approved and known_hash:
         cached = _gateway_config_cache_get(
             conn, gateway, known_hash, now)
@@ -39281,7 +39290,8 @@ def handle_api_node_heartbeat(app, req, conn):
     config = gateway_config(
         conn, gateway, now, app=app,
         known_hash="" if delivered_credential else
-        (fields.get("config_hash") or ""))
+        (fields.get("config_hash") or ""),
+        applied_version=fields.get("applied_config_version"))
     enabled = bool(gateway["enabled"])
     body = {
         "status": "ok" if enabled else "disabled",

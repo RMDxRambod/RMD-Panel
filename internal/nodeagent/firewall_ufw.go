@@ -80,6 +80,10 @@ func classifyUFWFailure(out string, err error) string {
 	lower := strings.ToLower(out + " " + fmt.Sprint(err))
 	raw := truncateFirewallOut(out)
 	switch {
+	case strings.Contains(lower, "ufw.lock") &&
+		(strings.Contains(lower, "read-only") ||
+			strings.Contains(lower, "permission denied")):
+		return fmt.Sprintf("ufw قفل خودش (/run/ufw.lock) را نمی‌تواند بگیرد (%s)؛ معمولاً یعنی یونیت helper نود در ReadWritePaths مسیر /run/ufw.lock را ندارد و ProtectSystem=strict آن را فقط‌خواندنی کرده است؛ قدم بعدی: نود را از داخل پنل آپدیت یا نصب مجدد کنید تا یونیت تازه ساخته شود", raw)
 	case strings.Contains(lower, "another app is currently holding the xtables lock"),
 		strings.Contains(lower, "xtables lock"):
 		return fmt.Sprintf("قفل xtables دست برنامه دیگری است (%s)؛ چند ثانیه بعد دوباره تلاش می‌شود و اگر ماند، روی سرور بزنید: sudo ufw status verbose", raw)
