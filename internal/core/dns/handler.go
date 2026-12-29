@@ -879,6 +879,28 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 		m.SetReply(r)
 		h.logQuery(start, clientIP, accountName, proto, domain, ruleName, "PROXY_QTYPE_SINK", false)
 		return m
+
+	case matcher.ActionDirect:
+		// Forced-direct names (STUN/TURN, voice media, unproxyable
+		// ports — matcher/realtime.go) resolve A upstream to their
+		// real server, which is what NAT traversal needs. Their
+		// AAAA/HTTPS/SVCB answers are sunk empty instead: this is an
+		// IPv4 relay product on a single DNS, and a real AAAA (or an
+		// SVCB ipv6hint) sends the console's NAT test down an IPv6
+		// path the subscriber's hotspot/line may not carry, where it
+		// times out instead of falling back to the working IPv4
+		// binding request. Empty NOERROR is the same answer the
+		// proxy path gives, and stub resolvers treat it as "no IPv6
+		// here, use the A record" rather than an error. Every other
+		// qtype — A, SRV (_stun._udp), TXT — still goes upstream
+		// untouched below.
+		if matcher.IsForcedDirectRule(ruleName) &&
+			(q.Qtype == dns.TypeAAAA || q.Qtype == dns.TypeHTTPS || q.Qtype == dns.TypeSVCB) {
+			m := new(dns.Msg)
+			m.SetReply(r)
+			h.logQuery(start, clientIP, accountName, proto, domain, ruleName, "DIRECT_IPV6_SINK", false)
+			return m
+		}
 	}
 
 	// 5. Cache, consulted only on the DIRECT path. When the lookup ran before

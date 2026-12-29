@@ -1,5 +1,7 @@
 package matcher
 
+import "strings"
+
 // The forced-direct plane: names this daemon must not answer with the proxy.
 //
 // An ActionProxy verdict does not forward anything by itself. The DNS handler
@@ -50,6 +52,17 @@ package matcher
 //     are the path a current client logs in over — see cm.steampowered.com below.
 //   - router.discordapp.net — reachable over the wildcard for that zone in any
 //     case, and it is the discovery call, not the media path.
+//   - *.xboxlive.com — Microsoft's own network documentation puts Xbox
+//     services on TCP 443; the NAT plane is Teredo (UDP 3544) to a
+//     microsoft.com name no preset claims, so it already resolves direct.
+//   - PlayStation profile/avatar/auth/store APIs (account.np.ac.*,
+//     auth.np.ac.*, *.np.community.*, image.api.playstation.com,
+//     ca.account.sony.com) — HTTPS on 443 with SNI. These are the names a
+//     sanctioned-region subscriber actually needs relayed; forcing them
+//     direct to "fix NAT" would re-block sign-in and profile edits. Only
+//     the STUN, connection-test and push/communication names below leave
+//     the proxy, and the dl.playstation.net bulk tree is the downloads
+//     veto's business (downloads.go), not this list's.
 type forcedDirectGroup struct {
 	rule    string
 	domains []string
@@ -76,6 +89,66 @@ var forcedDirectGroups = []forcedDirectGroup{
 			// bop.vivox.com and v5.vivox.com hosts that preset named individually.
 			"vivox.com",
 			"*.vivox.com",
+
+			// PlayStation NAT traversal. The console's connection test and
+			// every P2P session start with a STUN binding request over UDP
+			// 3478/3479 to a regional host under this subtree
+			// (us.np.stun.playstation.net is the documented shape), and
+			// Sony's own port list puts NP matching on UDP 3478/3479 too.
+			// PresetPlayStation wildcards *.playstation.net, so without
+			// this entry the STUN name answered with the node address:
+			// sign-in (HTTPS) succeeded, the binding request went to a
+			// UDP port nothing listens on, and the console reported
+			// "NAT Type: Failed" / "Can't connect to the server within
+			// the time limit" while ordinary HTTPS traffic still flowed
+			// through the relay — live PS5 evidence, round 47. The
+			// wildcard walk matches any depth, so region.np.stun.* and
+			// any future regional shape are covered. isNATTraversalName
+			// below is the same guard generalised to every preset.
+			"stun.playstation.net",
+			"*.stun.playstation.net",
+
+			// PlayStation's connection-test and session-keepalive names.
+			// ena/get/post.net.playstation.net are the hosts the console
+			// test itself measures (the same three names PS DNS tools
+			// exempt from rewriting): answering them with the relay
+			// address makes the test measure the relay instead of the
+			// subscriber's line, and Sony's port list for these services
+			// includes TCP 3478-3480 and 8080, which the proxy does not
+			// bind. communication.playstation.net is the long-lived
+			// push/presence/friend-list channel; when that session is
+			// handed an address where its port is closed or its framing
+			// carries no SNI for the relay to read, PSN drops the whole
+			// sign-in (CE-34861-2, "connection to the server has been
+			// lost") even though store/auth HTTPS still works. Direct is
+			// the safe direction for all four: none of them is a
+			// region-checked storefront API.
+			"ena.net.playstation.net",
+			"get.net.playstation.net",
+			"post.net.playstation.net",
+			"communication.playstation.net",
+			"*.communication.playstation.net",
+
+			// Roblox's game plane. Roblox documents the experience
+			// itself as UDP 49152-65535 and the website/launch
+			// plane as HTTP/HTTPS, and the join script hands the
+			// client its game endpoint as a name under this
+			// subtree — <token>-<machine>-<port>.<edge>.qdmux.
+			// roblox.com — which the client then speaks
+			// QUIC/WebTransport (UDP) to. PresetRoblox wildcards
+			// *.roblox.com, so without this entry the qdmux name
+			// answered with the node address: login, APIs and
+			// assets (HTTPS with SNI) flowed through the relay
+			// and the game session's UDP went to an address where
+			// nothing listens — "Roblox didn't go" with a working
+			// web plane. The wildcard walk matches any depth, so
+			// the two-label join shape is covered. Voice WebRTC
+			// STUN/TURN names under the same zone are covered by
+			// isNATTraversalName below; the account plane
+			// (auth/apis/gamejoin/assetdelivery, the Arkose
+			// captcha hosts) stays proxied in PresetRoblox.
+			"qdmux.roblox.com",
+			"*.qdmux.roblox.com",
 		},
 	},
 	{
@@ -120,6 +193,91 @@ var forcedDirectGroups = []forcedDirectGroup{
 			"*.gvt1.com",
 			"gvt2.com",
 			"*.gvt2.com",
+
+			// Supercell's game servers: a raw TCP socket on port 9339
+			// with the game's own framing — no TLS, no SNI, and a port
+			// nothing here binds. The title zones are wildcarded by
+			// PresetSupercell, so game.* answered with the node address
+			// and the game itself could never connect, while the
+			// HTTPS service/supercell-id names beside it worked. Only
+			// the documented game hosts are listed; the rest of each
+			// zone (store, ID, CDN) stays proxied.
+			"game.brawlstarsgame.com",
+			"game.clashofclans.com",
+			"gamea.clashofclans.com",
+			"game.clashroyaleapp.com",
+
+			// EA's Blaze redirector: every EA title's online session
+			// starts by dialing <title>.gosredirector.ea.com on TCP
+			// 42127 (binary framing, no SNI). *.ea.com in PresetEA and
+			// the sports preset claimed it, so FC/Apex/Battlefield
+			// matchmaking signalling went to a closed port on the node
+			// while accounts.ea.com HTTPS sign-in worked.
+			"gosredirector.ea.com",
+			"*.gosredirector.ea.com",
+
+			// Battle.net's login/session service: <region>.actual.
+			// battle.net on TCP 1119, again not HTTPS and not a bound
+			// port. *.battle.net in PresetBlizzard claimed it, so the
+			// launcher's web sign-in could succeed and the session
+			// connection that follows it timed out against the node.
+			"actual.battle.net",
+			"*.actual.battle.net",
 		},
 	},
+}
+
+// isNATTraversalName reports whether a hostname names a STUN or TURN
+// service by its labels: "stun", "turn", the SRV forms "_stun"/"_turn",
+// numbered hosts ("stun1"), and hyphenated forms ("stun-eu", "eu-stun").
+//
+// This is the forced-direct guard generalised past the enumerated list.
+// A preset wildcard is a claim about every name in a zone, and game
+// publishers keep putting their NAT-traversal hosts inside the same
+// zones as their storefronts — PlayStation's *.np.stun.playstation.net
+// under *.playstation.net is the case that proved it live. Enumerating
+// each publisher's STUN subtree only fixes the publishers someone has
+// already debugged; the label is the invariant. A name that calls
+// itself stun/turn speaks UDP 3478/3479 (or TURN's relay ports), which
+// this TCP/SNI relay has no path for, so answering it with the node
+// address removes NAT traversal instead of relaying it. Direct is the
+// safe direction, exactly as for the enumerated groups: the name
+// resolves to its real server and the binding request measures the
+// subscriber's own NAT, which is the entire point of STUN.
+//
+// The match is deliberately label-exact (plus the numbered/hyphenated
+// shapes above) so ordinary names that merely contain the letters —
+// "stunning.example.com", "return.example.com" — are untouched.
+func isNATTraversalName(domain string) bool {
+	for _, label := range strings.Split(domain, ".") {
+		if isNATTraversalLabel(label) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNATTraversalLabel(label string) bool {
+	for _, base := range []string{"stun", "turn"} {
+		if label == base || label == "_"+base {
+			return true
+		}
+		if strings.HasPrefix(label, base+"-") || strings.HasSuffix(label, "-"+base) {
+			return true
+		}
+		// Numbered hosts: stun1, turn2, stun01.
+		if rest, ok := strings.CutPrefix(label, base); ok && rest != "" {
+			numbered := true
+			for _, r := range rest {
+				if r < '0' || r > '9' {
+					numbered = false
+					break
+				}
+			}
+			if numbered {
+				return true
+			}
+		}
+	}
+	return false
 }

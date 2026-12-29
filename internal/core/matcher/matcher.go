@@ -54,6 +54,15 @@ func isForcedDirect(rule string) bool {
 	return rule == RuleRealtimeDirect || rule == RuleUnproxyableDirect
 }
 
+// IsForcedDirectRule is isForcedDirect for the DNS handler, which must
+// answer these names' AAAA/SVCB queries differently from an ordinary
+// direct name (see handler.go): the A record goes upstream for the real
+// address, but an AAAA or SVCB answer would send a UDP/NAT client down
+// an IPv6 path this IPv4 relay product does not carry.
+func IsForcedDirectRule(rule string) bool {
+	return isForcedDirect(rule)
+}
+
 // acceptAll is the zero policyFilter: no disable map, perClient false, so accept
 // returns true for everything. It turns a lookup into the question "is this name in
 // this set at all", separately from whether the rule that owns it is switched on —
@@ -361,6 +370,11 @@ type Matcher struct {
 	blocked       *ruleSet
 	proxied       *ruleSet
 	downloads     *ruleSet
+	// downloadExempt holds the small account-plane names that live inside
+	// a vetoed bulk tree (PlayStation profile/avatar resources and
+	// uploads under dl.playstation.net) and must stay proxied even while
+	// the veto sends packages direct. See downloads.go.
+	downloadExempt *ruleSet
 	// lockedDomains indexes the locked presets' hostnames (minus the downloads
 	// veto set) so Custom Proxy / custom records cannot walk around the
 	// games-only lock. See policy_lock.go.
@@ -390,14 +404,15 @@ type Matcher struct {
 
 func NewMatcher() *Matcher {
 	m := &Matcher{
-		disabledRules: make(map[string]bool),
-		direct:        newRuleSet(),
-		realtime:      newRuleSet(),
-		blocked:       newRuleSet(),
-		proxied:       newRuleSet(),
-		downloads:     newRuleSet(),
-		lockedDomains: newRuleSet(),
-		customRecords: make(map[string]string),
+		disabledRules:  make(map[string]bool),
+		direct:         newRuleSet(),
+		realtime:       newRuleSet(),
+		blocked:        newRuleSet(),
+		proxied:        newRuleSet(),
+		downloads:      newRuleSet(),
+		downloadExempt: newRuleSet(),
+		lockedDomains:  newRuleSet(),
+		customRecords:  make(map[string]string),
 	}
 	// Blocking categories start off, and so does the download veto. A resolver that
 	// begins sinkholing names because a config key was absent is worse than one that
@@ -426,6 +441,7 @@ func (m *Matcher) ReplaceWith(next *Matcher) {
 	disabledRules := next.disabledRules
 	direct, realtime, blocked := next.direct, next.realtime, next.blocked
 	proxied, downloads, locked := next.proxied, next.downloads, next.lockedDomains
+	downloadExempt := next.downloadExempt
 	customRecords := next.customRecords
 	proxyDisabled := next.proxyDisabled
 	plan, plans, configured := next.plan, next.plans, next.planConfigured
@@ -438,6 +454,7 @@ func (m *Matcher) ReplaceWith(next *Matcher) {
 	m.disabledRules = disabledRules
 	m.direct, m.realtime, m.blocked = direct, realtime, blocked
 	m.proxied, m.downloads, m.lockedDomains = proxied, downloads, locked
+	m.downloadExempt = downloadExempt
 	m.customRecords = customRecords
 	m.proxyDisabled = proxyDisabled
 	m.plan, m.plans, m.planConfigured = plan, plans, configured
@@ -498,6 +515,13 @@ func (m *Matcher) rebuildPresetsLocked() {
 		for _, d := range g.domains {
 			m.realtime.index(d, g.rule, true)
 		}
+	}
+
+	// The downloads-veto exemptions rebuild with the presets for the same
+	// reason: a dashboard save must not silently re-veto a profile host.
+	m.downloadExempt = newRuleSet()
+	for _, d := range downloadVetoExempt {
+		m.downloadExempt.index(d, RuleDownloads, true)
 	}
 }
 
@@ -698,6 +722,15 @@ func (m *Matcher) matchProfile(domain, profilePlan string, policies []string) (A
 	if name, ok := m.realtime.lookup(d, f); ok {
 		return ActionDirect, name
 	}
+	// STUN/TURN by label (realtime.go isNATTraversalName): a publisher's
+	// NAT-traversal host inside a wildcarded preset zone must resolve to
+	// its real server even when nobody has enumerated that subtree yet.
+	// Checked here, with the rest of the forced-direct plane, so it
+	// outranks the downloads veto and every proxy rule but not an
+	// operator's explicit block above.
+	if isNATTraversalName(d) {
+		return ActionDirect, RuleRealtimeDirect
+	}
 	// The download veto (downloads.go). Read with acceptAll, because the question is
 	// whether this name is bulk payload — a fact about the name, not a setting — and
 	// then answered with the ordinary filter, because whether the operator or this
@@ -707,24 +740,33 @@ func (m *Matcher) matchProfile(domain, profilePlan string, policies []string) (A
 	//
 	// A veto and nothing more. If it does not fire, the loop below proxies the name
 	// under whichever game preset owns it, unchanged.
-	if name, ok := m.downloads.lookup(d, acceptAll); ok && !f.accept(name) {
-		// Per-client exception (round 8): the global category stays
-		// locked off (veto active for everyone by default), but a
-		// client whose own policy selection carries enable_downloads
-		// AND whose game category actually proxies this name gets the
-		// download relayed. The switch alone proxies nothing new:
-		// it only lifts the veto where the proxied lookup below —
-		// inherited categories for a downloads-only selection
-		// (round 9), the explicit selection otherwise — already
-		// proxies the name. With the game category off/unselected
-		// that lookup finds nothing and the name stays direct.
-		if policyAllows(policies, RuleDownloads) {
-			if _, proxied := m.proxied.lookup(d, f); proxied {
-				// Fall through to the proxy verdict below.
-				goto proxiedVerdict
+	//
+	// The exemption check is part of "does not fire": a profile/avatar or
+	// upload host that happens to live inside a vetoed bulk tree
+	// (downloadVetoExempt) is account-plane traffic, not a package, and
+	// sending it direct re-blocks exactly the profile edit the preset
+	// exists to unblock. It still needs its game preset to proxy it
+	// below — the exemption lifts the veto, it does not create a claim.
+	if _, exempt := m.downloadExempt.lookup(d, acceptAll); !exempt {
+		if name, ok := m.downloads.lookup(d, acceptAll); ok && !f.accept(name) {
+			// Per-client exception (round 8): the global category stays
+			// locked off (veto active for everyone by default), but a
+			// client whose own policy selection carries enable_downloads
+			// AND whose game category actually proxies this name gets the
+			// download relayed. The switch alone proxies nothing new:
+			// it only lifts the veto where the proxied lookup below —
+			// inherited categories for a downloads-only selection
+			// (round 9), the explicit selection otherwise — already
+			// proxies the name. With the game category off/unselected
+			// that lookup finds nothing and the name stays direct.
+			if policyAllows(policies, RuleDownloads) {
+				if _, proxied := m.proxied.lookup(d, f); proxied {
+					// Fall through to the proxy verdict below.
+					goto proxiedVerdict
+				}
 			}
+			return ActionDirect, name
 		}
-		return ActionDirect, name
 	}
 proxiedVerdict:
 	if name, ok := m.proxied.lookup(d, f); ok {

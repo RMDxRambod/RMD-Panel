@@ -103,10 +103,12 @@ var PresetDownloads = []string{
 	"xvcf2.xboxlive.com",
 	"xvcf3.xboxlive.com",
 
-	// PlayStation Network — the whole dl. tree is package and system-software
+	// PlayStation Network — the dl. tree is package and system-software
 	// delivery. PresetPlayStation already names psn.dl.playstation.net for this
 	// reason; the wildcard below covers the regional gs2.ww.prod. hosts a current
-	// console actually fetches from.
+	// console actually fetches from. It is not quite the whole tree, though:
+	// profile/avatar resources and uploads also live under it, and those are
+	// carved back out by downloadVetoExempt below.
 	"dl.playstation.net",
 	"*.dl.playstation.net",
 
@@ -149,4 +151,25 @@ var PresetDownloads = []string{
 	// GOG Galaxy installers, under the gog.com wildcard PresetPlatformsExtra owns.
 	"cdn.gog.com",
 	"*.cdn.gog.com",
+}
+
+// downloadVetoExempt is the account plane that lives inside a vetoed bulk
+// tree: small, region-checked, HTTPS names that must stay proxied while
+// the packages around them go direct.
+//
+// PlayStation is the case. dl.playstation.net is vetoed as a whole tree
+// because gs2/gst package delivery is the multi-gigabyte payload, but
+// Sony also serves profile/avatar resources (psn-rsc.prod.*) and accepts
+// profile/save/screenshot uploads (*.upload.*) from inside that tree.
+// With the veto on (the default), those answered with their real
+// addresses: a subscriber in a sanctioned region could sign in and open
+// the store through the relay, then fail to set a profile picture
+// because the upload/fetch leg went direct — live PS4 report, round 47.
+// The exemption is narrow on purpose: it lifts the veto only where a
+// game preset already proxies the name, so switching PlayStation off
+// still sends these direct, and no package host is exempted.
+var downloadVetoExempt = []string{
+	"psn-rsc.prod.dl.playstation.net",
+	"upload.dl.playstation.net",
+	"*.upload.dl.playstation.net",
 }

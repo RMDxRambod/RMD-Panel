@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -104,6 +105,15 @@ func TestACMEpairAtomicGeneration(t *testing.T) {
 // Round 7 bug 16: alternating panels queued unbounded downloads.
 // Latest directive wins: the in-flight download is cancelled and
 // only the newest pending directive stages.
+//
+// The two halves are pinned separately because one free-running
+// sequence cannot assert an exact download count: directives
+// issued back-to-back are not atomic w.r.t. the worker, so on a
+// loaded machine the worker may legitimately start (and finish)
+// an intermediate directive before the next one arrives, or may
+// not have started the first download at all before it is
+// superseded in the pending slot. Both are correct latest-wins
+// behaviour; only the count was timing-dependent (CI flake).
 func TestUpdateStagingLatestDirectiveWins(t *testing.T) {
 	// The staged binary must pass the ELF check in stageUpdate.
 	elf := make([]byte, 64)
@@ -112,14 +122,19 @@ func TestUpdateStagingLatestDirectiveWins(t *testing.T) {
 	elfSum := sha256.Sum256(elf)
 	elfGood := hex.EncodeToString(elfSum[:])
 	var downloads atomic.Int32
+	slowEntered := make(chan struct{})
+	slowCancelled := make(chan struct{})
+	var enteredOnce, cancelledOnce sync.Once
 	srv2 := httptest.NewTLSServer(http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
 			downloads.Add(1)
 			if strings.Contains(r.URL.Path, "v1.0.30") {
 				// Slow first download: must be cancelled by the
 				// newer directive, not queued ahead of it.
+				enteredOnce.Do(func() { close(slowEntered) })
 				select {
 				case <-r.Context().Done():
+					cancelledOnce.Do(func() { close(slowCancelled) })
 				case <-time.After(10 * time.Second):
 				}
 				return
@@ -137,8 +152,6 @@ func TestUpdateStagingLatestDirectiveWins(t *testing.T) {
 	updateTransport = srv2.Client().Transport
 	defer func() { updateTransport = oldTransport }()
 
-	cfg := labConfig(t, nil)
-	agent := newAgent(cfg, newCentralClient(""))
 	mk := func(version string, issued int64) *UpdateDirective {
 		return &UpdateDirective{
 			Version: version,
@@ -147,31 +160,103 @@ func TestUpdateStagingLatestDirectiveWins(t *testing.T) {
 			SHA256: elfGood, IssuedAt: issued,
 		}
 	}
-	agent.maybeStageUpdate(mk("1.0.30", 1))
-	time.Sleep(150 * time.Millisecond) // first download in flight
-	agent.maybeStageUpdate(mk("1.0.31", 2))
-	agent.maybeStageUpdate(mk("1.0.30", 3)) // alternating panel
-	agent.maybeStageUpdate(mk("1.0.32", 4)) // latest wins
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		agent.mu.Lock()
-		status := agent.updateStatus
-		agent.mu.Unlock()
-		if strings.HasPrefix(status, "staged 1.0.32") {
-			break
+	waitStaged := func(agent *Agent, version string) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			agent.mu.Lock()
+			status := agent.updateStatus
+			agent.mu.Unlock()
+			if strings.HasPrefix(status, "staged "+version) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("update status = %q, want staged %s (latest)",
+					status, version)
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
-	agent.mu.Lock()
-	status := agent.updateStatus
-	agent.mu.Unlock()
-	if !strings.HasPrefix(status, "staged 1.0.32") {
-		t.Fatalf("update status = %q, want staged 1.0.32 (latest)", status)
+	// No worker goroutine may outlive the test: it reads the
+	// package-level seams above, which the defers restore while
+	// a shuffled suite runs the next test.
+	waitGateIdle := func(agent *Agent) {
+		t.Helper()
+		gate := updateGateFor(agent)
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			gate.mu.Lock()
+			running := gate.running
+			gate.mu.Unlock()
+			if !running {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("update worker never went idle")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
-	// Downloads: cancelled 1.0.30 + staged 1.0.32. The superseded
-	// 1.0.31/1.0.30 directives never downloaded.
+
+	// Phase 1: a download provably in flight (the handler has
+	// been entered, not merely given time to start) is cancelled
+	// by the newer directive, which then stages.
+	agent := newAgent(labConfig(t, nil), newCentralClient(""))
+	agent.maybeStageUpdate(mk("1.0.30", 1))
+	select {
+	case <-slowEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first download never reached the server")
+	}
+	agent.maybeStageUpdate(mk("1.0.32", 2)) // latest wins
+	waitStaged(agent, "1.0.32")
+	waitGateIdle(agent)
+	select {
+	case <-slowCancelled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("in-flight download was not cancelled")
+	}
+	// Downloads: cancelled 1.0.30 + staged 1.0.32, exactly.
 	if got := downloads.Load(); got != 2 {
 		t.Fatalf("downloads = %d, want 2 (cancelled + latest)", got)
+	}
+
+	// Phase 2: while the worker is busy, pending directives
+	// replace each other and an alternating older panel is
+	// ignored, so only the newest ever downloads. The gate is
+	// held in its busy state (as during phase 1's download)
+	// instead of racing a live worker between directives.
+	downloads.Store(0)
+	agent2 := newAgent(labConfig(t, nil), newCentralClient(""))
+	gate := updateGateFor(agent2)
+	var cancels atomic.Int32
+	gate.mu.Lock()
+	gate.running = true
+	gate.runningVersion = "1.0.30"
+	gate.cancel = func() { cancels.Add(1) }
+	gate.mu.Unlock()
+	agent2.maybeStageUpdate(mk("1.0.31", 2))
+	agent2.maybeStageUpdate(mk("1.0.30", 3)) // alternating panel
+	agent2.maybeStageUpdate(mk("1.0.32", 4)) // latest wins
+	gate.mu.Lock()
+	pending := ""
+	if gate.pending != nil {
+		pending = gate.pending.Version
+	}
+	gate.mu.Unlock()
+	if pending != "1.0.32" {
+		t.Fatalf("pending directive = %q, want 1.0.32 (latest)", pending)
+	}
+	if got := cancels.Load(); got != 2 {
+		t.Fatalf("in-flight cancels = %d, want 2 (1.0.31 and 1.0.32)", got)
+	}
+	go agent2.updateWorker(gate)
+	waitStaged(agent2, "1.0.32")
+	waitGateIdle(agent2)
+	// Only the latest downloaded; the superseded 1.0.31 and the
+	// alternating 1.0.30 never did.
+	if got := downloads.Load(); got != 1 {
+		t.Fatalf("downloads = %d, want 1 (latest only)", got)
 	}
 }
 

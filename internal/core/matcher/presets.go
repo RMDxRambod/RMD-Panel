@@ -295,7 +295,16 @@ var (
 		"*.halowaypoint.com",
 	}
 
-	// PlayStation: PSN, PlayStation Store, Sony Network, PS5, SIE
+	// PlayStation: PSN, PlayStation Store, Sony Network, PS5, SIE.
+	//
+	// The *.playstation.net wildcard is a claim about the whole zone, so
+	// the names inside it that are not HTTPS-with-SNI are lifted back out
+	// by forcedDirectGroups (realtime.go): the STUN subtree, the
+	// connection-test hosts and the push/communication channel. What
+	// stays here is the account plane a sanctioned-region subscriber
+	// needs relayed — sign-in, store, profile/avatar APIs and images.
+	// The dl.playstation.net package tree is vetoed to direct by
+	// downloads.go, with profile/upload hosts exempted there.
 	PresetPlayStation = []string{
 		"playstation.com",
 		"*.playstation.com",
@@ -313,9 +322,26 @@ var (
 		"*.psn.dl.playstation.net",
 		"account.np.ac.playstation.net",
 		"auth.np.ac.playstation.net",
+		// Sony account / profile editing (web and app sign-in, the
+		// profile-picture upload flow) lives on sony.com, outside every
+		// zone above. Named hosts only: *.sony.com would proxy Sony's
+		// whole corporate web presence for a PlayStation subscriber.
+		"account.sony.com",
+		"ca.account.sony.com",
 	}
 
-	// Roblox: Game Client, Studio, RBXCDN, Physics, Assets
+	// Roblox: Game Client, Studio, RBXCDN, Physics, Assets.
+	//
+	// The *.roblox.com wildcard is a claim about the whole zone, so
+	// the game plane inside it is lifted back out by
+	// forcedDirectGroups (realtime.go): *.qdmux.roblox.com, the
+	// UDP/QUIC endpoint the join script hands the client. What
+	// stays here is the account plane Roblox documents as
+	// HTTP/HTTPS — web, login, APIs, join signalling, assets —
+	// plus the two Arkose captcha hosts from that same list, which
+	// live outside every zone above and were missing entirely, so
+	// the login captcha went direct. Named hosts only:
+	// *.arkoselabs.com would proxy every other Arkose customer.
 	PresetRoblox = []string{
 		"roblox.com",
 		"*.roblox.com",
@@ -329,6 +355,10 @@ var (
 		"*.rbx.com",
 		"setup.rbxcdn.com",
 		"versioncompatibility.api.roblox.com",
+		// Arkose (FunCaptcha) login challenge, from Roblox's own
+		// required-domain list.
+		"cdn.arkoselabs.com",
+		"roblox-api.arkoselabs.com",
 	}
 
 	// PUBG: Mobile, PC, Krafton, Level Infinite, ProximaBeta, Lightspeed, Midasbuy, Tencent Cloud Engine
