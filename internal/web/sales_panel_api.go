@@ -1395,7 +1395,7 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}
 		order := &salesBotOrder{
 			ID: sbRandomHex(8), Kind: "gateway_test",
-			Price: gatewayTestAmount(in.ID),
+			Price:     gatewayTestAmount(in.ID),
 			PayMethod: "online", Status: "awaiting_payment",
 			CreatedAt: rt.now, UpdatedAt: rt.now,
 		}
