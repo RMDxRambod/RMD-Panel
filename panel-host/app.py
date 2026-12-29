@@ -18661,7 +18661,7 @@ def _gateway_serving_now(gateway, conn, now, reseller_id=None):
         return False
     health = _gateway_field(gateway, "last_health_status") \
         .strip().lower()
-    if health not in HEALTHY_STATES:
+    if not _health_is_healthy(health, "approved"):
         return False
     last_error = _gateway_field(gateway, "last_error")
     if last_error and not _is_heartbeat_transport_error(last_error):
@@ -19425,6 +19425,20 @@ HEALTHY_STATES = ("", "serving", "healthy", "ok", "online",
                   "active")
 
 
+def _health_is_healthy(health, approval=""):
+    """Round 47 live (Node2): the heartbeat that collects the
+    final credential still REPORTS health=pending_approval
+    (state before that heartbeat), while the panel already
+    approved it -- the node read «ناسالم» for a whole cycle
+    despite being approved and connected. A pending report
+    from an approved gateway is that stale pre-approval
+    state, not ill health."""
+    health = (health or "").strip().lower()
+    if health in HEALTHY_STATES:
+        return True
+    return health == "pending_approval" and approval == "approved"
+
+
 def gateway_healthy(gateway, now):
     """Online AND approved AND enabled AND reporting healthy."""
     if not gateway["enabled"] or not gateway_online(gateway, now):
@@ -19440,7 +19454,7 @@ def gateway_healthy(gateway, now):
             .lower()
     except Exception:
         health = ""
-    if health not in HEALTHY_STATES:
+    if not _health_is_healthy(health, approval):
         return False
     try:
         if gateway["last_error"] and not \
@@ -26751,7 +26765,8 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
             "UPDATE gateways SET approval_status='approved',"
             "approved_at=?,rejected_at=NULL,credential_hash=?,"
             "prev_credential_hash='',prev_expires_at=NULL,"
-            "provisional_expires_at=?,"
+            "provisional_expires_at=?,last_health_status='',"
+            "last_health_message='',"
             "pending_credential_enc=? WHERE id=?",
             (now, node_secret_hash(final_credential),
              now + NODE_STALE_CREDENTIAL_TTL_SECONDS,
@@ -31611,7 +31626,8 @@ def handle_reseller_gateway_action(app, req, conn, reseller,
             "UPDATE gateways SET approval_status='approved',"
             "approved_at=?,rejected_at=NULL,credential_hash=?,"
             "prev_credential_hash='',prev_expires_at=NULL,"
-            "provisional_expires_at=?,"
+            "provisional_expires_at=?,last_health_status='',"
+            "last_health_message='',"
             "pending_credential_enc=? WHERE id=? "
             "AND owner_reseller_id=? "
             "AND approval_status='pending_approval'",

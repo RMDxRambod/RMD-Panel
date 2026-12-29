@@ -546,8 +546,15 @@ func (ws *WebServer) viewGatewayNodes(g *database.Gateway, now int64, preloaded 
 		// health=serving on the very heartbeat that proves it
 		// is back. Health serving wins: online + healthy, not
 		// "unhealthy but online" for a whole cycle.
+		// Round 47: the heartbeat collecting the final
+		// credential still reports pending_approval (state
+		// before that heartbeat) while the panel approved
+		// it; that stale report is not ill health.
 		servingReport := g.LastReportedStatus == "serving" ||
-			g.LastHealthStatus == "serving"
+			g.LastHealthStatus == "serving" ||
+			(g.ApprovalStatus == database.GatewayApproved &&
+				(g.LastReportedStatus == "pending_approval" ||
+					g.LastHealthStatus == "pending_approval"))
 		v.Online = g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
 			gatewayHeartbeatFresh(g, now) &&
 			(servingReport || g.LastReportedStatus == "")
@@ -701,7 +708,9 @@ func (ws *WebServer) nodeViewsForReseller(reseller *database.Reseller) []map[str
 		} else if g != nil {
 			online = n.Enabled && g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
 				gatewayHeartbeatFresh(g, now) &&
-				(g.LastReportedStatus == "serving" || g.LastHealthStatus == "serving")
+				(g.LastReportedStatus == "serving" || g.LastHealthStatus == "serving" ||
+					g.LastReportedStatus == "pending_approval" ||
+					g.LastHealthStatus == "pending_approval")
 		}
 		entry := map[string]any{
 			"id": n.ID, "tenant_id": n.TenantID, "name": n.Name,

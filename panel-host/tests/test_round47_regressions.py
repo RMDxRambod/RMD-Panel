@@ -268,3 +268,17 @@ class Round47AuditFixes(unittest.TestCase):
                'body{background:image-set(var(--x) 1x)}')
         out = panel._clean_theme_css(css)
         self.assertNotIn("image-set(var", out)
+
+    def test_approved_pending_health_not_degraded(self):
+        # Node2 live: approved + fresh heartbeat, health still
+        # pending_approval from the credential-collecting
+        # heartbeat -> must not read degraded/ناسالم.
+        gw = {"enabled": 1, "approval_status": "approved",
+              "last_heartbeat_at": NOW,
+              "last_health_status": "pending_approval",
+              "last_error": ""}
+        self.assertTrue(panel.gateway_healthy(gw, NOW))
+        self.assertEqual(panel.gateway_status_key(gw, NOW),
+                         "online")
+        gw["approval_status"] = "pending_approval"
+        self.assertFalse(panel.gateway_healthy(gw, NOW))
