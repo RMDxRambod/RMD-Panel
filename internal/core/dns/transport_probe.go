@@ -1270,7 +1270,7 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 			// node/provider refusing customers, and no
 			// verified record rescues it to ready.
 			rescueDefinite = !refused
-			v.msg += fmt.Sprintf(" (control %s probe on TCP %d succeeded but the panel-to-node path to %s:%d did not answer, so this transport is not ready for customers: the node listener is down, or a node/provider firewall refuses TCP %d, or this panel's egress to this node is filtered. Next steps: test TCP %d from outside this host, check the node listener and node/provider firewall rules for TCP %d, and check firewall rules for this panel host's egress IP)", label, port, host, port, port, port, port, port)
+			v.msg += fmt.Sprintf(" (control %s probe on TCP %d succeeded but the panel-to-node path to %s:%d did not answer, so this transport is not ready for customers: the node listener is down, or a node/provider firewall refuses TCP %d, or this panel's egress to this node is filtered. Next steps: test TCP %d from outside this host, check the node listener and node/provider firewall rules for TCP %d, and check firewall rules for this panel host's egress IP)", label, port, host, port, port, port, port)
 		case controlCannotVerify(cerr):
 			v.inconclusive = true
 			v.msg += fmt.Sprintf(" (control %s probe also failed: %v, panel outbound TCP %d appears blocked, external %s verification inconclusive / از این پنل قابل راستی‌آزمایی نیست)", label, cerr, port, label)
