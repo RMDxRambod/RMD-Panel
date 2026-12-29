@@ -328,8 +328,15 @@ var (
 		// profile-picture upload flow) lives on sony.com, outside every
 		// zone above. Named hosts only: *.sony.com would proxy Sony's
 		// whole corporate web presence for a PlayStation subscriber.
+		// Round 50 live: PS4 profile picture still would not
+		// set. The upload/edit flow also lives on
+		// my.account.sony.com / www.account.sony.com /
+		// resource.cim.account.sony.com, which went direct
+		// (region-blocked) while account.sony.com itself was
+		// relayed. The whole account.sony.com subtree is the
+		// account plane, unlike *.sony.com.
 		"account.sony.com",
-		"ca.account.sony.com",
+		"*.account.sony.com",
 	}
 
 	// Roblox: Game Client, Studio, RBXCDN, Physics, Assets.
