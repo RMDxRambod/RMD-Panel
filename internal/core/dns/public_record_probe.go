@@ -70,6 +70,14 @@ const (
 type publicRecordVerdict struct {
 	state publicRecordState
 	msg   string
+	// detail (round 43) is the record-only part of an OK
+	// verdict, without the direct-leg claim msg carries: when
+	// the panel could not dial the node port at all and the
+	// verified record is what rescues the leg to
+	// ok+inconclusive, the diagnosis must not claim the
+	// direct proven-IP leg succeeded or that the transport
+	// is externally verified.
+	detail string
 }
 
 // publicRecordAnswer is one provider's view of the hostname.
@@ -196,8 +204,9 @@ func verifyPublicRecord(ctx context.Context, host string, provenIPs []string) pu
 		}
 	}
 	if len(record) > 0 && len(unproven) == 0 {
-		return publicRecordVerdict{state: publicRecordOK,
-			msg: fmt.Sprintf("public A/AAAA record for %s verified via cloudflare-dns.com and dns.google on 443 (%s), exactly a subset of this gateway's proven IP(s) %s with no extra AAAA, and the direct proven-IP leg with SNI %s succeeded, so this transport is externally verified. Secondary DNS stays empty", host, detail, provenText, host)}
+		recordOnly := fmt.Sprintf("public A/AAAA record for %s verified via cloudflare-dns.com and dns.google on 443 (%s), exactly a subset of this gateway's proven IP(s) %s with no extra AAAA", host, detail, provenText)
+		return publicRecordVerdict{state: publicRecordOK, detail: recordOnly,
+			msg: fmt.Sprintf("%s, and the direct proven-IP leg with SNI %s succeeded, so this transport is externally verified. Secondary DNS stays empty", recordOnly, host)}
 	}
 	extra := ""
 	if len(extraAAAA) > 0 {

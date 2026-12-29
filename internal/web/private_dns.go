@@ -75,15 +75,23 @@ func internalOnlyWarning() string { return warningInternalOnlyFA + " " + warning
 // gatewayExternalVerification classifies a gateway's ready
 // basis for the reseller/admin views (round 29): the same
 // verdict the contract reports, from the same stored fields.
+// Round 43: inconclusive takes precedence over ok. The
+// external probe may now store ok=true WITH
+// inconclusive=true (panel could not dial the node port, but
+// the public record was verified via both DoH providers on
+// 443 and ready rests on the node's fresh internal probe
+// plus that record); reading ok first would label that
+// "verified" -- a claimed external dial success that never
+// happened. Only ok=true with inconclusive=false is verified.
 func gatewayExternalVerification(g *database.Gateway, dotReady bool) (string, string) {
 	if g == nil {
 		return "", ""
 	}
-	if g.ExternalDoTProbeOK {
-		return "verified", ""
-	}
 	if g.ExternalDoTInconclusive {
 		return "inconclusive", inconclusiveWarning()
+	}
+	if g.ExternalDoTProbeOK {
+		return "verified", ""
 	}
 	return "", ""
 }
@@ -292,11 +300,22 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 		out.DoHReady = certValid && boolOrDefault(g.DoHEnabled, true) && g.DoHRunning && g.DoHProbeOK && probeFreshAt(g.ProbeCheckedAt, time.Now().Unix()) && g.ExternalDoHProbeOK && externalProbeFresh(g, time.Now().Unix())
 		// Round 29: ready on an inconclusive external check
 		// says so explicitly, in the contract itself.
+		// Round 43: ready requires External*ProbeOK, and the
+		// probe may store ok=true together with
+		// inconclusive=true (panel could not dial the node
+		// port, public record verified on 443, ready rests
+		// on the fresh internal probe + record). The old
+		// "!ExternalOK && inconclusive" condition could
+		// never fire beside a ready verdict, so that shape
+		// read plain "verified" -- a false external-dial
+		// claim. Inconclusive beside ready is the warning
+		// case, whatever ok says.
 		switch {
-		case (out.DoTReady && !g.ExternalDoTProbeOK && g.ExternalDoTInconclusive) ||
-			(out.DoHReady && !g.ExternalDoHProbeOK && g.ExternalDoHInconclusive):
+		case (out.DoTReady && g.ExternalDoTInconclusive) ||
+			(out.DoHReady && g.ExternalDoHInconclusive):
 			out.ExternalVerification = "inconclusive"
 			out.Warning = inconclusiveWarning()
+			out.PanelEgressBlocked = externalProbeFresh(g, time.Now().Unix())
 		case out.DoTReady || out.DoHReady:
 			out.ExternalVerification = "verified"
 		}
@@ -326,7 +345,13 @@ func (ws *WebServer) privateDNSForClient(client *database.Client) privateDNSCont
 				out.ExternalVerification = "panel_to_node_failed"
 			}
 			out.PanelEgressBlocked = externalProbeFresh(g, time.Now().Unix()) && (g.ExternalDoTInconclusive || g.ExternalDoHInconclusive)
-			out.Warning = "هشدار: نود سالم گزارش می‌دهد و نام میزبان تنظیم شده است، ولی تست اتصال این پنل به نود ناموفق بود و آماده‌بودن از اینجا تأیید نشده است؛ ممکن است از شبکهٔ مشتری کار کند. Warning: the node reports healthy and the hostname is set, but this panel's connection test to the node failed, so readiness is not verified from here; it may still work from the customer's network."
+			// Round 43: never overwrite the inconclusive
+			// warning of a sibling transport that IS ready
+			// on the internal-probe + verified-record basis
+			// (ok+inconclusive); its basis must stay explicit.
+			if out.ExternalVerification != "inconclusive" {
+				out.Warning = "هشدار: نود سالم گزارش می‌دهد و نام میزبان تنظیم شده است، ولی تست اتصال این پنل به نود ناموفق بود و آماده‌بودن از اینجا تأیید نشده است؛ ممکن است از شبکهٔ مشتری کار کند. Warning: the node reports healthy and the hostname is set, but this panel's connection test to the node failed, so readiness is not verified from here; it may still work from the customer's network."
+			}
 		}
 		// Round 27: unprobed override never replaces a
 		// probe-proven direct DoH URL.

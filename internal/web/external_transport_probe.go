@@ -117,7 +117,12 @@ func capExternalProbeError(v string) string {
 // applyExternalProbeVerdict folds one external probe run into
 // the stored gateway verdict with round-29 hysteresis, per
 // probed transport (port > 0):
-//   - success: verdict stored, streak reset;
+//   - success: verdict stored, streak reset (round 43:
+//     success may carry inconclusive=true beside ok=true --
+//     panel could not dial the node port but the public
+//     record verified on 443; both flags store as-is and
+//     every reader must surface the inconclusive warning,
+//     never "verified");
 //   - inconclusive: verdict stored, streak PRESERVED (an
 //     inconclusive round must not launder alternating network
 //     failures forever, host-panel parity);

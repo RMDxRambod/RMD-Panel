@@ -165,20 +165,29 @@ type Server struct {
 	extraTLSBindHosts []string
 	dotExtraServers   []*dns.Server
 	dotExtraLns       []net.Listener
-	dotExtraServing   map[string]bool // actual bind address -> serving
+	dotExtraServing   map[string]uint64 // actual bind address -> serve token
 	dotExtraBindErrs  map[string]string
 	dohExtraServers   []*http.Server
 	dohExtraLns       []net.Listener
-	dohExtraServing   map[string]bool
+	dohExtraServing   map[string]uint64
 	dohExtraBindErrs  map[string]string
-	extraServers      []*dns.Server
-	extraConns        []net.PacketConn
-	extraLns          []net.Listener
-	extraMu           sync.Mutex
-	extraServing      map[string]int
-	port              int
-	dotPort           int
-	dohPort           int
+	// extraServeGen mints the per-listener token above
+	// (round 43): an extra serve goroutine deletes its
+	// serving entry on exit, and without a token a
+	// slow-exiting OLD goroutine could delete the entry of
+	// its same-address replacement, leaving a live listener
+	// reported not-serving and re-bind-attempted (address in
+	// use) on every ensure tick. Same guard the primary
+	// listeners already have via dotServeGen/dohServeGen.
+	extraServeGen atomic.Uint64
+	extraServers  []*dns.Server
+	extraConns    []net.PacketConn
+	extraLns      []net.Listener
+	extraMu       sync.Mutex
+	extraServing  map[string]int
+	port          int
+	dotPort       int
+	dohPort       int
 
 	// dotCertSource is the DoT/DoH listeners' dedicated certificate (the
 	// custom DoH/DoT domain). nil means both ride tlsConfig — the panel pair.
@@ -660,22 +669,36 @@ func (s *Server) EnsureTLSListeners() error {
 	var errs []error
 	restartedDoT, restartedDoH := false, false
 	if s.dotWanted && s.dotPort > 0 && (s.dotServer == nil || !s.dotIsServing()) {
-		s.closeDoTLocked() // dead serve loop: free our own socket first
+		// Round 43: a serving extra listener is never closed
+		// to retry a primary that never bound (dotLn == nil:
+		// bind failed / deferred). Closing it every 30s tick
+		// flapped the one address customers could reach.
+		// Only a bound-but-dead primary socket (dotLn != nil)
+		// needs the close to free our own address first.
+		extraServing := len(s.dotExtraServing) > 0
+		if s.dotLn != nil || !extraServing {
+			s.closeDoTLocked() // dead serve loop: free our own socket first
+		}
 		if err := s.startDoT(); err != nil {
 			errs = append(errs, err)
 		}
 		// Round 31: only a listener that actually came back
 		// invalidates its verdict. A cert-deferred start
 		// (startDoT no-op) used to invalidate + kick a probe
-		// on every 30s ensure tick forever.
-		restartedDoT = s.dotServer != nil && s.dotIsServing()
+		// on every 30s ensure tick forever. Round 43: a
+		// primary joining an already-serving extra does not
+		// invalidate either -- the serving basis only grew.
+		restartedDoT = s.dotServer != nil && s.dotIsServing() && !extraServing
 	}
 	if s.dohWanted && s.dohPort > 0 && (s.dohServer == nil || !s.dohIsServing()) {
-		s.closeDoHLocked()
+		extraServing := len(s.dohExtraServing) > 0
+		if s.dohLn != nil || !extraServing {
+			s.closeDoHLocked()
+		}
 		if err := s.startHTTPS(); err != nil {
 			errs = append(errs, err)
 		}
-		restartedDoH = s.dohServer != nil && s.dohIsServing()
+		restartedDoH = s.dohServer != nil && s.dohIsServing() && !extraServing
 	}
 	// Round 42: a healthy primary with a missing extra bind
 	// (the secondary/public address was assigned after boot,
@@ -795,7 +818,7 @@ func (s *Server) startExtraDoTLocked() bool {
 	bound := false
 	for _, host := range s.extraTLSHostsLocked() {
 		addr := net.JoinHostPort(host, strconv.Itoa(s.dotPort))
-		if s.dotExtraServing[addr] {
+		if s.dotExtraServing[addr] != 0 {
 			continue
 		}
 		dotCfg := s.tlsConfig.Clone()
@@ -825,17 +848,20 @@ func (s *Server) startExtraDoTLocked() bool {
 			MaxTCPQueries: -1,
 		}
 		if s.dotExtraServing == nil {
-			s.dotExtraServing = map[string]bool{}
+			s.dotExtraServing = map[string]uint64{}
 		}
 		actual := ln.Addr().String()
-		s.dotExtraServing[actual] = true
+		token := s.extraServeGen.Add(1)
+		s.dotExtraServing[actual] = token
 		s.dotExtraServers = append(s.dotExtraServers, srv)
 		s.dotExtraLns = append(s.dotExtraLns, ln)
 		bound = true
 		go func() {
 			defer func() {
 				s.tlsMu.Lock()
-				delete(s.dotExtraServing, actual)
+				if s.dotExtraServing[actual] == token {
+					delete(s.dotExtraServing, actual)
+				}
 				s.tlsMu.Unlock()
 			}()
 			log.Printf("[DNS] Starting extra DoT listener on %s (same-host address)", actual)
@@ -976,7 +1002,7 @@ func (s *Server) startExtraDoHLocked() bool {
 	bound := false
 	for _, host := range s.extraTLSHostsLocked() {
 		addr := net.JoinHostPort(host, strconv.Itoa(s.dohPort))
-		if s.dohExtraServing[addr] {
+		if s.dohExtraServing[addr] != 0 {
 			continue
 		}
 		ln, err := net.Listen("tcp", addr)
@@ -994,17 +1020,20 @@ func (s *Server) startExtraDoHLocked() bool {
 		delete(s.dohExtraBindErrs, addr)
 		srv := s.newDoHServerLocked()
 		if s.dohExtraServing == nil {
-			s.dohExtraServing = map[string]bool{}
+			s.dohExtraServing = map[string]uint64{}
 		}
 		actual := ln.Addr().String()
-		s.dohExtraServing[actual] = true
+		token := s.extraServeGen.Add(1)
+		s.dohExtraServing[actual] = token
 		s.dohExtraServers = append(s.dohExtraServers, srv)
 		s.dohExtraLns = append(s.dohExtraLns, ln)
 		bound = true
 		go func() {
 			defer func() {
 				s.tlsMu.Lock()
-				delete(s.dohExtraServing, actual)
+				if s.dohExtraServing[actual] == token {
+					delete(s.dohExtraServing, actual)
+				}
 				s.tlsMu.Unlock()
 			}()
 			log.Printf("[DNS] Starting extra DoH listener on https://%s/dns-query (same-host address)", actual)
@@ -1059,6 +1088,24 @@ func (s *Server) dohIsServing() bool {
 	return gen != 0 && gen == s.dohServeGen.Load()
 }
 
+// dotServingLocked/dohServingLocked are the REAL serving
+// verdict (round 43): primary OR any extra same-host
+// listener. Round 42 added the extra binds but every verdict
+// still read the primary alone, so a node whose primary bind
+// failed (address taken by another instance, specific bind
+// not the public address) while the extra listener served
+// customers on the public address reported not-running /
+// bind_failed forever. Caller holds tlsMu (the extra maps).
+func (s *Server) dotServingLocked() bool {
+	return (s.dotServer != nil && s.dotIsServing()) ||
+		len(s.dotExtraServing) > 0
+}
+
+func (s *Server) dohServingLocked() bool {
+	return (s.dohServer != nil && s.dohIsServing()) ||
+		len(s.dohExtraServing) > 0
+}
+
 // TransportsState reports (dohRunning, dotRunning, available):
 // available means a valid (in-date, covering, CA-signed)
 // certificate is present; running means the listener is bound
@@ -1073,8 +1120,8 @@ func (s *Server) TransportsState() (bool, bool, bool) {
 	// hostname probe must prove customers can really connect;
 	// a firewall-refused 853/8443 used to report ready.
 	available := valid && s.certHostname != "" && (s.dohWanted || s.dotWanted)
-	return s.dohServer != nil && s.dohIsServing() && available && s.probeFreshOK(true),
-		s.dotServer != nil && s.dotIsServing() && available && s.probeFreshOK(false), available
+	return s.dohServingLocked() && available && s.probeFreshOK(true),
+		s.dotServingLocked() && available && s.probeFreshOK(false), available
 }
 
 // TransportPorts reports the configured DoT/DoH ports as the
@@ -1136,7 +1183,7 @@ func (s *Server) TransportListenerStatuses() []TransportListenerStatus {
 	certStatus := s.transportCertStatusLocked()
 	build := func(transport string, wanted bool, port int,
 		ln net.Listener, serving bool, deferErr, bindErr string,
-		extraServing map[string]bool, extraErrs map[string]string) TransportListenerStatus {
+		extraServing map[string]uint64, extraErrs map[string]string) TransportListenerStatus {
 		st := TransportListenerStatus{
 			Transport: transport, Wanted: wanted && port > 0,
 			Serving: serving, Port: port,
@@ -1151,8 +1198,8 @@ func (s *Server) TransportListenerStatuses() []TransportListenerStatus {
 			st.BindAddresses = append(st.BindAddresses, st.BindAddress)
 		}
 		var extras []string
-		for addr, ok := range extraServing {
-			if ok {
+		for addr, token := range extraServing {
+			if token != 0 {
 				extras = append(extras, addr)
 			}
 		}
@@ -1191,10 +1238,10 @@ func (s *Server) TransportListenerStatuses() []TransportListenerStatus {
 	}
 	return []TransportListenerStatus{
 		build("DoT", s.dotWanted, s.dotPort, s.dotLn,
-			s.dotServer != nil && s.dotIsServing(),
+			s.dotServingLocked(),
 			s.dotDeferErr, s.dotBindErr, s.dotExtraServing, s.dotExtraBindErrs),
 		build("DoH", s.dohWanted, s.dohPort, s.dohLn,
-			s.dohServer != nil && s.dohIsServing(),
+			s.dohServingLocked(),
 			s.dohDeferErr, s.dohBindErr, s.dohExtraServing, s.dohExtraBindErrs),
 	}
 }
@@ -1248,8 +1295,14 @@ func (s *Server) setTransport(doh bool, want bool) error {
 	// Round 26: applyTransports re-asserts the desired state on
 	// every heartbeat; only a real transition (or a dead serve
 	// loop being restarted below) invalidates the probe.
-	restarting := want && ((doh && (s.dohServer == nil || !s.dohIsServing())) ||
-		(!doh && (s.dotServer == nil || !s.dotIsServing())))
+	// Round 43: serving means primary OR extra. With the
+	// primary bind failing and an extra listener serving, the
+	// old primary-only check read "restarting" on EVERY
+	// heartbeat re-assert, invalidating the probe and closing
+	// the healthy extra listener each time. EnsureTLSListeners
+	// retries the primary on its tick without closing extras.
+	restarting := want && ((doh && !s.dohServingLocked()) ||
+		(!doh && !s.dotServingLocked()))
 	if changed || restarting {
 		s.invalidateOneTransportProbe(doh)
 		defer s.kickTransportProbe()
@@ -1259,7 +1312,7 @@ func (s *Server) setTransport(doh bool, want bool) error {
 			s.closeDoHLocked()
 			return nil
 		}
-		if s.dohServer != nil && s.dohIsServing() {
+		if s.dohServingLocked() {
 			return nil
 		}
 		s.closeDoHLocked()
@@ -1269,7 +1322,7 @@ func (s *Server) setTransport(doh bool, want bool) error {
 		s.closeDoTLocked()
 		return nil
 	}
-	if s.dotServer != nil && s.dotIsServing() {
+	if s.dotServingLocked() {
 		return nil
 	}
 	s.closeDoTLocked()

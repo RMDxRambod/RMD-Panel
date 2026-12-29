@@ -300,6 +300,11 @@ func TestRound34SplitHorizonNoFallbackInconclusiveNoDial(t *testing.T) {
 }
 
 func TestRound34PerLegNoteDoesNotLeak(t *testing.T) {
+	// Round 43: inconclusive legs now ask the public-record
+	// providers; stub them failing so this test never hits
+	// the live network and the verdict stays plain
+	// inconclusive, as before.
+	stubPublicRecordFail(t)
 	// DoT leg: split answer. DoH leg: public answer, healthy.
 	nodeCalls := 0
 	r34Lookup(t, func(host string) []net.IP {
@@ -373,7 +378,7 @@ func TestRound34PerLegNoteDoesNotLeak(t *testing.T) {
 	)
 	p = ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 853, 8443, r34NodeIP)
-	if !p.DoTOK || !p.DoHInconclusive || !p.DoHNetworkFailure {
+	if !p.DoTOK || p.DoHOK || !p.DoHInconclusive || !p.DoHNetworkFailure {
 		t.Fatalf("verdict wrong: %+v", p)
 	}
 	legs = r34Legs(p)

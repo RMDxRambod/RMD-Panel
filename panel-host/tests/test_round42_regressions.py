@@ -476,12 +476,19 @@ class PublicRecordProbeTest(unittest.TestCase):
                             (tamper, out))
 
     def test_no_public_check_when_direct_leg_fails(self):
+        # Round 43: the DoT leg is definite (healthy control),
+        # so it earns no public-record upgrade; the DoH leg
+        # on 8443 is inconclusive (no same-port control), so
+        # the shared public-record check runs for it alone.
         refused = ConnectionRefusedError(111, "refused")
         harness = ProbeHarness(failures={
             (NODE_IP, 853): refused, (NODE_IP, 8443): refused})
         out = harness.run()
         self.assertFalse(out["dot_ok"], out)
-        self.assertEqual(harness.provider_questions(), [])
+        self.assertFalse(out["dot_inconclusive"], out)
+        self.assertTrue(out["doh_ok"], out)
+        self.assertTrue(out["doh_inconclusive"], out)
+        self.assertNotEqual(harness.provider_questions(), [])
 
     def test_no_public_check_without_split_horizon(self):
         harness = ProbeHarness(resolve_host=(NODE_IP,))

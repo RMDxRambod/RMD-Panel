@@ -50,7 +50,16 @@ type TransportProbe struct {
 	// so it cannot rescue this verdict). The panel proved
 	// its egress on that port; the node path refusing is a
 	// definite not-ready (network-class, so hysteresis
-	// still absorbs a transient).
+	// still absorbs a transient). Round 43: ok and
+	// inconclusive may BOTH be true -- the panel could not
+	// dial the node port, but the public A/AAAA record was
+	// verified via both fixed DoH providers on 443 as a
+	// subset of this gateway's proven IPs, so ready rests
+	// on the node's fresh internal probe plus that record,
+	// explicitly NOT externally verified. ok=true with
+	// inconclusive=false is the only externally verified
+	// shape; inconclusive=true must always surface the
+	// warning, whichever ok says.
 	DoHInconclusive bool
 	DoTInconclusive bool
 	// Round 29 hysteresis: a NETWORK failure (transport
@@ -263,9 +272,13 @@ func probeLocalDoH(ctx context.Context, host string, ip net.IP, port int, roots 
 
 // localProbeCandidates: where this server's own listeners
 // actually are — the specific bind address first (a listener
-// bound only there does not answer on loopback), then
+// bound only there does not answer on loopback), then the
+// extra same-host TLS bind addresses (round 43: when the
+// primary bind failed and only an extra address serves, the
+// local leg never dialled it, so the internal probe failed
+// forever on a listener customers could reach), then
 // loopback for a wildcard bind.
-func localProbeCandidates(bindHost string) []net.IP {
+func localProbeCandidates(bindHost string, extraHosts ...string) []net.IP {
 	var out []net.IP
 	seen := map[string]bool{}
 	add := func(ip net.IP) {
@@ -278,6 +291,12 @@ func localProbeCandidates(bindHost string) []net.IP {
 		!ip.IsUnspecified() {
 		add(ip)
 	}
+	for _, extra := range extraHosts {
+		if ip := net.ParseIP(strings.TrimSpace(extra)); ip != nil &&
+			!ip.IsUnspecified() {
+			add(ip)
+		}
+	}
 	add(net.ParseIP("127.0.0.1"))
 	add(net.ParseIP("::1"))
 	return out
@@ -285,11 +304,11 @@ func localProbeCandidates(bindHost string) []net.IP {
 
 // probeLocalTransport proves the local listener itself: TLS
 // with SNI = hostname (certificate verified) plus a real DNS
-// question/answer, at the bind/loopback address.
-func (s *Server) probeLocalTransport(ctx context.Context, host, bindHost string, port int, doh bool) (net.IP, error) {
+// question/answer, at the bind/extra/loopback address.
+func (s *Server) probeLocalTransport(ctx context.Context, host, bindHost string, extraHosts []string, port int, doh bool) (net.IP, error) {
 	fn := getProbeLocalLeg(doh)
 	var lastErr error
-	for _, ip := range localProbeCandidates(bindHost) {
+	for _, ip := range localProbeCandidates(bindHost, extraHosts...) {
 		if err := fn(ctx, host, ip, port, s.probeRootCAs); err == nil {
 			return ip, nil
 		} else {
@@ -479,9 +498,30 @@ func isInternalDeadlineProbeError(err error) bool {
 }
 
 // isLocalEgressBlockProbeError: the panel host itself refused
-// the outbound connect (EPERM/EACCES) -- the panel cannot
-// verify, inconclusive without needing a control leg.
+// the outbound connect (EPERM/EACCES at DIAL stage) -- the
+// panel cannot verify, inconclusive without needing a control
+// leg. Round 43 (host-panel parity): only the dial stage
+// counts. The Python panel read errno=1 off an SSLError as
+// EPERM and turned a definite TLS failure inconclusive; Go's
+// typed errors cannot collide that way (tls.AlertError(1) is
+// not syscall.Errno(1) for errors.Is), but a TLS/HTTP/DNS-stage
+// error that merely wraps an EPERM/EACCES somewhere inside --
+// an interceptor, a wrapped handshake read -- must stay the
+// definite answer it is, never an egress excuse. A genuine
+// egress block refuses the connect itself, before any TLS.
 func isLocalEgressBlockProbeError(err error) bool {
+	var pe *probeError
+	if !errors.As(err, &pe) || pe.stage != probeStageDial {
+		return false
+	}
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return false
+	}
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return false
+	}
 	return errors.Is(err, syscall.EPERM) ||
 		errors.Is(err, syscall.EACCES)
 }
@@ -1129,6 +1169,50 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 			v.msg += fmt.Sprintf(" (control %s probe on TCP %d answered with a definite error: %v)", label, port, cerr)
 		}
 	}
+	// Round 43: an inconclusive leg is this PANEL's inability
+	// to dial the node port (its egress is blocked, the
+	// same-port control failed too, a custom port has no
+	// control, or its resolver answered split-horizon with no
+	// fallback) -- live, the Turkey node answered 853/8443
+	// from outside with a valid certificate and a correct
+	// REFUSED while the shared-host panel could not dial it,
+	// so ready stayed off forever on a healthy node. The
+	// public record is still checkable from here: DoH on 443
+	// to the two fixed providers bypasses the blocked port
+	// and this panel's resolver. When both providers prove
+	// the record is exactly a subset of this gateway's proven
+	// IPs, the verdict is ok=true WITH inconclusive=true:
+	// ready then rests on the node's fresh internal probe
+	// plus the verified public record, with the explicit
+	// warning below -- never a claimed successful external
+	// dial. A unanimously wrong record is definite
+	// not-ready (customers resolving it do not reach this
+	// node, whatever the panel can dial); a record that
+	// cannot be verified unanimously leaves the leg plain
+	// inconclusive (ok=false), exactly as before. Definite
+	// legs never reach this: a healthy control plus a
+	// refusing node (round 36), a TLS/cert/HTTP/DNS answer, a
+	// resolver failure and our own deadline stay definite
+	// and the record is not even consulted.
+	if v.inconclusive && verifyPublic != nil {
+		verdict := verifyPublic()
+		switch verdict.state {
+		case publicRecordOK:
+			v.ok = true
+			v.network = false
+			// inconclusive stays true on purpose: ok here
+			// must never read as externally verified.
+			v.msg += fmt.Sprintf(" (%s, but this panel could not dial TCP %d to the node itself, so this is NOT a successful external dial and this transport is NOT externally verified from this panel / از این پنل قابل راستی‌آزمایی نیست: readiness rests on the node's fresh internal probe plus this verified public record, with this explicit warning. Secondary DNS stays empty)",
+				verdict.detail, port)
+		case publicRecordWrong:
+			// Hard failure: ready drops at once, no
+			// hysteresis, never inconclusive.
+			v.ok, v.inconclusive, v.network = false, false, false
+			v.msg += " (" + verdict.msg + ")"
+		default:
+			v.msg += " (" + verdict.msg + ")"
+		}
+	}
 	return finish(v)
 }
 
@@ -1271,6 +1355,7 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 	dohPort, dotPort := s.dohPort, s.dotPort
 	running := s.running
 	bindHost := s.bindHost
+	extraHosts := append([]string(nil), s.extraTLSHostsLocked()...)
 	s.tlsMu.Unlock()
 
 	probe := TransportProbe{Hostname: host}
@@ -1338,7 +1423,7 @@ func (s *Server) ProbeTransports(ctx context.Context) TransportProbe {
 			var localIP net.IP
 			var localErr error
 			_ = leg(func(c context.Context) error {
-				localIP, localErr = s.probeLocalTransport(c, host, bindHost, port, doh)
+				localIP, localErr = s.probeLocalTransport(c, host, bindHost, extraHosts, port, doh)
 				return nil
 			})
 			if localErr == nil {

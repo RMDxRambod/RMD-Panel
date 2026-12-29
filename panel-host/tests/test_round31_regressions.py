@@ -98,9 +98,15 @@ class SplitHorizonProbeTest(unittest.TestCase):
                  "cloudflare-dns.com": ("1.1.1.1",)},
             doh_port=0, fallback_ip=NODE_IP)
         # Node leg dialled only the fallback (control leg to
-        # dns.google is the second call).
-        self.assertEqual(calls, [(NODE_IP, 853),
-                                 ("8.8.4.4", 853)])
+        # dns.google is the second call). Round 43: the
+        # inconclusive leg then asks the fixed public-record
+        # providers on pinned 443 addresses only -- never an
+        # address from the tainted answer.
+        self.assertEqual(calls[:2], [(NODE_IP, 853),
+                                     ("8.8.4.4", 853)])
+        self.assertTrue(all(
+            port == 443 for _ip, port in calls[2:]), calls)
+        self.assertNotIn(INTERNAL_IP, [c[0] for c in calls])
         self.assertIn("split-horizon", out["dot_error"])
 
     def test_no_fallback_split_horizon_inconclusive(self):
@@ -468,7 +474,12 @@ class ProbeClassificationTest(unittest.TestCase):
         out, calls = self._probe(
             gai, lambda a: None, doh_port=9443,
             dot_port=8853, fallback_ip=NODE_IP)
-        self.assertEqual(calls, [])
+        # Round 43: the fallback is still never dialled on
+        # custom ports; only the fixed public-record
+        # providers on pinned 443 addresses may be asked.
+        self.assertNotIn(NODE_IP, [c[0] for c in calls])
+        self.assertTrue(all(
+            port == 443 for _ip, port in calls), calls)
         self.assertIn("refusing non-public", out["dot_error"])
         self.assertIn("refusing non-public", out["doh_error"])
         self.assertTrue(out["dot_inconclusive"], out)

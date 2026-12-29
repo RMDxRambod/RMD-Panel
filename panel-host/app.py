@@ -18792,7 +18792,8 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
     panel_egress_blocked = bool(
         not suppressed and ext_fresh
         and (internal_dot_healthy or internal_doh_healthy)
-        and not (ext_dot_ok and ext_doh_ok)
+        and (ext_dot_inc or ext_doh_inc
+             or not (ext_dot_ok and ext_doh_ok))
         and any(tok in _ext_err_low for tok in (
             "local egress block", "outbound tcp",
             "control dot probe also failed",
@@ -22337,7 +22338,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.95"
+PANEL_VERSION = "1.0.96"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -37246,6 +37247,12 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     # Round 42: node legs that succeeded only via the fallback
     # substitution, awaiting the shared public-record verdict.
     _fallback_success_legs = []
+    # Round 43: node legs this panel could not verify at all
+    # (its own egress to 853/8443 filtered, control also
+    # failing, custom port): awaiting the same shared
+    # public-record verdict over DoH/443, which shared-host
+    # egress usually allows even when 853/8443 is filtered.
+    _inconclusive_legs = []
 
     def _leg(key):
         return _leg_state.setdefault(
@@ -37511,8 +37518,14 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             or isinstance(exc, _SplitHorizonError)
 
     def _local_egress_block(exc):
-        return isinstance(exc, OSError) and exc.errno in (
-            _errno.EPERM, _errno.EACCES)
+        # Round 43: ssl.SSLError carries errno 1 (== EPERM) for
+        # definite TLS failures (wrong version, bad cert), so
+        # an errno-only check misread them as a local egress
+        # block and made them inconclusive. Only a plain
+        # socket-level EPERM/EACCES is an egress block.
+        return isinstance(exc, OSError) \
+            and not isinstance(exc, _ssl.SSLError) \
+            and exc.errno in (_errno.EPERM, _errno.EACCES)
 
     def _pick_error(errors):
         """Round 29 aggregation: a definite (non-network)
@@ -37591,7 +37604,8 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                                     "exceeded")
                 return None
             except Exception as exc:  # try next vetted address
-                if watchdog["fired"] and not _is_deadline(exc):
+                if (watchdog["fired"] or time.monotonic() >= deadline) \
+                        and not _is_deadline(exc):
                     # The watchdog cut a trickling handshake /
                     # answer at the deadline: that is the leg
                     # deadline, not a short/EOF answer verdict.
@@ -37662,7 +37676,8 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                             % resp.status)
                 return None
             except Exception as exc:
-                if watchdog["fired"] and not _is_deadline(exc):
+                if (watchdog["fired"] or time.monotonic() >= deadline) \
+                        and not _is_deadline(exc):
                     exc = OSError(
                         "external probe deadline exceeded")
                 errors.append(exc)
@@ -37753,9 +37768,11 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             out[prefix + "_error"] += " (%s)" % note
         if isinstance(exc, _SplitHorizonError):
             out[prefix + "_inconclusive"] = True
+            _inconclusive_legs.append(prefix)
             return
         if _local_egress_block(exc):
             out[prefix + "_inconclusive"] = True
+            _inconclusive_legs.append(prefix)
             out[prefix + "_error"] += (
                 " (local egress block on this panel host, "
                 "external %s verification inconclusive "
@@ -37769,6 +37786,7 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             # so a transport failure is explicitly
             # inconclusive -- no egress claim.
             out[prefix + "_inconclusive"] = True
+            _inconclusive_legs.append(prefix)
             out[prefix + "_error"] += _unverifiable % (
                 port, label)
             return
@@ -37804,6 +37822,7 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 % (label, port, host, port, port, port, port))
         elif _control_inconclusive(control_exc):
             out[prefix + "_inconclusive"] = True
+            _inconclusive_legs.append(prefix)
             out[prefix + "_error"] += (
                 " (control %s probe also failed: %s, panel "
                 "outbound TCP %d appears blocked, external "
@@ -37932,7 +37951,8 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 return _parse_public_record_answer(
                     provider_host, body, query_id, qtype)
             except Exception as exc:
-                if watchdog["fired"] and not _is_deadline(exc):
+                if (watchdog["fired"] or time.monotonic() >= deadline) \
+                        and not _is_deadline(exc):
                     exc = OSError(
                         "external probe deadline exceeded")
                 errors.append(exc)
@@ -38207,13 +38227,23 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             "doh", (443,),
             lambda: _probe_doh("cloudflare-dns.com", 443,
                                leg_key="control-doh"))
-    if _fallback_success_legs:
+    if _fallback_success_legs or _inconclusive_legs:
         # Round 42: one shared public-record verdict for every
         # leg that succeeded only via the fallback. Definite
         # wrong record is non-network (no hysteresis: the
         # public record is proven wrong, not a transient);
         # inconclusive preserves the streak like every other
         # inconclusive verdict.
+        # Round 43: the same verdict also decides legs this
+        # panel could not dial at all (its egress to 853/8443
+        # filtered while the node answers customers, live on
+        # the Turkey node). A verified public record then
+        # makes the leg ok AND inconclusive: ready rests on
+        # the node's fresh internal probe plus the verified
+        # record, with the explicit unverified warning --
+        # never a claimed outside dial. A proven-wrong record
+        # is definite not-ready either way; an unverifiable
+        # record leaves the leg inconclusive and not ready.
         _state, _message = _verify_public_record()
         for _prefix in _fallback_success_legs:
             if _state == "ok":
@@ -38230,6 +38260,27 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 out[_prefix + "_ok"] = False
                 out[_prefix + "_inconclusive"] = True
                 out[_prefix + "_network"] = False
+                out[_prefix + "_error"] += " -- " + _message
+        for _prefix in _inconclusive_legs:
+            if _state == "ok":
+                out[_prefix + "_ok"] = True
+                out[_prefix + "_inconclusive"] = True
+                out[_prefix + "_network"] = False
+                out[_prefix + "_error"] += (
+                    " -- public record verified over DoH/443 "
+                    "while this panel cannot dial the node "
+                    "transport port, so readiness rests on "
+                    "the node's fresh internal probe plus "
+                    "the verified public record, not on a "
+                    "successful outside dial from this panel: "
+                    + _message)
+            elif _state == "wrong":
+                out[_prefix + "_ok"] = False
+                out[_prefix + "_inconclusive"] = False
+                out[_prefix + "_network"] = False
+                out[_prefix + "_error"] += (
+                    " -- public record mismatch: " + _message)
+            else:
                 out[_prefix + "_error"] += " -- " + _message
     override = _valid_doh_override_url(override_url)
     if override:
