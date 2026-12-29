@@ -865,7 +865,12 @@ class MiniApp:
         (gateway HTTP, admin notify) is never taken over."""
         while not stop.wait(20):
             try:
-                conn = self.app.db()
+                # Background claim refresher: short writer
+                # queue only (round 46 503 fix); a missed
+                # refresh retries on the next 20s tick.
+                conn = self.app.db(
+                    busy_timeout_ms=(
+                        master.BACKGROUND_BUSY_TIMEOUT_MS))
                 try:
                     ensure_tables(conn)
                     conn.execute(

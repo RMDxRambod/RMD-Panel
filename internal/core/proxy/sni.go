@@ -151,6 +151,10 @@ type Route struct {
 	// active-relay counts.
 	OnRelayStart func()
 	OnRelayEnd   func()
+	// LookupIP resolves the relay target for this tenant
+	// (its upstream pool). Nil falls back to the server's
+	// lookup, then the system resolver.
+	LookupIP LookupIPFunc
 	// LocalHTTP, when set on a plain-HTTP connection, serves the request
 	// locally instead of relaying it. The gateway uses it for the
 	// subscription portal on the tenant/gateway domain (Host match):
@@ -181,7 +185,15 @@ type Server struct {
 	meter               TrafficMeter
 	// router, when set, replaces the single-tenant access/meter/policy
 	// fields per connection (shared gateway mode). Set before Start.
-	router       Router
+	router Router
+	// lookupIP is the single-tenant target resolver (the
+	// daemon's upstream pool); gateway mode overrides it per
+	// connection through Route.LookupIP.
+	lookupIP LookupIPFunc
+	// dialFunc is the vetted-address dialer; a field so tests
+	// can relay to a loopback target the SSRF guard rightly
+	// refuses to resolve to. Nil = dialVetted.
+	dialFunc     func(ctx context.Context, addrs []netip.Addr, port int) (net.Conn, error)
 	acme         ChallengeResponder
 	acmeAnswered atomic.Uint64
 	activeRelays atomic.Int64
@@ -390,6 +402,14 @@ func (s *Server) SetPublicDomainPolicy(allowed func(string) bool) {
 // directly cannot walk around the DNS profile decision. Wire before Start.
 func (s *Server) SetClientDomainPolicy(allowed func(*database.Client, string) bool) {
 	s.clientDomainAllowed = allowed
+}
+
+// SetLookupIP installs the target resolver for the
+// single-tenant path (the daemon's upstream pool, so relay
+// targets resolve exactly as subscriber DNS answers did).
+// Wire before Start.
+func (s *Server) SetLookupIP(f LookupIPFunc) {
+	s.lookupIP = f
 }
 
 // SetRouter installs the multi-tenant gateway router. Wire before Start;
@@ -710,6 +730,7 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	var onTraffic func(uint64)
 	var onRelayStart, onRelayEnd func()
 	var localHTTP http.Handler
+	lookupIP := s.lookupIP
 	tenantKey := "internal"
 	var client *database.Client
 	resolveClient := func() bool {
@@ -803,6 +824,9 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 		onTraffic = route.OnTraffic
 		onRelayStart, onRelayEnd = route.OnRelayStart, route.OnRelayEnd
 		localHTTP = route.LocalHTTP
+		if route.LookupIP != nil {
+			lookupIP = route.LookupIP
+		}
 		// A local portal request is how an unregistered subscriber
 		// registers their address, so it must not pass the access gate
 		// first; the portal handler does its own token+secret check.
@@ -863,7 +887,7 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	// the dialer, so any name that resolved to a private address — DNS rebinding,
 	// or simply "internal.corp.example" — turned the relay into an SSRF pivot.
 	dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-	_, addrs, err := s.guard.resolve(dialCtx, hostname)
+	_, addrs, err := s.guard.resolveWith(dialCtx, hostname, lookupIP)
 	cancel()
 	if err != nil {
 		s.refused.Add(1)
@@ -873,7 +897,11 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 		return
 	}
 
-	targetConn, err := s.dialVetted(ctx, addrs, listenPort)
+	dial := s.dialFunc
+	if dial == nil {
+		dial = s.dialVetted
+	}
+	targetConn, err := dial(ctx, addrs, listenPort)
 	if err != nil {
 		return
 	}
@@ -1104,7 +1132,41 @@ func (s *Server) dialVetted(ctx context.Context, addrs []netip.Addr, port int) (
 // will never produce another byte. report, when non-nil, is called from both
 // directions with each chunk of accounted traffic and must be safe for concurrent
 // use.
+// relayActivity is the ONE inactivity clock both relay
+// directions share. Idle means "this connection carried
+// nothing", not "this direction carried nothing": a game
+// download, a store page or a patch stream is one-directional
+// at the application layer for minutes at a time (the client
+// sends nothing but TCP ACKs, which no Read ever sees), so a
+// per-direction deadline half-closed the target socket 120s
+// into every long download — the server read the FIN as the
+// client leaving and aborted, and the subscriber saw a
+// download that reliably died at two minutes. Either
+// direction moving bytes now refreshes the shared clock; the
+// connection is reaped only when BOTH have been silent for
+// the whole idle window.
+type relayActivity struct {
+	last atomic.Int64 // unix nanos of the last byte either way
+}
+
+func (a *relayActivity) touch() {
+	if a != nil {
+		a.last.Store(time.Now().UnixNano())
+	}
+}
+
+// deadline is when this connection is truly idle: last
+// activity (either direction) plus the idle window.
+func (a *relayActivity) deadline(idle time.Duration) time.Time {
+	if a == nil {
+		return time.Now().Add(idle)
+	}
+	return time.Unix(0, a.last.Load()).Add(idle)
+}
+
 func (s *Server) relay(clientConn, targetConn net.Conn, idle time.Duration, report func(uint64)) {
+	activity := &relayActivity{}
+	activity.touch()
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -1112,7 +1174,7 @@ func (s *Server) relay(clientConn, targetConn net.Conn, idle time.Duration, repo
 		defer wg.Done()
 		b := relayBufPool.Get().(*[]byte)
 		defer relayBufPool.Put(b)
-		s.bytesSent.Add(copyIdle(targetConn, clientConn, *b, idle, report))
+		s.bytesSent.Add(copyIdle(targetConn, clientConn, *b, idle, report, activity))
 		closeWrite(targetConn)
 	}()
 
@@ -1120,7 +1182,7 @@ func (s *Server) relay(clientConn, targetConn net.Conn, idle time.Duration, repo
 		defer wg.Done()
 		b := relayBufPool.Get().(*[]byte)
 		defer relayBufPool.Put(b)
-		s.bytesRecv.Add(copyIdle(clientConn, targetConn, *b, idle, report))
+		s.bytesRecv.Add(copyIdle(clientConn, targetConn, *b, idle, report, activity))
 		closeWrite(clientConn)
 	}()
 
@@ -1130,7 +1192,14 @@ func (s *Server) relay(clientConn, targetConn net.Conn, idle time.Duration, repo
 // copyIdle is io.CopyBuffer with an inactivity deadline refreshed per chunk. It
 // reports progress to report every meterFlushBytes so that accounting for a
 // long-lived connection does not wait for the connection to end.
-func copyIdle(dst, src net.Conn, buf []byte, idle time.Duration, report func(uint64)) uint64 {
+//
+// The deadline is the SHARED relayActivity clock (see relay):
+// a read timeout here only ends the copy when the other
+// direction has also been silent for the full idle window.
+// While the peer direction is moving bytes this direction
+// simply re-arms and keeps waiting, so a one-way download is
+// never half-closed out from under the server.
+func copyIdle(dst, src net.Conn, buf []byte, idle time.Duration, report func(uint64), activity *relayActivity) uint64 {
 	var total, unreported uint64
 	// Whatever is still unreported when the copy ends has to be handed over, on
 	// every exit path.
@@ -1142,10 +1211,11 @@ func copyIdle(dst, src net.Conn, buf []byte, idle time.Duration, report func(uin
 
 	for {
 		if idle > 0 {
-			_ = src.SetReadDeadline(time.Now().Add(idle))
+			_ = src.SetReadDeadline(activity.deadline(idle))
 		}
 		n, rerr := src.Read(buf)
 		if n > 0 {
+			activity.touch()
 			if idle > 0 {
 				_ = dst.SetWriteDeadline(time.Now().Add(idle))
 			}
@@ -1163,9 +1233,22 @@ func copyIdle(dst, src net.Conn, buf []byte, idle time.Duration, report func(uin
 			}
 		}
 		if rerr != nil {
+			// A read deadline is only fatal when the whole
+			// connection has been idle for the window; if the
+			// other direction moved bytes meanwhile, re-arm.
+			if idle > 0 && isTimeout(rerr) &&
+				time.Now().Before(activity.deadline(idle)) {
+				continue
+			}
 			return total
 		}
 	}
+}
+
+// isTimeout reports whether err is a network deadline expiry.
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func closeWrite(conn net.Conn) {

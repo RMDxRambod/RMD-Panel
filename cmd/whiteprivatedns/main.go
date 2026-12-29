@@ -588,13 +588,38 @@ func main() {
 	log.Printf("[Main] Access mode: allow_all=%v", allowAll)
 
 	sniServer := proxy.NewServer(*sniSettings, serverSettings.BindHost, tlsSettings.Domain, clientService)
+	// Relay targets resolve through the same upstream pool
+	// subscriber DNS answers come from, never resolv.conf;
+	// admission honours the DNS handler's CNAME truncation
+	// (a direct name chaining into a proxied name presents
+	// its original SNI here). Same contract as the node
+	// gateway (internal/nodeagent Route).
+	sniServer.SetLookupIP(u.LookupIP)
+	proxiedViaChain := func(match func(string) bool, host string) bool {
+		if match(host) {
+			return true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		chain, _ := u.LookupCNAMEChain(ctx, host)
+		cancel()
+		for _, hop := range chain {
+			if match(hop) {
+				return true
+			}
+		}
+		return false
+	}
 	sniServer.SetPublicDomainPolicy(func(host string) bool {
-		action, _ := m.Match(host)
-		return action == matcher.ActionProxy
+		return proxiedViaChain(func(name string) bool {
+			action, _ := m.Match(name)
+			return action == matcher.ActionProxy
+		}, host)
 	})
 	sniServer.SetClientDomainPolicy(func(client *database.Client, host string) bool {
-		action, _ := m.MatchForClientProfile(host, client.ProfilePlan, client.CustomPolicies)
-		return action == matcher.ActionProxy
+		return proxiedViaChain(func(name string) bool {
+			action, _ := m.MatchForClientProfile(name, client.ProfilePlan, client.CustomPolicies)
+			return action == matcher.ActionProxy
+		}, host)
 	})
 
 	statsService := service.NewStatsService(db, sniServer.GetStats, c.GetStats)

@@ -1,10 +1,12 @@
 package nodeagent
 
 import (
+	"context"
 	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	coredns "whiteprivatedns/internal/core/dns"
 	"whiteprivatedns/internal/core/matcher"
 	"whiteprivatedns/internal/core/proxy"
 	"whiteprivatedns/internal/database"
@@ -394,7 +397,13 @@ func (g *gatewayDNSHandler) serve(w dns.ResponseWriter, r *dns.Msg, proto string
 		}
 		resp := new(dns.Msg)
 		resp.SetRcode(r, dns.RcodeRefused)
-		_ = w.WriteMsg(resp)
+		// Same header contract as a tenant handler's refusal
+		// (RA + mirrored OPT + Prohibited EDE): an unregistered
+		// source must learn WHY, and a RA=0/OPT-less REFUSED
+		// reads as a broken non-recursive server, not as
+		// "register your IP".
+		coredns.AttachProhibitedEDE(resp, r)
+		_ = w.WriteMsg(coredns.NormalizeReply(resp, r))
 		return
 	}
 	h := state.handler
@@ -411,7 +420,7 @@ func (g *gatewayDNSHandler) processQuery(r *dns.Msg, clientIP string) *dns.Msg {
 		g.agent.refusedDNS.Add(1)
 		resp := new(dns.Msg)
 		resp.SetRcode(r, dns.RcodeRefused)
-		return resp
+		return coredns.NormalizeReply(resp, r)
 	}
 	domain := ""
 	if r != nil && len(r.Question) == 1 {
@@ -422,7 +431,8 @@ func (g *gatewayDNSHandler) processQuery(r *dns.Msg, clientIP string) *dns.Msg {
 		g.agent.refusedDNS.Add(1)
 		resp := new(dns.Msg)
 		resp.SetRcode(r, dns.RcodeRefused)
-		return resp
+		coredns.AttachProhibitedEDE(resp, r)
+		return coredns.NormalizeReply(resp, r)
 	}
 	return state.handler.ProcessQuery(r, clientIP, "DoH")
 }
@@ -558,16 +568,62 @@ func (a *Agent) Route(clientIP, hostname string, isTLS bool, listenPort int) (*p
 	// The relay closures start from the same snapshot the
 	// route decision was made from.
 	routeMatcher := state.matcher
+	routePool := state.pool
+	// Admission mirrors the DNS decision, including its CNAME
+	// truncation: a direct name whose chain crosses into a
+	// proxied name was answered (via the re-queried target)
+	// with this node's IP, and the client now presents the
+	// ORIGINAL name as SNI/Host. Matching only that name
+	// called it direct and dropped the very connection DNS
+	// steered here — "resolves, connects, TLS dies". The
+	// chain is a public DNS fact resolved through the
+	// tenant's own upstream pool and cached; the verdict for
+	// every hop still comes from this client's matcher, so a
+	// chain landing outside the client's plan admits nothing.
+	proxiedFor := func(c *database.Client, host string) bool {
+		match := func(name string) bool {
+			if c != nil {
+				action, _ := routeMatcher.MatchForClientProfile(name, c.ProfilePlan, c.CustomPolicies)
+				return action == matcher.ActionProxy
+			}
+			action, _ := routeMatcher.Match(name)
+			return action == matcher.ActionProxy
+		}
+		if match(host) {
+			return true
+		}
+		if routePool == nil {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		chain, _ := routePool.LookupCNAMEChain(ctx, host)
+		cancel()
+		for _, hop := range chain {
+			if match(hop) {
+				return true
+			}
+		}
+		return false
+	}
 	return &proxy.Route{
 		TenantID: tenant.id,
 		Access:   tenantAccess{tenant},
 		ClientDomainAllowed: func(c *database.Client, host string) bool {
-			action, _ := routeMatcher.MatchForClientProfile(host, c.ProfilePlan, c.CustomPolicies)
-			return action == matcher.ActionProxy
+			return proxiedFor(c, host)
 		},
 		PublicDomainAllowed: func(host string) bool {
-			action, _ := routeMatcher.Match(host)
-			return action == matcher.ActionProxy
+			return proxiedFor(nil, host)
+		},
+		// The relay target resolves through this tenant's
+		// upstream pool — the resolvers the DNS answer came
+		// from — never the host's /etc/resolv.conf, whose
+		// filtered/slow provider DNS dropped TLS handshakes
+		// for names DNS had just proxied.
+		LookupIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			if routePool == nil {
+				return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			}
+			return routePool.LookupIP(ctx, host)
 		},
 		OnTraffic:    func(delta uint64) { tenant.addTraffic(delta) },
 		OnRelayStart: func() { tenant.activeRelays.Add(1); tenant.totalRelays.Add(1) },

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +36,18 @@ type UpstreamPool struct {
 	// release read the field again, releasing into the NEW
 	// semaphore (slot theft, or a deadlock when it was empty).
 	exchangeSem atomic.Pointer[exchangeSemaphore]
+	// cnameCache memoises LookupCNAMEChain for relay
+	// admission: most direct names have no chain, and the
+	// relay re-checks admission every sever sweep, so an
+	// uncached lookup would tax the pool per connection for
+	// a refusal. 60s TTL, size-capped, empty results cached.
+	cnameMu    sync.Mutex
+	cnameCache map[string]cnameCacheEntry
+}
+
+type cnameCacheEntry struct {
+	chain []string
+	at    time.Time
 }
 
 // exchangeSemaphore wraps the channel so atomic.Pointer can hold it.
@@ -797,4 +810,185 @@ func (p *UpstreamPool) attachECS(msg *dns.Msg, clientIP net.IP) {
 		}
 	}
 	opt.Option = append(opt.Option, ecs)
+}
+
+// LookupIP resolves host through THIS pool — the same
+// upstreams, racing and timeout the DNS handler answers
+// subscribers with — instead of the host's /etc/resolv.conf.
+//
+// The SNI relay used net.DefaultResolver for its target: a
+// node whose system resolver is the provider's filtered/slow
+// DNS (or a stub pointing back at a dead local service)
+// answered the subscriber's query with the node IP from its
+// own pool, accepted the TCP connection, then failed to
+// resolve the very name it had just proxied and dropped the
+// TLS handshake. "DNS connects, game does not" with every
+// panel verdict green. One resolver of record for both legs
+// removes that split. A and AAAA race in parallel; either
+// family answering is enough (the dialer races families),
+// both failing is an error.
+func (p *UpstreamPool) LookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if host == "" {
+		return nil, errors.New("upstream: empty host")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{ip.Unmap()}, nil
+	}
+	type result struct {
+		addrs []netip.Addr
+		err   error
+	}
+	results := make(chan result, 2)
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		go func(qtype uint16) {
+			addrs, err := p.lookupAddrs(ctx, host, qtype)
+			results <- result{addrs, err}
+		}(qtype)
+	}
+	var out []netip.Addr
+	var lastErr error
+	seen := map[netip.Addr]bool{}
+	for range 2 {
+		r := <-results
+		if r.err != nil {
+			lastErr = r.err
+			continue
+		}
+		for _, a := range r.addrs {
+			if !seen[a] {
+				seen[a] = true
+				out = append(out, a)
+			}
+		}
+	}
+	if len(out) == 0 {
+		if lastErr != nil {
+			return nil, fmt.Errorf("upstream: resolving %s: %w", host, lastErr)
+		}
+		return nil, fmt.Errorf("upstream: %s has no A/AAAA records", host)
+	}
+	return out, nil
+}
+
+// lookupAddrs is one A or AAAA question through the pool,
+// following a CNAME-only answer to its target (bounded) the
+// way a stub resolver would: a CDN name that answers
+// CNAME-only to the first question must still resolve.
+func (p *UpstreamPool) lookupAddrs(ctx context.Context, host string, qtype uint16) ([]netip.Addr, error) {
+	name := host
+	for hop := 0; hop < 8; hop++ {
+		msg := new(dns.Msg)
+		msg.SetQuestion(dns.Fqdn(name), qtype)
+		msg.RecursionDesired = true
+		msg.SetEdns0(1232, false)
+		resp, _, _, err := p.Exchange(msg)
+		if err != nil {
+			return nil, err
+		}
+		if resp == nil || resp.Rcode != dns.RcodeSuccess {
+			rcode := "no response"
+			if resp != nil {
+				rcode = dns.RcodeToString[resp.Rcode]
+			}
+			return nil, fmt.Errorf("%s %s: %s", name, dns.Type(qtype), rcode)
+		}
+		var addrs []netip.Addr
+		next := ""
+		for _, rr := range resp.Answer {
+			switch t := rr.(type) {
+			case *dns.A:
+				if a, ok := netip.AddrFromSlice(t.A); ok {
+					addrs = append(addrs, a.Unmap())
+				}
+			case *dns.AAAA:
+				if a, ok := netip.AddrFromSlice(t.AAAA); ok {
+					addrs = append(addrs, a.Unmap())
+				}
+			case *dns.CNAME:
+				if strings.EqualFold(strings.TrimSuffix(t.Hdr.Name, "."), name) {
+					next = strings.TrimSuffix(t.Target, ".")
+				}
+			}
+		}
+		if len(addrs) > 0 {
+			return addrs, nil
+		}
+		if next == "" || strings.EqualFold(next, name) {
+			return nil, nil // NODATA for this family
+		}
+		name = next
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("upstream: CNAME chain too long for %s", host)
+}
+
+// LookupCNAMEChain returns the CNAME targets host chains
+// through (excluding host itself), in order, resolved through
+// this pool. The relay admission uses it: the DNS handler
+// truncates a direct name's answer where its chain crosses
+// into a proxied name and the client re-queries the target,
+// gets the node IP, then opens TLS with the ORIGINAL name as
+// SNI — which the matcher alone calls direct, so the relay
+// dropped a connection DNS had deliberately steered here.
+func (p *UpstreamPool) LookupCNAMEChain(ctx context.Context, host string) ([]string, error) {
+	name := strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if name == "" {
+		return nil, errors.New("upstream: empty host")
+	}
+	key := strings.ToLower(name)
+	p.cnameMu.Lock()
+	if e, ok := p.cnameCache[key]; ok && time.Since(e.at) < 60*time.Second {
+		chain := e.chain
+		p.cnameMu.Unlock()
+		return chain, nil
+	}
+	p.cnameMu.Unlock()
+	chain, err := p.lookupCNAMEChain(ctx, name)
+	if err == nil {
+		p.cnameMu.Lock()
+		if p.cnameCache == nil || len(p.cnameCache) >= 4096 {
+			p.cnameCache = map[string]cnameCacheEntry{}
+		}
+		p.cnameCache[key] = cnameCacheEntry{chain: chain, at: time.Now()}
+		p.cnameMu.Unlock()
+	}
+	return chain, err
+}
+
+func (p *UpstreamPool) lookupCNAMEChain(ctx context.Context, name string) ([]string, error) {
+	var chain []string
+	seen := map[string]bool{strings.ToLower(name): true}
+	for hop := 0; hop < 8; hop++ {
+		msg := new(dns.Msg)
+		msg.SetQuestion(dns.Fqdn(name), dns.TypeA)
+		msg.RecursionDesired = true
+		msg.SetEdns0(1232, false)
+		resp, _, _, err := p.Exchange(msg)
+		if err != nil {
+			return chain, err
+		}
+		if resp == nil || resp.Rcode != dns.RcodeSuccess {
+			return chain, nil
+		}
+		next := ""
+		for _, rr := range resp.Answer {
+			if cn, ok := rr.(*dns.CNAME); ok &&
+				strings.EqualFold(strings.TrimSuffix(cn.Hdr.Name, "."), name) {
+				next = strings.TrimSuffix(cn.Target, ".")
+			}
+		}
+		if next == "" || seen[strings.ToLower(next)] {
+			return chain, nil
+		}
+		seen[strings.ToLower(next)] = true
+		chain = append(chain, next)
+		name = next
+		if err := ctx.Err(); err != nil {
+			return chain, err
+		}
+	}
+	return chain, nil
 }

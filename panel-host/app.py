@@ -2675,18 +2675,29 @@ def _create_extra_indexes(conn):
 _migrate_lock_state = threading.local()
 
 
+# Bump whenever _migrate_db_inner gains a column/table that
+# SCHEMA/LIVE_TABLE_DDL/_EXTRA_INDEXES do not already cover:
+# the stamp hash below cannot see the inline ALTER lists, so
+# without this a same-version build adding a column would
+# fast-path past its own migration and the column would
+# never land on a live DB.
+_SCHEMA_REVISION = 1
+
+
 def _schema_stamp():
     """Identity of the schema this build migrates to.
 
-    Panel version + a hash of every DDL source: an update (new
-    version) or any schema edit changes the stamp and forces one
-    full migration on the next boot, so the fast path below can
+    Panel version + schema revision + a hash of every DDL
+    source: an update (new version), a revision bump, or any
+    schema edit changes the stamp and forces one full
+    migration on the next boot, so the fast path below can
     never skip a real upgrade."""
     digest = hashlib.sha256()
     digest.update(SCHEMA.encode("utf-8"))
     for ddl in LIVE_TABLE_DDL + _EXTRA_INDEXES:
         digest.update(ddl.encode("utf-8"))
-    return "%s:%s" % (PANEL_VERSION, digest.hexdigest()[:16])
+    return "%s:r%d:%s" % (
+        PANEL_VERSION, _SCHEMA_REVISION, digest.hexdigest()[:16])
 
 
 def _schema_stamp_current(conn):
@@ -2700,19 +2711,34 @@ def _schema_stamp_current(conn):
 
 
 def _write_schema_stamp(conn):
-    try:
-        conn.execute(
-            "INSERT INTO settings(key,value) VALUES('schema_stamp',?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (_schema_stamp(),))
-        conn.commit()
-    except Exception:
-        # A missing stamp only costs one full migration next
-        # boot; never fail a boot that already migrated.
+    # Retry briefly outside the writer queue: a stamp write
+    # that loses to a busy writer used to be dropped
+    # silently, so EVERY later worker recycle re-ran the
+    # full migration (a standing write lock on an otherwise
+    # idle panel -- one of the recurring 503 sources).
+    # Still never fail a boot that already migrated.
+    for attempt in range(5):
         try:
-            conn.rollback()
-        except Exception:
-            pass
+            conn.execute(
+                "INSERT INTO settings(key,value) "
+                "VALUES('schema_stamp',?) "
+                "ON CONFLICT(key) DO UPDATE "
+                "SET value=excluded.value",
+                (_schema_stamp(),))
+            conn.commit()
+            return
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if not _is_db_locked(exc) or attempt == 4:
+                logger.warning(
+                    "schema stamp write failed; next boot "
+                    "will re-run migration: %s", exc)
+                return
+            time.sleep(0.2 * (attempt + 1)
+                       + secrets.randbelow(100) / 1000.0)
 
 
 def migrate_db(conn, fast_path=False):
@@ -2758,7 +2784,32 @@ def migrate_db(conn, fast_path=False):
     try:
         import fcntl
         lock_fh = open(db_path + ".migrate.lock", "a+")
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        if fast_path:
+            # Another worker may be mid-migration: wait, but
+            # re-check the stamp while waiting -- the moment
+            # it lands this boot is read-only and must not
+            # stay parked on the flock (a parked Passenger
+            # worker queues real requests behind a boot that
+            # has nothing left to do).  Bounded: after the
+            # deadline fall through to the blocking flock.
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    fcntl.flock(
+                        lock_fh.fileno(),
+                        fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if _schema_stamp_current(conn):
+                        lock_fh.close()
+                        return
+                    if time.monotonic() >= deadline:
+                        fcntl.flock(lock_fh.fileno(),
+                                    fcntl.LOCK_EX)
+                        break
+                    time.sleep(0.1)
+        else:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
     except Exception:
         if lock_fh is not None:
             lock_fh.close()
@@ -2964,7 +3015,22 @@ def _migrate_db_inner(conn):
             # Plain UDP/TCP 53 report + panel external probe
             # verdict (JSON; admin diagnosis only).
             ("plain_dns_json", "TEXT NOT NULL DEFAULT ''"),
-            ("plain_probe_json", "TEXT NOT NULL DEFAULT ''")):
+            ("plain_probe_json", "TEXT NOT NULL DEFAULT ''"),
+            # Round 46 (503 fix): cross-worker single-flight
+            # claim for the plain probe, mirroring the
+            # external probe claim.  Without it every
+            # Passenger worker probed the same gateway on
+            # every heartbeat and queued its own verdict
+            # write (synchronous=FULL) in front of the
+            # admin.  plain_probe_checked_at mirrors the
+            # JSON verdict time so the claim UPDATE can gate
+            # on due-ness atomically.
+            ("plain_probe_claim_token",
+             "TEXT NOT NULL DEFAULT ''"),
+            ("plain_probe_claim_until",
+             "INTEGER NOT NULL DEFAULT 0"),
+            ("plain_probe_checked_at",
+             "INTEGER NOT NULL DEFAULT 0")):
         if gateway_cols and name not in gateway_cols:
             conn.execute("ALTER TABLE gateways ADD COLUMN %s %s"
                          % (name, definition))
@@ -5035,7 +5101,8 @@ def kick_bot_webhook_sync(app):
     def _run():
         conn = None
         try:
-            conn = app.db()
+            conn = app.db(
+                busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
             maybe_sync_bot_webhook(app, conn)
         except Exception:
             logger.exception("bot webhook sync failed")
@@ -5104,6 +5171,22 @@ _ATTEMPTS_PRUNE_BATCH = 1000
 # admin out of their own panel for the whole call).
 DB_BUSY_TIMEOUT_MS = 10000
 
+# Round 46 (503 root cause): background writers (probe
+# claim/verdict/release, periodic, bot-webhook sync, update
+# check, webhook drain) must never sit in SQLite's writer
+# queue for the full foreground budget.  SQLite's busy
+# handler has no foreground priority: a standing queue of
+# background writers, each waiting up to 10s, repeatedly
+# wins the lock ahead of the admin's page/login/heartbeat
+# writes until those exhaust their own budget and answer
+# the 503 "panel busy" page.  Background work queues only
+# briefly, then backs off OUTSIDE the queue (jittered
+# sleep) or simply skips to its next natural cycle
+# (next heartbeat / periodic tick), leaving windows where
+# foreground writes land immediately.
+BACKGROUND_BUSY_TIMEOUT_MS = 2000
+PROBE_BUSY_TIMEOUT_MS = 1500
+
 # One idle "keeper" connection per (pid, db path), held for the
 # life of the worker and never used for queries.  Closing the
 # LAST connection to a WAL database checkpoints and deletes the
@@ -5130,7 +5213,23 @@ def _db_keeper(db_path):
             _DB_KEEPERS_ORPHANED.append(_DB_KEEPERS.pop(old_key))
         keeper = sqlite3.connect(db_path, timeout=10)
         try:
-            keeper.execute("PRAGMA journal_mode=WAL").fetchone()
+            # Short queue: this runs under _DB_KEEPERS_LOCK on
+            # the first request of a recycled worker, so a
+            # 10s journal_mode wait behind a busy writer
+            # parked every thread in the worker.  WAL is
+            # persistent in the DB header once set; a locked
+            # answer means a writer is active on an already-
+            # WAL database, and the keeper still serves its
+            # purpose (holding the -wal/-shm pair open).
+            keeper.execute("PRAGMA busy_timeout=1000")
+            keeper.execute("PRAGMA synchronous=NORMAL")
+            try:
+                keeper.execute(
+                    "PRAGMA journal_mode=WAL").fetchone()
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() \
+                        and "busy" not in str(exc).lower():
+                    raise
             # Touch the DB so the -wal/-shm pair exists and stays.
             keeper.execute(
                 "SELECT name FROM sqlite_master LIMIT 1").fetchall()
@@ -5169,6 +5268,16 @@ def _best_effort_write(conn, sql, params=()):
         # Caller already holds a transaction; write inside it.
         conn.execute(sql, params)
         return True
+    # Preserve the caller's own queueing budget (heartbeat /
+    # register-ip / GET connections run with a capped
+    # busy_timeout; restoring the global 10s here silently
+    # defeated those caps for every later write on the
+    # connection).
+    try:
+        previous = conn.execute(
+            "PRAGMA busy_timeout").fetchone()[0]
+    except Exception:
+        previous = DB_BUSY_TIMEOUT_MS
     try:
         conn.execute("PRAGMA busy_timeout=0")
         try:
@@ -5177,7 +5286,7 @@ def _best_effort_write(conn, sql, params=()):
             return True
         finally:
             conn.execute(
-                "PRAGMA busy_timeout=%d" % DB_BUSY_TIMEOUT_MS)
+                "PRAGMA busy_timeout=%d" % int(previous))
     except sqlite3.OperationalError as exc:
         if not _is_db_locked(exc):
             raise
@@ -5262,7 +5371,11 @@ class PanelApp:
     def now(self):
         return int(self.cfg["now_fn"]())
 
-    def db(self):
+    def db(self, busy_timeout_ms=None):
+        # busy_timeout_ms caps (never raises) this
+        # connection's writer-queue budget: background
+        # threads pass BACKGROUND_BUSY_TIMEOUT_MS so they
+        # cannot starve foreground writes (see the constant).
         # The keeper sets WAL once per worker and keeps the
         # -wal/-shm pair alive (see _db_keeper); re-running
         # PRAGMA journal_mode=WAL on every request connection was
@@ -5278,13 +5391,29 @@ class PanelApp:
                 logger.exception("db keeper failed")
         conn = sqlite3.connect(self.cfg["db_path"], timeout=10)
         conn.row_factory = sqlite3.Row
-        if not wal_ready:
-            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         # Explicit busy timeout: concurrent Passenger workers wait
         # for the writer instead of failing with "database is
         # locked" on the first contention.
-        conn.execute("PRAGMA busy_timeout=%d" % DB_BUSY_TIMEOUT_MS)
+        busy_ms = DB_BUSY_TIMEOUT_MS
+        if busy_timeout_ms is not None:
+            busy_ms = min(busy_ms, max(0, int(busy_timeout_ms)))
+        conn.execute("PRAGMA busy_timeout=%d" % busy_ms)
+        if not wal_ready:
+            # Keeper failed: try to (re)assert WAL, but never
+            # let this housekeeping pragma queue/fail the
+            # request itself -- the mode is persistent in the
+            # DB header once set, so a locked answer here
+            # almost always means "already WAL, writer busy".
+            try:
+                conn.execute(
+                    "PRAGMA journal_mode=WAL").fetchone()
+            except sqlite3.OperationalError as exc:
+                if not _is_db_locked(exc):
+                    raise
+                logger.warning(
+                    "journal_mode=WAL deferred (database "
+                    "busy); continuing on existing mode")
         # synchronous=NORMAL in WAL: the default FULL fsyncs the
         # WAL on EVERY commit, and this panel commits constantly
         # (node heartbeat every 30s, every bot update, session
@@ -5332,6 +5461,44 @@ class PanelApp:
             "VALUES(?,?,?,?,?)",
             (kind, ip, now, 1 if success else 0, subject or ""))
         self._prune_attempts(conn, now)
+
+    def record_attempt_best_effort(self, conn, kind, ip, success,
+                                   subject=""):
+        """record_attempt + commit that never queues.
+
+        For read paths (subscription page / API view of an
+        unknown token): the WAL read already answered, so the
+        failure bookkeeping must not become the write that
+        waits out a busy writer and 503s the page.  A locked
+        DB skips this one attempt row; the rate-limit window
+        still counts every row that did land."""
+        if conn.in_transaction:
+            self.record_attempt(conn, kind, ip, success, subject)
+            conn.commit()
+            return True
+        try:
+            previous = conn.execute(
+                "PRAGMA busy_timeout").fetchone()[0]
+        except Exception:
+            previous = DB_BUSY_TIMEOUT_MS
+        try:
+            conn.execute("PRAGMA busy_timeout=0")
+            try:
+                self.record_attempt(
+                    conn, kind, ip, success, subject)
+                conn.commit()
+                return True
+            finally:
+                conn.execute(
+                    "PRAGMA busy_timeout=%d" % int(previous))
+        except sqlite3.OperationalError as exc:
+            if not _is_db_locked(exc):
+                raise
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return False
 
     def _prune_attempts(self, conn, now):
         key = str(self.cfg.get("db_path") or "")
@@ -5879,7 +6046,8 @@ BACKUP_SECRET_COLUMNS = {
                  # Round 30: live probe-claim lease token; the
                  # plain export must not carry a token another
                  # panel could replay to write a verdict.
-                 "external_probe_claim_token"),
+                 "external_probe_claim_token",
+                 "plain_probe_claim_token"),
     "node_users": ("sub_token_hash", "sub_token_enc",
                    "reg_password_hash", "reg_password_enc"),
     "resellers": ("password_hash", "bot_token_enc",
@@ -8746,7 +8914,28 @@ def maybe_process_periodic(app, conn, interval=300):
             last = get_setting(conn, "last_periodic_check", "")
             if last.isdigit() and now - int(last) < interval:
                 return None
-            conn.execute("BEGIN IMMEDIATE")
+            # Round 46: the claim itself queues only briefly
+            # (background budget), whatever connection the
+            # caller handed in -- a due periodic claim sitting
+            # in the writer queue for 10s is exactly the
+            # standing background queue that starved the
+            # admin into the 503 page.  A locked claim is not
+            # an error: the stamp was not advanced, so the
+            # next kick (next admin GET / webhook) retries.
+            try:
+                previous_busy = conn.execute(
+                    "PRAGMA busy_timeout").fetchone()[0]
+            except Exception:
+                previous_busy = DB_BUSY_TIMEOUT_MS
+            conn.execute(
+                "PRAGMA busy_timeout=%d"
+                % min(int(previous_busy),
+                      BACKGROUND_BUSY_TIMEOUT_MS))
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            finally:
+                conn.execute(
+                    "PRAGMA busy_timeout=%d" % int(previous_busy))
             last = get_setting(conn, "last_periodic_check", "")
             if last.isdigit() and now - int(last) < interval:
                 conn.rollback()
@@ -8757,6 +8946,14 @@ def maybe_process_periodic(app, conn, interval=300):
             last = get_setting(conn, "last_periodic_check", "")
             if last.isdigit() and now - int(last) < interval:
                 return None
+    except sqlite3.OperationalError as exc:
+        if not _is_db_locked(exc):
+            logger.exception("periodic claim failed")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
     except Exception:
         logger.exception("periodic claim failed")
         try:
@@ -8803,7 +9000,8 @@ def kick_periodic(app, interval=300):
     def _run():
         conn = None
         try:
-            conn = app.db()
+            conn = app.db(
+                busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
             maybe_process_periodic(app, conn, interval=interval)
         except Exception:
             logger.exception("periodic background run failed")
@@ -11743,7 +11941,8 @@ def kick_webhook_delivery(app):
     def _run():
         conn = None
         try:
-            conn = app.db()
+            conn = app.db(
+                busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
             process_webhook_deliveries(app, conn)
         except Exception:
             logger.exception("webhook delivery drain failed")
@@ -22442,7 +22641,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.1.0"
+PANEL_VERSION = "1.1.1"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23020,7 +23219,8 @@ def _kick_update_check(app):
     def _thread():
         conn = None
         try:
-            conn = app.db()
+            conn = app.db(
+                busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
             panel_update_status(app, conn, force=True)
         except Exception:
             logger.exception("background update check failed")
@@ -24668,10 +24868,28 @@ def _remember_probe_host(app, conn, host):
     host = _valid_probe_host(host)
     if not host or conn is None:
         return ""
+    # Round 46: this runs on the dashboard GET.  It used to
+    # queue for the full busy_timeout (and commit) whenever
+    # the stored host differed -- e.g. the admin alternating
+    # between two hostnames flipped the stored value on
+    # every page load, making a read page a queued writer.
+    # Now: per-worker cache skips the DB entirely once this
+    # host is known stored, and the write itself is
+    # best-effort (never queues; a busy DB just retries on
+    # the next page load).
+    if getattr(app, "_probe_host_remembered", "") == host:
+        return host
     try:
-        if get_setting(conn, "panel_probe_host", "") != host:
-            set_setting(conn, "panel_probe_host", host)
-            conn.commit()
+        if get_setting(conn, "panel_probe_host", "") == host:
+            app._probe_host_remembered = host
+        elif _best_effort_write(
+                conn,
+                "INSERT INTO settings(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE "
+                "SET value=excluded.value",
+                ("panel_probe_host", host)):
+            if not conn.in_transaction:
+                app._probe_host_remembered = host
     except Exception:
         try:
             conn.rollback()
@@ -35744,8 +35962,8 @@ def handle_subscription(app, req, conn, token, host_reseller=None):
         "AND sub_token_hash<>''",
         (node_secret_hash(token),)).fetchone()
     if user is None:
-        app.record_attempt(conn, "sub_view", req.ip, False)
-        conn.commit()
+        app.record_attempt_best_effort(
+            conn, "sub_view", req.ip, False)
         return _sub_error_response(req, 404)
     reseller = get_reseller(conn, user["reseller_id"]) \
         if user["reseller_id"] else None
@@ -39084,6 +39302,60 @@ _EXTERNAL_PROBE_CLAIM_LEASE_SECONDS = 95
 _EXTERNAL_PROBE_SEM_WAIT_SECONDS = 45
 
 
+def _probe_conn(db_path):
+    """Connection for probe claim/verdict writes.
+
+    Round 46: probe threads used to open bare sqlite3
+    connections -- busy_timeout=10000 hardcoded (a standing
+    background writer queue in front of the admin) and, on
+    the plain-probe verdict, the default synchronous=FULL
+    (an fsync holding the write lock on every verdict).
+    Probe writes now get the same pragmas as a request
+    connection but only the short background queue budget;
+    callers retry with backoff OUTSIDE the queue instead.
+    """
+    conn = sqlite3.connect(db_path, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "PRAGMA busy_timeout=%d"
+        % min(PROBE_BUSY_TIMEOUT_MS, DB_BUSY_TIMEOUT_MS))
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA journal_size_limit=16777216")
+    conn.execute("PRAGMA wal_autocheckpoint=256")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    return conn
+
+
+def _probe_write_with_retry(db_path, write_fn, attempts=4):
+    """Run write_fn(conn) -> result, retrying a locked DB.
+
+    Each attempt queues at most PROBE_BUSY_TIMEOUT_MS inside
+    SQLite, then sleeps jittered OUTSIDE the writer queue,
+    so foreground writes get windows to land between probe
+    attempts instead of starving behind one 10s queue wait.
+    Returns write_fn's result; re-raises the last locked
+    error after the bounded attempts (callers treat that as
+    "skip this round, next heartbeat retries")."""
+    for attempt in range(attempts):
+        conn = _probe_conn(db_path)
+        try:
+            result = write_fn(conn)
+            conn.commit()
+            return result
+        except sqlite3.OperationalError as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if not _is_db_locked(exc) \
+                    or attempt == attempts - 1:
+                raise
+            time.sleep(min(0.8, 0.15 * (2 ** attempt))
+                       + secrets.randbelow(100) / 1000.0)
+        finally:
+            conn.close()
+
+
 def _claim_external_probe(db_path, gid, snapshot, started_at):
     """Atomically claim the external probe for one gateway.
 
@@ -39128,11 +39400,9 @@ def _claim_external_probe(db_path, gid, snapshot, started_at):
     if not due:
         return None
     token = secrets.token_hex(16)
-    now = int(time.time())
-    conn = sqlite3.connect(db_path, timeout=10)
-    conn.execute("PRAGMA busy_timeout=10000")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    try:
+
+    def _claim(conn):
+        now = int(time.time())
         # Round 31: a claim_until implausibly far in the
         # future (over an hour; a real lease is 75s) can never
         # be a live lease, so it self-heals instead of wedging
@@ -39146,27 +39416,35 @@ def _claim_external_probe(db_path, gid, snapshot, started_at):
             "AND (" + " AND ".join(due) + ")",
             [token, now + _EXTERNAL_PROBE_CLAIM_LEASE_SECONDS,
              gid, now, now + 3600] + due_params)
-        conn.commit()
         return token if cur.rowcount == 1 else None
-    finally:
-        conn.close()
+
+    try:
+        return _probe_write_with_retry(db_path, _claim)
+    except sqlite3.OperationalError as exc:
+        if not _is_db_locked(exc):
+            raise
+        # Still locked after bounded short-queue retries:
+        # skip this round (fail closed, no unclaimed probe);
+        # checked_at was not advanced, so the next heartbeat
+        # re-decides.  Never queue 10s in front of the admin.
+        logger.warning(
+            "external probe claim for gateway %s skipped: "
+            "database busy", gid)
+        return None
 
 
 def _release_external_probe_claim(db_path, gid, token):
     """Release a claim lease, only if ``token`` still holds it."""
     if not token:
         return
-    conn = sqlite3.connect(db_path, timeout=10)
-    conn.execute("PRAGMA busy_timeout=10000")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    try:
+
+    def _release(conn):
         conn.execute(
             "UPDATE gateways SET external_probe_claim_token='',"
             "external_probe_claim_until=0 WHERE id=? "
             "AND external_probe_claim_token=?", (gid, token))
-        conn.commit()
-    finally:
-        conn.close()
+
+    _probe_write_with_retry(db_path, _release, attempts=3)
 
 
 # --- Plain DNS (UDP/TCP 53) path -------------------------------------------
@@ -39185,6 +39463,20 @@ def _release_external_probe_claim(db_path, gid, token):
 _PLAIN_PROBE_CONTROL_IP = "1.1.1.1"
 _PLAIN_PROBE_IN_FLIGHT = set()
 _PLAIN_PROBE_LOCK = threading.Lock()
+# Round 46 (503 fix): the plain probe originally had only a
+# per-process in-flight set -- no semaphore, no cross-worker
+# claim -- so every Passenger worker probed the same
+# gateway on every heartbeat and queued a verdict write
+# (on a bare connection: busy_timeout=10000,
+# synchronous=FULL) in front of foreground writes.  Now:
+# a small semaphore bounds concurrent plain probes per
+# worker, and a DB claim lease (plain_probe_claim_*)
+# single-flights across workers exactly like the external
+# probe.  Lease: worst case 4 legs x 3s + bounded verdict
+# retry; 45s covers it, and a crashed holder self-heals.
+_PLAIN_PROBE_SEM = threading.BoundedSemaphore(2)
+_PLAIN_PROBE_SEM_WAIT_SECONDS = 15
+_PLAIN_PROBE_CLAIM_LEASE_SECONDS = 45
 _PLAIN_DNS_RCODE_NAMES = {
     0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN",
     4: "NOTIMP", 5: "REFUSED"}
@@ -39532,15 +39824,78 @@ def _external_plain_dns_probe(ip, port=53):
     return result
 
 
-def _apply_plain_probe_verdict(conn, gateway_id, result):
-    """Store the verdict with hysteresis (2 kept, 3rd drops)."""
+def _claim_plain_probe(db_path, gid, started_at):
+    """Atomically claim the plain probe for one gateway.
+
+    Mirrors _claim_external_probe: one UPDATE takes the
+    lease only while no live lease exists AND the stored
+    verdict is still due (plain_probe_checked_at older than
+    the 60s gate, or implausibly future-dated), so a worker
+    whose heartbeat row predates another worker's verdict
+    cannot re-probe the moment that worker releases.
+    Returns the token, or None (another worker holds it /
+    no longer due / DB busy after bounded retries)."""
+    token = secrets.token_hex(16)
+
+    def _claim(conn):
+        now = int(time.time())
+        cur = conn.execute(
+            "UPDATE gateways SET plain_probe_claim_token=?,"
+            "plain_probe_claim_until=? WHERE id=? "
+            "AND (COALESCE(plain_probe_claim_until,0)<=? "
+            "OR COALESCE(plain_probe_claim_until,0)>?) "
+            "AND (COALESCE(plain_probe_checked_at,0)<=? "
+            "OR COALESCE(plain_probe_checked_at,0)>?)",
+            (token, now + _PLAIN_PROBE_CLAIM_LEASE_SECONDS,
+             gid, now, now + 3600,
+             int(started_at) - 60, int(started_at) + 300))
+        return token if cur.rowcount == 1 else None
+
+    try:
+        return _probe_write_with_retry(db_path, _claim)
+    except sqlite3.OperationalError as exc:
+        if not _is_db_locked(exc):
+            raise
+        logger.warning(
+            "plain DNS probe claim for gateway %s skipped: "
+            "database busy", gid)
+        return None
+
+
+def _release_plain_probe_claim(db_path, gid, token):
+    """Release a plain-probe lease, only if token holds it."""
+    if not token:
+        return
+
+    def _release(conn):
+        conn.execute(
+            "UPDATE gateways SET plain_probe_claim_token='',"
+            "plain_probe_claim_until=0 WHERE id=? "
+            "AND plain_probe_claim_token=?", (gid, token))
+
+    _probe_write_with_retry(db_path, _release, attempts=3)
+
+
+def _apply_plain_probe_verdict(conn, gateway_id, result,
+                               claim_token=None):
+    """Store the verdict with hysteresis (2 kept, 3rd drops).
+
+    With claim_token the write is guarded on still holding
+    the DB claim and clears it in the same UPDATE (verdict
+    + release commit atomically, no second queued write).
+    The read-modify-write runs under BEGIN IMMEDIATE when
+    the caller has no transaction open, so the hysteresis
+    read cannot race a concurrent writer.  Returns True
+    when the verdict landed."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     row = conn.execute(
         "SELECT plain_probe_json, server_ip, "
         "last_reported_ip, last_reported_secondary_ip, "
         "enabled, approval_status FROM gateways WHERE id=?",
         (gateway_id,)).fetchone()
     if row is None:
-        return
+        return False
     try:
         prev = json.loads(row["plain_probe_json"] or "{}")
     except Exception:
@@ -39554,7 +39909,7 @@ def _apply_plain_probe_verdict(conn, gateway_id, result):
     if result.get("ip") not in proven \
             or not _transport_flag(row["enabled"]) \
             or (row["approval_status"] or "") != "approved":
-        return
+        return False
     verified = bool(result.get("udp_ok")
                     and result.get("tcp_ok"))
     inconclusive = bool(
@@ -39579,9 +39934,25 @@ def _apply_plain_probe_verdict(conn, gateway_id, result):
         stored["fail_streak"] = (
             streak + 1 if prev.get("ip") == result.get("ip")
             else 1)
-    conn.execute(
-        "UPDATE gateways SET plain_probe_json=? WHERE id=?",
-        (json.dumps(stored), gateway_id))
+    try:
+        checked_at = int(result.get("checked_at") or 0)
+    except (TypeError, ValueError):
+        checked_at = 0
+    if claim_token:
+        cur = conn.execute(
+            "UPDATE gateways SET plain_probe_json=?,"
+            "plain_probe_checked_at=?,"
+            "plain_probe_claim_token='',"
+            "plain_probe_claim_until=0 WHERE id=? "
+            "AND plain_probe_claim_token=?",
+            (json.dumps(stored), checked_at, gateway_id,
+             claim_token))
+    else:
+        cur = conn.execute(
+            "UPDATE gateways SET plain_probe_json=?,"
+            "plain_probe_checked_at=? WHERE id=?",
+            (json.dumps(stored), checked_at, gateway_id))
+    return cur.rowcount == 1
 
 
 def _maybe_plain_dns_probe(app, gateway, fields, now):
@@ -39620,10 +39991,11 @@ def _maybe_plain_dns_probe(app, gateway, fields, now):
     db_path = str(app.cfg.get("db_path") or "")
     if not db_path or db_path == ":memory:":
         return
+    flight_key = (db_path, gid)
     with _PLAIN_PROBE_LOCK:
-        if gid in _PLAIN_PROBE_IN_FLIGHT:
+        if flight_key in _PLAIN_PROBE_IN_FLIGHT:
             return
-        _PLAIN_PROBE_IN_FLIGHT.add(gid)
+        _PLAIN_PROBE_IN_FLIGHT.add(flight_key)
     port = 53
     rep = _plain_dns_report(gateway)
     transports = fields.get("transports") or {}
@@ -39639,25 +40011,72 @@ def _maybe_plain_dns_probe(app, gateway, fields, now):
                 port = candidate
                 break
 
+    started_at = int(now)
+
     def _run():
+        claim_token = None
+        verdict_landed = False
         try:
-            result = _external_plain_dns_probe(ip, port)
-            conn = sqlite3.connect(db_path, timeout=10)
-            conn.execute("PRAGMA busy_timeout=10000")
-            conn.row_factory = sqlite3.Row
+            # Semaphore first (bounded wait), then the DB
+            # claim, then the network: queueing for a slot
+            # must not eat the claim lease, and no worker
+            # probes without holding the cross-worker claim.
+            if not _PLAIN_PROBE_SEM.acquire(
+                    timeout=_PLAIN_PROBE_SEM_WAIT_SECONDS):
+                logger.warning(
+                    "plain DNS probe for gateway %s gave up "
+                    "waiting for a probe slot", gid)
+                return
             try:
-                _apply_plain_probe_verdict(conn, gid, result)
-                conn.commit()
+                claim_token = _claim_plain_probe(
+                    db_path, gid, started_at)
+                if claim_token is None:
+                    # Another worker holds the lease, its
+                    # verdict already landed, or the DB was
+                    # busy: skip, next heartbeat re-decides.
+                    return
+                result = _external_plain_dns_probe(ip, port)
+                try:
+                    verdict_landed = _probe_write_with_retry(
+                        db_path,
+                        lambda conn: _apply_plain_probe_verdict(
+                            conn, gid, result,
+                            claim_token=claim_token))
+                except sqlite3.OperationalError as exc:
+                    if not _is_db_locked(exc):
+                        raise
+                    # Verdict lost to a busy DB after bounded
+                    # retries: checked_at was not advanced,
+                    # so the next heartbeat re-probes.  Log
+                    # plainly, never queue longer.
+                    logger.warning(
+                        "plain DNS probe verdict for gateway "
+                        "%s skipped: database busy", gid)
             finally:
-                conn.close()
+                if claim_token and not verdict_landed:
+                    try:
+                        _release_plain_probe_claim(
+                            db_path, gid, claim_token)
+                    except Exception:
+                        logger.exception(
+                            "plain DNS probe claim release "
+                            "failed for gateway %s", gid)
+                _PLAIN_PROBE_SEM.release()
         except Exception:
             logger.exception(
                 "plain DNS probe failed for gateway %s", gid)
         finally:
             with _PLAIN_PROBE_LOCK:
-                _PLAIN_PROBE_IN_FLIGHT.discard(gid)
+                _PLAIN_PROBE_IN_FLIGHT.discard(flight_key)
 
-    threading.Thread(target=_run, daemon=True).start()
+    try:
+        threading.Thread(target=_run, daemon=True).start()
+    except Exception:
+        logger.exception(
+            "plain DNS probe thread start failed for "
+            "gateway %s", gid)
+        with _PLAIN_PROBE_LOCK:
+            _PLAIN_PROBE_IN_FLIGHT.discard(flight_key)
 
 
 def _maybe_external_transport_probe(app, gateway, fields, now):
@@ -39843,6 +40262,7 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
 
     def _run():
         claim_token = None
+        verdict_landed = False
         try:
             # Round 30: semaphore first (bounded wait), then
             # the DB claim, then the network probe. Queueing
@@ -39919,19 +40339,29 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
                         "override_skipped":
                             not probe_override_url}
                 if db_path and db_path != ":memory:":
-                    conn = sqlite3.connect(db_path, timeout=10)
-                    conn.execute("PRAGMA busy_timeout=10000")
-                    conn.execute("PRAGMA synchronous=NORMAL")
-                    conn.row_factory = sqlite3.Row
                     try:
-                        _write_external_probe_verdict(
-                            conn, gid, snapshot, result,
-                            started_at, claim_token=claim_token)
-                        conn.commit()
-                    finally:
-                        conn.close()
+                        verdict_landed = \
+                            _probe_write_with_retry(
+                                db_path,
+                                lambda conn:
+                                _write_external_probe_verdict(
+                                    conn, gid, snapshot, result,
+                                    started_at,
+                                    claim_token=claim_token))
+                    except sqlite3.OperationalError as exc:
+                        if not _is_db_locked(exc):
+                            raise
+                        logger.warning(
+                            "external transport probe verdict "
+                            "for gateway %s skipped: database "
+                            "busy", gid)
             finally:
-                if claim_token:
+                # The verdict UPDATE already cleared the
+                # lease atomically; only release separately
+                # when no verdict landed (that release used
+                # to be a second queued no-op write after
+                # every single probe).
+                if claim_token and not verdict_landed:
                     try:
                         _release_external_probe_claim(
                             db_path, gid, claim_token)
@@ -39951,7 +40381,14 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
             with _EXTERNAL_PROBE_LOCK:
                 _EXTERNAL_PROBE_IN_FLIGHT.discard(flight_key)
 
-    threading.Thread(target=_run, daemon=True).start()
+    try:
+        threading.Thread(target=_run, daemon=True).start()
+    except Exception:
+        logger.exception(
+            "external transport probe thread start failed "
+            "for gateway %s", gid)
+        with _EXTERNAL_PROBE_LOCK:
+            _EXTERNAL_PROBE_IN_FLIGHT.discard(flight_key)
 
 
 def _write_external_probe_verdict(conn, gid, snapshot, result,
@@ -40178,11 +40615,16 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
     if not sets:
         if own_txn:
             conn.rollback()
-        return
-    conn.execute(
+        return False
+    cur = conn.execute(
         "UPDATE gateways SET " + ",".join(sets)
         + " WHERE " + " AND ".join(guards),
         set_params + params)
+    # True when the verdict (and, with a claim, the lease
+    # release in the same UPDATE) landed; the caller then
+    # skips its separate release write, which used to queue
+    # a second no-op writer behind every probe.
+    return cur.rowcount == 1
 
 
 def _record_gateway_report(conn, gateway, fields, now):
@@ -40257,10 +40699,15 @@ def _record_gateway_report(conn, gateway, fields, now):
         # Round 31: the gateway moved -- the external verdict
         # probed the old address (split-horizon fallback
         # included), so it is zeroed and re-probed at once,
-        # like a hostname/port change.
+        # like a hostname/port change.  Round 46: the plain
+        # verdict probed the old address too; zero it and
+        # its checked_at (the plain claim due gate) so the
+        # new address is re-probed immediately instead of
+        # riding the old verdict / being claim-blocked.
         conn.execute(
             "UPDATE gateways SET " + _EXTERNAL_PROBE_RESET_SQL
-            + " WHERE id=?", (gateway["id"],))
+            + ",plain_probe_json='',plain_probe_checked_at=0"
+            " WHERE id=?", (gateway["id"],))
     # An older node omits update_status after restart (omitempty),
     # so a pre-update "downgrade refused" note used to survive a
     # successful update forever. Once the reported running
@@ -40879,8 +41326,11 @@ def handle_api_node_heartbeat(app, req, conn):
             (fields["instance_id"], gateway["id"]))
     approval = gateway["approval_status"] or "awaiting_join"
     _record_gateway_report(conn, gateway, fields, now)
-    _maybe_external_transport_probe(app, gateway, fields, now)
-    _maybe_plain_dns_probe(app, gateway, fields, now)
+    # Probe kicks happen AFTER this heartbeat commits (see
+    # below): spawning them here, inside the heartbeat write
+    # transaction, made their claim writes queue behind the
+    # heartbeat itself and decided due-ness on the
+    # pre-report row.
     if credential_kind == "provisional" and \
             gateway["provisional_credential_enc"]:
         # The provisional credential has been collected and
@@ -41134,6 +41584,14 @@ def handle_api_node_heartbeat(app, req, conn):
     app.clear_attempts(conn, [("node_heartbeat", req.ip, "")])
     conn.commit()
     gateway = get_gateway(conn, gateway["id"])
+    # Committed: now kick the external/plain probes on the
+    # fresh row (due-ness and claim gates read the verdict
+    # state this heartbeat just wrote, e.g. a hostname/port
+    # change zeroing the external verdict).
+    if gateway is not None:
+        _maybe_external_transport_probe(
+            app, gateway, fields, now)
+        _maybe_plain_dns_probe(app, gateway, fields, now)
     config = gateway_config(
         conn, gateway, now, app=app,
         known_hash="" if delivered_credential else
@@ -42209,8 +42667,8 @@ def handle_api_sub(app, req, conn, token, host_reseller=None):
         "AND sub_token_hash<>''",
         (node_secret_hash(token),)).fetchone()
     if user is None:
-        app.record_attempt(conn, "sub_view", req.ip, False)
-        conn.commit()
+        app.record_attempt_best_effort(
+            conn, "sub_view", req.ip, False)
         return json_respond(req, 404, {"status": "not_found"})
     reseller = get_reseller(conn, user["reseller_id"]) \
         if user["reseller_id"] else None
@@ -46295,6 +46753,27 @@ def _dispatch_inner(app, req):
             conn.execute(
                 "PRAGMA busy_timeout=%d"
                 % min(1000, DB_BUSY_TIMEOUT_MS))
+        elif req.method in ("GET", "HEAD"):
+            # Round 46: a read page must not queue 10s behind
+            # a writer for its incidental writes (session
+            # touch is best-effort, but miniapp session mint,
+            # theme/banner bookkeeping etc. still write).
+            # Cap each attempt at 2s; dispatch replays safe
+            # methods with jittered backoff, which lands
+            # between writers far more often than one long
+            # queue wait -- and bounds the honest 503.
+            conn.execute(
+                "PRAGMA busy_timeout=%d"
+                % min(2000, DB_BUSY_TIMEOUT_MS))
+        elif req.method == "POST" and req.path in (
+                "/login", "/reseller/login"):
+            # Login's session write already retries internally
+            # (4 attempts); cap each attempt's queueing so a
+            # busy writer cannot hold the admin's sign-in for
+            # 4 x 10s before the honest 503.
+            conn.execute(
+                "PRAGMA busy_timeout=%d"
+                % min(2500, DB_BUSY_TIMEOUT_MS))
         elif req.method == "POST" and (
                 re.fullmatch(r"/sub/[^/]+/register-ip",
                              req.path or "")
@@ -47189,7 +47668,7 @@ def dispatch(app, req):
     _register_ip_post = req.method == "POST" and (
         re.fullmatch(r"/sub/[^/]+/register-ip", req.path or "")
         or req.path == "/miniapp/api/sub/register-ip")
-    attempts = 3 if req.method in ("GET", "HEAD") else \
+    attempts = 5 if req.method in ("GET", "HEAD") else \
         8 if req.path in ("/api/node/heartbeat",
                           "/api/node/join") else \
         4 if _register_ip_post else 1
@@ -47222,7 +47701,12 @@ def dispatch(app, req):
                         0.8, 0.05 * (2 ** attempt))
                         + secrets.randbelow(100) / 1000.0)
                 else:
-                    time.sleep(0.25 * (attempt + 1))
+                    # Jittered: concurrent readers retrying in
+                    # lockstep re-collide with the same writer
+                    # round; spread them out.
+                    time.sleep(min(
+                        0.8, 0.1 * (2 ** attempt))
+                        + secrets.randbelow(150) / 1000.0)
                 continue
             # A locked database under load is a transient 503
             # with a safe message and an honest Retry-After,

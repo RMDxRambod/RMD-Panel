@@ -478,14 +478,14 @@ func attachTCPKeepalive(resp, req *dns.Msg, proto string) {
 	opt.Option = append(opt.Option, ka)
 }
 
-// attachProhibitedEDE adds the RFC 8914 "Prohibited" Extended DNS Error to an
+// AttachProhibitedEDE adds the RFC 8914 "Prohibited" Extended DNS Error to an
 // access-refusal reply, but only when the query itself carried an OPT record —
 // RFC 6891 §6.1.1 forbids a reply from introducing OPT the client never offered,
 // and a plain client sees nothing but the REFUSED it always saw. The option
 // merge mirrors attachTCPKeepalive: a reply that already carries OPT (the
 // keepalive path above may have run first on connection transports) gets the
 // option merged in rather than a second OPT appended.
-func attachProhibitedEDE(resp, req *dns.Msg) {
+func AttachProhibitedEDE(resp, req *dns.Msg) {
 	if resp == nil || req == nil {
 		return
 	}
@@ -582,7 +582,46 @@ func (h *Handler) ProcessQueryPreRateLimited(r *dns.Msg, clientIP string, protoc
 	return h.processQuery(r, clientIP, true, protocol...)
 }
 
+// NormalizeReply stamps the two header facts every answer from
+// this recursive resolver must carry, whatever path produced it.
+//
+// miekg's SetReply/SetRcode — which build every locally
+// generated answer here (proxied A, AAAA/HTTPS sink, block,
+// REFUSED, SERVFAIL, quota) — set neither RecursionAvailable
+// nor an OPT record. Direct answers inherited RA=1 and OPT
+// from the upstream, so the same server looked recursive for
+// ordinary names and non-recursive for exactly the proxied
+// gaming names it exists for. Stub resolvers and DNS-Changer
+// style forwarders are entitled to distrust or deprioritise a
+// RA=0 answer to an RD=1 query, and an EDNS0 query answered
+// without OPT reads as a pre-EDNS server (RFC 6891 §6.1.1:
+// the OPT record is expected in the reply when the query
+// carried one). AdGuard/Technitium/dnsdist all answer RA=1
+// with OPT mirrored; so does this, on every path, in one
+// place — a new local-answer branch cannot forget it again.
+func NormalizeReply(resp, req *dns.Msg) *dns.Msg {
+	if resp == nil || req == nil {
+		return resp
+	}
+	resp.RecursionAvailable = true
+	// Mirror OPT on answers, not on refusals: a self-composed
+	// refusal must never be larger than the query that earned
+	// it (amplification_test.go), and the REFUSED that needs
+	// an OPT already carries one for its Prohibited EDE.
+	if resp.Rcode == dns.RcodeSuccess ||
+		resp.Rcode == dns.RcodeServerFailure {
+		if reqOpt := req.IsEdns0(); reqOpt != nil && resp.IsEdns0() == nil {
+			resp.SetEdns0(1232, reqOpt.Do())
+		}
+	}
+	return resp
+}
+
 func (h *Handler) processQuery(r *dns.Msg, clientIP string, preRateLimited bool, protocol ...string) *dns.Msg {
+	return NormalizeReply(h.processQueryInner(r, clientIP, preRateLimited, protocol...), r)
+}
+
+func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited bool, protocol ...string) *dns.Msg {
 	cap := h.inFlightCap.Load()
 	if cap <= 0 {
 		cap = maxInFlightQueries
@@ -695,7 +734,7 @@ func (h *Handler) processQuery(r *dns.Msg, clientIP string, preRateLimited bool,
 			// carried an OPT record (a reply may never introduce one the query did
 			// not), and only here — every other REFUSED below has a different cause
 			// a "Prohibited" label would misstate.
-			attachProhibitedEDE(m, r)
+			AttachProhibitedEDE(m, r)
 			// Record the first refusal and sample thereafter. Operators need the
 			// source address to compare with a registered client, but logging every
 			// packet from a forged-source flood would amplify work into the SSE log.

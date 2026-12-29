@@ -273,6 +273,12 @@ func localAddrSet() map[netip.Addr]struct{} {
 	return set
 }
 
+// LookupIPFunc resolves a relay target hostname. The node
+// agent installs its upstream pool here (per tenant, via
+// Route) so the relay resolves through the same resolvers
+// the DNS handler answered with, never /etc/resolv.conf.
+type LookupIPFunc func(ctx context.Context, host string) ([]netip.Addr, error)
+
 // resolve canonicalises host, resolves it and returns the addresses that are
 // safe to dial. Vetting happens on the resolved addresses, not on the hostname
 // alone: "rebind.example.com" is an ordinary name that can answer with
@@ -280,6 +286,10 @@ func localAddrSet() map[netip.Addr]struct{} {
 // of the returned addresses directly, so the name cannot resolve to something
 // else between this check and the connection.
 func (g *targetGuard) resolve(ctx context.Context, host string) (string, []netip.Addr, error) {
+	return g.resolveWith(ctx, host, nil)
+}
+
+func (g *targetGuard) resolveWith(ctx context.Context, host string, lookup LookupIPFunc) (string, []netip.Addr, error) {
 	name, err := NormalizeHostname(host)
 	if err != nil {
 		return "", nil, err
@@ -293,7 +303,10 @@ func (g *targetGuard) resolve(ctx context.Context, host string) (string, []netip
 		return name, []netip.Addr{addr}, nil
 	}
 
-	resolved, err := g.lookupIP(ctx, name)
+	if lookup == nil {
+		lookup = g.lookupIP
+	}
+	resolved, err := lookup(ctx, name)
 	if err != nil {
 		return "", nil, fmt.Errorf("proxy: resolving %s: %w", name, err)
 	}
