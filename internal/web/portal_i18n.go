@@ -376,6 +376,7 @@ var portalFa = portalText{
 		"مقدار IP Address را روی Automatic و DHCP Host Name را روی Do Not Specify بگذارید.",
 		"در DNS Settings گزینهٔ Manual را انتخاب کنید و فقط Primary زیر را وارد کنید و خانهٔ دوم (Secondary) را همیشه خالی بگذارید؛ Primary را در خانهٔ دوم تکرار نکنید.",
 		"MTU را روی Automatic و Proxy Server را روی Do Not Use بگذارید و در پایان Test Internet Connection را بزنید.",
+		"اگر NAT Type 3 دیدی، یعنی روتر/اینترنتت سخت‌گیر است (مثل هات‌اسپات گوشی) و DNS نوع NAT را عوض نمی‌کند؛ UPnP روتر را روشن کن، با کابل تست کن و اگر باز هم Type 3 ماند به پشتیبانی بگو.",
 	},
 	XboxTitle: "تنظیم DNS روی Xbox",
 	XboxSteps: []string{

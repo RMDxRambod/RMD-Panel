@@ -81,6 +81,7 @@ IDEMPOTENT_ACTIONS = frozenset((
     "buy", "wallet/charge", "panel/charge", "panel/create",
     "panel/buy",
     "panel/trial", "trial", "wallet/transfer", "gift", "ticket",
+    "ticket/reply",
     "orders/resend", "orders/continue-payment",
     "sub/register-ip",
     "sub/auto-renew"))
@@ -1342,6 +1343,7 @@ class MiniApp:
             "telegram_user_id=? ORDER BY created_at DESC LIMIT 10",
             (self.scope, str(user["id"]))).fetchall()]
         tickets = [{
+            "id": t["id"],
             "text": _scrub((t["text"] or "")[:300]),
             "status": t["status"],
             "status_text": dns_sales.ticket_status_text(
@@ -2181,6 +2183,54 @@ class MiniApp:
                     head + "\n\n" + esc(text[:3000]), timeout=3)
             except Exception:
                 pass
+            return result
+        if name == "ticket/reply":
+            # Round 49 parity: server mini-app buyers can
+            # follow up on their ticket; host buyers could
+            # only open a new one. Append to the ticket text
+            # (host model is text+reply_text), reopen, and
+            # notify admins like a fresh ticket.
+            if not dns_sales.feature_on(settings, "support") or \
+                    not dns_sales.feature_on(settings, "tickets"):
+                raise MiniAppError("پشتیبانی فعلاً غیرفعال است.", 404)
+            text = str(body.get("text") or "").strip()
+            if len(text) < 3:
+                raise MiniAppError("متن تیکت را بنویسید.")
+            try:
+                ticket_id = int(body.get("ticket_id") or 0)
+            except (TypeError, ValueError):
+                ticket_id = 0
+            row = conn.execute(
+                "SELECT * FROM sales_tickets WHERE id=? AND "
+                "scope=? AND telegram_user_id=?",
+                (ticket_id, self.scope, str(uid))).fetchone()
+            if row is None or row["status"] == "closed":
+                raise MiniAppError("تیکت پیدا نشد.", 404)
+            merged = ((row["text"] or "") +
+                      "\n— پاسخ خریدار:\n" + text[:2000])
+            if len(merged) > 12000:
+                raise MiniAppError(
+                    "این تیکت خیلی طولانی شده؛ تیکت تازه بزنید.")
+            conn.execute(
+                "UPDATE sales_tickets SET text=?, status='open' "
+                "WHERE id=?", (merged, ticket_id))
+            result = {"message": "🎫 پاسخ شما ثبت شد."}
+            self._idem_checkpoint(conn, result)
+            conn.commit()
+            markup = dns_sales.kb([dns_sales.btn(
+                "✉️ پاسخ",
+                "ds:adm:reply:%s:%s" % (uid, ticket_id))])
+            for admin_id in dns_sales.admin_ids(conn, settings):
+                try:
+                    self.bot.api(
+                        settings["token"], "sendMessage",
+                        {"chat_id": admin_id,
+                         "text": "🎫 پاسخ خریدار به تیکت:\n\n" +
+                         esc(text[:3000]),
+                         "parse_mode": "HTML",
+                         "reply_markup": markup}, timeout=3)
+                except Exception:
+                    continue
             return result
         if name == "orders/continue-payment":
             # Minting is serialized per order (claim table) on
@@ -3706,7 +3756,12 @@ function vMore(){
    tk.status==="closed"?t("closed"):t("openStatus")))+
   (tk.department?" · "+esc(tk.department):"")+
   (tk.reply?'<br>'+t("supportReply")+esc(tk.reply):"")+
-  "</p>").join("")+"</div>";}
+  "</p>"+(tk.status!=="closed"&&tk.id?
+   '<textarea id="ticketReply'+tk.id+'" placeholder="'+
+   t("ticketPlaceholder")+'"></textarea>'+
+   '<button class="block" onclick="replyTicket('+tk.id+
+   ')">'+t("sendTicket")+"</button>":"")).join("")+
+  "</div>";}
  h+='<div class="card"><h2>'+t("faq")+'</h2><pre>'+esc(data.faq)+"</pre></div>";
  if(f.rules!==false)h+='<div class="card"><h2>'+t("rules")+'</h2><pre>'+esc(data.rules)+"</pre></div>";
  $("view").innerHTML=h;}
@@ -4057,6 +4112,11 @@ window.sendTicket=()=>{
   return invalidField("ticketText",t("enterTicket"));
  return simple("ticket",{text:text,
   department:($("ticketDept")||{}).value||""});};
+window.replyTicket=id=>{
+ const text=(($("ticketReply"+id)||{}).value||"").trim();
+ if(text.length<3)
+  return invalidField("ticketReply"+id,t("enterTicket"));
+ return simple("ticket/reply",{ticket_id:id,text:text});};
 window.transferWallet=()=>{
  const target=digits(($("transferTarget")||{}).value);
  const amount=Number(digits(($("transferAmt")||{}).value));

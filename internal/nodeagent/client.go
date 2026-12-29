@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"whiteprivatedns/internal/version"
@@ -569,6 +570,13 @@ type centralClient struct {
 	baseURL  string
 	http     *http.Client
 	identity *nodeIdentity
+	// Round 49: panel clock offset learned from the Date
+	// header of every response. A node clock skewed past
+	// the panel's 300s signature window got 403 on every
+	// heartbeat and read offline forever (reinstall could
+	// never reach it); the first failed response still
+	// carries Date, so the next signature lands in-window.
+	clockOffset atomic.Int64
 }
 
 // centralTransport builds the management-channel transport
@@ -722,7 +730,7 @@ func (c *centralClient) post(ctx context.Context, path, bearer string, payload, 
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	if c.identity != nil {
-		ts := time.Now().Unix()
+		ts := time.Now().Unix() + c.clockOffset.Load()
 		req.Header.Set("X-Node-Timestamp", strconv.FormatInt(ts, 10))
 		req.Header.Set("X-Node-Signature", c.identity.sign(path, body, ts))
 		req.Header.Set("X-Node-Public-Key", c.identity.publicKeyHex())
@@ -739,6 +747,14 @@ func (c *centralClient) post(ctx context.Context, path, bearer string, payload, 
 		return 0, 0, fmt.Errorf("could not reach central service: %w", err)
 	}
 	defer resp.Body.Close()
+	if date := resp.Header.Get("Date"); date != "" {
+		if when, derr := http.ParseTime(date); derr == nil {
+			off := when.Unix() - time.Now().Unix()
+			if off > -7*24*3600 && off < 7*24*3600 {
+				c.clockOffset.Store(off)
+			}
+		}
+	}
 	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return resp.StatusCode, retryAfter, fmt.Errorf("central service answered HTTP %d redirect to %q; set panel_url to the final panel address (redirects are not followed on the management channel)", resp.StatusCode, resp.Header.Get("Location"))

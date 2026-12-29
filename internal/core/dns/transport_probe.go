@@ -1229,7 +1229,7 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 		// firewall REJECTs the port. Not inconclusive, and
 		// the public-record rescue below must not lift it
 		// to ready.
-		v.msg += fmt.Sprintf(" (connection refused on TCP %d is a definite not-ready: the node listener is down or a node/provider firewall refuses TCP %d, and a verified public record does not rescue a refusing port. Next steps: test TCP %d from outside this host, check the node listener and node/provider firewall rules for TCP %d)", port, port, port, port)
+		v.msg += fmt.Sprintf(" (connection refused on TCP %d is a definite not-ready from this panel: the node listener is down, a node/provider firewall refuses TCP %d, or this panel host's own egress rejects TCP %d (no same-port control exists for 8443), and a verified public record does not rescue a refusing port. Next steps: test TCP %d from outside this host, check the node listener and node/provider firewall rules for TCP %d)", port, port, port, port, port)
 	case !standard:
 		// No same-port control exists for a custom port, so
 		// a transport failure is explicitly inconclusive --
@@ -1270,7 +1270,7 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 			// node/provider refusing customers, and no
 			// verified record rescues it to ready.
 			rescueDefinite = !refused
-			v.msg += fmt.Sprintf(" (control %s probe on TCP %d succeeded but the panel-to-node path to %s:%d did not answer, so this transport is not ready for customers: the node listener is down, or a node/provider firewall refuses TCP %d, or this panel's egress to this node is filtered. Next steps: test TCP %d from outside this host, check the node listener and node/provider firewall rules for TCP %d, and check firewall rules for this panel host's egress IP)", label, port, host, port, port, port, port)
+			v.msg += fmt.Sprintf(" (control %s probe on TCP %d succeeded but the panel-to-node path to %s:%d did not answer, so this transport is not ready for customers: the node listener is down, or a node/provider firewall refuses TCP %d, or this panel's egress to this node is filtered. Next steps: test TCP %d from outside this host, check the node listener and node/provider firewall rules for TCP %d, and check firewall rules for this panel host's egress IP)", label, port, host, port, port, port, port, port)
 		case controlCannotVerify(cerr):
 			v.inconclusive = true
 			v.msg += fmt.Sprintf(" (control %s probe also failed: %v, panel outbound TCP %d appears blocked, external %s verification inconclusive / از این پنل قابل راستی‌آزمایی نیست)", label, cerr, port, label)

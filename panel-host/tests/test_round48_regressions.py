@@ -202,7 +202,9 @@ class SingleFlightPrepareTakeoverTest(_Base):
     def test_fresh_prepare_busy_message_is_informative(self):
         self._set_run(progress_age=5)
         started, message = panel._kick_panel_update(self.panel)
-        self.assertFalse(started)
+        # Round 49: same-action click joins the live run.
+        self.assertTrue(started)
+        self.assertIn("وصل شد", message)
         self.assertIn("در حال انجام است", message)
         self.assertIn("9.9.9", message)
         self.assertIn("دانلود", message)

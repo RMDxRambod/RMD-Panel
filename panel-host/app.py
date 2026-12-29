@@ -22780,7 +22780,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.1.5"
+PANEL_VERSION = "1.1.6"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22945,7 +22945,11 @@ def _update_zip_candidate_urls(status):
 # for a slow shared host; the throughput floor only bites a
 # genuine trickle sustained over the whole window.
 _UPDATE_DOWNLOAD_DEADLINE_SECONDS = 300.0
-_UPDATE_FETCH_DEADLINE_SECONDS = 60.0
+# Round 49: small metadata fetches get a short budget. Live
+# 1.1.5: api.github.com trickled 3 bytes and ate the whole
+# 60s fetch budget before the direct-asset fallback even
+# started, so the update looked locked for minutes.
+_UPDATE_FETCH_DEADLINE_SECONDS = 25.0
 _UPDATE_DOWNLOAD_MIN_BPS = 4096.0
 _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 30.0
 
@@ -23232,14 +23236,21 @@ def _download_update_bytes(url, max_bytes, opener=None,
 
 
 
-def _fetch_update_bytes(url, limit, opener=None, attempts=3):
-    """GET an update asset with bounded retries (round 37)."""
+def _fetch_update_bytes(url, limit, opener=None, attempts=2):
+    """GET an update asset with bounded retries (round 37).
+
+    Round 49: 25s overall and a 10s throughput window -- a
+    metadata trickle (live: 3 bytes in 60s from the GitHub
+    API on shared-host egress) must fail fast into the
+    direct-asset path, not hold the update run for a minute
+    per candidate."""
     return _download_update_bytes(
         url, limit, opener=opener, max_attempts=attempts,
         backoff_seconds=0.3, timeout=8,
         overall_deadline_seconds=
         _UPDATE_FETCH_DEADLINE_SECONDS,
-        min_throughput_bps=1024.0)
+        min_throughput_bps=1024.0,
+        throughput_window_seconds=10.0)
 
 
 def _download_update_zip(status, opener=None, initial=b""):
@@ -24199,6 +24210,21 @@ def _recover_update_journal_locked(app, install_dir, conn=None,
             # running code is the target only after a restart).
             return _confirm_pending_health_locked(
                 app, conn, journal, install_dir, target)
+        # Round 49: disk already IS the target (manual
+        # Extract landed it, this worker just has not
+        # restarted yet): supersede like the syncing branch
+        # instead of blocking to the deadline and then
+        # rolling the healthy extract back.
+        if target:
+            try:
+                _disk = _staged_panel_version(install_dir)
+            except Exception:
+                _disk = ""
+            if _disk and _version_tuple(_disk) >= \
+                    _version_tuple(target):
+                return _supersede_pending_health_locked(
+                    app, conn, journal, target,
+                    running_version=_disk)
         # Round 47: corrupt/zero/far-future deadline must
         # not wedge updates forever (ValueError every apply,
         # or "within window" for eternity). Cap at
@@ -24635,6 +24661,19 @@ class _update_lock:
                 deadline = int(journal.get("deadline") or 0)
             except (TypeError, ValueError):
                 deadline = 0
+            # Round 49: no journal shape wedges takeover
+            # forever. Zero/far-future deadlines cap at
+            # started+20m (like recovery); a missing start
+            # falls back to the journal file's mtime.
+            if not started:
+                try:
+                    started = int(os.path.getmtime(
+                        _update_journal_path(self.app)))
+                except OSError:
+                    started = 0
+            if started:
+                deadline = min(deadline, started + 20 * 60) \
+                    if deadline else started + 20 * 60
             if state == "pending_health":
                 target = str(journal.get("version") or "")
                 if target and _version_tuple(PANEL_VERSION) == \
@@ -24659,7 +24698,10 @@ class _update_lock:
                 # recovery must roll back from the backup.
                 return bool(started and now_app - started >
                             max(600, stale * 3))
-            return False
+            # Round 49: unknown state -- recovery treats it
+            # as syncing; takeover must not refuse forever.
+            return bool(started and now_app - started >
+                        max(600, stale * 3))
         # No journal: pre-sync (download/verify/backup) or
         # post-confirm bookkeeping. Only continuous busy
         # evidence over a long window proves a wedge; a single
@@ -24922,6 +24964,52 @@ def _peek_update_journal(app):
     return journal if isinstance(journal, dict) else None
 
 
+def _update_lock_holder_live(app):
+    """Prove a lock holder is alive by probing the flock.
+
+    Round 49: the owner sidecar alone proved nothing -- a
+    holder killed by a cPanel Restart never wrote
+    "released", the inode never changed, and the update
+    page bannered "in progress" forever over a free flock
+    (live 1.1.5). Probe non-blocking under the takeover
+    mutex (so a just-acquired holder mid-sidecar-write is
+    never misread); a free flock means the sidecar is dead
+    and is cleared here, a held flock means live."""
+    probe = _update_lock(app)
+    try:
+        with _update_takeover_mutex(probe.path, timeout=0.2):
+            try:
+                import fcntl
+            except ImportError:
+                fcntl = None
+            if fcntl is None:
+                return os.path.exists(probe.path + ".excl")
+            fh = open(probe.path, "a+")
+            try:
+                try:
+                    fcntl.flock(fh.fileno(),
+                                fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return True
+                # Free: clear the dead holder's sidecars so
+                # no banner or legacy clock survives it.
+                for path in (probe.owner_path,
+                             probe.seen_path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                return False
+            finally:
+                fh.close()
+    except _UpdateBusy:
+        # Someone is acquiring/taking over right now: live.
+        return True
+    except Exception:
+        return True
+
+
 def _update_operation_info(app):
     """Snapshot of the running update operation, from every
     place that can know: journal (pending health/syncing),
@@ -24949,7 +25037,8 @@ def _update_operation_info(app):
     probe = _update_lock(app)
     owner = probe._read_json(probe.owner_path)
     if owner and owner.get("state") == "held" and \
-            owner.get("inode") == probe._path_inode():
+            owner.get("inode") == probe._path_inode() and \
+            _update_lock_holder_live(app):
         info.update({
             "action": str(owner.get("action") or
                           info.get("action") or "update"),
@@ -26051,6 +26140,24 @@ def _prepare_panel_update(app, conn, opener=None,
     Downloading is not a mutation; only backup/sync need the
     lock. Returns (status, payload, error_message)."""
     _update_phase("prepare", action="update")
+    # Round 49 cache-first: a sha-verified prefetched zip
+    # applies with NO network at all. Live 1.1.5 still ran
+    # the forced GitHub status fetch first and wedged on a
+    # 3-byte trickle even though applying never needed it.
+    cached = _cached_update_status(app)
+    if cached and str(cached.get("version")) not in \
+            _blacklisted_versions(conn):
+        install_dir = install_dir or os.path.dirname(
+            os.path.abspath(__file__))
+        if not os.access(install_dir, os.W_OK):
+            return None, None, (
+                "پوشه پنل قابل نوشتن نیست؛ آپدیت خودکار "
+                "روی این هاست ممکن نیست.")
+        _update_phase("download", action="update",
+                      version=cached.get("version"))
+        payload = _read_update_cache(app, cached)
+        if payload is not None:
+            return cached, payload, ""
     status = panel_update_status(app, conn, force=True,
                                  opener=opener)
     if status.get("blacklisted"):
@@ -26134,14 +26241,21 @@ def apply_panel_update(app, conn, opener=None, install_dir=None,
     install_dir0 = install_dir or os.path.dirname(
         os.path.abspath(__file__))
     try:
-        if os.path.exists(_update_journal_path(app)):
-            with _update_lock(app):
-                _update_phase("recovery", action="update")
-                recover_error = \
-                    _recover_update_journal_locked(
-                        app, install_dir0, conn=conn)
-            if recover_error:
-                return False, recover_error
+        # Round 49 P0: ALWAYS reconcile the lock first, even
+        # with no journal. Before, a dead holder's sidecar
+        # was only cleaned after a successful GitHub
+        # prepare reached the lock -- with GitHub cut the
+        # stale lock banner repeated forever (live 1.1.5,
+        # 18 minutes) and takeover never even evaluated.
+        # A live holder busy-refuses here at once; a stale
+        # one is taken over here, independent of network.
+        with _update_lock(app):
+            _update_phase("recovery", action="update")
+            recover_error = \
+                _recover_update_journal_locked(
+                    app, install_dir0, conn=conn)
+        if recover_error:
+            return False, recover_error
         status, payload, error = _prepare_panel_update(
             app, conn, opener=opener, install_dir=install_dir)
         if error:
@@ -26500,6 +26614,16 @@ def _claim_update_run(app, action):
                     time.monotonic() - started > stale and \
                     _update_lock_stale(app)
             if not wedged:
+                # Round 49: a second click for the SAME action
+                # joins the live run instead of reading as a
+                # stale lock. Live 1.1.5: auto/manual runs
+                # overlapped and every click got the lock
+                # message for 18 minutes.
+                if isinstance(run, dict) and \
+                        run.get("action") == action:
+                    joined = dict(run)
+                    joined["joined"] = True
+                    return joined, ""
                 return None, _update_busy_message(app)
             logger.warning(
                 "background panel %s wedged (no progress); "
@@ -26607,6 +26731,13 @@ def _kick_panel_update(app, probe_host=""):
     run, busy = _claim_update_run(app, "update")
     if run is None:
         return False, busy
+    if run.get("joined"):
+        return True, ("⏳ آپدیت همین حالا در پس‌زمینه در حال "
+                      "انجام است و این کلیک به همان اجرا وصل "
+                      "شد؛ نیازی به Restart دستی در cPanel "
+                      "نیست و نتیجه در همین صفحه نمایش داده "
+                      "می‌شود. " +
+                      _update_busy_message(app))
     if not _run_update_thread(
             app, run,
             lambda conn: apply_panel_update(
@@ -26639,6 +26770,11 @@ def _kick_panel_rollback(app):
     run, busy = _claim_update_run(app, "rollback")
     if run is None:
         return False, busy
+    if run.get("joined"):
+        return True, ("⏳ برگشت همین حالا در پس‌زمینه در حال "
+                      "انجام است و این کلیک به همان اجرا وصل "
+                      "شد؛ نتیجه در همین صفحه نمایش داده "
+                      "می‌شود.")
     if not _run_update_thread(
             app, run,
             lambda conn: rollback_panel_update(app, conn),
@@ -34025,7 +34161,11 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "DNS را روی دستی (Manual) بگذار؛ DNS اصلی بالای همین "
           "آموزش را وارد کن و DNS فرعی را فقط اگر نمایش داده شده؛ "
           "اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و تأیید/ذخیره کن.",
-          "یک بار کنسول را ری‌استارت کن و بازی را تست کن."],
+          "یک بار کنسول را ری‌استارت کن و بازی را تست کن.",
+          "اگر NAT Type 3 دیدی، یعنی روتر/اینترنتت سخت‌گیر است "
+          "(مثل هات‌اسپات گوشی) و DNS نوع NAT را عوض نمی‌کند؛ "
+          "UPnP روتر را روشن کن، با کابل تست کن و اگر باز هم "
+          "Type 3 ماند به پشتیبانی بگو."],
          ["First register your IP on this page while connected to "
           "the same internet the console uses.",
           "Settings → Network → Settings → Set Up Internet "
@@ -34035,7 +34175,11 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "Set DNS to Manual, enter the primary DNS shown above "
           "and the secondary only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, and "
           "confirm/save.",
-          "Restart the console once and test your game."],
+          "Restart the console once and test your game.",
+          "NAT Type 3 means your router/internet is strict "
+          "(e.g. phone hotspot); DNS cannot change the NAT "
+          "type. Enable UPnP on the router, test wired, and "
+          "tell support if it stays Type 3."],
          "", ""),
         ("ps4", "پلی‌استیشن ۴", "PlayStation 4",
          ["اول با همان اینترنتی که کنسول به آن وصل است، در همین "
@@ -39409,15 +39553,18 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 # must not lift it to ready.
                 out[prefix + "_error"] += (
                     " (connection refused on TCP %d is a "
-                    "definite not-ready: the node listener "
-                    "is down or a node/provider firewall "
-                    "refuses TCP %d, and a verified public "
-                    "record does not rescue a refusing "
-                    "port. Next steps: test TCP %d from "
-                    "outside this host, check the node "
-                    "listener and node/provider firewall "
-                    "rules for TCP %d)"
-                    % (port, port, port, port))
+                    "definite not-ready from this panel: "
+                    "the node listener is down, a "
+                    "node/provider firewall refuses TCP %d, "
+                    "or this panel host's own egress "
+                    "rejects TCP %d (no same-port control "
+                    "exists for 8443), and a verified "
+                    "public record does not rescue a "
+                    "refusing port. Next steps: test TCP "
+                    "%d from outside this host, check the "
+                    "node listener and node/provider "
+                    "firewall rules for TCP %d)"
+                    % (port, port, port, port, port))
                 return
             # Round 29: no control exists for a custom port,
             # so a silent transport failure is explicitly
@@ -43553,9 +43700,8 @@ def handle_dns_test(app, req, conn, token, host_reseller=None):
         "AND sub_token_hash<>''",
         (node_secret_hash(token),)).fetchone()
     if user is None:
-        app.record_attempt(conn, "dns_test", req.ip, False,
-                           subject=subject)
-        conn.commit()
+        app.record_attempt_best_effort(
+            conn, "dns_test", req.ip, False, subject=subject)
         return _sub_error_response(req, 404)
     reseller = get_reseller(conn, user["reseller_id"]) \
         if user["reseller_id"] else None
@@ -43563,9 +43709,11 @@ def handle_dns_test(app, req, conn, token, host_reseller=None):
             reseller is None
             or reseller["id"] != host_reseller["id"]):
         return _sub_error_response(req, 404)
-    app.record_attempt(conn, "dns_test", req.ip, True,
-                       subject=subject)
-    conn.commit()
+    # Round 49: rate-limit bookkeeping must never 503 the
+    # test itself (busy-snapshot between the count SELECT
+    # and this INSERT was the live transient 503).
+    app.record_attempt_best_effort(
+        conn, "dns_test", req.ip, True, subject=subject)
     node = get_logical_node(conn, user["node_id"]) \
         if user["node_id"] else None
     gateway = get_gateway(conn, node["gateway_id"]) if node else None
@@ -47705,13 +47853,16 @@ def _dispatch_inner(app, req):
                 "PRAGMA busy_timeout=%d"
                 % min(2500, DB_BUSY_TIMEOUT_MS))
         elif req.method == "POST" and (
-                re.fullmatch(r"/sub/[^/]+/register-ip",
+                re.fullmatch(r"/sub/[^/]+/(register-ip|dns-test)",
                              req.path or "")
                 or req.path == "/miniapp/api/sub/register-ip"):
             # Round 33: dispatch replays this idempotent POST
             # up to 4 times; cap each attempt's queueing so the
             # total budget stays ~the old single 10s wait while
             # landing between writers far more often.
+            # Round 49: dns-test joins register-ip -- live
+            # both gave one transient 503; dns-test queued
+            # the full 10s once and was never replayed.
             conn.execute(
                 "PRAGMA busy_timeout=%d"
                 % min(2000, DB_BUSY_TIMEOUT_MS))
@@ -48596,7 +48747,8 @@ def dispatch(app, req):
     # retry -- a single attempt turned ordinary writer traffic
     # into a buyer-visible 503 on the subscription page.
     _register_ip_post = req.method == "POST" and (
-        re.fullmatch(r"/sub/[^/]+/register-ip", req.path or "")
+        re.fullmatch(r"/sub/[^/]+/(register-ip|dns-test)",
+                     req.path or "")
         or req.path == "/miniapp/api/sub/register-ip")
     attempts = 5 if req.method in ("GET", "HEAD") else \
         8 if req.path in ("/api/node/heartbeat",

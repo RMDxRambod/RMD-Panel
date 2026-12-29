@@ -349,6 +349,26 @@ func (c *Checker) operationActiveRawLocked(now time.Time) (operationState, []byt
 		}
 		return op, nil, false
 	}
+	// Round 49: a shell-owned phase whose heartbeat is stale
+	// AND whose helper is not running AND with no request
+	// left to claim is a dead helper, not a long install:
+	// recover in minutes instead of operationWindow (80m).
+	// A running helper or a queued request keeps the guard.
+	if op.Heartbeat && !daemonOwnedPhase(op.Phase) &&
+		op.UpdatedAt > 0 &&
+		now.Unix()-op.UpdatedAt >
+			int64(2*heartbeatStaleWindow/time.Second) &&
+		!c.helperServiceRunning() {
+		if _, serr := os.Stat(filepath.Join(
+			c.installDir(), updateRequestName)); os.IsNotExist(serr) {
+			if c.clearOperationMatchingLocked(func(got []byte) bool {
+				return bytes.Equal(got, raw)
+			}) {
+				_ = syncDir(c.installDir())
+			}
+			return op, nil, false
+		}
+	}
 	// Unclaimed-request recovery: the helper claims by moving
 	// the request file away, so a request still present past
 	// claimWindow while the helper service is not running was
