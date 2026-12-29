@@ -22780,7 +22780,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.1.6"
+PANEL_VERSION = "1.1.7"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -24210,17 +24210,18 @@ def _recover_update_journal_locked(app, install_dir, conn=None,
             # running code is the target only after a restart).
             return _confirm_pending_health_locked(
                 app, conn, journal, install_dir, target)
-        # Round 49: disk already IS the target (manual
-        # Extract landed it, this worker just has not
-        # restarted yet): supersede like the syncing branch
-        # instead of blocking to the deadline and then
-        # rolling the healthy extract back.
+        # Round 49: disk is NEWER than the target (manual
+        # Extract landed a later release, this worker just
+        # has not restarted yet): supersede instead of
+        # blocking to the deadline and then rolling the
+        # healthy extract back. Disk == target is the
+        # normal staged state and must still prove health.
         if target:
             try:
                 _disk = _staged_panel_version(install_dir)
             except Exception:
                 _disk = ""
-            if _disk and _version_tuple(_disk) >= \
+            if _disk and _version_tuple(_disk) > \
                     _version_tuple(target):
                 return _supersede_pending_health_locked(
                     app, conn, journal, target,
