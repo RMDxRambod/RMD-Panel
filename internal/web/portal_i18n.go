@@ -586,6 +586,7 @@ var portalEn = portalText{
 		"Leave IP Address on Automatic and DHCP Host Name on Do Not Specify.",
 		"Under DNS Settings choose Manual, enter only the Primary below and always leave the second field (Secondary) blank; do not repeat the Primary in the second field.",
 		"Leave MTU on Automatic and Proxy Server on Do Not Use, then run Test Internet Connection.",
+		"NAT Type 3 means your router/internet is strict (e.g. phone hotspot); DNS cannot change the NAT type. Enable UPnP on the router, test wired, and tell support if it stays Type 3.",
 	},
 	XboxTitle: "Setting the DNS on an Xbox",
 	XboxSteps: []string{
