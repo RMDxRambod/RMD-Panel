@@ -42,7 +42,7 @@ func TestRound43ControlFailedRecordVerifiedOKInconclusive(t *testing.T) {
 		t.Fatalf("record-rescued verdict wrong: %+v", p)
 	}
 	for _, want := range []string{
-		"public A/AAAA record for " + r34Host + " verified via cloudflare-dns.com and dns.google on 443",
+		"public A/AAAA record for " + r34Host + " verified via at least two fixed DoH providers on 443",
 		"subset of this gateway's proven",
 		"NOT a successful external dial",
 		"NOT externally verified from this panel",
@@ -138,7 +138,7 @@ func TestRound43InconclusiveUnverifiableRecordStaysPlainInconclusive(t *testing.
 		!p.DoTNetworkFailure || !p.DoHNetworkFailure {
 		t.Fatalf("unverifiable record must stay plain inconclusive: %+v", p)
 	}
-	if !strings.Contains(p.Error, "could not be verified unanimously") {
+	if !strings.Contains(p.Error, "2-of-3 provider quorum") {
 		t.Fatalf("record diagnosis missing: %q", p.Error)
 	}
 }

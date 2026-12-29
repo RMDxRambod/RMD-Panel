@@ -69,7 +69,7 @@ func TestRound42SplitHorizonPublicRecordVerifiedOK(t *testing.T) {
 	}
 	for _, want := range []string{
 		"split-horizon", "via " + r34NodeIP,
-		"cloudflare-dns.com", "dns.google", "443",
+		"at least two fixed DoH providers", "443",
 		"subset of this gateway's proven", "no extra AAAA",
 		"externally verified", "Secondary DNS stays empty",
 	} {
@@ -124,7 +124,7 @@ func TestRound42PublicRecordWrongUnanimousDefinite(t *testing.T) {
 			ips: []string{r34NodeIP, "2606:4700:4700::1111"}},
 			[]string{"extra/wrong AAAA", "2606:4700:4700::1111", "not ready"}},
 		{"nxdomain", publicRecordAnswer{nxdomain: true},
-			[]string{"NXDOMAIN", "both cloudflare-dns.com and dns.google",
+			[]string{"NXDOMAIN", "at least two fixed DoH providers",
 				"not ready", "create the public A record"}},
 		{"empty", publicRecordAnswer{},
 			[]string{"no A/AAAA address", "not ready",
@@ -193,7 +193,7 @@ func TestRound42PublicRecordDisagreementOrFailureInconclusive(t *testing.T) {
 			if p.DoTOK || p.DoHOK || !p.DoTInconclusive || !p.DoHInconclusive {
 				t.Fatalf("disagreement/failure not inconclusive: %+v", p)
 			}
-			if !strings.Contains(p.Error, "could not be verified unanimously") {
+			if !strings.Contains(p.Error, "2-of-3 provider quorum") {
 				t.Fatalf("diagnosis missing: %q", p.Error)
 			}
 		})
@@ -216,9 +216,10 @@ func TestRound42PublicRecordNotConsultedWhenDirectLegFails(t *testing.T) {
 }
 
 func TestRound42PublicRecordProvidersFixed(t *testing.T) {
-	if len(publicRecordProviders) != 2 ||
+	if len(publicRecordProviders) != 3 ||
 		publicRecordProviders[0].host != "cloudflare-dns.com" ||
-		publicRecordProviders[1].host != "dns.google" {
+		publicRecordProviders[1].host != "dns.google" ||
+		publicRecordProviders[2].host != "dns.quad9.net" {
 		t.Fatalf("providers = %+v", publicRecordProviders)
 	}
 	for _, provider := range publicRecordProviders {

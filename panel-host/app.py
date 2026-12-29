@@ -2947,6 +2947,10 @@ def _migrate_db_inner(conn):
             ("probe_reported_at", "INTEGER NOT NULL DEFAULT 0"),
             ("firewall_ok", "INTEGER NOT NULL DEFAULT 0"),
             ("firewall_error", "TEXT NOT NULL DEFAULT ''"),
+            # Round 44: structured per-listener state (parity
+            # with the server panel; was dropped on the floor).
+            ("transport_listeners_json",
+             "TEXT NOT NULL DEFAULT '[]'"),
             ("doh_port", "INTEGER NOT NULL DEFAULT 0"),
             ("dot_port", "INTEGER NOT NULL DEFAULT 0"),
             ("acme_requested_at", "INTEGER"),
@@ -18731,6 +18735,31 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
                 parts.append(chunk)
         if firewall_error and firewall_error not in parts:
             parts.append(firewall_error)
+        # Round 44: structured listener state (bind address,
+        # defer/bind/extra errors) in the admin diagnosis.
+        try:
+            stored = json.loads(str(_gateway_raw_field(
+                gateway, "transport_listeners_json") or "[]"))
+        except Exception:
+            stored = []
+        if isinstance(stored, list):
+            for item in stored:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("transport") or "")
+                if name.lower() != label.lower():
+                    continue
+                bits = ["%s listener %s" % (
+                    label, item.get("state") or "?")]
+                if item.get("bind_address"):
+                    bits.append("bind=" + str(
+                        item["bind_address"]))
+                for key in ("defer_reason", "bind_error"):
+                    if item.get(key):
+                        bits.append("%s=%s" % (key, item[key]))
+                for extra in item.get("extra_bind_errors") or []:
+                    bits.append("extra_bind_error=" + str(extra))
+                parts.append(" ".join(bits))
         return "; ".join(parts)
 
     dot_probe_error = _split_probe_error("DoT")
@@ -22338,7 +22367,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.96"
+PANEL_VERSION = "1.0.97"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -36990,7 +37019,40 @@ def parse_node_fields(req):
                             or _parse_ip_loose(shared_host)
                             is not None):
             shared_host = ""
+        # Round 44: keep the structured listener state the
+        # node reports (bind address, defer/bind/extra
+        # errors), capped like the server panel.
+        listeners = []
+        raw_listeners = transports.get("listeners")
+        if isinstance(raw_listeners, list):
+            for item in raw_listeners[:4]:
+                if not isinstance(item, dict):
+                    continue
+                def _cap(key, limit):
+                    value = item.get(key, "")
+                    return (value.strip()[:limit]
+                            if isinstance(value, str) else "")
+                def _cap_list(key, limit):
+                    value = item.get(key)
+                    if not isinstance(value, list):
+                        return []
+                    return [v.strip()[:limit] for v in value[:8]
+                            if isinstance(v, str) and v.strip()]
+                listeners.append({
+                    "transport": _cap("transport", 16),
+                    "state": _cap("state", 32),
+                    "bind_address": _cap("bind_address", 64),
+                    "intended_address":
+                        _cap("intended_address", 64),
+                    "bind_addresses":
+                        _cap_list("bind_addresses", 64),
+                    "defer_reason": _cap("defer_reason", 1024),
+                    "bind_error": _cap("bind_error", 1024),
+                    "extra_bind_errors":
+                        _cap_list("extra_bind_errors", 1024),
+                })
         fields["transports"] = {
+            "listeners": listeners,
             "doh_running": bool(transports.get("doh_running")),
             "dot_running": bool(transports.get("dot_running")),
             "available": bool(transports.get("available")),
@@ -37845,9 +37907,16 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     # hostname), so this panel's split-horizon resolver is not
     # involved and no DNS answer can redirect the dial. The
     # public record's own addresses are never dialled.
+    # Round 44: three fixed providers, 2-of-3 quorum, asked
+    # in parallel. Live on the shared host one provider path
+    # (or the sequential shared deadline) kept failing, so
+    # the round-42/43 rescue never landed and a healthy node
+    # stayed not-ready forever. One provider alone still
+    # never mints a verdict.
     _public_record_providers = (
         ("cloudflare-dns.com", ("1.1.1.1", "1.0.0.1")),
         ("dns.google", ("8.8.8.8", "8.8.4.4")),
+        ("dns.quad9.net", ("9.9.9.9", "149.112.112.112")),
     )
     _host_clean = str(host or "").strip().lower().rstrip(".")
 
@@ -38095,8 +38164,9 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                     "قابل راستی‌آزمایی نیست" % _host_clean)
         deadline = (time.monotonic()
                     + _EXTERNAL_PROBE_LEG_SECONDS + 2.0)
-        answers = []
-        for provider_host, pinned_ips in _public_record_providers:
+        answers = [None] * len(_public_record_providers)
+
+        def _ask(index, provider_host, pinned_ips):
             answer = {"provider": provider_host, "ips": [],
                       "nxdomain": False, "error": ""}
             try:
@@ -38120,7 +38190,24 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             except Exception as exc:
                 answer["error"] = str(exc).replace(
                     "; ", ", ")[:300]
-            answers.append(answer)
+            answers[index] = answer
+
+        _threads = [
+            threading.Thread(target=_ask, args=(i, h, ips),
+                             daemon=True)
+            for i, (h, ips) in enumerate(
+                _public_record_providers)]
+        for _t in _threads:
+            _t.start()
+        for _t in _threads:
+            _t.join(max(0.0, deadline - time.monotonic()) + 1.0)
+        for i, (provider_host, _ips) in enumerate(
+                _public_record_providers):
+            if answers[i] is None:
+                answers[i] = {
+                    "provider": provider_host, "ips": [],
+                    "nxdomain": False,
+                    "error": "external probe deadline exceeded"}
 
         def _describe(answer):
             if answer["error"]:
@@ -38134,12 +38221,28 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             return "%s answered %s" % (
                 answer["provider"], ",".join(answer["ips"]))
 
-        detail = (_describe(answers[0]) + " and "
-                  + _describe(answers[1]))
-        if answers[0]["nxdomain"] and answers[1]["nxdomain"]:
+        detail = " and ".join(_describe(a) for a in answers)
+        # Round 44 quorum: at least two providers must agree
+        # on the exact answer (NXDOMAIN, or the exact A+AAAA
+        # set). A third provider failing or disagreeing
+        # (propagation, one filtered egress path) no longer
+        # vetoes two agreeing fixed providers, and one
+        # provider alone still never mints a verdict.
+        _groups = {}
+        for _a in answers:
+            if _a["error"]:
+                continue
+            _key = (bool(_a["nxdomain"]), tuple(_a["ips"]))
+            _groups.setdefault(_key, []).append(_a)
+        _quorum = None
+        for _key, _members in _groups.items():
+            if len(_members) >= 2:
+                _quorum = _key
+                break
+        if _quorum is not None and _quorum[0]:
             return ("wrong",
-                    "public record for %s is NXDOMAIN at both "
-                    "cloudflare-dns.com and dns.google (%s), so "
+                    "public record for %s is NXDOMAIN at at "
+                    "least two fixed DoH providers (%s), so "
                     "customers cannot resolve this hostname and "
                     "this transport is not ready. Next step: "
                     "create the public A record %s -> %s (and no "
@@ -38148,12 +38251,11 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                     "for propagation. Secondary DNS stays empty"
                     % (_host_clean, detail, _host_clean,
                        proven_text))
-        if answers[0]["error"] or answers[1]["error"] \
-                or answers[0]["nxdomain"] != answers[1]["nxdomain"] \
-                or answers[0]["ips"] != answers[1]["ips"]:
+        if _quorum is None:
             return ("inconclusive",
                     "public A/AAAA record for %s could not be "
-                    "verified unanimously (%s), so external "
+                    "verified by a 2-of-3 provider quorum "
+                    "(%s), so external "
                     "verification stays inconclusive / از این "
                     "پنل قابل راستی‌آزمایی نیست and no "
                     "public-record address was dialled. Next "
@@ -38162,14 +38264,14 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                     "test from outside this host"
                     % (_host_clean, detail, _host_clean,
                        proven_text))
-        record = answers[0]["ips"]
+        record = list(_quorum[1])
         proven_set = set(proven_sorted)
         unproven = [ip for ip in record if ip not in proven_set]
         extra_aaaa = [ip for ip in unproven if ":" in ip]
         if record and not unproven:
             return ("ok",
                     "public A/AAAA record for %s verified via "
-                    "cloudflare-dns.com and dns.google on 443 "
+                    "at least two fixed DoH providers on 443 "
                     "(%s), exactly a subset of this gateway's "
                     "proven IP(s) %s with no extra AAAA, and "
                     "the direct proven-IP leg with SNI %s "
@@ -38180,7 +38282,7 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         if not record:
             return ("wrong",
                     "public record for %s has no A/AAAA address "
-                    "at either cloudflare-dns.com or dns.google "
+                    "at at least two fixed DoH providers "
                     "(%s), so customers cannot resolve this "
                     "hostname and this transport is not ready. "
                     "Next step: create the public A record "
@@ -39064,7 +39166,8 @@ def _record_gateway_report(conn, gateway, fields, now):
             "UPDATE gateways SET doh_running=0,dot_running=0,"
             "transports_available=0,doh_probe_ok=0,dot_probe_ok=0,"
             "probe_checked_at=0,probe_error='',firewall_ok=0,"
-            "firewall_error='',cert_not_after=NULL,"
+            "firewall_error='',transport_listeners_json='[]',"
+            "cert_not_after=NULL,"
             "acme_status=''," + _EXTERNAL_PROBE_RESET_SQL
             + " WHERE id=?", (gateway["id"],))
     if fields.get("transports"):
@@ -39112,6 +39215,7 @@ def _record_gateway_report(conn, gateway, fields, now):
             "doh_probe_ok=?,dot_probe_ok=?,probe_checked_at=?,"
             "probe_reported_at=?,"
             "probe_error=?,firewall_ok=?,firewall_error=?,"
+            "transport_listeners_json=?,"
             "doh_port=CASE WHEN ?>0 THEN ? ELSE doh_port END,"
             "dot_port=CASE WHEN ?>0 THEN ? ELSE dot_port END,"
             "cert_not_after=COALESCE(?,cert_not_after),"
@@ -39128,6 +39232,7 @@ def _record_gateway_report(conn, gateway, fields, now):
              t.get("probe_error", ""),
              1 if t.get("firewall_ok") else 0,
              t.get("firewall_error", ""),
+             json.dumps(t.get("listeners") or []),
              fields.get("doh_port") or 0, fields.get("doh_port") or 0,
              fields.get("dot_port") or 0, fields.get("dot_port") or 0,
              t["cert_not_after"], t["acme_status"], t["acme_status"],

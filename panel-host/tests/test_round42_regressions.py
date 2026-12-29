@@ -54,7 +54,8 @@ PROVEN6 = "2a01:4f8:1c1c::1"
 INTERNAL_IP = "10.10.34.35"
 WRONG_IP = "45.33.32.156"
 WRONG6 = "2606:4700:4700::1111"
-PINNED = ("1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4")
+PINNED = ("1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4",
+          "9.9.9.9", "149.112.112.112")
 
 
 def _wire_name(name):
@@ -90,7 +91,8 @@ class ProbeHarness:
         correct = {"A": [NODE_IP], "AAAA": []}
         self.providers = providers or {
             "cloudflare-dns.com": dict(correct),
-            "dns.google": dict(correct)}
+            "dns.google": dict(correct),
+            "dns.quad9.net": dict(correct)}
         self.failures = failures or {}
         self.resolve_host = resolve_host or (INTERNAL_IP,)
         self.calls = []
@@ -288,8 +290,8 @@ class PublicRecordProbeTest(unittest.TestCase):
         self.assertFalse(out["doh_inconclusive"], out)
         for error in (out["dot_error"], out["doh_error"]):
             self.assertIn("split-horizon", error)
-            self.assertIn("verified via cloudflare-dns.com "
-                          "and dns.google on 443", error)
+            self.assertIn("verified via at least two fixed "
+                          "DoH providers on 443", error)
             self.assertIn(NODE_IP, error)
             self.assertIn("Secondary DNS stays empty", error)
             self.assertNotIn("; ", error)
@@ -309,7 +311,8 @@ class PublicRecordProbeTest(unittest.TestCase):
             sorted(harness.provider_questions()),
             [("cloudflare-dns.com", 1),
              ("cloudflare-dns.com", 28),
-             ("dns.google", 1), ("dns.google", 28)])
+             ("dns.google", 1), ("dns.google", 28),
+             ("dns.quad9.net", 1), ("dns.quad9.net", 28)])
         self.assertIn("cloudflare-dns.com", harness.snis)
         self.assertIn("dns.google", harness.snis)
         for host, _path, headers in harness.requests:
@@ -438,22 +441,22 @@ class PublicRecordProbeTest(unittest.TestCase):
             self.assertFalse(out["doh_ok"], out)
             self.assertTrue(out["dot_inconclusive"], out)
             self.assertTrue(out["doh_inconclusive"], out)
-            self.assertIn("could not be verified unanimously",
+            self.assertIn("2-of-3 provider quorum",
                           out["dot_error"])
             self.assertNotIn("; ", out["dot_error"])
 
     def test_provider_failure_is_inconclusive(self):
         refused = ConnectionRefusedError(111, "refused")
-        # One provider unreachable (both pinned addresses).
+        # One provider unreachable: the other two form the
+        # round-44 quorum and the verdict still lands.
         harness = ProbeHarness(failures={
             ("8.8.8.8", 443): refused,
             ("8.8.4.4", 443): refused})
         out = harness.run()
-        self.assertFalse(out["dot_ok"], out)
-        self.assertTrue(out["dot_inconclusive"], out)
+        self.assertTrue(out["dot_ok"], out)
         self.assertIn("dns.google lookup failed",
                       out["dot_error"])
-        # Both providers unreachable.
+        # All providers unreachable.
         harness = ProbeHarness(failures={
             (ip, 443): refused for ip in PINNED})
         out = harness.run()

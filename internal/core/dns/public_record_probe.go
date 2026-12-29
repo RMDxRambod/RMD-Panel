@@ -54,9 +54,14 @@ type publicRecordProvider struct {
 	ips  []string // pinned anycast addresses, dialled on 443
 }
 
+// Round 44: three fixed providers with a 2-of-3 quorum. One
+// provider path failing on a shared host (filtered egress,
+// propagation) must not veto two agreeing providers forever;
+// one provider alone still never mints a verdict.
 var publicRecordProviders = []publicRecordProvider{
 	{host: "cloudflare-dns.com", ips: []string{"1.1.1.1", "1.0.0.1"}},
 	{host: "dns.google", ips: []string{"8.8.8.8", "8.8.4.4"}},
+	{host: "dns.quad9.net", ips: []string{"9.9.9.9", "149.112.112.112"}},
 }
 
 type publicRecordState int
@@ -174,26 +179,44 @@ func verifyPublicRecord(ctx context.Context, host string, provenIPs []string) pu
 		}(i, provider)
 	}
 	wg.Wait()
-	detail := answers[0].describe() + " and " + answers[1].describe()
+	var details []string
+	for _, a := range answers {
+		details = append(details, a.describe())
+	}
+	detail := strings.Join(details, " and ")
 	provenText := strings.Join(provenList, ",")
 
-	// Unanimous NXDOMAIN: customers cannot resolve the name at
-	// all. Definite not-ready, exact next step.
-	if answers[0].nxdomain && answers[1].nxdomain {
+	// Round 44 quorum: at least two providers agree on the
+	// exact answer (NXDOMAIN, or the exact A+AAAA set).
+	type quorumKey struct {
+		nxdomain bool
+		ips      string
+	}
+	groups := map[quorumKey][]publicRecordAnswer{}
+	for _, a := range answers {
+		if a.err != nil {
+			continue
+		}
+		key := quorumKey{a.nxdomain, strings.Join(a.ips, ",")}
+		groups[key] = append(groups[key], a)
+	}
+	var quorum *publicRecordAnswer
+	for _, members := range groups {
+		if len(members) >= 2 {
+			m := members[0]
+			quorum = &m
+			break
+		}
+	}
+	if quorum != nil && quorum.nxdomain {
 		return publicRecordVerdict{state: publicRecordWrong,
-			msg: fmt.Sprintf("public record for %s is NXDOMAIN at both cloudflare-dns.com and dns.google (%s), so customers cannot resolve this hostname and this transport is not ready. Next step: create the public A record %s -> %s (and no AAAA record unless it is also a proven address of this same gateway), then wait for propagation. Secondary DNS stays empty", host, detail, host, provenText)}
+			msg: fmt.Sprintf("public record for %s is NXDOMAIN at at least two fixed DoH providers (%s), so customers cannot resolve this hostname and this transport is not ready. Next step: create the public A record %s -> %s (and no AAAA record unless it is also a proven address of this same gateway), then wait for propagation. Secondary DNS stays empty", host, detail, host, provenText)}
 	}
-	// Any failure or disagreement: inconclusive. One provider
-	// alone never mints ok, and a lone wrong/NXDOMAIN answer
-	// never mints a definite failure (propagation, filtering).
-	if answers[0].err != nil || answers[1].err != nil ||
-		answers[0].nxdomain != answers[1].nxdomain ||
-		!equalStringSets(answers[0].ips, answers[1].ips) {
+	if quorum == nil {
 		return publicRecordVerdict{state: publicRecordInconclusive,
-			msg: fmt.Sprintf("public A/AAAA record for %s could not be verified unanimously (%s), so external verification stays inconclusive / از این پنل قابل راستی‌آزمایی نیست and no public-record address was dialled. Next step: check the public A/AAAA record for %s points only at this gateway (%s) and test from outside this host", host, detail, host, provenText)}
+			msg: fmt.Sprintf("public A/AAAA record for %s could not be verified by a 2-of-3 provider quorum (%s), so external verification stays inconclusive / از این پنل قابل راستی‌آزمایی نیست and no public-record address was dialled. Next step: check the public A/AAAA record for %s points only at this gateway (%s) and test from outside this host", host, detail, host, provenText)}
 	}
-	// Both providers agree on the exact set.
-	record := answers[0].ips
+	record := quorum.ips
 	var unproven, extraAAAA []string
 	for _, ip := range record {
 		if !proven[ip] {
@@ -204,7 +227,7 @@ func verifyPublicRecord(ctx context.Context, host string, provenIPs []string) pu
 		}
 	}
 	if len(record) > 0 && len(unproven) == 0 {
-		recordOnly := fmt.Sprintf("public A/AAAA record for %s verified via cloudflare-dns.com and dns.google on 443 (%s), exactly a subset of this gateway's proven IP(s) %s with no extra AAAA", host, detail, provenText)
+		recordOnly := fmt.Sprintf("public A/AAAA record for %s verified via at least two fixed DoH providers on 443 (%s), exactly a subset of this gateway's proven IP(s) %s with no extra AAAA", host, detail, provenText)
 		return publicRecordVerdict{state: publicRecordOK, detail: recordOnly,
 			msg: fmt.Sprintf("%s, and the direct proven-IP leg with SNI %s succeeded, so this transport is externally verified. Secondary DNS stays empty", recordOnly, host)}
 	}
@@ -214,7 +237,7 @@ func verifyPublicRecord(ctx context.Context, host string, provenIPs []string) pu
 	}
 	if len(record) == 0 {
 		return publicRecordVerdict{state: publicRecordWrong,
-			msg: fmt.Sprintf("public record for %s has no A/AAAA address at either cloudflare-dns.com or dns.google (%s), so customers cannot resolve this hostname and this transport is not ready. Next step: create the public A record %s -> %s (and no AAAA record unless it is also a proven address of this same gateway). Secondary DNS stays empty", host, detail, host, provenText)}
+			msg: fmt.Sprintf("public record for %s has no A/AAAA address at at least two fixed DoH providers (%s), so customers cannot resolve this hostname and this transport is not ready. Next step: create the public A record %s -> %s (and no AAAA record unless it is also a proven address of this same gateway). Secondary DNS stays empty", host, detail, host, provenText)}
 	}
 	return publicRecordVerdict{state: publicRecordWrong,
 		msg: fmt.Sprintf("public A/AAAA record for %s points at %s (%s), which is not a proven IP of this gateway (proven: %s)%s, so customers resolving the public record do not reach this node and this transport is not ready, and no public-record address was dialled. Next step: fix the public record so %s resolves only to %s and remove any other A/AAAA record. Secondary DNS stays empty", host, strings.Join(unproven, ","), detail, provenText, extra, host, provenText)}

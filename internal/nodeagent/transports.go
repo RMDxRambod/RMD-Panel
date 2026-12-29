@@ -353,7 +353,7 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 		// written from the PERSISTED desired state only, so it
 		// cannot re-open a transport an admin switched off,
 		// and no want/error state is touched.
-		if time.Since(a.firewallReqAt) > time.Minute && a.requestFirewallHelper() {
+		if time.Since(a.firewallReqAt) > 2*time.Minute && a.requestFirewallHelper() {
 			a.firewallReqAt = time.Now()
 		}
 		return
@@ -1039,7 +1039,7 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 			// re-asks the root helper (throttled), even when
 			// no transports directive arrives to do it.
 			if !fw.OK && (rep.DoHEnabled || rep.DoTEnabled) &&
-				time.Since(a.firewallReqAt) > time.Minute &&
+				time.Since(a.firewallReqAt) > 2*time.Minute &&
 				a.requestFirewallHelper() {
 				a.firewallReqAt = time.Now()
 			}

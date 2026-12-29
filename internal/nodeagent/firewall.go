@@ -732,7 +732,7 @@ func (a *Agent) persistTransportsDesired(dohOn, dotOn bool) {
 	// a swallowed write error used to suppress retry silently.
 	retryAfter := 10 * time.Minute
 	if st := a.cfg.loadFirewallStatus(); !st.OK && st.CheckedAt > 0 {
-		retryAfter = time.Minute
+		retryAfter = 2 * time.Minute
 	}
 	if (dohOn || dotOn) &&
 		(changed || time.Since(a.firewallReqAt) > retryAfter) {

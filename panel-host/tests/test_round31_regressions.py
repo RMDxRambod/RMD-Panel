@@ -245,7 +245,8 @@ class SplitHorizonProbeTest(unittest.TestCase):
                                      (NODE_IP, 8443)])
         self.assertTrue(all(
             port == 443 and ip in ("1.1.1.1", "1.0.0.1",
-                                   "8.8.8.8", "8.8.4.4")
+                                   "8.8.8.8", "8.8.4.4",
+                                   "9.9.9.9", "149.112.112.112")
             for ip, port in dials[2:]), dials)
         self.assertTrue(out["dot_inconclusive"], out)
         self.assertTrue(out["doh_inconclusive"], out)
@@ -255,7 +256,7 @@ class SplitHorizonProbeTest(unittest.TestCase):
                          "%s:8443" % HOSTNAME)
         self.assertIn("split-horizon", out["dot_error"])
         self.assertIn("split-horizon", out["doh_error"])
-        self.assertIn("could not be verified unanimously",
+        self.assertIn("2-of-3 provider quorum",
                       out["dot_error"])
 
 
