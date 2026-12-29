@@ -129,6 +129,42 @@ func (c *Checker) operationActiveRaw(now time.Time) (operationState, []byte, boo
 	return op, raw, active
 }
 
+// orphanUpdateRequestName is where a quarantined orphan
+// request lands (round 46): kept for diagnosis, never
+// watched by the helper .path unit, one copy only.
+const orphanUpdateRequestName = updateRequestName + ".orphan"
+
+// quarantineStaleUpdateRequestLocked moves a stale request
+// file aside (caller holds the operation lock). Only a
+// request older than claimWindow with the helper service
+// not running qualifies: a fresh request may be about to
+// be claimed, and a running helper may claim a queued one
+// late legitimately. Returns true when the request path
+// is now clear.
+func (c *Checker) quarantineStaleUpdateRequestLocked(now time.Time) bool {
+	reqPath := filepath.Join(c.installDir(), updateRequestName)
+	info, err := os.Stat(reqPath)
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	if now.Sub(info.ModTime()) < claimWindow ||
+		c.helperServiceRunning() {
+		return false
+	}
+	quarantine := filepath.Join(c.installDir(),
+		orphanUpdateRequestName)
+	_ = os.Remove(quarantine)
+	if err := os.Rename(reqPath, quarantine); err != nil {
+		// Quarantine is best-effort evidence; clearing the
+		// wedged request is the point.
+		if rerr := os.Remove(reqPath); rerr != nil {
+			return false
+		}
+	}
+	_ = syncDir(c.installDir())
+	return true
+}
+
 // operationActiveRawLocked is operationActiveRaw under the guard
 // lock: expiring/clearing a stale record and a concurrent
 // acquire cannot interleave.
@@ -136,6 +172,20 @@ func (c *Checker) operationActiveRawLocked(now time.Time) (operationState, []byt
 	var op operationState
 	raw, err := readStateFileBounded(c.operationPath(), 64<<10)
 	if err != nil {
+		if os.IsNotExist(err) {
+			// Round 46: an ORPHAN request -- no operation
+			// record at all, older than claimWindow --
+			// wedged every later Apply at 409 forever
+			// (acquire succeeded, writeUpdateRequest
+			// refused the leftover, release, repeat).
+			// The operation that wrote it is gone (guard
+			// cleared/expired, daemon restarted, helper
+			// never claimed it), so quarantine it under
+			// the operation lock and let Apply proceed.
+			// A fresh orphan is left alone: the helper
+			// may still claim it.
+			c.quarantineStaleUpdateRequestLocked(now)
+		}
 		return op, nil, false
 	}
 	// Round 16: a guard stamped far in the future (clock jump,

@@ -23,8 +23,10 @@ import (
 // record, explicitly NOT a successful external dial. A
 // unanimously wrong record is definite not-ready; an
 // unverifiable record leaves the leg plain inconclusive.
-// Definite legs (healthy control + refusing node, TLS/cert
-// answers) never consult the record and never rescue.
+// Definite legs (TLS/cert answers) never consult the record
+// and never rescue. Healthy control + refusing node was
+// definite here; round 46 rescues it on a verified record
+// only (see the amended test below).
 
 func TestRound43ControlFailedRecordVerifiedOKInconclusive(t *testing.T) {
 	r34Lookup(t, func(string) []net.IP {
@@ -144,9 +146,12 @@ func TestRound43InconclusiveUnverifiableRecordStaysPlainInconclusive(t *testing.
 }
 
 func TestRound43DefiniteLegNeverRescuedByRecord(t *testing.T) {
-	// Healthy same-port control + refusing node (round 36):
-	// definite network not-ready, record not even consulted,
-	// even though the record itself is correct.
+	// Healthy same-port control + refusing node: round 36
+	// definite, AMENDED round 46 -- the leg now enters the
+	// public-record rescue, and a verified record lifts it
+	// to ok+inconclusive with the explicit warning (never
+	// externally verified). Unverifiable/wrong records keep
+	// it definite; see round46 tests.
 	r34Lookup(t, func(string) []net.IP {
 		return []net.IP{net.ParseIP(r34NodeIP)}
 	})
@@ -155,14 +160,21 @@ func TestRound43DefiniteLegNeverRescuedByRecord(t *testing.T) {
 		publicRecordAnswer{ips: []string{r34NodeIP}})
 	p := ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 853, 0, r34NodeIP)
-	if p.DoTOK || p.DoTInconclusive || !p.DoTNetworkFailure {
-		t.Fatalf("definite leg rescued by record: %+v", p)
+	if !p.DoTOK || !p.DoTInconclusive || p.DoTNetworkFailure {
+		t.Fatalf("verified-record rescue wrong: %+v", p)
 	}
-	if calls.Load() != 0 {
-		t.Fatalf("public record consulted %d times for a definite leg", calls.Load())
+	if calls.Load() == 0 {
+		t.Fatal("public record not consulted for rescue leg")
 	}
-	if !strings.Contains(p.Error, "not ready for customers") {
-		t.Fatalf("definite diagnosis missing: %q", p.Error)
+	for _, want := range []string{
+		"not ready for customers",
+		"NOT a successful external dial",
+		"NOT externally verified from this panel",
+		"Secondary DNS stays empty",
+	} {
+		if !strings.Contains(p.Error, want) {
+			t.Fatalf("rescue diagnosis %q missing %q", p.Error, want)
+		}
 	}
 }
 

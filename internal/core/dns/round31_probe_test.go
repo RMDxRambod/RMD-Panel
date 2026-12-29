@@ -83,6 +83,10 @@ func TestRound31ExternalFallbackNodeLegsOnly(t *testing.T) {
 		},
 		func(ctx context.Context, host string, port int) error { return nil },
 	)
+	// Round 46: healthy-control leg enters the record
+	// rescue; stub the record unverifiable so the round-36
+	// definite verdict is what is asserted (no live lookup).
+	stubPublicRecordFail(t)
 	p := ProbeTransportsExternalWithFallback(context.Background(),
 		"dns.my-dns.cc.cd", 853, 0, "206.1.98.26")
 	if !nodeFallback {
@@ -91,8 +95,9 @@ func TestRound31ExternalFallbackNodeLegsOnly(t *testing.T) {
 	if controlFallback {
 		t.Fatal("control leg carried the node fallback")
 	}
-	// Round 36: node dial failure + healthy control is a
-	// definite network-class not-ready, not inconclusive.
+	// Round 36 (+46 unverifiable record): node dial failure
+	// + healthy control is a definite network-class
+	// not-ready, not inconclusive.
 	if p.DoTOK || !p.DoTNetworkFailure || p.DoTInconclusive {
 		t.Fatalf("probe = %+v, want definite network not-ready", p)
 	}

@@ -1343,7 +1343,13 @@ type deliveryResolver struct {
 	gateways map[string]*database.Gateway
 	nodes    map[string]*database.LogicalNode
 	// modes: reseller id -> node mode (owner filter, round 18).
-	modes    map[string]string
+	modes map[string]string
+	// allowed: reseller id -> explicitly assigned node ids
+	// (AllowedNodeIDs, round 46 API parity with web/miniapp
+	// secondary_dns.go): a sub-reseller client on a shared
+	// parent/admin node gets that node's Primary in API
+	// v1/v2 too, whatever the mode/owner shape.
+	allowed  map[string]map[string]bool
 	fallback string // master public IP; master-owned/no-node only
 }
 
@@ -1352,6 +1358,7 @@ func (a *API) newDeliveryResolver() *deliveryResolver {
 		gateways: map[string]*database.Gateway{},
 		nodes:    map[string]*database.LogicalNode{},
 		modes:    map[string]string{},
+		allowed:  map[string]map[string]bool{},
 	}
 	if a.settings != nil {
 		r.fallback, _ = a.settings.Endpoint()
@@ -1370,6 +1377,11 @@ func (a *API) newDeliveryResolver() *deliveryResolver {
 		if resellers, err := a.db.ListResellers(); err == nil {
 			for i := range resellers {
 				r.modes[resellers[i].ID] = database.NormalizeNodeMode(resellers[i].NodeMode)
+				set := map[string]bool{}
+				for _, id := range resellers[i].AllowedNodeIDs {
+					set[id] = true
+				}
+				r.allowed[resellers[i].ID] = set
 			}
 		}
 	}
@@ -1399,7 +1411,12 @@ func (r *deliveryResolver) pair(c *database.Client) (string, string) {
 			g.ApprovalStatus != database.GatewayApproved {
 			return "", ""
 		}
-		if c.OwnerResellerID != "" {
+		// Round 46 (web/miniapp parity): an explicit admin
+		// assignment (AllowedNodeIDs) shares the node
+		// whatever the mode/owner -- a sub-reseller's client
+		// on the shared parent/admin node must get its
+		// Primary here too. Secondary stays empty below.
+		if c.OwnerResellerID != "" && !r.allowed[c.OwnerResellerID][node.ID] {
 			switch r.modes[c.OwnerResellerID] {
 			case database.NodeModeOwn:
 				if g.OwnerResellerID != c.OwnerResellerID {

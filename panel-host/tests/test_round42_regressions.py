@@ -57,7 +57,8 @@ WRONG6 = "2606:4700:4700::1111"
 PINNED = ("1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4",
           "9.9.9.9", "149.112.112.112",
           "94.140.14.140", "94.140.14.141",
-          "208.67.222.222", "208.67.220.220")
+          # Round 46: doh.opendns.com's real DoH address.
+          "146.112.41.2")
 
 
 def _wire_name(name):
@@ -101,6 +102,8 @@ class ProbeHarness:
         self.resolve_host = resolve_host or (INTERNAL_IP,)
         self.provider_resolve = provider_resolve or {}
         self.calls = []
+        self.connect_timeouts = []  # (address, timeout)
+        self.resolve_calls = []
         self.snis = []
         self.requests = []  # (host, path, headers)
 
@@ -151,6 +154,7 @@ class ProbeHarness:
         harness = self
 
         def fake_getaddrinfo(name, *args, **kw):
+            harness.resolve_calls.append(name)
             ips = {
                 HOSTNAME: harness.resolve_host,
                 "dns.google": ("8.8.4.4",),
@@ -158,7 +162,7 @@ class ProbeHarness:
                 "dns.quad9.net": ("9.9.9.9",),
                 "unfiltered.adguard-dns.com":
                     ("94.140.14.140",),
-                "doh.opendns.com": ("208.67.222.222",),
+                "doh.opendns.com": ("146.112.41.2",),
                 **harness.provider_resolve,
             }[name]
             return [(socket.AF_INET6 if ":" in ip
@@ -181,6 +185,7 @@ class ProbeHarness:
 
         def fake_connect(address, timeout=None):
             harness.calls.append(address)
+            harness.connect_timeouts.append((address, timeout))
             exc = harness.failures.get(address)
             if exc is not None:
                 raise exc
@@ -493,18 +498,22 @@ class PublicRecordProbeTest(unittest.TestCase):
                             (tamper, out))
 
     def test_no_public_check_when_direct_leg_fails(self):
-        # Round 43: the DoT leg is definite (healthy control),
-        # so it earns no public-record upgrade; the DoH leg
-        # on 8443 is inconclusive (no same-port control), so
-        # the shared public-record check runs for it alone.
+        # Round 46 (was round 43 definite): a panel-to-node
+        # DoT failure with a healthy control now enters the
+        # public-record rescue too; a quorum-verified record
+        # makes it ok AND inconclusive with the explicit
+        # warning, never a claimed outside dial.
         refused = ConnectionRefusedError(111, "refused")
         harness = ProbeHarness(failures={
             (NODE_IP, 853): refused, (NODE_IP, 8443): refused})
         out = harness.run()
-        self.assertFalse(out["dot_ok"], out)
-        self.assertFalse(out["dot_inconclusive"], out)
+        self.assertTrue(out["dot_ok"], out)
+        self.assertTrue(out["dot_inconclusive"], out)
         self.assertTrue(out["doh_ok"], out)
         self.assertTrue(out["doh_inconclusive"], out)
+        self.assertIn("panel-to-node", out["dot_error"])
+        self.assertIn("not on a successful outside dial",
+                      out["dot_error"])
         self.assertNotEqual(harness.provider_questions(), [])
 
     def test_no_public_check_without_split_horizon(self):

@@ -71,7 +71,7 @@ class PublicRecordQuorumTest(unittest.TestCase):
                                          "refused")
         for ip in ("1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4",
                    "94.140.14.140", "94.140.14.141",
-                   "208.67.222.222", "208.67.220.220"):
+                   "146.112.41.2"):
             failures[(ip, 443)] = refused
         out = ProbeHarness(failures=failures).run()
         self.assertFalse(out["dot_ok"], out)

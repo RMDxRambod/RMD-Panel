@@ -249,8 +249,7 @@ class SplitHorizonProbeTest(unittest.TestCase):
                                    "9.9.9.9", "149.112.112.112",
                                    "94.140.14.140",
                                    "94.140.14.141",
-                                   "208.67.222.222",
-                                   "208.67.220.220")
+                                   "146.112.41.2")
             for ip, port in dials[2:]), dials)
         self.assertTrue(out["dot_inconclusive"], out)
         self.assertTrue(out["doh_inconclusive"], out)

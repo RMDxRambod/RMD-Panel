@@ -591,8 +591,22 @@ func (c *Checker) writeUpdateRequest(action, tag string) error {
 	// previous operation's request was never claimed and its
 	// guard already recovered/expired, or the helper is about
 	// to claim it — refuse rather than overwrite a live request.
+	// Round 46: a leftover OLDER than claimWindow with the
+	// helper not running is an orphan, not a live request:
+	// quarantine it under the operation lock instead of
+	// refusing every Apply with 409 forever. (The acquire
+	// path already quarantines an orphan with no operation
+	// record; this covers one that aged/appeared between
+	// acquire and write.)
 	if _, err := os.Stat(path); err == nil {
-		return ErrInProgress
+		cleared := false
+		_ = c.withOperationLock(func() error {
+			cleared = c.quarantineStaleUpdateRequestLocked(time.Now())
+			return nil
+		})
+		if !cleared {
+			return ErrInProgress
+		}
 	}
 	raw, err := json.Marshal(map[string]any{
 		"action": action, "tag": tag,

@@ -488,13 +488,33 @@ func isSplitHorizonProbeError(err error) bool {
 }
 
 // isInternalDeadlineProbeError: OUR leg/caller deadline expired.
-// It says nothing about the node or panel egress, so it never
-// creates an inconclusive verdict (definite, network-class for
-// hysteresis). A socket-level timeout against the peer is a
-// transport failure instead (see isTransportProbeError).
+// It says nothing about the node or panel egress. Round 46:
+// a PURE deadline (isPureDeadlineProbeError -- every
+// candidate hung, nothing answered) is inconclusive and
+// rescue-eligible in the external verdict; a cancellation
+// stays definite. Network-class for hysteresis either way.
+// A socket-level timeout against the peer is a transport
+// failure instead (see isTransportProbeError).
 func isInternalDeadlineProbeError(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, context.Canceled)
+}
+
+// isPureDeadlineProbeError (round 46): the leg/control
+// failure is ONLY our deadline expiring -- a hung candidate
+// that never answered, with no definite answer folded in
+// (aggregateProbeErr ranks a deadline below every real
+// answer, so a pure-deadline leg means every candidate
+// hung). Live, that read definite not-ready forever on a
+// node check-host could connect to: the panel's own budget
+// expiring proves nothing about the node, so it is
+// inconclusive and public-record-rescue eligible, exactly
+// like a control failure. A caller cancellation is NOT a
+// pure deadline and stays definite.
+func isPureDeadlineProbeError(err error) bool {
+	return err != nil &&
+		errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, context.Canceled)
 }
 
 // isLocalEgressBlockProbeError: the panel host itself refused
@@ -1006,14 +1026,19 @@ type externalLegVerdict struct {
 
 // controlCannotVerify reports whether a control-leg failure
 // proves this panel cannot verify: transport failure, resolver
-// failure/tainted answer, or a local egress block. A control
-// that connected and answered with a definite TLS/HTTP error --
-// or only hit our internal deadline -- proves nothing
-// inconclusive.
+// failure/tainted answer, a local egress block, or (round 46)
+// a pure deadline -- the control candidate hung and never
+// answered, so panel egress on that port is unproven either
+// way and the leg is inconclusive/rescue-eligible. A control
+// that connected and answered with a definite TLS/HTTP error,
+// or was cancelled, proves nothing inconclusive.
 func controlCannotVerify(cerr error) bool {
-	return cerr != nil && !isInternalDeadlineProbeError(cerr) &&
-		(isTransportProbeError(cerr) || isResolveProbeError(cerr) ||
-			isLocalEgressBlockProbeError(cerr))
+	if cerr == nil || errors.Is(cerr, context.Canceled) {
+		return false
+	}
+	return isPureDeadlineProbeError(cerr) ||
+		isTransportProbeError(cerr) || isResolveProbeError(cerr) ||
+		isLocalEgressBlockProbeError(cerr)
 }
 
 // runExternalLeg records one node leg's verdict (round 34
@@ -1026,14 +1051,21 @@ func controlCannotVerify(cerr error) bool {
 // verified fallback, a local egress block, a custom-port
 // transport failure, and a control transport/resolve failure.
 // Definite answers stay definite: TLS/certificate,
-// invalid/HTTP/DNS answers, the internal leg deadline, a
+// invalid/HTTP/DNS answers, a caller cancellation, a
 // gaierror with no fallback, a
-// reserved/documentation/transition refusal, a control that
-// answered with a definite error, and (round 36) a node
-// transport failure with a fully healthy same-port control:
-// the panel proved its egress on that port, so the refusing
-// node path is not-ready, not inconclusive -- the old shape
-// advertised a refused 8443 as ready DoH.
+// reserved/documentation/transition refusal, and a control
+// that answered with a definite error. Round 46 amends two
+// shapes that wedged a healthy node (check-host connected
+// on 853/8443, panel never ready): a PURE leg/control
+// deadline (hung candidate, nothing answered) is
+// inconclusive and rescue-eligible, and a standard-port
+// node refused/timeout beside a fully healthy same-port
+// control (round 36 definite) now enters the public-record
+// rescue -- verified record: ok+inconclusive with the
+// explicit warning; wrong record: definite; unverifiable
+// record: the round-36 definite not-ready stands, so a
+// refused port is still never advertised ready on the
+// node's internal probe alone.
 func runExternalLeg(leg func(func(context.Context) error) error,
 	label, host string, port int, standard, fallbackAllowed bool, fallbackIP string,
 	fn func(context.Context, string, int) error,
@@ -1111,6 +1143,11 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 		msg:     fmt.Sprintf("external %s %s:%d%s: %v", label, host, port, via, err),
 		network: isNetworkProbeFailure(err),
 	}
+	// Round 46: a definite leg that may still be rescued by
+	// a verified public record (healthy control + node
+	// refused/timeout). Only a verified record lifts it, to
+	// ok+inconclusive; anything else keeps it definite.
+	rescueDefinite := false
 	if note != "" && !strings.Contains(v.msg, note) {
 		v.msg += " (" + note + ")"
 	}
@@ -1126,8 +1163,17 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 		v.inconclusive = true
 		v.network = true
 		v.msg += fmt.Sprintf(" (local egress block on this panel host, external %s verification inconclusive / از این پنل قابل راستی‌آزمایی نیست)", label)
+	case isPureDeadlineProbeError(err):
+		// Round 46: pure deadline from a hung candidate --
+		// nothing answered, so this panel cannot verify
+		// from here. Inconclusive and rescue-eligible
+		// below; no control leg (it would hang the same
+		// way and prove no more).
+		v.inconclusive = true
+		v.network = true
+		v.msg += fmt.Sprintf(" (probe deadline expired with no answer from any candidate, external %s verification inconclusive / از این پنل قابل راستی‌آزمایی نیست)", label)
 	case isInternalDeadlineProbeError(err):
-		// Our own deadline: definite, never inconclusive.
+		// Caller cancellation: definite, never inconclusive.
 		v.network = true
 	case !isTransportProbeError(err):
 		// Definite answer (TLS/cert, invalid/HTTP/DNS,
@@ -1157,15 +1203,27 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 			// a definite, network-class not-ready. The
 			// diagnosis still names the panel-to-node
 			// possibility and the exact next steps, and
-			// hysteresis absorbs a transient.
+			// hysteresis absorbs a transient. Round 46:
+			// this definite verdict now enters the
+			// public-record rescue below (rescueDefinite):
+			// a verified record lifts it to
+			// ok+inconclusive with the explicit warning
+			// (panel-to-node filtering beside a healthy
+			// node/record must not wedge ready forever),
+			// a wrong record stays definite, and an
+			// unverifiable record leaves this definite
+			// not-ready exactly as round 36 left it.
+			rescueDefinite = true
 			v.msg += fmt.Sprintf(" (control %s probe on TCP %d succeeded but the panel-to-node path to %s:%d did not answer, so this transport is not ready for customers: the node listener is down, or a node/provider firewall refuses TCP %d, or this panel's egress to this node is filtered. Next steps: test TCP %d from outside this host, check the node listener and node/provider firewall rules for TCP %d, and check firewall rules for this panel host's egress IP)", label, port, host, port, port, port, port)
 		case controlCannotVerify(cerr):
 			v.inconclusive = true
 			v.msg += fmt.Sprintf(" (control %s probe also failed: %v, panel outbound TCP %d appears blocked, external %s verification inconclusive / از این پنل قابل راستی‌آزمایی نیست)", label, cerr, port, label)
 		default:
-			// Control answered with a definite error (or hit
-			// only our deadline): panel egress TCP is proven
-			// and the node leg failure stands as definite.
+			// Control answered with a definite error (or was
+			// cancelled): panel egress TCP is proven and
+			// the node leg failure stands as definite. A
+			// pure control deadline is inconclusive above
+			// (round 46), never here.
 			v.msg += fmt.Sprintf(" (control %s probe on TCP %d answered with a definite error: %v)", label, port, cerr)
 		}
 	}
@@ -1189,19 +1247,26 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 	// not-ready (customers resolving it do not reach this
 	// node, whatever the panel can dial); a record that
 	// cannot be verified unanimously leaves the leg plain
-	// inconclusive (ok=false), exactly as before. Definite
-	// legs never reach this: a healthy control plus a
-	// refusing node (round 36), a TLS/cert/HTTP/DNS answer, a
-	// resolver failure and our own deadline stay definite
-	// and the record is not even consulted.
-	if v.inconclusive && verifyPublic != nil {
+	// inconclusive (ok=false), exactly as before. Round 46:
+	// a healthy control plus a refusing/timing-out node
+	// (round 36 definite) and a pure leg/control deadline
+	// DO reach this rescue; only a verified record lifts
+	// them (to ok+inconclusive), a wrong record is
+	// definite, and an unverifiable record leaves the
+	// healthy-control leg definite not-ready. A
+	// TLS/cert/HTTP/DNS answer, a resolver failure and a
+	// cancellation stay definite and the record is not
+	// consulted for them.
+	if (v.inconclusive || rescueDefinite) && verifyPublic != nil {
 		verdict := verifyPublic()
 		switch verdict.state {
 		case publicRecordOK:
 			v.ok = true
 			v.network = false
-			// inconclusive stays true on purpose: ok here
+			// inconclusive stays/becomes true on purpose
+			// (round 46 rescueDefinite included): ok here
 			// must never read as externally verified.
+			v.inconclusive = true
 			v.msg += fmt.Sprintf(" (%s, but this panel could not dial TCP %d to the node itself, so this is NOT a successful external dial and this transport is NOT externally verified from this panel / از این پنل قابل راستی‌آزمایی نیست: readiness rests on the node's fresh internal probe plus this verified public record, with this explicit warning. Secondary DNS stays empty)",
 				verdict.detail, port)
 		case publicRecordWrong:
@@ -1211,6 +1276,14 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 			v.msg += " (" + verdict.msg + ")"
 		default:
 			v.msg += " (" + verdict.msg + ")"
+			if rescueDefinite {
+				// Round 46: record unverifiable beside a
+				// healthy control -- not-ready stands
+				// definite (round 36), never inconclusive
+				// ready on the internal probe alone.
+				v.ok, v.inconclusive = false, false
+				v.msg += " (public record unverifiable, so this transport stays not ready)"
+			}
 		}
 	}
 	return finish(v)

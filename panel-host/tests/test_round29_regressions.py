@@ -117,19 +117,24 @@ class ProbeUnitTest(unittest.TestCase):
         self.assertNotIn(("1.1.1.1", 8443), calls)
 
     def test_deadline_never_inconclusive(self):
+        # Round 46: a pure leg/control deadline from a hung
+        # candidate (SYN-drop egress filter) is inconclusive
+        # and rescue-eligible; without a proven IP the rescue
+        # cannot mint ready, so ok stays False.
         deadline = OSError("external probe deadline exceeded")
         out, _calls = self._probe({"8.8.8.8": deadline})
-        self.assertFalse(out["dot_inconclusive"], out)
-        self.assertFalse(out["doh_inconclusive"], out)
-        # ...but it is a network-class failure for hysteresis.
+        self.assertTrue(out["dot_inconclusive"], out)
+        self.assertTrue(out["doh_inconclusive"], out)
+        self.assertFalse(out["dot_ok"], out)
+        self.assertFalse(out["doh_ok"], out)
         self.assertTrue(out["dot_network"])
-        # Control hitting only the deadline proves nothing.
         refused = ConnectionRefusedError(111, "refused")
         out, _calls = self._probe(
             {"8.8.8.8": refused, "8.8.4.4": deadline,
              "1.1.1.1": deadline})
-        self.assertFalse(out["dot_inconclusive"], out)
+        self.assertTrue(out["dot_inconclusive"], out)
         self.assertTrue(out["doh_inconclusive"], out)
+        self.assertFalse(out["dot_ok"], out)
 
     def test_definite_error_wins_aggregation_any_order(self):
         refused = ConnectionRefusedError(111, "refused")

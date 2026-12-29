@@ -8482,25 +8482,64 @@ def _sales_periodic(app, conn, transport=None):
     return sent
 
 
+# Round 46: a failed update CHECK or a busy update lock must
+# not consume the whole 6-hour auto-update quota -- one
+# transient GitHub/host failure used to hide a real update
+# for 6 hours. Those outcomes retry after a short backoff;
+# a successful check (update or not) and a real apply
+# attempt still consume the 6-hour slot.
+_AUTO_UPDATE_INTERVAL_SECONDS = 6 * 3600
+_AUTO_UPDATE_RETRY_SECONDS = 900
+
+
 def process_auto_update(app, conn, opener=None):
     """Install the official update when auto_update_enabled is on.
 
     Throttled to one attempt per 6 hours (the update check itself is
     cached the same way); apply_panel_update verifies the checksum
     and rolls back on failure. Returns True when an update ran.
+    Round 46: check-failed / busy outcomes only take the short
+    retry backoff above, never the full 6-hour slot.
     """
     if not get_bool_setting(conn, "auto_update_enabled", False):
         return False
     last = get_setting(conn, "auto_update_last_attempt_at", "")
-    if last.isdigit() and app.now() - int(last) < 6 * 3600:
+    if last.isdigit() and app.now() - int(last) < \
+            _AUTO_UPDATE_INTERVAL_SECONDS:
         return False
+    # Tentative claim (cross-worker throttle while the check /
+    # apply runs); adjusted below when the outcome turns out
+    # to be check-failed or busy.
     set_setting(conn, "auto_update_last_attempt_at", app.now())
     conn.commit()
-    status = panel_update_status(app, conn, opener=opener,
-                                 inline_refresh=True)
+
+    def _short_backoff():
+        set_setting(
+            conn, "auto_update_last_attempt_at",
+            app.now() - _AUTO_UPDATE_INTERVAL_SECONDS
+            + _AUTO_UPDATE_RETRY_SECONDS)
+        conn.commit()
+
+    try:
+        status = panel_update_status(app, conn, opener=opener,
+                                     inline_refresh=True)
+    except Exception:
+        _short_backoff()
+        raise
     if not status.get("available"):
+        if status.get("check_failed"):
+            _short_backoff()
         return False
+    # A cached available update still applies even when the
+    # latest check failed; that is a real apply attempt and
+    # takes the full slot (busy excepted, below).
     ok, message = apply_panel_update(app, conn, opener=opener)
+    if not ok and ("در حال انجام است" in str(message)
+                   or "already running" in str(message)):
+        # Another update/rollback holds the lock: this attempt
+        # never ran, so it must not eat the 6-hour slot.
+        _short_backoff()
+        return False
     set_setting(conn, "auto_update_last_result",
                 ("pending: " if ok else "failed: ")
                 + message[:300])
@@ -17670,7 +17709,7 @@ def handle_dashboard(app, req, conn):
                 " آخرین خطا: %s" % _err if _err else "")
             + " برای تلاش دوباره به صفحهٔ آپدیت بروید."))
     _remember_probe_host(app, conn, getattr(req, "host", ""))
-    _pending = _pending_health_journal(app)
+    _pending = _pending_health_banner_journal(app)
     if _pending and _is_admin_role(req):
         # An installed update is still proving health: keep
         # the automatic restart watcher alive from here too
@@ -22367,7 +22406,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.98"
+PANEL_VERSION = "1.0.99"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22411,7 +22450,8 @@ class _UpdateDownloadError(OSError):
     """Structured update download failure carrying exact diagnostics."""
 
     def __init__(self, message, cause=None, received=0, total=None,
-                 attempts=0, url="", sha_mismatch=False):
+                 attempts=0, url="", sha_mismatch=False,
+                 download_deadline=False):
         super().__init__(message)
         self.cause = cause
         self.received = int(received or 0)
@@ -22419,6 +22459,10 @@ class _UpdateDownloadError(OSError):
         self.attempts = int(attempts or 0)
         self.url = str(url or "")
         self.sha_mismatch = bool(sha_mismatch)
+        # Round 46: overall-deadline / min-throughput abort.
+        # Retrying another candidate URL would just trickle
+        # again under the same lock, so callers stop here.
+        self.download_deadline = bool(download_deadline)
 
 
 def _is_transient_download_error(exc):
@@ -22513,17 +22557,39 @@ def _update_zip_candidate_urls(status):
     return urls
 
 
+# Round 46: an update download gets an overall deadline and
+# a minimum throughput. The socket timeout is only an
+# inactivity timeout and every trickled chunk touched the
+# update lock, so a 1-byte-per-window peer could hold the
+# lock (and the update) forever. The zip budget is generous
+# for a slow shared host; the throughput floor only bites a
+# genuine trickle sustained over the whole window.
+_UPDATE_DOWNLOAD_DEADLINE_SECONDS = 300.0
+_UPDATE_FETCH_DEADLINE_SECONDS = 60.0
+_UPDATE_DOWNLOAD_MIN_BPS = 4096.0
+_UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 30.0
+
+
 def _download_update_bytes(url, max_bytes, opener=None,
                            expected_sha256="", max_attempts=4,
                            backoff_seconds=0.5, chunk_size=65536,
-                           timeout=15, sleep_fn=time.sleep):
+                           timeout=15, sleep_fn=time.sleep,
+                           overall_deadline_seconds=None,
+                           min_throughput_bps=None,
+                           throughput_window_seconds=None,
+                           deadline_at=None):
     """Download an official GitHub update asset with retries,
     validated HTTP Range resume, chunked progress leases, and
     optional SHA-256 verification.
 
-    Strictly rejects URLs/redirects outside _UPDATE_HOSTS and
-    truncated bodies whose Content-Length/Content-Range does not
-    match. Backward-compatible with test openers taking (url)."""
+    Round 46: bounded by an overall deadline (shared across
+    attempts, and across candidate URLs when the caller
+    passes ``deadline_at``) plus a minimum sustained
+    throughput, so a trickling peer cannot hold the update
+    lock forever. Strictly rejects URLs/redirects outside
+    _UPDATE_HOSTS and truncated bodies whose
+    Content-Length/Content-Range does not match.
+    Backward-compatible with test openers taking (url)."""
     if not _safe_update_url(url):
         raise _UpdateDownloadError(
             "unsafe update download URL: %s" % (url,), url=url)
@@ -22533,6 +22599,51 @@ def _download_update_bytes(url, max_bytes, opener=None,
             "invalid expected sha256", url=url, sha_mismatch=True)
     import http.client as _http
     import urllib.error as _urlerr
+    _started = time.monotonic()
+    if overall_deadline_seconds is None:
+        overall_deadline_seconds = \
+            _UPDATE_DOWNLOAD_DEADLINE_SECONDS
+    if deadline_at is None:
+        deadline_at = _started + float(overall_deadline_seconds)
+    if min_throughput_bps is None:
+        min_throughput_bps = _UPDATE_DOWNLOAD_MIN_BPS
+    if throughput_window_seconds is None:
+        throughput_window_seconds = \
+            _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS
+    _received_call = [0]
+    _checkpoints = [(_started, 0)]
+
+    def _check_progress(attempt, received, total):
+        now = time.monotonic()
+        if now > deadline_at:
+            raise _UpdateDownloadError(
+                "update download deadline exceeded "
+                "(%.0fs overall budget, received=%d)"
+                % (float(overall_deadline_seconds), received),
+                received=received, total=total,
+                attempts=attempt, url=url,
+                download_deadline=True)
+        if now - _checkpoints[-1][0] >= 1.0:
+            _checkpoints.append((now, _received_call[0]))
+        # Keep one checkpoint at/before the window start.
+        while len(_checkpoints) > 2 and \
+                _checkpoints[1][0] <= \
+                now - float(throughput_window_seconds):
+            _checkpoints.pop(0)
+        window = now - _checkpoints[0][0]
+        if window >= float(throughput_window_seconds) \
+                and min_throughput_bps:
+            rate = (_received_call[0] - _checkpoints[0][1]) \
+                / window if window > 0 else 0
+            if rate < float(min_throughput_bps):
+                raise _UpdateDownloadError(
+                    "update download too slow: %.0f B/s over "
+                    "%.0fs (minimum %.0f B/s, received=%d)"
+                    % (rate, window,
+                       float(min_throughput_bps), received),
+                    received=received, total=total,
+                    attempts=attempt, url=url,
+                    download_deadline=True)
 
     def _open_with_range(offset):
         req_headers = {
@@ -22544,7 +22655,10 @@ def _download_update_bytes(url, max_bytes, opener=None,
             req_headers["Range"] = "bytes=%d-" % offset
         if opener is None:
             req = urllib.request.Request(url, headers=req_headers)
-            return urllib.request.urlopen(req, timeout=timeout)
+            return urllib.request.urlopen(
+                req, timeout=max(1.0, min(
+                    float(timeout),
+                    deadline_at - time.monotonic())))
         try:
             return opener(url, req_headers)
         except TypeError:
@@ -22557,6 +22671,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
     for attempt in range(1, max(1, int(max_attempts)) + 1):
         attempts = attempt
         _touch_update_lock()
+        _check_progress(attempt, len(buf), total_size)
         offset = len(buf)
         try:
             with _open_with_range(offset) as resp:
@@ -22629,16 +22744,21 @@ def _download_update_bytes(url, max_bytes, opener=None,
                         partial = getattr(inc, "partial", b"") or b""
                         if partial:
                             buf.extend(partial[:remaining])
+                            _received_call[0] += len(
+                                partial[:remaining])
                         raise
                     if not chunk:
                         break
                     buf.extend(chunk)
+                    _received_call[0] += len(chunk)
                     if len(buf) > max_bytes:
                         raise _UpdateDownloadError(
                             "update payload exceeds max size",
                             received=len(buf), total=total_size,
                             attempts=attempt, url=url)
                     _touch_update_lock()
+                    _check_progress(attempt, len(buf),
+                                    total_size)
                     if single_shot:
                         break
             if total_size is not None and len(buf) < total_size:
@@ -22685,7 +22805,11 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 break
         if backoff_seconds > 0 and sleep_fn is not None:
             delay = min(8.0, backoff_seconds * (2 ** (attempt - 1)))
-            sleep_fn(delay)
+            # Never sleep past the overall deadline.
+            delay = min(delay, max(
+                0.0, deadline_at - time.monotonic()))
+            if delay > 0:
+                sleep_fn(delay)
     err_name = type(last_exc).__name__ if last_exc else "DownloadError"
     err_detail = str(last_exc) if last_exc else "unknown error"
     raise _UpdateDownloadError(
@@ -22701,22 +22825,31 @@ def _fetch_update_bytes(url, limit, opener=None, attempts=3):
     """GET an update asset with bounded retries (round 37)."""
     return _download_update_bytes(
         url, limit, opener=opener, max_attempts=attempts,
-        backoff_seconds=0.3, timeout=8)
+        backoff_seconds=0.3, timeout=8,
+        overall_deadline_seconds=
+        _UPDATE_FETCH_DEADLINE_SECONDS,
+        min_throughput_bps=1024.0)
 
 
 def _download_update_zip(status, opener=None):
     """Download the official zip via candidate URLs, pinned
     by the expected SHA256 when known (round 37)."""
     last = None
+    # Round 46: one shared overall deadline across every
+    # candidate URL, so three trickling candidates cannot
+    # hold the update lock for three budgets.
+    _deadline_at = time.monotonic() + \
+        _UPDATE_DOWNLOAD_DEADLINE_SECONDS
     for url in _update_zip_candidate_urls(status):
         try:
             return _download_update_bytes(
                 url, 50 * 1024 * 1024, opener=opener,
                 expected_sha256=(status or {}).get("sha256") or "",
-                max_attempts=4, backoff_seconds=0.5, timeout=20)
+                max_attempts=4, backoff_seconds=0.5, timeout=20,
+                deadline_at=_deadline_at)
         except _UpdateDownloadError as exc:
             last = exc
-            if exc.sha_mismatch or \
+            if exc.sha_mismatch or exc.download_deadline or \
                     "exceeds max size" in str(exc):
                 raise
     raise last or _UpdateDownloadError(
@@ -23235,6 +23368,14 @@ def _rollback_failed_update_boot(app, conn):
             if not _journal_matches_install(journal,
                                             install_dir):
                 return
+            # Round 46: a pending-health journal older than
+            # the running version is superseded, never a
+            # rollback reason (recovery clears it).
+            _target = str(journal.get("version") or "")
+            if journal.get("state") == "pending_health" \
+                    and _target and _version_tuple(
+                        PANEL_VERSION) > _version_tuple(_target):
+                return
             _rollback_from_journal(app, conn, journal,
                                    install_dir)
     except _UpdateBusy:
@@ -23297,6 +23438,58 @@ def _confirm_pending_health_locked(app, conn, journal,
         set_setting(conn, "auto_update_last_result",
                     "ok: نسخه %s بعد از Restart خودکار سالم "
                     "تأیید شد." % target)
+        # Round 46: finalize the stored update result too --
+        # the background apply left an "in progress" text in
+        # panel_update_last_result and nothing ever replaced
+        # it, so the stale in-progress banner stayed forever
+        # after a healthy confirm.
+        set_setting(conn, "panel_update_last_result",
+                    "ok: نسخه %s نصب شد و سلامت آن بعد از "
+                    "Restart خودکار تأیید شد." % target)
+        set_setting(conn, "panel_update_last_result_at",
+                    app.now())
+        conn.commit()
+    try:
+        _journal = _update_journal_path(app)
+        os.remove(_journal)
+        _fsync_directory(os.path.dirname(
+            os.path.abspath(_journal)))
+    except OSError:
+        pass
+    return ""
+
+
+def _supersede_pending_health_locked(app, conn, journal,
+                                    target,
+                                    running_version=None):
+    """Round 46: clear a pending-health journal whose target
+    is OLDER than the running version.
+
+    Live shape: a manual zip extract (or a later update)
+    moved the panel past the journal target while the journal
+    stayed behind; past its deadline recovery then rolled
+    the newer panel back and blacklisted the old target.
+    The running code is newer than the journal ever asked
+    for, so the journal is simply superseded: cleared, the
+    stored result finalized, NO rollback, NO blacklist."""
+    _assert_update_fence()
+    running = str(running_version or PANEL_VERSION)
+    if conn is not None:
+        set_setting(conn, "panel_update_applied_version",
+                    running)
+        set_setting(conn, "panel_update_latest", "")
+        set_setting(conn, "panel_update_checked_at", 0)
+        set_setting(conn, "panel_update_last_attempt_at", 0)
+        set_setting(conn, "panel_update_check_failed", "0")
+        set_setting(conn, "panel_update_check_error", "")
+        set_setting(conn, "panel_update_check_error_at", 0)
+        set_setting(conn, "panel_update_last_result",
+                    "ok: نسخه %s در حال اجراست و از هدف "
+                    "journal آپدیت قبلی (%s) جلوتر است؛ "
+                    "journal قدیمی کنار گذاشته شد و برگشتی "
+                    "انجام نشد." % (running, target))
+        set_setting(conn, "panel_update_last_result_at",
+                    app.now())
         conn.commit()
     try:
         _journal = _update_journal_path(app)
@@ -23319,6 +23512,9 @@ def _recover_update_journal_locked(app, install_dir, conn=None,
     - pending_health + running version == target: this boot
       imported and migrated the new code, so health is proven;
       journal cleared, applied version recorded.
+    - pending_health + running version NEWER than target
+      (round 46): journal superseded, cleared with no
+      rollback and no blacklist, deadline or not.
     - pending_health + old version still running past the
       deadline (restart never happened / new code never
       booted): automatic rollback + blacklist.
@@ -23345,6 +23541,10 @@ def _recover_update_journal_locked(app, install_dir, conn=None,
     state = str(journal.get("state") or "syncing")
     if state == "pending_health":
         target = str(journal.get("version") or "")
+        if target and _version_tuple(PANEL_VERSION) > \
+                _version_tuple(target):
+            return _supersede_pending_health_locked(
+                app, conn, journal, target)
         if target and _version_tuple(PANEL_VERSION) == \
                 _version_tuple(target):
             # Health proven by this boot (import + migrate ran
@@ -23363,6 +23563,15 @@ def _recover_update_journal_locked(app, install_dir, conn=None,
             # back under it would undo a healthy update.
             _touch_restart(app, install_dir)
             probed = _probe_panel_version(app, conn=conn)
+            if target and probed and _version_tuple(probed) > \
+                    _version_tuple(target):
+                # Round 46: a newer version is already
+                # serving (manual extract / later update);
+                # the old journal is superseded, never a
+                # rollback + blacklist reason.
+                return _supersede_pending_health_locked(
+                    app, conn, journal, target,
+                    running_version=probed)
             if target and probed and _version_tuple(probed) == \
                     _version_tuple(target):
                 return _confirm_pending_health_locked(
@@ -24542,6 +24751,35 @@ def _pending_health_journal(app):
     return None
 
 
+def _pending_health_banner_journal(app):
+    """Pending-health journal worth BANNERING, or None.
+
+    Round 46: the banner (and its watcher kick) only for a
+    journal of THIS install, still before its deadline, and
+    whose target the running version has not already passed
+    -- a stale/foreign/superseded journal used to banner
+    "update in progress" forever. The raw peek above stays
+    for the service/recovery paths, which must still see
+    past-deadline and superseded journals to settle them."""
+    journal = _pending_health_journal(app)
+    if not journal:
+        return None
+    install_dir = os.path.dirname(os.path.abspath(__file__))
+    if not _journal_matches_install(journal, install_dir):
+        return None
+    try:
+        deadline = int(journal.get("deadline") or 0)
+    except (TypeError, ValueError):
+        deadline = 0
+    if not deadline or app.now() >= deadline:
+        return None
+    target = str(journal.get("version") or "")
+    if not target or _version_tuple(PANEL_VERSION) > \
+            _version_tuple(target):
+        return None
+    return journal
+
+
 def _kick_restart_watcher(app, install_dir, target_version="",
                           deadline=0, expect_change=False):
     """Background touch+probe loop until the restart lands.
@@ -24655,6 +24893,38 @@ def _kick_restart_watcher(app, install_dir, target_version="",
                     except Exception:
                         logger.exception(
                             "restart watcher confirm failed")
+                elif probed and target_version \
+                        and not expect_change \
+                        and _version_tuple(probed) > \
+                        _version_tuple(target_version):
+                    # Round 46: newer code already serving;
+                    # supersede the old journal under the
+                    # lock instead of watching it to a
+                    # rollback deadline.
+                    try:
+                        with _update_lock(app):
+                            journal, _corrupt = \
+                                _read_update_journal(app)
+                            if not journal:
+                                return
+                            if journal.get("state") == \
+                                    "pending_health" and \
+                                    str(journal.get("version")
+                                        or "") == target_version:
+                                conn = app.db()
+                                try:
+                                    _supersede_pending_health_locked(
+                                        app, conn, journal,
+                                        target_version,
+                                        running_version=probed)
+                                finally:
+                                    conn.close()
+                                return
+                    except _UpdateBusy:
+                        pass
+                    except Exception:
+                        logger.exception(
+                            "restart watcher supersede failed")
                 elif probed and expect_change and \
                         _version_tuple(probed) != \
                         _version_tuple(PANEL_VERSION):
@@ -24727,6 +24997,14 @@ def _service_pending_update_health(app, conn):
             return
         target = str(journal.get("version") or "")
         deadline = int(journal.get("deadline") or 0)
+        if target and _version_tuple(PANEL_VERSION) > \
+                _version_tuple(target):
+            # Round 46: superseded journal -- settle it now
+            # (clear, no rollback/blacklist) instead of
+            # kicking a watcher for an old target forever.
+            _recover_update_journal(app, install_dir, conn=conn,
+                                    startup=True)
+            return
         if target and _version_tuple(PANEL_VERSION) == \
                 _version_tuple(target):
             try:
@@ -25525,7 +25803,7 @@ def handle_panel_update(app, req, conn):
         "cPanel نیست.</li>"
         "<li>اگر مشکلی بود، بکاپ را برگردانید و پنل را "
         "دوباره باز کنید.</li>")
-    _pending = _pending_health_journal(app)
+    _pending = _pending_health_banner_journal(app)
     pending_html = ""
     if _pending:
         _kick_restart_watcher(
@@ -37132,7 +37410,21 @@ _EXTERNAL_PROBE_MAX_DOH_BODY = 65536
 # Caps abandoned hung-resolver threads per process: a resolve
 # that outlives its budget keeps its slot until getaddrinfo
 # finally returns, so hung resolvers cannot pile up unbounded.
-_EXTERNAL_PROBE_RESOLVE_SLOTS = threading.BoundedSemaphore(4)
+# Round 46: at least 12 slots -- five public-record providers
+# resolve in parallel on top of the node/control legs, and the
+# old cap of 4 made the fifth provider (and legs queued behind
+# hung resolvers) fail its resolve as a fake deadline.
+_EXTERNAL_PROBE_RESOLVE_SLOTS = threading.BoundedSemaphore(12)
+# Round 46 public-record rescue budget: one shared, bounded
+# deadline for all five providers (was leg+2 = 10s, which a
+# SYN-drop filtering host ate with sequential candidates).
+# Each candidate CONNECT is capped separately (a filtered
+# candidate must not eat the rescue), and each candidate
+# attempt as a whole is capped so a connect-then-hang
+# candidate cannot either.
+_EXTERNAL_PROBE_PUBLIC_RECORD_SECONDS = 20.0
+_EXTERNAL_PROBE_PUBLIC_RECORD_CONNECT_SECONDS = 1.5
+_EXTERNAL_PROBE_PUBLIC_RECORD_CANDIDATE_SECONDS = 4.0
 
 
 def _external_transport_probe(host, doh_port, dot_port=853,
@@ -37187,7 +37479,18 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     deadline, a node-leg gaierror with no fallback, and
     refused reserved/transition/documentation addresses stay
     definite failures: something answered, or the name itself
-    is wrong, and no warning may paper over that. A gaierror
+    is wrong, and no warning may paper over that. Round 46:
+    a panel-to-node transport failure with a healthy control
+    (and a pure leg/control deadline that came from a hung
+    candidate address, e.g. SYN-drop filtering) now enters
+    the same public-record rescue instead of staying definite
+    on this panel's vantage point alone -- check-host proved
+    the Turkey node reachable on 853/8443 from five countries
+    while this panel's path to it was filtered. A quorum-
+    verified record makes it ok AND inconclusive with an
+    explicit warning (never a claimed outside dial), a
+    proven-wrong record stays definite, and an unverifiable
+    record stays not-ready. A gaierror
     on the CONTROL leg is inconclusive (round 33: the panel
     resolver failing on the control name proves the panel
     cannot verify). Each leg
@@ -37539,6 +37842,27 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         return isinstance(exc, OSError) and str(exc) == \
             "external probe resolve deadline exceeded"
 
+    def _tag_hung_candidate(exc):
+        # Round 46: mark a leg deadline that came from a hung
+        # candidate address in the CONNECT phase (SYN-drop
+        # filtering ate the whole leg budget before any peer
+        # answered), as opposed to a resolve deadline or a
+        # trickling peer after connect (round 30: that stays
+        # definite). A pure hung-candidate deadline is
+        # inconclusive and rescue-eligible (see _finish_leg /
+        # _control_inconclusive); it is not proof the node
+        # listener is down.
+        if _is_deadline(exc) and not _is_resolve_deadline(exc):
+            try:
+                exc._hung_candidate = True
+            except Exception:
+                pass
+        return exc
+
+    def _hung_deadline(exc):
+        return _is_deadline(exc) and bool(
+            getattr(exc, "_hung_candidate", False))
+
     def _is_network_error(exc):
         """Transport-level failure that may become
         inconclusive. The internal leg deadline is excluded
@@ -37623,19 +37947,25 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         except Exception as exc:
             return exc
         errors = []
+        _hung_connects = 0
         for ip in ips:
             _leg(leg_key)["dialled"].append(ip)
             if time.monotonic() >= deadline:
-                errors.append(OSError(
-                    "external probe deadline exceeded"))
+                _dl = OSError(
+                    "external probe deadline exceeded")
+                if errors and _hung_connects == len(errors):
+                    _tag_hung_candidate(_dl)
+                errors.append(_dl)
                 break
             watchdog = {"fired": False}
+            _connecting = True
             try:
                 ctx = _ssl.create_default_context()
                 ctx.set_alpn_protocols(["dot"])
                 with _socket.create_connection(
                         (ip, port),
                         timeout=_timeout(deadline)) as raw:
+                    _connecting = False
                     with _deadline_watchdog(
                             raw, deadline) as watchdog:
                         with ctx.wrap_socket(
@@ -37673,6 +38003,9 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                     # deadline, not a short/EOF answer verdict.
                     exc = OSError(
                         "external probe deadline exceeded")
+                if _connecting:
+                    _hung_connects += 1
+                    _tag_hung_candidate(exc)
                 errors.append(exc)
         return _pick_error(errors)
 
@@ -37687,19 +38020,25 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         except Exception as exc:
             return exc
         errors = []
+        _hung_connects = 0
         for ip in ips:
             _leg(leg_key)["dialled"].append(ip)
             if time.monotonic() >= deadline:
-                errors.append(OSError(
-                    "external probe deadline exceeded"))
+                _dl = OSError(
+                    "external probe deadline exceeded")
+                if errors and _hung_connects == len(errors):
+                    _tag_hung_candidate(_dl)
+                errors.append(_dl)
                 break
             watchdog = {"fired": False}
             raw = None
             conn = None
+            _connecting = True
             try:
                 ctx = _ssl.create_default_context()
                 raw = _socket.create_connection(
                     (ip, port), timeout=_timeout(deadline))
+                _connecting = False
                 with _deadline_watchdog(raw, deadline) as watchdog:
                     tls = ctx.wrap_socket(
                         raw, server_hostname=name)
@@ -37742,6 +38081,9 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                         and not _is_deadline(exc):
                     exc = OSError(
                         "external probe deadline exceeded")
+                if _connecting:
+                    _hung_connects += 1
+                    _tag_hung_candidate(exc)
                 errors.append(exc)
             finally:
                 # Round 30: close on every path -- a failed /
@@ -37771,6 +38113,11 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             _is_network_error(control_exc)
             or isinstance(control_exc, _socket.gaierror)
             or _is_resolve_deadline(control_exc)
+            # Round 46: a pure control deadline from a hung
+            # candidate (SYN-drop on the control path) proves
+            # this panel cannot verify, exactly like a control
+            # transport failure; rescue-eligible.
+            or _hung_deadline(control_exc)
             or "refusing non-public" in str(control_exc))
 
     _unverifiable = (
@@ -37841,6 +38188,23 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 "/ از این پنل قابل راستی‌آزمایی نیست)"
                 % label)
             return
+        if _hung_deadline(exc):
+            # Round 46: pure leg deadline from a hung
+            # candidate address (this panel's path SYN-dropped
+            # until the budget ran out). Inconclusive and
+            # eligible for the public-record rescue, never a
+            # definite verdict on the node from this vantage
+            # point alone.
+            out[prefix + "_inconclusive"] = True
+            _inconclusive_legs.append(prefix)
+            out[prefix + "_error"] += (
+                " (hung candidate address ate the whole leg "
+                "budget, external %s verification "
+                "inconclusive / از این پنل قابل "
+                "راستی‌آزمایی نیست, so the public A/AAAA "
+                "record is checked over DoH/443 before a "
+                "final verdict)" % label)
+            return
         if not _is_network_error(exc):
             return
         if port not in standard_ports:
@@ -37855,33 +38219,45 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         control_exc = control()
         if control_exc is None:
             # Round 36: same-port control is fully healthy,
-            # only the leg to this node did not answer. This
-            # used to read inconclusive (panel-to-node path)
-            # and ready then rested on the node's internal
-            # probe -- which hairpins/local-legs past the
-            # provider firewall, so a port refused to every
-            # customer still read "ready" (live: DoH ready,
-            # 8443 refused from outside). The panel just
-            # proved its egress on this exact port; a
-            # refusing node path is a definite, network-class
-            # not-ready (``_network`` already set above, so
-            # hysteresis absorbs a transient). The diagnosis
-            # still names the panel-to-node possibility and
-            # the exact next steps; wording mirrors the Go
-            # panel (transport_probe.go) verbatim.
+            # only the leg to this node did not answer. Round
+            # 46: that panel-to-node failure now enters the
+            # public-record rescue when this gateway's proven
+            # IPs are known (live: check-host reached the
+            # Turkey node on 853/8443 from five countries
+            # while this panel's path to it was filtered, and
+            # definite not-ready was simply wrong). Quorum-
+            # verified record -> ok AND inconclusive with the
+            # explicit warning below (readiness rests on the
+            # node's fresh internal probe plus the verified
+            # record, never a claimed outside dial from this
+            # panel); proven-wrong record -> definite;
+            # unverifiable record -> not-ready inconclusive.
+            # Without proven IPs the rescue cannot verify
+            # anything, so the round-36 definite verdict
+            # stands. ``_network`` is already set above, so
+            # hysteresis absorbs a transient either way.
+            if _proven:
+                out[prefix + "_inconclusive"] = True
+                _inconclusive_legs.append(prefix)
             out[prefix + "_error"] += (
                 " (control %s probe on TCP %d succeeded but "
                 "the panel-to-node path to %s:%d did not "
-                "answer, so this transport is not ready for "
-                "customers: the node listener is down, or a "
-                "node/provider firewall refuses TCP %d, or "
-                "this panel's egress to this node is "
-                "filtered. Next steps: test TCP %d from "
-                "outside this host, check the node listener "
-                "and node/provider firewall rules for TCP "
-                "%d, and check firewall rules for this panel "
-                "host's egress IP)"
-                % (label, port, host, port, port, port, port))
+                "answer, so this transport is not proven "
+                "ready for customers from this panel: the "
+                "node listener is down, or a node/provider "
+                "firewall refuses TCP %d, or this panel's "
+                "egress to this node is filtered. Next steps: "
+                "test TCP %d from outside this host, check "
+                "the node listener and node/provider "
+                "firewall rules for TCP %d, and check "
+                "firewall rules for this panel host's "
+                "egress IP%s)"
+                % (label, port, host, port, port, port, port,
+                   ", external %s verification inconclusive "
+                   "/ از این پنل قابل راستی‌آزمایی نیست, "
+                   "so the public A/AAAA record is checked "
+                   "over DoH/443 before a final verdict"
+                   % label if _proven else ""))
         elif _control_inconclusive(control_exc):
             out[prefix + "_inconclusive"] = True
             _inconclusive_legs.append(prefix)
@@ -37930,8 +38306,12 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         ("dns.quad9.net", ("9.9.9.9", "149.112.112.112")),
         ("unfiltered.adguard-dns.com",
          ("94.140.14.140", "94.140.14.141")),
-        ("doh.opendns.com",
-         ("208.67.222.222", "208.67.220.220")),
+        # Round 46: doh.opendns.com is 146.112.41.2 -- the
+        # old pins were the OpenDNS *resolver* addresses
+        # (208.67.222.222 / 208.67.220.220), which do not
+        # serve this DoH hostname, so that provider could
+        # never answer. AdGuard's pins were already right.
+        ("doh.opendns.com", ("146.112.41.2",)),
     )
     _host_clean = str(host or "").strip().lower().rstrip(".")
 
@@ -37977,63 +38357,133 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 raise OSError("DNS name too long")
         return ".".join(labels), next_offset
 
-    def _public_record_query(provider_host, pinned_ips, qtype,
+    def _compact_provider_error(exc, limit=110):
+        """Round 46: one short provider failure cause.
+
+        Five providers x a 300-char raw error used to blow
+        past the stored leg cap, so the actual cause was cut
+        off and invisible. Collapse whitespace, drop the
+        errno boilerplate, shorten the deadline wording and
+        cap hard -- the cause stays, the padding goes. No
+        "; " (the combined stored error splits on it)."""
+        text = " ".join(str(exc or "").split())
+        text = text.replace("; ", ", ")
+        text = re.sub(r"^\[Errno \d+\] ", "", text)
+        text = text.replace(
+            "external probe resolve deadline exceeded",
+            "resolve deadline")
+        text = text.replace(
+            "external probe deadline exceeded", "deadline")
+        text = re.sub(
+            r"invalid public-record DoH answer from \S+: ",
+            "invalid answer: ", text)
+        text = text.replace(
+            "answer does not match the question",
+            "question mismatch")
+        text = re.sub(
+            r"public-record DoH HTTP (\d+) from \S+",
+            r"HTTP \1", text)
+        text = re.sub(
+            r"public-record DoH answer from \S+ exceeds",
+            "answer exceeds", text)
+        if len(text) > limit:
+            text = text[:max(0, limit - 3)].rstrip() + "..."
+        return text or "unknown error"
+
+    def _provider_candidates(provider_host, pinned_ips,
+                             deadline):
+        """Dial candidates for one fixed provider, resolved
+        ONCE per provider (round 46) and cached by the caller
+        for both the A and AAAA questions -- the old code
+        re-resolved per question, so a slow/filtered resolver
+        ate the shared deadline twice per provider.
+
+        Round 45: the provider hostname's own vetted public
+        addresses first (cloudflare-dns.com resolves to
+        ordinary Cloudflare anycast, not only 1.1.1.1), then
+        the pinned anycast addresses. Round 46: IPv4
+        candidates before IPv6 (a dead/filtered IPv6 path
+        used to eat the budget first on this host). Every
+        candidate is public-vetted and TLS verifies the
+        provider hostname, so the panel resolver can at worst
+        make this provider lookup fail -- it cannot redirect
+        the query to another service or an internal host."""
+        resolved = []
+        try:
+            for item in _resolve(
+                    provider_host, deadline,
+                    leg_key="public-record-" + provider_host):
+                vetted = _is_public_probe_ip(item)
+                if vetted and vetted not in resolved:
+                    resolved.append(vetted)
+        except Exception:
+            pass
+        # IPv4 first, stable within each family; cap resolved
+        # candidates so the pinned addresses keep their slots.
+        resolved.sort(key=lambda ip: ":" in ip)
+        candidates = resolved[:2]
+        for pinned in pinned_ips:
+            if pinned not in candidates:
+                candidates.append(pinned)
+        candidates.sort(key=lambda ip: ":" in ip)
+        return candidates[:4]
+
+    def _public_record_query(provider_host, candidates, qtype,
                              deadline):
         """One A/AAAA question to one fixed DoH provider.
 
+        ``candidates`` is the caller's once-resolved, cached
+        candidate list for this provider (shared by A+AAAA).
         Returns (ips, nxdomain). Raises on any transport, TLS,
         HTTP, size-cap or question-matching failure -- the
         caller reads that provider as failed, never as a
         record verdict."""
-        query_id = secrets.randbits(16)
+        # Round 46: DoH query ID zero (RFC 8484 cache-friendly
+        # form); some providers answer with ID zero whatever
+        # was asked, and the old random ID then rejected a
+        # perfectly good answer. The parser still requires
+        # the answer ID to be exactly this zero plus strict
+        # qname/qtype/qclass matching.
+        query_id = 0
         wire = _struct.pack("!HHHHHH", query_id, 0x0100, 1, 0, 0, 0)
         wire += b"".join(
             bytes([len(label)]) + label.encode("ascii")
             for label in _host_clean.split(".")) + b"\x00"
         wire += _struct.pack("!HH", qtype, 1)
-        # Round 45: candidate dial addresses are this fixed
-        # provider hostname's own vetted public addresses
-        # first (cloudflare-dns.com resolves to ordinary
-        # Cloudflare anycast, not only 1.1.1.1), then the
-        # pinned anycast addresses. Every candidate is
-        # public-vetted and TLS verifies the provider
-        # hostname, so the panel resolver can at worst make
-        # this provider lookup fail -- it cannot redirect
-        # the query to another service or an internal host.
-        candidates = []
-        try:
-            for resolved in _resolve(
-                    provider_host, deadline,
-                    leg_key="public-record-" + provider_host):
-                vetted = _is_public_probe_ip(resolved)
-                if vetted and vetted not in candidates \
-                        and len(candidates) < 2:
-                    # Cap resolved candidates so the pinned
-                    # addresses always keep their slots.
-                    candidates.append(vetted)
-        except Exception:
-            pass
-        for pinned in pinned_ips:
-            if pinned not in candidates:
-                candidates.append(pinned)
         errors = []
         for pinned in candidates[:4]:
+            # Round 46: each candidate gets its own bounded
+            # attempt, and its CONNECT at most ~1.5s -- on a
+            # SYN-drop filtering host one dead candidate used
+            # to eat up to 4s and the sequential candidate
+            # list starved the whole rescue deadline.
+            attempt_deadline = min(
+                deadline, time.monotonic()
+                + _EXTERNAL_PROBE_PUBLIC_RECORD_CANDIDATE_SECONDS)
+            left = attempt_deadline - time.monotonic()
+            if left <= 0:
+                errors.append((pinned, "deadline"))
+                break
             watchdog = {"fired": False}
             raw = None
             conn = None
             try:
                 ctx = _ssl.create_default_context()
                 raw = _socket.create_connection(
-                    (pinned, 443), timeout=_timeout(deadline))
-                with _deadline_watchdog(raw, deadline) as watchdog:
+                    (pinned, 443),
+                    timeout=min(
+                        _EXTERNAL_PROBE_PUBLIC_RECORD_CONNECT_SECONDS,
+                        left))
+                with _deadline_watchdog(
+                        raw, attempt_deadline) as watchdog:
                     tls = ctx.wrap_socket(
                         raw, server_hostname=provider_host)
                     _settimeout = getattr(tls, "settimeout", None)
                     if callable(_settimeout):
-                        _settimeout(_timeout(deadline))
+                        _settimeout(_timeout(attempt_deadline))
                     conn = _http.HTTPConnection(
                         provider_host, 443,
-                        timeout=_timeout(deadline))
+                        timeout=_timeout(attempt_deadline))
                     conn.sock = tls
                     path = "/dns-query?dns=" + _b64.urlsafe_b64encode(
                         wire).decode().rstrip("=")
@@ -38060,11 +38510,13 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 return _parse_public_record_answer(
                     provider_host, body, query_id, qtype)
             except Exception as exc:
-                if (watchdog["fired"] or time.monotonic() >= deadline) \
+                if (watchdog["fired"]
+                        or time.monotonic() >= attempt_deadline) \
                         and not _is_deadline(exc):
                     exc = OSError(
                         "external probe deadline exceeded")
-                errors.append(exc)
+                errors.append((pinned,
+                               _compact_provider_error(exc, 80)))
             finally:
                 if conn is not None:
                     try:
@@ -38076,7 +38528,15 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                         raw.close()
                     except Exception:
                         pass
-        raise errors[-1] if errors else OSError(
+        # Collapse identical candidate causes: "1.1.1.1,1.0.0.1
+        # refused" instead of repeating the cause per address.
+        grouped = {}
+        for _ip, _cause in errors:
+            grouped.setdefault(_cause, []).append(_ip)
+        raise OSError(" | ".join(
+            "%s %s" % (",".join(_ips), _cause)
+            for _cause, _ips in grouped.items())
+            if errors else
             "external probe deadline exceeded")
 
     def _parse_public_record_answer(provider_host, body,
@@ -38202,24 +38662,74 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                     "%r is not a valid hostname, external "
                     "verification inconclusive / از این پنل "
                     "قابل راستی‌آزمایی نیست" % _host_clean)
+        # Round 46: larger but still bounded shared rescue
+        # deadline (the claim lease grew with it); providers
+        # run in parallel and each provider's A+AAAA run in
+        # parallel on cached candidates, so this is headroom
+        # for filtered/slow paths, not serial waiting.
         deadline = (time.monotonic()
-                    + _EXTERNAL_PROBE_LEG_SECONDS + 2.0)
+                    + _EXTERNAL_PROBE_PUBLIC_RECORD_SECONDS)
         answers = [None] * len(_public_record_providers)
 
         def _ask(index, provider_host, pinned_ips):
             answer = {"provider": provider_host, "ips": [],
                       "nxdomain": False, "error": ""}
             try:
+                # Round 46: resolve this provider once, cache
+                # the candidates, and ask A and AAAA in
+                # parallel (separate budgets) instead of
+                # sequentially re-resolving per question.
+                candidates = _provider_candidates(
+                    provider_host, pinned_ips, deadline)
+                results = {}
+
+                def _one(qtype):
+                    try:
+                        results[qtype] = _public_record_query(
+                            provider_host, candidates, qtype,
+                            deadline)
+                    except Exception as exc:
+                        results[qtype] = exc
+
+                _qthreads = [
+                    threading.Thread(target=_one, args=(qtype,),
+                                     daemon=True)
+                    for qtype in (1, 28)]
+                for _qt in _qthreads:
+                    _qt.start()
+                _join_until = deadline + 1.0
+                for _qt in _qthreads:
+                    _qt.join(max(
+                        0.0, _join_until - time.monotonic()))
                 found = []
                 nxdomain = 0
-                for qtype in (1, 28):
-                    got, is_nx = _public_record_query(
-                        provider_host, pinned_ips, qtype, deadline)
-                    if is_nx:
+                failures = []
+                for qtype, label in ((1, "A"), (28, "AAAA")):
+                    got = results.get(qtype)
+                    if got is None:
+                        failures.append(
+                            "%s deadline" % label)
+                    elif isinstance(got, Exception):
+                        failures.append("%s %s" % (
+                            label,
+                            _compact_provider_error(got, 170)))
+                    elif got[1]:
                         nxdomain += 1
                     else:
-                        found.extend(got)
-                if nxdomain == 2:
+                        found.extend(got[0])
+                if failures:
+                    # One compact cause per family; identical
+                    # causes collapse to one.
+                    uniq = []
+                    for item in failures:
+                        cause = item.split(" ", 1)[1] \
+                            if " " in item else item
+                        if cause not in uniq:
+                            uniq.append(cause)
+                    answer["error"] = _compact_provider_error(
+                        " | ".join(failures)
+                        if len(uniq) > 1 else uniq[0], 220)
+                elif nxdomain == 2:
                     answer["nxdomain"] = True
                 elif nxdomain == 1:
                     answer["error"] = (
@@ -38228,8 +38738,8 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 else:
                     answer["ips"] = sorted(set(found))
             except Exception as exc:
-                answer["error"] = str(exc).replace(
-                    "; ", ", ")[:300]
+                answer["error"] = _compact_provider_error(
+                    exc, 220)
             answers[index] = answer
 
         _threads = [
@@ -38461,12 +38971,12 @@ _EXTERNAL_PROBE_SEM = threading.BoundedSemaphore(4)
 # lease holder probes and writes the verdict (token-guarded),
 # and a crashed holder's lease simply expires.
 # Lease length: worst case probe is 5 legs x 8s = 40s plus
-# the round-42 shared public-record check (one 10s deadline
-# for both fixed DoH providers) plus a verdict write that may
-# wait out the 10s SQLite busy timeout; 75s covers that with
-# margin, and the semaphore wait happens BEFORE claiming so
-# queueing never eats the lease.
-_EXTERNAL_PROBE_CLAIM_LEASE_SECONDS = 75
+# the round-46 shared public-record check (one bounded 20s
+# deadline for all five fixed DoH providers) plus a verdict
+# write that may wait out the 10s SQLite busy timeout; 95s
+# covers that with margin, and the semaphore wait happens
+# BEFORE claiming so queueing never eats the lease.
+_EXTERNAL_PROBE_CLAIM_LEASE_SECONDS = 95
 # How long a probe thread may queue for a semaphore slot
 # before giving up (the next heartbeat re-kicks it; checked_at
 # was not advanced). Bounded so threads cannot pile up behind
@@ -38561,7 +39071,20 @@ def _release_external_probe_claim(db_path, gid, token):
 
 def _maybe_external_transport_probe(app, gateway, fields, now):
     transports = fields.get("transports") or {}
-    host = transports.get("hostname") or ""
+    # Round 46: an empty reported hostname falls back to the
+    # gateway's acme_domain, then its stored transports
+    # hostname (Go parity) -- a heartbeat that omits the name
+    # used to skip the external probe forever and the node
+    # stayed not-ready. Only when transports were reported:
+    # a heartbeat without transports proves nothing and must
+    # not resurrect a verdict via the fallback name.
+    host = (transports.get("hostname") or "").strip()
+    if not host and transports:
+        host = ((_row_value(gateway, "acme_domain") or "")
+                .strip()
+                or (_row_value(gateway,
+                               "transports_hostname") or "")
+                .strip())
     # Round 28: only an approved AND enabled gateway is probed.
     # Heartbeats from pending/rejected/disabled gateways are
     # recorded, but they must not spend panel egress or earn an
@@ -38611,7 +39134,9 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
     # port -- _record_gateway_report just zeroed the verdict in
     # the DB, but this gateway row predates that write, so its
     # recent checked_at must not suppress the re-probe.
-    stored_host = _row_value(gateway, "transports_hostname") or ""
+    stored_host = (_row_value(gateway, "transports_hostname")
+                   or "").strip()
+    reported_host = (transports.get("hostname") or "").strip()
     stored_doh_port = int(_row_value(gateway, "doh_port") or 0) \
         or 8443
     stored_dot_port = int(_row_value(gateway, "dot_port") or 0) \
@@ -38623,7 +39148,9 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
     # address stays the fallback (below), so no reset.
     reported_ip = (fields.get("server_ip") or "").strip()
     stored_ip = (_row_value(gateway, "server_ip") or "").strip()
-    if host != stored_host \
+    if (reported_host and reported_host != stored_host) \
+            or (host and host != stored_host
+                and not reported_host) \
             or (doh_enabled and doh_port != stored_doh_port) \
             or (dot_enabled and dot_port != stored_dot_port) \
             or (reported_ip and reported_ip != stored_ip
@@ -38702,6 +39229,12 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
         "fallback_ip": fallback_ip,
         "proven_ips": proven_ips,
         "host": host,
+        # Round 46: the transports_hostname value the DB row
+        # holds after _record_gateway_report (reported name,
+        # or the preserved stored name on an empty report) --
+        # the verdict guard checks THIS, while the probe may
+        # dial the acme_domain fallback name.
+        "stored_host": reported_host or stored_host,
         "doh_port": probe_doh_port,
         "dot_port": probe_dot_port,
         "doh_enabled": 1 if doh_enabled else 0,
@@ -38908,10 +39441,13 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
                                not snapshot["doh_port"])))
     # Round 34: cap EACH leg, not the combined text -- the
     # split-horizon + panel-to-node diagnosis is ~700 chars
-    # per leg, so the old combined 1024 cap silently cut the
+    # per leg, so the old combined cap silently cut the
     # DoH leg's diagnosis/next step off mid-sentence.
+    # Round 46: 4096 per leg -- the public-record rescue
+    # detail (five providers) pushed real diagnoses past
+    # 1024 and the provider cause was cut off invisible.
     error = "; ".join(
-        e[:1024] for e in (result.get("dot_error") or "",
+        e[:4096] for e in (result.get("dot_error") or "",
                            result.get("doh_error") or "") if e)
     # Snapshot guards: the row must still describe the exact
     # setup that was probed (round 29: enabled, approval and
@@ -38927,8 +39463,10 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
         guards.append("COALESCE(acme_domain,'')=?")
         params.append(snapshot["acme_domain"])
     if snapshot["transports_due"]:
-        guards.append("transports_hostname=?")
-        params.append(snapshot["host"])
+        guards.append(
+            "COALESCE(transports_hostname,'')=?")
+        params.append(snapshot.get("stored_host",
+                                   snapshot["host"]))
         guards.append(
             "(CASE WHEN doh_enabled IS NULL THEN 1 "
             "WHEN doh_enabled<>0 THEN 1 ELSE 0 END)=?")
@@ -39241,17 +39779,21 @@ def _record_gateway_report(conn, gateway, fields, now):
         # it probed the old name/port pair. An omitted port
         # (0) keeps the stored one and is not a change; a
         # stored 0/NULL means the default port.
-        _new_host = t.get("hostname", "") or ""
-        _old_host = _row_value(
-            gateway, "transports_hostname") or ""
+        _new_host = (t.get("hostname", "") or "").strip()
+        _old_host = (_row_value(
+            gateway, "transports_hostname") or "").strip()
         _new_doh_port = int(fields.get("doh_port") or 0)
         _new_dot_port = int(fields.get("dot_port") or 0)
         _old_doh_port = int(_row_value(
             gateway, "doh_port") or 0) or 8443
         _old_dot_port = int(_row_value(
             gateway, "dot_port") or 0) or 853
+        # Round 46: an empty reported hostname preserves the
+        # stored one (Go parity) and is not a change -- it
+        # used to clear transports_hostname and zero the
+        # external verdict on every such heartbeat.
         _ext_reset = _external_probe_reset_clause(
-            _new_host != _old_host
+            (_new_host and _new_host != _old_host)
             or (_new_doh_port
                 and _new_doh_port != _old_doh_port)
             or (_new_dot_port
@@ -39259,7 +39801,8 @@ def _record_gateway_report(conn, gateway, fields, now):
         conn.execute(
             "UPDATE gateways SET doh_running=?,dot_running=?,"
             "transports_available=?,transports_error=?,"
-            "transports_hostname=?,transports_shared=?,"
+            "transports_hostname=CASE WHEN ?<>'' THEN ? "
+            "ELSE transports_hostname END,transports_shared=?,"
             "doh_probe_ok=?,dot_probe_ok=?,probe_checked_at=?,"
             "probe_reported_at=?,"
             "probe_error=?,firewall_ok=?,firewall_error=?,"
@@ -39272,7 +39815,7 @@ def _record_gateway_report(conn, gateway, fields, now):
             (1 if t["doh_running"] else 0,
              1 if t["dot_running"] else 0,
              1 if t["available"] else 0, t["error"],
-             t.get("hostname", ""),
+             _new_host, _new_host,
              1 if t.get("shared") else 0,
              1 if t.get("doh_probe_ok") else 0,
              1 if t.get("dot_probe_ok") else 0,

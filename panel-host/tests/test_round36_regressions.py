@@ -638,7 +638,10 @@ class ExternalProbeClassificationTest(Round36Base):
                 (NODE_IP, 8443): exc}).run(fallback_ip=NODE_IP)
             self.assertFalse(out["dot_ok"], out)
             self.assertFalse(out["doh_ok"], out)
-            self.assertFalse(out["dot_inconclusive"], out)
+            # Round 46: panel-to-node enters the rescue; the
+            # record is unverifiable in this harness, so
+            # not-ready inconclusive.
+            self.assertTrue(out["dot_inconclusive"], out)
             self.assertTrue(out["doh_inconclusive"], out)
             # Network-class: hysteresis absorbs a transient.
             self.assertTrue(out["dot_network"], out)
@@ -650,7 +653,8 @@ class ExternalProbeClassificationTest(Round36Base):
                     "control %s probe on TCP %d succeeded"
                     % (label, port), error)
                 self.assertIn("panel-to-node", error)
-                self.assertIn("not ready for customers", error)
+                self.assertIn("not proven ready for customers",
+                              error)
                 self.assertIn("node/provider firewall", error)
                 self.assertIn("Next steps:", error)
                 self.assertIn("outside this host", error)
@@ -658,8 +662,8 @@ class ExternalProbeClassificationTest(Round36Base):
                     "check the node listener", error)
                 self.assertIn(
                     "this panel host's egress IP", error)
-                self.assertNotIn("inconclusive", error)
-                self.assertNotIn(
+                self.assertIn("inconclusive", error)
+                self.assertIn(
                     "قابل راستی‌آزمایی نیست", error)
                 self.assertNotIn("; ", error)
             self.assertIn(HOSTNAME, out["doh_error"])

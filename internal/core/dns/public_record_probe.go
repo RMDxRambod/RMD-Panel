@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -73,8 +75,33 @@ var publicRecordProviders = []publicRecordProvider{
 	{host: "dns.google", ips: []string{"8.8.8.8", "8.8.4.4"}},
 	{host: "dns.quad9.net", ips: []string{"9.9.9.9", "149.112.112.112"}},
 	{host: "unfiltered.adguard-dns.com", ips: []string{"94.140.14.140", "94.140.14.141"}},
-	{host: "doh.opendns.com", ips: []string{"208.67.222.222", "208.67.220.220"}},
+	// Round 46: doh.opendns.com's DoH endpoint is
+	// 146.112.41.2. The old pins (208.67.222.222 /
+	// 208.67.220.220) are the plain-DNS resolvers, not the
+	// DoH service, so that provider could never answer.
+	{host: "doh.opendns.com", ips: []string{"146.112.41.2"}},
 }
+
+// Round 46 budgets. Live, the node answered 853/8443 from
+// outside (check-host TCP connected) while the panel never
+// read ready: the rescue lookup itself starved. Each
+// provider was resolved again for AAAA, candidates were
+// tried sequentially at the 4s transport timeout, A then
+// AAAA sequentially, all inside an 8s verifier deadline --
+// one hung/filtered candidate ate the whole budget before
+// a working candidate/provider shape was reached. Now:
+// resolve each provider ONCE and cache the candidate list
+// for A+AAAA, IPv4 candidates first, ~1.5s per connect, a
+// bounded per-candidate attempt, A and AAAA in parallel
+// (separate budgets), providers in parallel, and an
+// overall deadline that actually fits the worst case
+// (resolve <=2s + <=4 candidates x 2.5s attempt = 12s).
+const (
+	publicRecordConnectTimeout = 1500 * time.Millisecond
+	publicRecordAttemptTimeout = 2500 * time.Millisecond
+	publicRecordResolveTimeout = 2 * time.Second
+	publicRecordOverallTimeout = 12 * time.Second
+)
 
 type publicRecordState int
 
@@ -105,10 +132,32 @@ type publicRecordAnswer struct {
 	err      error
 }
 
+// compactPublicRecordErr keeps one provider failure short
+// enough to name all five providers in one diagnosis
+// (round 46): the url.Error wrapper (full DoH URL with the
+// base64 question) and repeated whitespace are dropped and
+// the rest is capped. The candidate address and the short
+// reason (timeout / refused / TLS / HTTP status) survive.
+func compactPublicRecordErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+	}
+	s := strings.Join(strings.Fields(err.Error()), " ")
+	const capRunes = 120
+	if r := []rune(s); len(r) > capRunes {
+		s = string(r[:capRunes-1]) + "…"
+	}
+	return s
+}
+
 func (a publicRecordAnswer) describe() string {
 	switch {
 	case a.err != nil:
-		return fmt.Sprintf("%s lookup failed (%v)", a.provider, a.err)
+		return fmt.Sprintf("%s lookup failed (%s)", a.provider, compactPublicRecordErr(a.err))
 	case a.nxdomain:
 		return a.provider + " answered NXDOMAIN"
 	case len(a.ips) == 0:
@@ -275,25 +324,67 @@ func equalStringSets(a, b []string) bool {
 	return true
 }
 
+// publicRecordLookupFn resolves one fixed provider hostname
+// (round 46 seam so tests can prove resolve-once and
+// IPv4-first candidate order without a live resolver).
+// Guarded by probeLegsMu like the other probe seams.
+var publicRecordLookupFn = func(ctx context.Context, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
+func getPublicRecordLookup() func(context.Context, string) ([]net.IP, error) {
+	probeLegsMu.RLock()
+	defer probeLegsMu.RUnlock()
+	return publicRecordLookupFn
+}
+
+func setPublicRecordLookup(fn func(context.Context, string) ([]net.IP, error)) {
+	probeLegsMu.Lock()
+	publicRecordLookupFn = fn
+	probeLegsMu.Unlock()
+}
+
 // queryPublicRecordProvider asks one fixed provider for the
 // hostname's A and AAAA records over DoH on 443. The provider
 // hostname is TLS-verified; the dial goes to its pinned anycast
 // address, never to an address from any DNS answer.
+//
+// Round 46: the provider is resolved ONCE and the candidate
+// list is cached for both families, and A/AAAA run in
+// parallel with separate budgets -- sequentially, one hung
+// candidate on the A query starved AAAA (and the second
+// resolve) past the verifier deadline.
 func queryPublicRecordProvider(ctx context.Context, provider publicRecordProvider, host string) publicRecordAnswer {
 	ans := publicRecordAnswer{provider: provider.host}
+	candidates := publicRecordCandidates(ctx, provider)
+	type result struct {
+		ips []string
+		nx  bool
+		err error
+	}
+	results := make([]result, 2)
+	var wg sync.WaitGroup
+	for i, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		wg.Add(1)
+		go func(i int, qtype uint16) {
+			defer wg.Done()
+			ips, nx, err := queryPublicRecordType(ctx, provider, candidates, host, qtype)
+			results[i] = result{ips, nx, err}
+		}(i, qtype)
+	}
+	wg.Wait()
 	var ips []string
 	nxdomain := 0
-	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
-		got, nx, err := queryPublicRecordType(ctx, provider, host, qtype)
-		if err != nil {
-			ans.err = err
+	for _, r := range results {
+		if r.err != nil {
+			ans.err = r.err
 			return ans
 		}
-		if nx {
+		if r.nx {
 			nxdomain++
 			continue
 		}
-		ips = append(ips, got...)
+		ips = append(ips, r.ips...)
 	}
 	switch nxdomain {
 	case 2:
@@ -308,36 +399,95 @@ func queryPublicRecordProvider(ctx context.Context, provider publicRecordProvide
 	return ans
 }
 
-func queryPublicRecordType(ctx context.Context, provider publicRecordProvider, host string, qtype uint16) ([]string, bool, error) {
+// publicRecordQueryMsg builds the DoH question (round 46):
+// the DNS ID is ZERO, as RFC 8484 recommends for DoH (the
+// transport already correlates request/response), and only
+// a zero-ID answer with the exact qname/qtype is accepted
+// (validatePublicRecordAnswer).
+func publicRecordQueryMsg(host string, qtype uint16) (*dns.Msg, []byte, error) {
 	req := new(dns.Msg)
 	req.SetQuestion(dns.Fqdn(host), qtype)
+	req.Id = 0
 	req.RecursionDesired = true
 	raw, err := req.Pack()
+	return req, raw, err
+}
+
+// validatePublicRecordAnswer is the strict round-46 answer
+// check: response bit set, ID exactly zero (matching the
+// zero-ID query), and exactly one question with the exact
+// qname (case-insensitive), qtype and IN class asked. An
+// answer to some other question -- cached, substituted or
+// cross-talk -- never mints a record verdict.
+func validatePublicRecordAnswer(providerHost, host string, qtype uint16, msg *dns.Msg) error {
+	if msg == nil || !msg.Response || msg.Id != 0 ||
+		len(msg.Question) != 1 ||
+		!strings.EqualFold(msg.Question[0].Name, dns.Fqdn(host)) ||
+		msg.Question[0].Qtype != qtype ||
+		msg.Question[0].Qclass != dns.ClassINET {
+		return fmt.Errorf("DoH answer from %s does not match the question", providerHost)
+	}
+	return nil
+}
+
+func queryPublicRecordType(ctx context.Context, provider publicRecordProvider, candidates []string, host string, qtype uint16) ([]string, bool, error) {
+	_, raw, err := publicRecordQueryMsg(host, qtype)
 	if err != nil {
 		return nil, false, err
 	}
-	var lastErr error
-	for _, pinned := range publicRecordCandidates(ctx, provider) {
-		ips, nx, err := queryPublicRecordAt(ctx, provider.host, pinned, req, raw)
+	var failures []string
+	for _, pinned := range candidates {
+		// Each candidate gets its own bounded attempt
+		// (round 46): a hung candidate costs at most
+		// publicRecordAttemptTimeout, never the whole
+		// family budget.
+		actx, cancel := context.WithTimeout(ctx, publicRecordAttemptTimeout)
+		ips, nx, err := queryPublicRecordAt(actx, provider.host, pinned, host, qtype, raw)
+		cancel()
 		if err == nil {
 			return ips, nx, nil
 		}
-		lastErr = err
+		failures = append(failures,
+			pinned+" "+compactPublicRecordErr(err))
 		if ctx.Err() != nil {
 			break
 		}
 	}
-	return nil, false, lastErr
+	if len(failures) == 0 {
+		return nil, false, fmt.Errorf("no candidate address for %s", provider.host)
+	}
+	return nil, false, errors.New(strings.Join(failures, ", "))
+}
+
+// ipv4FirstCandidates stable-partitions a candidate list so
+// every IPv4 address is dialled before any IPv6 one
+// (round 46: shared-host egress commonly has no working
+// IPv6 route, and a hung AAAA candidate must not eat the
+// budget ahead of a working IPv4 pin).
+func ipv4FirstCandidates(in []string) []string {
+	var v4, v6 []string
+	for _, ip := range in {
+		if addr, err := netip.ParseAddr(ip); err == nil && addr.Is6() && !addr.Is4In6() {
+			v6 = append(v6, ip)
+		} else {
+			v4 = append(v4, ip)
+		}
+	}
+	return append(v4, v6...)
 }
 
 // publicRecordCandidates is the dial list for one fixed
 // provider: its own hostname's vetted public addresses first
 // (cloudflare-dns.com resolves to ordinary Cloudflare
 // anycast, not only 1.1.1.1), then the pinned anycast
-// addresses. Every candidate is public-vetted and TLS
-// verifies the provider hostname, so the panel resolver can
-// at worst make this provider lookup fail -- it cannot
-// redirect the query to another service or an internal host.
+// addresses, IPv4 first overall. Every candidate is
+// public-vetted and TLS verifies the provider hostname, so
+// the panel resolver can at worst make this provider lookup
+// fail -- it cannot redirect the query to another service
+// or an internal host. Called once per provider per
+// verification (round 46); the resolve itself is bounded
+// so a hung resolver still leaves the pinned addresses
+// their attempts.
 func publicRecordCandidates(ctx context.Context, provider publicRecordProvider) []string {
 	var candidates []string
 	seen := map[string]bool{}
@@ -347,29 +497,40 @@ func publicRecordCandidates(ctx context.Context, provider publicRecordProvider) 
 			candidates = append(candidates, ip)
 		}
 	}
-	if addrs, err := net.DefaultResolver.LookupIPAddr(ctx, provider.host); err == nil {
+	rctx, cancel := context.WithTimeout(ctx, publicRecordResolveTimeout)
+	addrs, err := getPublicRecordLookup()(rctx, provider.host)
+	cancel()
+	if err == nil {
+		var resolved []string
 		for _, addr := range addrs {
+			if addr != nil && isPublicProbeIP(addr) {
+				resolved = append(resolved, canonicalProbeIP(addr.String()))
+			}
+		}
+		// IPv4 first BEFORE the cap, so a v6 answer cannot
+		// take the resolved slots from a working v4 one.
+		for _, ip := range ipv4FirstCandidates(resolved) {
 			// Cap resolved candidates so the pinned
 			// addresses always keep their slots.
 			if len(candidates) >= 2 {
 				break
 			}
-			if addr.IP != nil && isPublicProbeIP(addr.IP) {
-				add(canonicalProbeIP(addr.IP.String()))
-			}
+			add(ip)
 		}
 	}
 	for _, pinned := range provider.ips {
 		add(pinned)
 	}
-	return candidates
+	return ipv4FirstCandidates(candidates)
 }
 
-func queryPublicRecordAt(ctx context.Context, providerHost, pinnedIP string, req *dns.Msg, raw []byte) ([]string, bool, error) {
+func queryPublicRecordAt(ctx context.Context, providerHost, pinnedIP, host string, qtype uint16, raw []byte) ([]string, bool, error) {
 	pinned := net.JoinHostPort(pinnedIP, "443")
 	transport := &http.Transport{
 		DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			rawConn, err := (&net.Dialer{Timeout: transportProbeTimeout}).DialContext(ctx, network, pinned)
+			// Round 46: ~1.5s per connect, so a filtered/
+			// hung candidate is skipped quickly.
+			rawConn, err := (&net.Dialer{Timeout: publicRecordConnectTimeout}).DialContext(ctx, network, pinned)
 			if err != nil {
 				return nil, err
 			}
@@ -388,7 +549,7 @@ func queryPublicRecordAt(ctx context.Context, providerHost, pinnedIP string, req
 		DisableKeepAlives: true,
 	}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: transportProbeTimeout,
+	client := &http.Client{Transport: transport, Timeout: publicRecordAttemptTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	url := "https://" + providerHost + "/dns-query?dns=" +
 		base64.RawURLEncoding.EncodeToString(raw)
@@ -413,8 +574,10 @@ func queryPublicRecordAt(ctx context.Context, providerHost, pinnedIP string, req
 	if err := msg.Unpack(body); err != nil {
 		return nil, false, fmt.Errorf("invalid DoH answer from %s: %w", providerHost, err)
 	}
-	if msg.Id != req.Id || !msg.Response {
-		return nil, false, fmt.Errorf("DoH answer from %s does not match the question", providerHost)
+	// Round 46 strict match: zero ID (the query ID is
+	// zero), response bit, exact qname/qtype/qclass.
+	if err := validatePublicRecordAnswer(providerHost, host, qtype, msg); err != nil {
+		return nil, false, err
 	}
 	switch msg.Rcode {
 	case dns.RcodeNameError:
@@ -426,11 +589,19 @@ func queryPublicRecordAt(ctx context.Context, providerHost, pinnedIP string, req
 	var ips []string
 	hasCNAME := false
 	for _, rr := range msg.Answer {
+		// Only the family actually asked counts
+		// (round 46 strict qtype): an AAAA record in an
+		// A answer (or vice versa) is not this query's
+		// record.
 		switch rec := rr.(type) {
 		case *dns.A:
-			ips = append(ips, rec.A.String())
+			if qtype == dns.TypeA {
+				ips = append(ips, rec.A.String())
+			}
 		case *dns.AAAA:
-			ips = append(ips, rec.AAAA.String())
+			if qtype == dns.TypeAAAA {
+				ips = append(ips, rec.AAAA.String())
+			}
 		case *dns.CNAME:
 			hasCNAME = true
 		}
@@ -454,7 +625,11 @@ type publicRecordVerifier struct {
 
 func (v *publicRecordVerifier) verify(ctx context.Context, host string, provenIPs []string) publicRecordVerdict {
 	v.once.Do(func() {
-		vctx, cancel := context.WithTimeout(ctx, transportProbeLegTimeout.get()+2*time.Second)
+		// Round 46: bounded but sufficient overall
+		// deadline (see the budget math at the
+		// publicRecord*Timeout constants); the old
+		// leg+2s starved the rescue on hung candidates.
+		vctx, cancel := context.WithTimeout(ctx, publicRecordOverallTimeout)
 		defer cancel()
 		v.verdict = verifyPublicRecord(vctx, host, provenIPs)
 	})

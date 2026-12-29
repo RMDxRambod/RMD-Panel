@@ -51,8 +51,7 @@ class ResolverIpFilterTest(unittest.TestCase):
         refused = ConnectionRefusedError(errno.ECONNREFUSED,
                                          "refused")
         for ip in FAMOUS + ("94.140.14.140", "94.140.14.141",
-                            "208.67.222.222",
-                            "208.67.220.220"):
+                            "146.112.41.2"):
             failures[(ip, 443)] = refused
         harness = ProbeHarness(
             failures=failures,
@@ -62,7 +61,7 @@ class ResolverIpFilterTest(unittest.TestCase):
                 "dns.quad9.net": ("9.9.9.9",),
                 "unfiltered.adguard-dns.com":
                     ("94.140.14.140",),
-                "doh.opendns.com": ("208.67.222.222",)})
+                "doh.opendns.com": ("146.112.41.2",)})
         out = harness.run()
         self.assertIn(("162.159.36.1", 443), harness.calls)
         self.assertIn("cloudflare-dns.com", harness.snis)

@@ -182,12 +182,15 @@ func TestRound34DefiniteAnswersStayDefinite(t *testing.T) {
 			t.Fatalf("definite %v ran a control leg: %v", nodeErr, *calls)
 		}
 	}
-	// Internal leg deadline: definite, network-class, no control.
+	// Pure leg deadline (round 46, was definite): every
+	// candidate hung and nothing answered, so inconclusive
+	// + public-record rescue; the record stub fails, so it
+	// stays plain inconclusive, network-class, no control.
 	calls := r34StubLegs(t,
 		stageErr(probeStageDial, context.DeadlineExceeded), nil)
 	p := ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 853, 8443, r34NodeIP)
-	if p.DoTInconclusive || p.DoHInconclusive ||
+	if !p.DoTInconclusive || !p.DoHInconclusive || p.DoTOK || p.DoHOK ||
 		!p.DoTNetworkFailure || !p.DoHNetworkFailure {
 		t.Fatalf("deadline misclassified: %+v", p)
 	}
@@ -213,13 +216,16 @@ func TestRound34DefiniteAnswersStayDefinite(t *testing.T) {
 	if !strings.Contains(p.Error, "definite error") {
 		t.Fatalf("control result missing from error: %q", p.Error)
 	}
-	// Control hitting only our deadline: definite too.
+	// Control hitting only our deadline (round 46, was
+	// definite): the control candidate hung, panel egress
+	// is unproven, so inconclusive + rescue (record stub
+	// fails here, plain inconclusive, never ok).
 	r34StubLegs(t, dialErr(),
 		stageErr(probeStageDial, context.DeadlineExceeded))
 	p = ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 853, 0, r34NodeIP)
-	if p.DoTInconclusive {
-		t.Fatalf("control deadline read inconclusive: %+v", p)
+	if !p.DoTInconclusive || p.DoTOK {
+		t.Fatalf("control deadline not inconclusive: %+v", p)
 	}
 }
 

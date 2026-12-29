@@ -205,8 +205,12 @@ class PanelToNodePathTest(unittest.TestCase):
     def test_path_failure_control_healthy_is_definite(self):
         # Live shape: split resolver, fallback dialled at the
         # verified node IP, that leg refused/timed out, the
-        # same-port controls fully succeed. Round 36: definite
-        # network-class not-ready, never inconclusive.
+        # same-port controls fully succeed. Round 46: this
+        # panel-to-node failure enters the public-record
+        # rescue; here the providers answer invalid, so the
+        # record is unverifiable and the leg stays not-ready
+        # inconclusive (verified/wrong records are pinned in
+        # round 46).
         for exc in (ConnectionRefusedError(111, "refused"),
                     TimeoutError("timed out")):
             harness = ProbeHarness(
@@ -216,7 +220,7 @@ class PanelToNodePathTest(unittest.TestCase):
             out = harness.run(fallback_ip=NODE_IP)
             self.assertFalse(out["dot_ok"], out)
             self.assertFalse(out["doh_ok"], out)
-            self.assertFalse(out["dot_inconclusive"], out)
+            self.assertTrue(out["dot_inconclusive"], out)
             self.assertTrue(out["doh_inconclusive"], out)
             self.assertTrue(out["dot_network"], out)
             self.assertTrue(out["doh_network"], out)
@@ -230,12 +234,14 @@ class PanelToNodePathTest(unittest.TestCase):
                 self.assertIn("split-horizon", error)
                 self.assertIn("panel-to-node", error)
                 self.assertIn("provider firewall", error)
-                self.assertIn("not ready for customers", error)
+                self.assertIn("not proven ready for customers",
+                              error)
                 self.assertIn("Next steps:", error)
                 self.assertIn("outside this host", error)
-                self.assertNotIn("قابل راستی‌آزمایی نیست",
-                                 error)
-                self.assertNotIn("inconclusive", error)
+                self.assertIn("قابل راستی‌آزمایی نیست",
+                              error)
+                self.assertIn("inconclusive", error)
+                self.assertIn("two-provider quorum", error)
                 # No "; " inside a leg: gateway_guide splits
                 # the combined error on it per transport.
                 self.assertNotIn("; ", error)
@@ -245,7 +251,9 @@ class PanelToNodePathTest(unittest.TestCase):
             (NODE_IP, 853): TimeoutError("timed out"),
             (NODE_IP, 8443): TimeoutError("timed out")})
         out = harness.run(fallback_ip=NODE_IP)
-        self.assertFalse(out["dot_inconclusive"], out)
+        # Round 46: rescue-eligible, record unverifiable
+        # here, so not-ready inconclusive.
+        self.assertTrue(out["dot_inconclusive"], out)
         self.assertTrue(out["doh_inconclusive"], out)
         self.assertTrue(out["dot_network"], out)
         self.assertTrue(out["doh_network"], out)
@@ -261,7 +269,10 @@ class PanelToNodePathTest(unittest.TestCase):
                           fallback_ip=NODE_IP)
         self.assertIn((NODE_IP, 443), harness.calls)
         self.assertIn((CONTROL_DOH_IP, 443), harness.calls)
-        self.assertFalse(out["doh_inconclusive"], out)
+        # Round 46: DoH 443 panel-to-node also rescues; the
+        # record is unverifiable in this harness.
+        self.assertTrue(out["doh_inconclusive"], out)
+        self.assertFalse(out["doh_ok"], out)
         self.assertTrue(out["doh_network"], out)
         self.assertIn("split-horizon", out["doh_error"])
         self.assertIn("panel-to-node", out["doh_error"])
@@ -295,13 +306,19 @@ class PanelToNodePathTest(unittest.TestCase):
         self.assertIn("definite error", out["dot_error"])
 
     def test_deadline_never_path_inconclusive(self):
+        # Round 46: a pure leg deadline from a hung candidate
+        # (connect phase, SYN-drop) IS inconclusive and
+        # rescue-eligible; the record is unverifiable here,
+        # so it stays not-ready. (A trickling peer after
+        # connect stays definite -- round 30.)
         deadline = OSError("external probe deadline exceeded")
         harness = ProbeHarness(failures={
             (NODE_IP, 853): deadline,
             (NODE_IP, 8443): deadline})
         out = harness.run(fallback_ip=NODE_IP)
-        self.assertFalse(out["dot_inconclusive"], out)
-        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertTrue(out["dot_inconclusive"], out)
+        self.assertTrue(out["doh_inconclusive"], out)
+        self.assertFalse(out["dot_ok"], out)
         self.assertTrue(out["dot_network"], out)
         self.assertNotIn((CONTROL_DOT_IP, 853), harness.calls)
 
@@ -335,7 +352,9 @@ class PerLegNoteTest(unittest.TestCase):
             resolve=resolve)
         out = harness.run(fallback_ip=NODE_IP)
         self.assertIn("split-horizon", out["dot_error"])
-        self.assertFalse(out["dot_inconclusive"], out)
+        # Round 46: panel-to-node rescue, record
+        # unverifiable here -> not-ready inconclusive.
+        self.assertTrue(out["dot_inconclusive"], out)
         self.assertTrue(out["dot_network"], out)
         self.assertTrue(out["doh_ok"], out)
         self.assertEqual(out["doh_error"], "", out)

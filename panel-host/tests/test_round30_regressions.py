@@ -232,9 +232,12 @@ class TrickleProbeTest(unittest.TestCase):
 
     def test_resolve_slots_exhausted_fails_fast(self):
         slots = panel._EXTERNAL_PROBE_RESOLVE_SLOTS
-        acquired = [slots.acquire(blocking=False)
-                    for _ in range(4)]
-        self.assertTrue(all(acquired))
+        # Round 46: at least 12 slots (five rescue providers
+        # resolve in parallel); exhaust every one of them.
+        acquired = []
+        while slots.acquire(blocking=False):
+            acquired.append(True)
+        self.assertGreaterEqual(len(acquired), 12)
         try:
             started = time.monotonic()
             with mock.patch(

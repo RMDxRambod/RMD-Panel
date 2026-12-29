@@ -201,17 +201,25 @@ func TestRound42PublicRecordDisagreementOrFailureInconclusive(t *testing.T) {
 }
 
 func TestRound42PublicRecordNotConsultedWhenDirectLegFails(t *testing.T) {
+	// AMENDED round 46: a failed direct leg beside a healthy
+	// control DOES consult the record now, and a verified
+	// record rescues to ok+inconclusive (never externally
+	// verified). Wrong/unverifiable records stay definite;
+	// see round46 tests.
 	r34SplitLookup(t)
 	r34StubLegs(t, dialErr(), nil)
 	calls := stubPublicRecordBoth(t,
 		publicRecordAnswer{ips: []string{r34NodeIP}})
 	p := ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 853, 0, r34NodeIP)
-	if p.DoTOK || p.DoTInconclusive || !p.DoTNetworkFailure {
-		t.Fatalf("failed direct leg verdict wrong: %+v", p)
+	if !p.DoTOK || !p.DoTInconclusive || p.DoTNetworkFailure {
+		t.Fatalf("failed direct leg rescue wrong: %+v", p)
 	}
-	if calls.Load() != 0 {
-		t.Fatalf("public record consulted %d times despite failed leg", calls.Load())
+	if calls.Load() == 0 {
+		t.Fatal("public record not consulted for failed direct leg")
+	}
+	if !strings.Contains(p.Error, "NOT a successful external dial") {
+		t.Fatalf("rescue warning missing: %q", p.Error)
 	}
 }
 
