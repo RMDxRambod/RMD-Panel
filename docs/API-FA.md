@@ -91,6 +91,7 @@ curl -H "Authorization: Bearer $RMD_API_KEY" \
 | `cache:write` | خالی‌کردن کش (`POST /cache/flush`) |
 | `policies:write` | تغییر قوانین/دسته‌های گیمینگ (`POST /policies`) |
 | `webhooks:write` | مدیریت وبهوک‌ها (خواندن وبهوک هم همین scope را می‌خواهد) |
+| `plans:write` | ساخت/ویرایش/حذف پلن فروش (`POST|PUT|PATCH|DELETE /plans`)؛ خواندن پلن با `read` یا همین scope |
 | `admin` | همه‌چیز، ازجمله مدیریت کلیدهای API |
 
 کلید قدیمی مستر پنل همچنان با دسترسی `admin` کار می‌کند.
@@ -180,6 +181,10 @@ curl -X POST https://panel.example.com/ADMIN_PATH/api/v2/resellers/RESELLER_ID/w
   ۵ کاربر است
 - شارژ کیف پول پنل (`wallet:write` + Idempotency-Key): در پنل هاست `POST /api/v1/resellers/{id}/wallet/charge` با `{"amount":100000}` و در پنل سرور `POST /api/v1/resellers/{id}/wallet` با `{"action":"credit","amount":100000}`
 - `GET /api/v1/resellers/{id}/wallet` — موجودی و دفتر تراکنش
+
+### پلن‌های فروش
+- `GET /api/v1/plans` / `GET /api/v1/plans/{id}` — خواندن با `read` یا `plans:write`
+- `POST /api/v1/plans` و `PUT|PATCH|DELETE /api/v1/plans/{id}` — ساخت/ویرایش/حذف پلن فروش با scope ‏`plans:write` در هر دو پنل
 
 ### سفارش‌ها و تیکت‌ها
 - `GET /api/v1/orders` / `GET /api/v1/orders/{id}`

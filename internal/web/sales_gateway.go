@@ -147,6 +147,18 @@ var salesGatewayDefs = []salesGatewayDef{
 	}},
 }
 
+// gatewayTestAmount is the panel gateway-test invoice amount
+// (round 48): 1,000 Toman normally, but Rialit refuses anything
+// under its 50,000 minimum, so its test invoice is exactly
+// that minimum — the old flat 1,000 test could never succeed
+// for Rialit and read as a broken gateway.
+func gatewayTestAmount(gatewayID string) int64 {
+	if gatewayID == "rialit" {
+		return 50000
+	}
+	return 1000
+}
+
 func salesGatewayDefByID(id string) (salesGatewayDef, bool) {
 	for _, d := range salesGatewayDefs {
 		if d.ID == id {

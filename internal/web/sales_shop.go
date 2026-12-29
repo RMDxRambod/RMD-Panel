@@ -1477,15 +1477,16 @@ func (rt *salesBotRuntime) settlePaidOrder(order *salesBotOrder) error {
 		return rt.saveState()
 	}
 	if order.Kind == "gateway_test" {
-		// 1,000-toman gateway probe from the web panel: paying it
-		// proves the gateway + callback work; nothing is credited.
+		// Gateway probe from the web panel (1,000 Toman, or
+		// Rialit's 50,000 minimum): paying it proves the
+		// gateway + callback work; nothing is credited.
 		order.Status = "approved"
 		order.UpdatedAt = rt.now
 		if err := rt.saveState(); err != nil {
 			return err
 		}
 		for _, id := range rt.alertTargets() {
-			_ = rt.send(id, "✅ تست درگاه "+order.GatewayID+" موفق بود (۱٬۰۰۰ تومان).", nil)
+			_ = rt.send(id, fmt.Sprintf("✅ تست درگاه %s موفق بود (%s تومان).", order.GatewayID, gwComma(order.Price)), nil)
 		}
 		return nil
 	}

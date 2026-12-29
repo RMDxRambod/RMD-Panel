@@ -22,16 +22,25 @@ type updateView struct {
 	CanApply   bool   `json:"can_apply"`
 	BlockedWhy string `json:"blocked_reason,omitempty"`
 	InProgress bool   `json:"in_progress"`
+	// Operation is the running update/rollback (action, tag,
+	// phase, heartbeat) so a manual click sees WHAT is
+	// running instead of a bare in-progress flag (round 48).
+	Operation *update.OperationStatus `json:"operation,omitempty"`
 }
 
 func (ws *WebServer) updateView() updateView {
 	why := ws.updater.CanApply()
-	return updateView{
+	op, active := ws.updater.Operation()
+	view := updateView{
 		Status:     ws.updater.Status(),
 		CanApply:   why == "",
 		BlockedWhy: why,
-		InProgress: ws.updater.InProgress(),
+		InProgress: active,
 	}
+	if active {
+		view.Operation = &op
+	}
+	return view
 }
 
 // handleUpdateStatus serves the last check result. POST forces a fresh check.
@@ -190,7 +199,11 @@ func (ws *WebServer) handleUpdateRollback(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := ws.updater.Rollback(); err != nil {
-		httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.Is(err, update.ErrInProgress) {
+			status = http.StatusConflict
+		}
+		httpx.WriteJSONError(w, status, err.Error())
 		return
 	}
 	log.Printf("[Update] Rollback started by %s", netutil.ClientIP(r))

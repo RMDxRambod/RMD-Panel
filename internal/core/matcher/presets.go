@@ -303,8 +303,10 @@ var (
 	// connection-test hosts and the push/communication channel. What
 	// stays here is the account plane a sanctioned-region subscriber
 	// needs relayed — sign-in, store, profile/avatar APIs and images.
-	// The dl.playstation.net package tree is vetoed to direct by
-	// downloads.go, with profile/upload hosts exempted there.
+	// The dl.playstation.net package tree stays proxied with the rest
+	// of the zone: round 48 removed it from the downloads veto after
+	// the direct leg stalled console downloads on subscriber lines
+	// (see downloads.go).
 	PresetPlayStation = []string{
 		"playstation.com",
 		"*.playstation.com",

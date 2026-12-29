@@ -2390,8 +2390,11 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	}
 	// Panel-requested reinstall directive for THIS node only,
 	// re-delivered until its terminal report lands (the node
-	// dedupes by id). Rides light responses too.
-	if directive := reinstallDirective(gateway, now); directive != nil {
+	// dedupes by id). Rides light responses too. Round 48:
+	// first delivery stamps the execution window start, so
+	// an offline node's queued request is not already
+	// expired when it finally heartbeats.
+	if directive := ws.reinstallDirectiveForHeartbeat(gateway.ID, now); directive != nil {
 		body["reinstall"] = directive
 	}
 	// Panel-requested upstream benchmark directive for THIS node

@@ -532,8 +532,10 @@ class NodePortListTest(unittest.TestCase):
         for label in ("853 (DoT)", "8443 (DoH)", "5222 (چت بازی XMPP)",
                       "5223 (چت بازی TLS)", "2099 (Riot RTM)",
                       "8393 (Riot patcher)", "--disable-extra-ports",
-                      "نصاب فایروال را دست نمی‌زند"):
+                      "فایروال نود باز شد"):
             self.assertIn(label, src)
-        # Installer never opens firewall ports itself.
+        # Installer never opens firewall ports itself: the
+        # binary's ensure-firewall does, with exact rules.
         self.assertNotIn("ufw allow", src)
         self.assertNotIn("firewall-cmd", src)
+        self.assertIn("node ensure-firewall", src)

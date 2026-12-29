@@ -143,11 +143,14 @@ func TestPanelReinstallOwnerDirectiveAndReport(t *testing.T) {
 		t.Fatalf("heartbeat: %d %s", w.Code, w.Body.String())
 	}
 	directive, _ := decodeBody(t, w)["reinstall"].(map[string]any)
+	// Round 48: view expiry is the 24h queue deadline; the
+	// directive expiry is the execution window from delivery.
 	if directive == nil || directive["id"] != id ||
 		directive["new_token"] != false ||
 		directive["requested_at"].(float64) != view["requested_at"].(float64) ||
-		directive["expires_at"].(float64) != view["expires_at"].(float64) {
-		t.Fatalf("heartbeat directive: %v", directive)
+		directive["expires_at"].(float64) >= view["expires_at"].(float64) ||
+		directive["expires_at"].(float64) < float64(time.Now().Unix()+reinstallRequestTTLSeconds-5) {
+		t.Fatalf("heartbeat directive: %v view: %v", directive, view)
 	}
 
 	// Node reports running: stored, shown, still no fake success,

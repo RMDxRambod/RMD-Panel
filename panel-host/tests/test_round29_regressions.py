@@ -90,9 +90,11 @@ class ProbeUnitTest(unittest.TestCase):
         return out, calls
 
     def test_custom_ports_inconclusive_no_control(self):
-        refused = ConnectionRefusedError(111, "refused")
+        # Silent failure: inconclusive, no control. Round 48:
+        # a definite refused here is definite (parity tests).
+        timeout = TimeoutError("timed out")
         out, calls = self._probe(
-            {"8.8.8.8": refused}, doh_port=9443, dot_port=8853)
+            {"8.8.8.8": timeout}, doh_port=9443, dot_port=8853)
         self.assertTrue(out["dot_inconclusive"], out)
         self.assertTrue(out["doh_inconclusive"], out)
         self.assertTrue(out["dot_network"])
@@ -132,9 +134,13 @@ class ProbeUnitTest(unittest.TestCase):
         out, _calls = self._probe(
             {"8.8.8.8": refused, "8.8.4.4": deadline,
              "1.1.1.1": deadline})
+        # DoT 853 refused + inconclusive control: inconclusive
+        # but never rescued. DoH 8443 refused: definite.
         self.assertTrue(out["dot_inconclusive"], out)
-        self.assertTrue(out["doh_inconclusive"], out)
+        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertIn("not rescued", out["dot_error"])
         self.assertFalse(out["dot_ok"], out)
+        self.assertFalse(out["doh_ok"], out)
 
     def test_definite_error_wins_aggregation_any_order(self):
         refused = ConnectionRefusedError(111, "refused")

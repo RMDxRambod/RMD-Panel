@@ -193,7 +193,7 @@ botUsers:'کاربران ربات',block:'مسدود',unblock:'رفع مسدود
 stats:'آمار فروش',revenue:'درآمد',openTickets:'تیکت باز',
 bulkPrice:'تغییر همگانی قیمت پلن‌ها',bulkPercent:'درصد تغییر (مثلاً ۱۰ یا ‎-۱۰)',bulkEnabledOnly:'فقط پلن‌های فعال',bulkPriceQ:'قیمت پلن‌ها به همین درصد تغییر کند؟ اگر پلن‌ها ارثی باشند، با این کار فهرست پلن خودتان ساخته می‌شود.',bulkPriceDone:'قیمت پلن‌ها به‌روز شد',
 bulkUsers:'شارژ/تمدید همگانی کاربران ربات',bulkAmount:'مبلغ هر کاربر (تومان)',bulkDays:'تمدید اشتراک‌ها (روز)',bulkUsersQ:'روی همهٔ کاربران غیرمسدود ربات شما اعمال شود؟ کیف پول ربات هرکدام شارژ و اشتراک‌هایشان تمدید می‌شود.',bulkUsersDone:'عملیات همگانی انجام شد',
-gwTest:'تست درگاه (لینک ۱٬۰۰۰ تومانی)',gwTestNoLink:'تست درگاه لینک پرداختی برنگرداند',joinChannels:'کانال‌های عضویت اجباری',joinNone:'کانال عضویت اجباری تنظیم نشده است.',joinTest:'تست کانال‌ها',joinOk:'سالم',joinFail:'ناموفق',
+gwTest:'تست درگاه (لینک ۱٬۰۰۰ تومانی)',gwTestRialit:'تست درگاه (لینک ۵۰٬۰۰۰ تومانی)',gwTestNoLink:'تست درگاه لینک پرداختی برنگرداند',joinChannels:'کانال‌های عضویت اجباری',joinNone:'کانال عضویت اجباری تنظیم نشده است.',joinTest:'تست کانال‌ها',joinOk:'سالم',joinFail:'ناموفق',
 callbackReset:'بازنشانی تلاش کال‌بک',callbackAttempts:'تلاش کال‌بک',customer:'مشتری',months:'ماه',expiryExact:'انقضای دقیق (اختیاری؛ خالی یعنی مدت بالا)',cycle:'چرخهٔ ریست حجم',cycleNone:'بدون ریست خودکار',cycleDaily:'روزانه',cycleWeekly:'هفتگی',cycleMonthly:'ماهانه',download:'دانلود و آپدیت بازی',downloadOpen:'باز — از مسیر سرویس رد شود',downloadClosed:'بسته — مستقیم برود',categories:'دسته‌های گیمینگ این کاربر',categoriesHint:'هیچ‌کدام تیک نخورد یعنی ارث‌بری از دسته‌های سراسری؛ تیک‌ها یعنی فقط همان دسته‌ها.',enabledField:'فعال'},
 en:{login:'Panel sign-in',username:'Username',password:'Password',enter:'Sign in',badLogin:'Wrong username or password.',netErr:'Connection failed; try again.',panel:'Your panel',refresh:'Refresh',logout:'Sign out',lang:'فارسی',
 dash:'Dashboard',users:'Users',nodes:'Servers',wallet:'Wallet',settings:'Settings',sales:'Sales & bot',
@@ -252,7 +252,7 @@ botUsers:'Bot users',block:'Block',unblock:'Unblock',blockedTag:'Blocked',wallet
 stats:'Sales stats',revenue:'Revenue',openTickets:'Open tickets',
 bulkPrice:'Bulk plan price change',bulkPercent:'Percent change (e.g. 10 or -10)',bulkEnabledOnly:'Enabled plans only',bulkPriceQ:'Change plan prices by this percent? If plans are inherited, this creates your own plan list.',bulkPriceDone:'Plan prices updated',
 bulkUsers:'Bulk charge/extend bot users',bulkAmount:'Amount per user (Toman)',bulkDays:'Extend subscriptions (days)',bulkUsersQ:'Apply to all non-blocked users of your bot? Each bot wallet is charged and subscriptions extended.',bulkUsersDone:'Bulk action done',
-gwTest:'Test gateway (1,000 Toman link)',gwTestNoLink:'Gateway test returned no payment link',joinChannels:'Mandatory join channels',joinNone:'No mandatory join channel is configured.',joinTest:'Test channels',joinOk:'OK',joinFail:'failed',
+gwTest:'Test gateway (1,000 Toman link)',gwTestRialit:'Test gateway (50,000 Toman link)',gwTestNoLink:'Gateway test returned no payment link',joinChannels:'Mandatory join channels',joinNone:'No mandatory join channel is configured.',joinTest:'Test channels',joinOk:'OK',joinFail:'failed',
 callbackReset:'Reset callback attempts',callbackAttempts:'callback attempts',customer:'Customer',months:'Months',expiryExact:'Exact expiry (optional; empty uses the duration above)',cycle:'Traffic reset cycle',cycleNone:'No automatic reset',cycleDaily:'Daily',cycleWeekly:'Weekly',cycleMonthly:'Monthly',download:'Game downloads and updates',downloadOpen:'Open — through the service',downloadClosed:'Closed — direct',categories:'Gaming categories for this user',categoriesHint:'None ticked inherits the global categories; ticked means only those categories.',enabledField:'Enabled'}
 };
 var THEMES=[['',''],['liquid-glass-dark','Liquid Glass'],['dashboard-tabs','Dashboard tabs'],['gaming-neon','Gaming neon'],['minimal-white','Minimal white'],['terminal','Terminal'],['live-clock','Live clock'],['big-status','Big status'],['sidebar-pro','Sidebar pro'],['ocean-wave','Ocean wave'],['royal-gold','Royal gold'],['rose-neon','Rose neon'],['liquid-glass-light','Liquid Glass light']];
@@ -724,7 +724,7 @@ function paySettingsHtml(){var shop=(S.panel&&S.panel.shop)||{};
       '<input id="gw-'+esc(g.id)+'-'+esc(f.name)+'" dir="ltr" autocomplete="off" '+(f.secret?'type="password"':'')+' value="'+esc(f.value||'')+'"></span>';});
     h+='</div>'+(g.webhook_url?'<div class="muted">'+t('webhookUrl')+':</div><code>'+esc(g.webhook_url)+'</code>':'')+
     '<button type="submit" class="ghost">'+t('gwSave')+'</button> '+
-    (g.configured?'<button type="button" class="ghost" data-act="gateway-test" data-id="'+esc(g.id)+'">'+t('gwTest')+'</button>':'')+
+    (g.configured?'<button type="button" class="ghost" data-act="gateway-test" data-id="'+esc(g.id)+'">'+t(g.id==='rialit'?'gwTestRialit':'gwTest')+'</button>':'')+
     '</form>';});
   h+='</div>';
   var joins=shop.join_channels||[];
@@ -1005,8 +1005,9 @@ document.addEventListener('click',function(e){var b=e.target.closest?e.target.cl
   else if(act==='gateway-test'){var win=window.open('','_blank');if(win)win.opener=null;
     panelAction('gateway_test',{id:id}).then(function(r){
       var url=r&&r.ok&&r.data.result&&r.data.result.pay_url;
+      var note=r&&r.ok&&r.data.result&&r.data.result.note;
       if(url&&win)win.location.href=url;
-      else{if(win)win.close();if(url)say(url);else if(r&&r.ok)say(t('gwTestNoLink'),true);render(true);}});}
+      else{if(win)win.close();if(url)say(url);else if(note)say(String(note).replace(/<\/?code>/g,''));else if(r&&r.ok)say(t('gwTestNoLink'),true);render(true);}});}
   else if(act==='receipt'){downloadAuthed('sales-panel/receipt?order='+encodeURIComponent(id),'');}
   else if(act==='export-csv'){downloadAuthed('sales-panel/export.csv','sales-orders.csv');}
   else if(act==='ticket-close'){panelAction('ticket_close',{id:Number(id)});}

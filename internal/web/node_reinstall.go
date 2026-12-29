@@ -3,6 +3,7 @@ package web
 import (
 	"crypto/rand"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 
@@ -34,11 +35,28 @@ import (
 // A second request while one is genuinely in flight is refused,
 // not queued silently. The internal default node has no reinstall
 // button or action at all.
+//
+// Round 48 (offline node): a pending request is a BOUNDED
+// queue. It may wait for an offline node for up to
+// reinstallQueueTTLSeconds from the request; the execution
+// window the node sees (expires_at in the directive) starts
+// at first DELIVERY in a heartbeat, not at request time, so
+// a node returning hours later does not receive an already
+// expired (or nearly expired) directive, and a request the
+// node never picks up within the queue bound expires
+// honestly instead of firing days later. Before this, the
+// 30-minute window ran from the request and an offline node
+// simply lost the reinstall.
 
 const (
-	// reinstallRequestTTLSeconds bounds how long a stored request
-	// may wait for the node to pick it up (node offline, old node
-	// binary that does not know the directive yet).
+	// reinstallQueueTTLSeconds bounds how long a pending
+	// request may wait in queue for an offline node to come
+	// back and pick it up (round 48). Past it the request
+	// reads expired and is never delivered.
+	reinstallQueueTTLSeconds = 24 * 60 * 60
+	// reinstallRequestTTLSeconds is the execution window
+	// from first delivery: the directive's expires_at is
+	// delivery + this, and the node must start within it.
 	reinstallRequestTTLSeconds = 30 * 60
 	// reinstallRunningDeadlineSeconds bounds a running reinstall
 	// with no terminal report (installer download + health checks
@@ -87,7 +105,10 @@ func reinstallDerivedState(g *database.Gateway, now int64) string {
 func reinstallMessageFor(g *database.Gateway, state string) string {
 	switch state {
 	case "pending":
-		return "در انتظار رسیدن درخواست به نود در heartbeat بعدی است؛ هنوز شروع نشده است."
+		if g.ReinstallUpdatedAt <= g.ReinstallRequestedAt {
+			return "در صف است و هنوز به نود نرسیده؛ اگر نود آفلاین باشد حداکثر ۲۴ ساعت نگه داشته می‌شود و مهلت اجرا از لحظهٔ تحویل در heartbeat شروع می‌شود. هنوز شروع نشده است."
+		}
+		return "درخواست به نود تحویل شد و در انتظار شروع نصب مجدد است؛ هنوز گزارش شروع نیامده است."
 	case "running":
 		if g.ReinstallMessage != "" {
 			return g.ReinstallMessage
@@ -176,7 +197,11 @@ func (ws *WebServer) requestGatewayReinstall(g *database.Gateway, newToken bool,
 	g.ReinstallID = id
 	g.ReinstallNewToken = newToken
 	g.ReinstallRequestedAt = now
-	g.ReinstallExpiresAt = now + reinstallRequestTTLSeconds
+	// Queue deadline while undelivered; first delivery
+	// re-stamps ExpiresAt to delivery + execution window
+	// (stampReinstallDelivery). UpdatedAt == RequestedAt is
+	// the not-yet-delivered marker.
+	g.ReinstallExpiresAt = now + reinstallQueueTTLSeconds
 	g.ReinstallState = "pending"
 	g.ReinstallMessage = ""
 	g.ReinstallUpdatedAt = now
@@ -215,6 +240,57 @@ func reinstallDirective(g *database.Gateway, now int64) map[string]any {
 		}
 	}
 	return nil
+}
+
+// stampReinstallDelivery marks first delivery of a pending
+// request (round 48): the execution window starts NOW, so
+// ExpiresAt becomes now + reinstallRequestTTLSeconds and
+// UpdatedAt moves past RequestedAt (the delivered marker).
+// Returns true when it stamped. An already-delivered or
+// expired-queue request is untouched, so re-delivery on
+// later heartbeats never extends the window.
+func stampReinstallDelivery(g *database.Gateway, now int64) bool {
+	if g == nil || g.ReinstallID == "" || !g.Enabled ||
+		g.ReinstallState != "pending" {
+		return false
+	}
+	if g.ReinstallUpdatedAt > g.ReinstallRequestedAt {
+		return false // already delivered; window already running
+	}
+	if g.ReinstallExpiresAt > 0 && now > g.ReinstallExpiresAt {
+		return false // queue bound passed; never delivered
+	}
+	g.ReinstallExpiresAt = now + reinstallRequestTTLSeconds
+	g.ReinstallUpdatedAt = now
+	if g.ReinstallUpdatedAt <= g.ReinstallRequestedAt {
+		// Delivered in the same second as requested: keep
+		// the marker unambiguous for the next heartbeat.
+		g.ReinstallUpdatedAt = g.ReinstallRequestedAt + 1
+	}
+	return true
+}
+
+// reinstallDirectiveForHeartbeat is the heartbeat call site:
+// it stamps first delivery (persisted under gatewayMu, so
+// the window start survives a panel restart and is never
+// extended by re-delivery) and returns the directive. If
+// the stamp cannot be persisted the directive is withheld
+// this heartbeat rather than delivered with a window the
+// panel would not honour on the node's report.
+func (ws *WebServer) reinstallDirectiveForHeartbeat(gatewayID string, now int64) map[string]any {
+	gatewayMu.Lock()
+	defer gatewayMu.Unlock()
+	g, err := ws.db.GetGateway(gatewayID)
+	if err != nil || g == nil {
+		return nil
+	}
+	if stampReinstallDelivery(g, now) {
+		if err := ws.db.SaveGateway(*g); err != nil {
+			log.Printf("[Node] reinstall delivery stamp for gateway %s was not saved: %v", gatewayID, err)
+			return nil
+		}
+	}
+	return reinstallDirective(g, now)
 }
 
 // nodeReinstallReport is the heartbeat-request field the node

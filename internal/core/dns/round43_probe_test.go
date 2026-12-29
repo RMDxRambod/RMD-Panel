@@ -24,9 +24,10 @@ import (
 // unanimously wrong record is definite not-ready; an
 // unverifiable record leaves the leg plain inconclusive.
 // Definite legs (TLS/cert answers) never consult the record
-// and never rescue. Healthy control + refusing node was
+// and never rescue. Healthy control + timing-out node was
 // definite here; round 46 rescues it on a verified record
-// only (see the amended test below).
+// only (see the amended test below). Round 48: a definite
+// refused is never rescued (round48 tests).
 
 func TestRound43ControlFailedRecordVerifiedOKInconclusive(t *testing.T) {
 	r34Lookup(t, func(string) []net.IP {
@@ -146,7 +147,7 @@ func TestRound43InconclusiveUnverifiableRecordStaysPlainInconclusive(t *testing.
 }
 
 func TestRound43DefiniteLegNeverRescuedByRecord(t *testing.T) {
-	// Healthy same-port control + refusing node: round 36
+	// Healthy same-port control + timing-out node: round 36
 	// definite, AMENDED round 46 -- the leg now enters the
 	// public-record rescue, and a verified record lifts it
 	// to ok+inconclusive with the explicit warning (never

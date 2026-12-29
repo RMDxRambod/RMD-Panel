@@ -26,7 +26,6 @@ func TestOperationGuardBlocksCrossProcessUntilCleared(t *testing.T) {
 	// still sees the operation, long past the old 10m window.
 	other := helperChecker(t)
 	other.dir = c.dir
-	other.applyingSince = time.Now().Add(-time.Hour)
 	if !other.InProgress() {
 		t.Fatal("restarted daemon lost the in-progress operation")
 	}
@@ -88,14 +87,12 @@ func TestUnclaimedRequestRecovers(t *testing.T) {
 		}
 		return "active", nil
 	}
-	c.applyingSince = time.Time{} // daemon restarted meanwhile
 	if c.InProgress() {
 		t.Fatal("unclaimed request still blocks after claim window")
 	}
 	if _, err := os.Stat(req); !os.IsNotExist(err) {
 		t.Fatal("stale unclaimed request not removed")
 	}
-	c.applyingSince = time.Time{}
 	if err := c.Apply(context.Background(), "v2.2.1"); err != nil {
 		t.Fatalf("retry after recovery refused: %v", err)
 	}

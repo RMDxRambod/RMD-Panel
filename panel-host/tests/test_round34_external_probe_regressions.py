@@ -220,8 +220,15 @@ class PanelToNodePathTest(unittest.TestCase):
             out = harness.run(fallback_ip=NODE_IP)
             self.assertFalse(out["dot_ok"], out)
             self.assertFalse(out["doh_ok"], out)
-            self.assertTrue(out["dot_inconclusive"], out)
-            self.assertTrue(out["doh_inconclusive"], out)
+            # Round 48: refused beside a healthy control (and
+            # on custom 8443) is definite; only the silent
+            # timeout shape is rescue-eligible inconclusive.
+            refused_case = isinstance(
+                exc, ConnectionRefusedError)
+            self.assertEqual(out["dot_inconclusive"],
+                             not refused_case, out)
+            self.assertEqual(out["doh_inconclusive"],
+                             not refused_case, out)
             self.assertTrue(out["dot_network"], out)
             self.assertTrue(out["doh_network"], out)
             # Controls really ran on the same ports and passed.
@@ -238,10 +245,16 @@ class PanelToNodePathTest(unittest.TestCase):
                               error)
                 self.assertIn("Next steps:", error)
                 self.assertIn("outside this host", error)
-                self.assertIn("قابل راستی‌آزمایی نیست",
-                              error)
-                self.assertIn("inconclusive", error)
-                self.assertIn("two-provider quorum", error)
+                if refused_case:
+                    self.assertIn("does not rescue", error)
+                    self.assertNotIn("two-provider quorum",
+                                     error)
+                else:
+                    self.assertIn("قابل راستی‌آزمایی نیست",
+                                  error)
+                    self.assertIn("inconclusive", error)
+                    self.assertIn("two-provider quorum",
+                                  error)
                 # No "; " inside a leg: gateway_guide splits
                 # the combined error on it per transport.
                 self.assertNotIn("; ", error)
@@ -269,9 +282,11 @@ class PanelToNodePathTest(unittest.TestCase):
                           fallback_ip=NODE_IP)
         self.assertIn((NODE_IP, 443), harness.calls)
         self.assertIn((CONTROL_DOH_IP, 443), harness.calls)
-        # Round 46: DoH 443 panel-to-node also rescues; the
-        # record is unverifiable in this harness.
-        self.assertTrue(out["doh_inconclusive"], out)
+        # Round 48: a definite refused on DoH 443 beside a
+        # healthy control is definite not-ready and is not
+        # rescued by the public record.
+        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertIn("does not rescue", out["doh_error"])
         self.assertFalse(out["doh_ok"], out)
         self.assertTrue(out["doh_network"], out)
         self.assertIn("split-horizon", out["doh_error"])
@@ -352,9 +367,10 @@ class PerLegNoteTest(unittest.TestCase):
             resolve=resolve)
         out = harness.run(fallback_ip=NODE_IP)
         self.assertIn("split-horizon", out["dot_error"])
-        # Round 46: panel-to-node rescue, record
-        # unverifiable here -> not-ready inconclusive.
-        self.assertTrue(out["dot_inconclusive"], out)
+        # Round 48: refused beside a healthy control is
+        # definite not-ready, never rescued.
+        self.assertFalse(out["dot_inconclusive"], out)
+        self.assertIn("does not rescue", out["dot_error"])
         self.assertTrue(out["dot_network"], out)
         self.assertTrue(out["doh_ok"], out)
         self.assertEqual(out["doh_error"], "", out)

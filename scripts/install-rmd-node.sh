@@ -50,7 +50,7 @@
 # این نصب‌کننده برای سرور مشترک طراحی شده است: پنل‌های دیگر، Sanaei/3x-ui،
 # Marzban، Docker، nginx و نودهای دیگر روی همان سرور می‌مانند و این اسکریپت
 # به هیچ‌کدام دست نمی‌زند؛ هیچ سرویس دیگری stop/restart/kill نمی‌شود،
-# فایروال flush نمی‌شود و جز قانون ورودی TCP پورت‌های DoT/DoH خود نود
+# فایروال flush نمی‌شود و جز قانون ورودی دقیق پورت‌های خود نود
 # تغییری نمی‌کند، Docker prune و تغییر سراسری کرنل ندارد و کانفیگ
 # یا فایل دیگران تغییر/حذف نمی‌شود. preflight و dry-run فقط‌خواندنی‌اند و
 # تعارض پورت قبل از هر تغییری و قبل از مصرف کد، نصب را متوقف می‌کند.
@@ -62,10 +62,13 @@
 # نصب دوباره idempotent است و rollback فقط فایل‌های خودش را برمی‌گرداند.
 # هیچ آدرس سرور مرکزی و هیچ credential/کد خامی چاپ نمی‌شود.
 #
-# فایروال: نصاب فقط ورودی TCP پورت‌های DoT/DoH فعال (پیش‌فرض 853 و
-# 8443) را در فایروال همین سرور باز می‌کند (بدون flush و بدون تغییر
-# سیاست)؛ اگر DoT/DoH خاموش باشد هیچ قانونی دست نمی‌خورد. بازکردن
-# 53/80/443 روی همان IP و فایروال ارائه‌دهنده با خودتان است.
+# فایروال: نصاب فقط ورودی دقیق پورت‌های خود نود را در فایروال همین
+# سرور باز می‌کند (بدون flush و بدون تغییر سیاست): DNS ساده 53
+# (UDP/TCP)، relay روی 80/443 و پورت‌های بازی فعال
+# 5222/5223/2099/8393 و DoT/DoH فعال (پیش‌فرض 853 و 8443). با
+# --disable-extra-ports فقط 53/80/443 باز می‌شود. پورتی که سرویس
+# دیگری گرفته باشد برای آن سرویس باز نمی‌شود و علتش گزارش می‌شود.
+# فایروال ارائه‌دهنده (بیرون سرور) همچنان با خودتان است.
 # راهنمای کامل: docs/RMD-NODE-INSTALLER-FA.md
 # ==============================================================================
 
@@ -166,9 +169,12 @@ INSTANCE_ID=""
 CERT_READY=0
 # Round 29: the honest firewall outcome of THIS run, filled by
 # the ensure-firewall step and repeated in the final summary:
-# opened | none | failed | disabled | fake | "" (never ran).
+# opened | none | failed | fake | "" (never ran). Round 48:
+# FW_RULES is the exact rule list the binary persisted
+# (53/udp, 80/tcp, ...), FW_PORTS the DoT/DoH subset.
 FW_OUTCOME=""
 FW_PORTS=""
+FW_RULES=""
 JOIN_STATE="not-joined"
 # reinstall: همان مسیر نصب درجا روی نمونهٔ موجود، با این تفاوت‌ها که
 # نمونه خودکار پیدا می‌شود، هیچ کد/پنل تازه‌ای گرفته یا اتصال تازه‌ای
@@ -384,7 +390,11 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
                         history/ps نماند
   --ip <IP>             فقط برای انتخاب دستی IP آزادِ نود مستقل بعدی؛ در
                         حالت معمول IP خودکار تشخیص داده می‌شود
-  --public-ip <IP>      فقط پشت NAT، اگر IP عمومی با IP bind فرق دارد
+  --public-ip <IP>      فقط پشت NAT، اگر IP عمومی با IP bind فرق دارد؛
+                        روی روتر/NAT باید 53 (UDP/TCP) و 80/443 و
+                        853/8443 و پورت‌های بازی 5222/5223/2099/8393
+                        فوروارد شوند (با --disable-extra-ports فقط
+                        53/80/443)
   --panel-url <آدرس>    آدرس پنل همین مشتری (همان که در صفحهٔ کد اتصال
                         پنل او نوشته شده، مثل https://panel-a.example.com)؛
                         یا RMD_PANEL_URL؛ اگر ندهید پرسیده می‌شود و از
@@ -1612,6 +1622,19 @@ is_private_ipv4() {
     esac
 }
 
+# nat_forward_text (round 48): the exact port list a NAT/router
+# in front of this node must forward. The old NAT texts named
+# only 53/80/443, so DoT/DoH (853/8443) and the game relay
+# ports stayed refused behind NAT with no hint why.
+# --disable-extra-ports binds only 53/80/443 and says so.
+nat_forward_text() {
+    if [ "${DISABLE_EXTRA:-0}" = "1" ]; then
+        printf '%s' "53 (UDP/TCP) و 80/443"
+    else
+        printf '%s' "53 (UDP/TCP) و 80/443 و 853/8443 (DoT/DoH) و پورت‌های بازی 5222/5223/2099/8393"
+    fi
+}
+
 # تشخیص خودکار IP: اول IP مسیر پیش‌فرض، وگرنه اولین IP سراسری. --ip فقط
 # انتخاب دستیِ پیشرفته برای نود مستقل بعدی روی IP آزاد دیگر است.
 resolve_bind_ip() {
@@ -2406,7 +2429,7 @@ ${ips}
 ${BIND_IP}
 "*) ok "IP انتخابی ${BIND_IP} روی همین سرور هست و نود فقط روی همین IP bind می‌شود." ;;
         *)
-            die "IP انتخابی ${BIND_IP} روی این سرور نیست و چیزی تغییر نکرد و کد مصرف نشد. بدون --ip اجرا کنید تا IP خودکار تشخیص داده شود؛ فقط پشت NAT، IP داخلی را با --ip و IP عمومی را با --public-ip بدهید و 53/80/443 را فوروارد کنید."
+            die "IP انتخابی ${BIND_IP} روی این سرور نیست و چیزی تغییر نکرد و کد مصرف نشد. بدون --ip اجرا کنید تا IP خودکار تشخیص داده شود؛ فقط پشت NAT، IP داخلی را با --ip و IP عمومی را با --public-ip بدهید و روی روتر/NAT پورت‌های $(nat_forward_text) را فوروارد کنید."
             ;;
     esac
     known_services_report
@@ -3275,7 +3298,8 @@ fi
 # Round 24: with nothing staged (helper boot, or the daemon's
 # firewall-request.json after DoH/DoT was enabled in a panel)
 # MODE stays firewall: the verified binary opens exactly the
-# inbound TCP 853/8443 rules and removes the request.
+# node's inbound rules (plain 53, relay 80/443 + enabled game
+# ports, DoT/DoH 853/8443; round 48) and removes the request.
 # Round 13: root executes a copy of BIN only when the whole
 # path is proven root-owned (instance root, bin/, file; no
 # symlinks). The daemon user owns data/ but must never be
@@ -3376,6 +3400,21 @@ HELPER
     # own lock there; without it every ufw call in the helper
     # failed "read-only file system" and the panel kept warning
     # about a broken ufw while iptables had the ports open.
+    # Round 48: /run is tmpfs, so after a reboot neither
+    # /run/ufw.lock nor /run/xtables.lock exists yet; the "-"
+    # prefix then makes systemd IGNORE those ReadWritePaths
+    # entries, /run itself stays read-only inside the sandbox,
+    # and ufw/iptables cannot create their lock files — the
+    # round-41 failure returned after every reboot until some
+    # unsandboxed run created them. ExecStartPre with the "+"
+    # prefix runs unsandboxed (full privileges, no mount
+    # namespace) before the main process namespace is set up,
+    # so it creates both lock files in the real /run first;
+    # ReadWritePaths then binds the existing files writable.
+    # ": >>file" creates without truncating and only root can
+    # plant anything in /run (root-owned, not world-writable),
+    # so no symlink race is opened. A creation failure fails
+    # the helper honestly instead of a confusing ufw error.
     # TimeoutStartSec=2400 (rounds 16-18): worst case is flock
     # wait 240s + installer+SHA256SUMS download 180s (one
     # deadline, counted in the same budget) + reinstall run
@@ -3401,6 +3440,7 @@ StartLimitBurst=10
 
 [Service]
 Type=oneshot
+ExecStartPre=+/bin/sh -c ': >>/run/ufw.lock && : >>/run/xtables.lock'
 ExecStart=/bin/bash $(systemd_escape_path "${INST_UPDATE_HELPER_REAL}")
 TimeoutStartSec=2400s
 TimeoutStopSec=660s
@@ -5090,7 +5130,7 @@ cmd_install() {
     if [ -z "${PUBLIC_IP}" ]; then
         PUBLIC_IP="${BIND_IP}"
         if is_private_ipv4 "${BIND_IP}"; then
-            warn "IP تشخیص‌داده‌شده خصوصی است (${BIND_IP})؛ اگر پشت NAT هستید، IP عمومی را با --public-ip بدهید و 53/80/443 را فوروارد کنید."
+            warn "IP تشخیص‌داده‌شده خصوصی است (${BIND_IP})؛ اگر پشت NAT هستید، IP عمومی را با --public-ip بدهید و روی روتر/NAT پورت‌های $(nat_forward_text) را فوروارد کنید."
         fi
     fi
 
@@ -5401,24 +5441,26 @@ EOF_REINSTALL_DISK
     fsync_path "${unit_tmp}"
     mv -f "${unit_tmp}" "${INST_UNIT_FILE}"
     write_update_units
-    # Round 24: open exactly inbound TCP 853/8443 for DoT/DoH in
-    # the host firewall (ufw/firewalld/iptables/nftables,
-    # idempotent, no flush/policy/other-port change). Failure
-    # never rolls back a healthy install: the outcome is
-    # persisted and reported to the panel, and the public probe
-    # keeps ready honest.
-    if [ "${DISABLE_EXTRA}" = "1" ]; then
-        FW_OUTCOME="disabled"
-        info "پورت‌های اضافه خاموش‌اند؛ هیچ پورتی برای DoT/DoH لازم نبود و فایروال دست نخورد."
-    elif [ "${FAKE_ROOT}" = "1" ]; then
+    # Round 24/48: open exactly this node's inbound rules in
+    # the host firewall (plain 53 UDP+TCP, relay 80/443 +
+    # enabled game ports, DoT/DoH 853/8443;
+    # ufw/firewalld/iptables/nftables, idempotent, no
+    # flush/policy/other-port change, a foreign-owned port is
+    # skipped and named). This runs on EVERY install shape:
+    # --disable-extra-ports still needs 53/80/443 opened (the
+    # old skip left exactly those closed). Failure never
+    # rolls back a healthy install: the outcome is persisted
+    # and reported to the panel, and the public probe keeps
+    # ready honest.
+    if [ "${FAKE_ROOT}" = "1" ]; then
         FW_OUTCOME="fake"
-        info "fake-root: بازکردن فایروال برای DoT/DoH در تست اجرا نمی‌شود."
+        info "fake-root: بازکردن فایروال نود در تست اجرا نمی‌شود."
     else
-        # Round 29: report the ports that were ACTUALLY needed
-        # and opened, from the status the binary just persisted
-        # (firewall-status.json: ok/ports/backends/checked_at) --
-        # not a hardcoded 853/8443 claim. A run where both
-        # transports are off needs no port at all and says so.
+        # Round 29/48: report the rules that were ACTUALLY
+        # needed and opened, from the status the binary just
+        # persisted (firewall-status.json:
+        # ok/ports/relay_ports/rules/backends/checked_at) --
+        # not a hardcoded claim.
         _fw_started="$(date +%s)"
         if "${INST_DIR}/bin/rmd-node" node ensure-firewall -config "${INST_CONFIG}"; then
             _fw_rc=0
@@ -5436,21 +5478,19 @@ EOF_REINSTALL_DISK
             _fw_json=""
         fi
         FW_PORTS="$(printf '%s' "${_fw_json}" | sed -n 's/.*"ports"[[:space:]]*:[[:space:]]*\[\([0-9,[:space:]]*\)\].*/\1/p' | head -n 1 | tr -d '[:space:]' | sed 's/,/ و /g')"
+        FW_RULES="$(printf '%s' "${_fw_json}" | sed -n 's/.*"rules"[[:space:]]*:[[:space:]]*\[\([^]]*\)\].*/\1/p' | head -n 1 | tr -d '"[:space:]' | sed 's/,/ و /g')"
         if [ "${_fw_rc}" -ne 0 ]; then
             FW_OUTCOME="failed"
-            warn "بازکردن فایروال برای DoT/DoH${FW_PORTS:+ (TCP ${FW_PORTS})} ناموفق بود؛ نود نصب شد ولی DoT/DoH تا بازشدن پورت‌هایش در فایروال سرور/ارائه‌دهنده از بیرون وصل نمی‌شود. علت دقیق در پنل (نودها ← عملیات) دیده می‌شود."
-        elif [ -n "${_fw_json}" ] && [ -z "${FW_PORTS}" ]; then
-            FW_OUTCOME="none"
-            info "هیچ پورتی برای DoT/DoH لازم نبود (هر دو خاموش‌اند)؛ فایروال دست نخورد."
+            warn "بازکردن فایروال نود${FW_RULES:+ (${FW_RULES})} کامل نشد؛ نود نصب شد ولی تا بازشدن این پورت‌ها در فایروال سرور/ارائه‌دهنده، از بیرون وصل نمی‌شود. علت دقیق در پنل (نودها ← عملیات) دیده می‌شود."
         elif printf '%s' "${_fw_json}" | grep -q 'no input chain'; then
             FW_OUTCOME="none"
-            info "فایروال این سرور ورودی را فیلتر نمی‌کند؛ برای DoT/DoH (TCP ${FW_PORTS}) قانونی لازم نبود و چیزی تغییر نکرد."
-        elif [ -n "${FW_PORTS}" ]; then
+            info "فایروال این سرور ورودی را فیلتر نمی‌کند؛ برای پورت‌های نود (${FW_RULES}) قانونی لازم نبود و چیزی تغییر نکرد."
+        elif [ -n "${FW_RULES}" ]; then
             FW_OUTCOME="opened"
-            ok "فایروال برای DoT/DoH باز شد: فقط ورودی TCP ${FW_PORTS}."
+            ok "فایروال نود باز شد: فقط ورودی ${FW_RULES}."
         else
             FW_OUTCOME="opened"
-            ok "فایروال برای DoT/DoH بررسی و باز شد (پورت‌های فعال همین نود؛ جزئیات در پنل: نودها ← عملیات)."
+            ok "فایروال نود بررسی و باز شد (پورت‌های فعال همین نود؛ جزئیات در پنل: نودها ← عملیات)."
         fi
     fi
     local should_start=0
@@ -5734,7 +5774,7 @@ EOF_REINSTALL_DISK
     if [ "${DISABLE_EXTRA}" = "1" ]; then
         info "  پورت‌های اضافه خاموش‌اند؛ بعد از تأیید فقط 53/80/443 گرفته می‌شود."
     elif [ "${CERT_READY}" = "1" ]; then
-        info "  پورت‌های اضافهٔ همین IP بعد از تأیید: 853 (DoT)، 8443 (DoH)، 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ نصاب در فایروال فقط ورودی TCP پورت‌های DoT/DoH فعال را باز می‌کند (نتیجه‌اش پایین آمده) و بقیه را فقط bind می‌کند. برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
+        info "  پورت‌های اضافهٔ همین IP بعد از تأیید: 853 (DoT)، 8443 (DoH)، 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ نصاب ورودی همهٔ پورت‌های فعال نود (53 و relay و DoT/DoH) را در فایروال همین سرور باز می‌کند (نتیجه‌اش پایین آمده). برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
     else
         info "  DoT/DoH خاموش است؛ پورت‌های بازی همین IP بعد از تأیید: 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
     fi
@@ -5766,20 +5806,22 @@ EOF_REINSTALL_DISK
             print_join_state "${JOIN_STATE}" "${NAME}"
         fi
     fi
-    # Round 29: the summary repeats THIS run's real firewall
-    # outcome; it used to claim 853/8443 were opened even when
-    # extra ports were off or the opening had failed.
+    # Round 29/48: the summary repeats THIS run's real
+    # firewall outcome with the exact rule list; it used to
+    # claim only 853/8443 were opened and 53/80/443 were the
+    # operator's problem. The provider firewall (outside this
+    # host) and any NAT forwarding stay the operator's.
     case "${FW_OUTCOME}" in
         opened)
-            info "  نصب‌کننده فقط ورودی TCP ${FW_PORTS:-پورت‌های DoT/DoH فعال} را برای DoT/DoH در فایروال باز کرد (بدون flush و بدون تغییر سیاست و پورت اضافه)؛ پورت‌های 53 (UDP/TCP) و 80 و 443 روی IP ${BIND_IP} و فایروال ارائه‌دهنده با خودتان است و پورت مدیریتی ورودی وجود ندارد." ;;
-        none|disabled)
-            info "  برای DoT/DoH هیچ پورتی در فایروال لازم نبود و قانونی تغییر نکرد؛ پورت‌های 53 (UDP/TCP) و 80 و 443 روی IP ${BIND_IP} و فایروال ارائه‌دهنده با خودتان است و پورت مدیریتی ورودی وجود ندارد." ;;
+            info "  نصب‌کننده فقط ورودی ${FW_RULES:-پورت‌های فعال نود} را در فایروال همین سرور باز کرد (بدون flush و بدون تغییر سیاست و پورت اضافه)؛ فایروال ارائه‌دهنده و فوروارد NAT روی IP ${BIND_IP} با خودتان است (پورت‌ها: $(nat_forward_text)) و پورت مدیریتی ورودی وجود ندارد." ;;
+        none)
+            info "  فایروال این سرور ورودی را فیلتر نمی‌کند و قانونی لازم نبود؛ فایروال ارائه‌دهنده و فوروارد NAT روی IP ${BIND_IP} با خودتان است (پورت‌ها: $(nat_forward_text)) و پورت مدیریتی ورودی وجود ندارد." ;;
         failed)
-            warn "  بازکردن فایروال برای DoT/DoH${FW_PORTS:+ (TCP ${FW_PORTS})} ناموفق بود و هنوز باز نشده است؛ علت در پنل (نودها ← عملیات). پورت‌های 53 (UDP/TCP) و 80 و 443 روی IP ${BIND_IP} و فایروال ارائه‌دهنده هم با خودتان است و پورت مدیریتی ورودی وجود ندارد." ;;
+            warn "  بازکردن فایروال نود${FW_RULES:+ (${FW_RULES})} کامل نشد و هنوز باز نشده است؛ علت در پنل (نودها ← عملیات). فایروال ارائه‌دهنده و فوروارد NAT روی IP ${BIND_IP} هم با خودتان است (پورت‌ها: $(nat_forward_text)) و پورت مدیریتی ورودی وجود ندارد." ;;
         fake)
-            info "  fake-root: فایروال در تست دست نخورد؛ پورت‌های 53 (UDP/TCP) و 80 و 443 روی IP ${BIND_IP} با خودتان است." ;;
+            info "  fake-root: فایروال در تست دست نخورد؛ پورت‌های نود روی IP ${BIND_IP} با خودتان است (پورت‌ها: $(nat_forward_text))." ;;
         *)
-            info "  وضعیت بازشدن فایروال DoT/DoH در این اجرا ثبت نشد؛ در پنل (نودها ← عملیات) بررسی کنید. پورت‌های 53 (UDP/TCP) و 80 و 443 روی IP ${BIND_IP} و فایروال ارائه‌دهنده با خودتان است." ;;
+            info "  وضعیت بازشدن فایروال نود در این اجرا ثبت نشد؛ در پنل (نودها ← عملیات) بررسی کنید. فایروال ارائه‌دهنده و فوروارد NAT روی IP ${BIND_IP} با خودتان است (پورت‌ها: $(nat_forward_text))." ;;
     esac
     info "  وضعیت: bash install-rmd-node.sh status --name ${NAME} | مصرف: bash install-rmd-node.sh usage (لیست شماره‌دار) | لاگ: bash install-rmd-node.sh logs --name ${NAME}"
     info "  سرویس‌های دیگر این سرور دست‌نخورده ماندند."

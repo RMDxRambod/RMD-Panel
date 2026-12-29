@@ -620,6 +620,31 @@ func isTransportProbeError(err error) bool {
 	return false
 }
 
+// isConnectionRefusedProbeError (round 48): the dial itself
+// was actively refused (ECONNREFUSED / RST) at dial stage.
+// Something on the path answered and said no -- the node
+// listener is down or a node/provider firewall REJECTs the
+// port -- which is a definite answer about customer
+// reachability, unlike a timeout (silent filtering, possibly
+// only panel-to-node). A definite refused is therefore never
+// rescued to ready by a verified public record: the record
+// proves where the hostname points, not that the port
+// accepts. Live shape: DoH 8443 connection refused from
+// outside while the verified record + internal probe read
+// ready. The string form is accepted beside the errno so
+// wrapped/stringified dial errors classify the same; only
+// the dial stage counts (a TLS-stage text mentioning refusal
+// is the definite TLS answer it already is).
+func isConnectionRefusedProbeError(err error) bool {
+	var pe *probeError
+	if !errors.As(err, &pe) || pe.stage != probeStageDial {
+		return false
+	}
+	return errors.Is(err, syscall.ECONNREFUSED) ||
+		strings.Contains(strings.ToLower(err.Error()),
+			"connection refused")
+}
+
 // isNetworkProbeFailure: network-class for hysteresis --
 // transport, resolver failure, split-horizon and the internal
 // deadline. Definite TLS/cert/invalid/HTTP/reserved answers
@@ -635,13 +660,18 @@ func isNetworkProbeFailure(err error) bool {
 // a definite answer wins over everything (something answered
 // wrong on at least one address), a local egress block wins
 // over other transport failures, and our own deadline loses to
-// all (it proves nothing about any address).
+// all (it proves nothing about any address). Round 48: a
+// definite connection refused outranks a timeout/egress
+// failure on another address, so one refused address cannot
+// be laundered into a rescue-eligible timeout by aggregation.
 func probeErrRank(err error) int {
 	switch {
 	case err == nil:
 		return -1
 	case isInternalDeadlineProbeError(err):
 		return 0
+	case isConnectionRefusedProbeError(err):
+		return 2
 	case isLocalEgressBlockProbeError(err):
 		return 2
 	case isNetworkProbeFailure(err):
@@ -656,6 +686,14 @@ func probeErrRank(err error) int {
 // transport failure.
 func aggregateProbeErr(a, b error) error {
 	if probeErrRank(b) > probeErrRank(a) {
+		return b
+	}
+	// Round 48 tie-break: refused and local-egress share a
+	// rank, but a refused address must not be laundered
+	// into an inconclusive egress verdict by address order.
+	if probeErrRank(b) == probeErrRank(a) &&
+		isConnectionRefusedProbeError(b) &&
+		!isConnectionRefusedProbeError(a) {
 		return b
 	}
 	return a
@@ -1059,13 +1097,14 @@ func controlCannotVerify(cerr error) bool {
 // on 853/8443, panel never ready): a PURE leg/control
 // deadline (hung candidate, nothing answered) is
 // inconclusive and rescue-eligible, and a standard-port
-// node refused/timeout beside a fully healthy same-port
-// control (round 36 definite) now enters the public-record
-// rescue -- verified record: ok+inconclusive with the
-// explicit warning; wrong record: definite; unverifiable
-// record: the round-36 definite not-ready stands, so a
-// refused port is still never advertised ready on the
-// node's internal probe alone.
+// node timeout beside a fully healthy same-port control
+// (round 36 definite) now enters the public-record rescue
+// -- verified record: ok+inconclusive with the explicit
+// warning; wrong record: definite; unverifiable record:
+// the round-36 definite not-ready stands. Round 48: a
+// definite connection refused (any port, control or not)
+// is never rescued by the record and never advertised
+// ready on the node's internal probe alone.
 func runExternalLeg(leg func(func(context.Context) error) error,
 	label, host string, port int, standard, fallbackAllowed bool, fallbackIP string,
 	fn func(context.Context, string, int) error,
@@ -1145,9 +1184,13 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 	}
 	// Round 46: a definite leg that may still be rescued by
 	// a verified public record (healthy control + node
-	// refused/timeout). Only a verified record lifts it, to
+	// timeout). Only a verified record lifts it, to
 	// ok+inconclusive; anything else keeps it definite.
+	// Round 48: a definite connection refused is NEVER
+	// rescued (see isConnectionRefusedProbeError) -- the
+	// record cannot prove a refusing port accepts.
 	rescueDefinite := false
+	refused := isConnectionRefusedProbeError(err)
 	if note != "" && !strings.Contains(v.msg, note) {
 		v.msg += " (" + note + ")"
 	}
@@ -1179,6 +1222,14 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 		// Definite answer (TLS/cert, invalid/HTTP/DNS,
 		// reserved-address refusal): not-ready stands.
 		v.network = false
+	case !standard && refused:
+		// Round 48: no same-port control exists (DoH 8443 /
+		// custom port), but an active refusal is still a
+		// definite answer: the listener is down or a
+		// firewall REJECTs the port. Not inconclusive, and
+		// the public-record rescue below must not lift it
+		// to ready.
+		v.msg += fmt.Sprintf(" (connection refused on TCP %d is a definite not-ready: the node listener is down or a node/provider firewall refuses TCP %d, and a verified public record does not rescue a refusing port. Next steps: test TCP %d from outside this host, check the node listener and node/provider firewall rules for TCP %d)", port, port, port, port)
 	case !standard:
 		// No same-port control exists for a custom port, so
 		// a transport failure is explicitly inconclusive --
@@ -1213,7 +1264,12 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 			// a wrong record stays definite, and an
 			// unverifiable record leaves this definite
 			// not-ready exactly as round 36 left it.
-			rescueDefinite = true
+			// Round 48: only a timeout/silent failure is
+			// rescue-eligible; a definite connection
+			// refused beside a healthy control is the
+			// node/provider refusing customers, and no
+			// verified record rescues it to ready.
+			rescueDefinite = !refused
 			v.msg += fmt.Sprintf(" (control %s probe on TCP %d succeeded but the panel-to-node path to %s:%d did not answer, so this transport is not ready for customers: the node listener is down, or a node/provider firewall refuses TCP %d, or this panel's egress to this node is filtered. Next steps: test TCP %d from outside this host, check the node listener and node/provider firewall rules for TCP %d, and check firewall rules for this panel host's egress IP)", label, port, host, port, port, port, port)
 		case controlCannotVerify(cerr):
 			v.inconclusive = true
@@ -1248,16 +1304,25 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 	// node, whatever the panel can dial); a record that
 	// cannot be verified unanimously leaves the leg plain
 	// inconclusive (ok=false), exactly as before. Round 46:
-	// a healthy control plus a refusing/timing-out node
-	// (round 36 definite) and a pure leg/control deadline
-	// DO reach this rescue; only a verified record lifts
-	// them (to ok+inconclusive), a wrong record is
-	// definite, and an unverifiable record leaves the
-	// healthy-control leg definite not-ready. A
-	// TLS/cert/HTTP/DNS answer, a resolver failure and a
-	// cancellation stay definite and the record is not
-	// consulted for them.
-	if (v.inconclusive || rescueDefinite) && verifyPublic != nil {
+	// a healthy control plus a timing-out node (round 36
+	// definite) and a pure leg/control deadline DO reach
+	// this rescue; only a verified record lifts them (to
+	// ok+inconclusive), a wrong record is definite, and an
+	// unverifiable record leaves the healthy-control leg
+	// definite not-ready. Round 48: a definite connection
+	// refused never reaches this rescue. A TLS/cert/HTTP/
+	// DNS answer, a resolver failure and a cancellation
+	// stay definite and the record is not consulted.
+	if refused && v.inconclusive {
+		// Round 48: the control could not verify either, so
+		// the leg stays inconclusive -- but ok stays false
+		// and the public record is not even consulted: a
+		// refusing port must never read ready on the record
+		// plus the internal probe.
+		v.ok = false
+		v.msg += " (connection refused is not rescued by a verified public record, so this transport stays not ready)"
+	}
+	if (v.inconclusive || rescueDefinite) && !refused && verifyPublic != nil {
 		verdict := verifyPublic()
 		switch verdict.state {
 		case publicRecordOK:

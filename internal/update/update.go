@@ -69,12 +69,6 @@ const (
 	helperServiceUnit = "/etc/systemd/system/rmd-panel-update.service"
 	helperScript      = "/etc/rmd-panel/apply-update.sh"
 
-	// applyWindow is the in-process anti-repeat window. The real
-	// cross-process guard is the operation state file (see
-	// operation.go logic in rollback.go): an update/rollback may
-	// run up to the helper unit's 3600s timeout, far past any
-	// in-memory window, and the daemon restarts during it.
-	applyWindow = 10 * time.Minute
 	// operationWindow bounds how long a recorded operation blocks
 	// a new one: helper TimeoutStartSec (3600s, round 18 worst-
 	// case accounting) plus its TimeoutStopSec rollback tail
@@ -130,9 +124,19 @@ type Checker struct {
 	euid         func() int
 	executable   func() (string, error)
 
-	mu            sync.Mutex
-	last          Status
-	applyingSince time.Time
+	mu   sync.Mutex
+	last Status
+	// Round 48: applying is a plain in-process single-flight
+	// for the duration of the Apply call itself. The old
+	// applyingSince 10-minute window kept answering
+	// ErrInProgress (and InProgress()=true) long after the
+	// operation guard had been cleared by the helper/
+	// MarkHealthy -- a false "already in progress" for up to
+	// 10 minutes after the operation really ended. Once Apply
+	// returns, the persisted guard alone decides.
+	applying        bool
+	applyingTag     string
+	applyingStarted time.Time
 }
 
 // New returns a Checker. repo is "owner/name"; current is the running tag such
@@ -371,12 +375,26 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 		return errors.New("update: requested version is not the available update")
 	}
 	c.mu.Lock()
-	if time.Since(c.applyingSince) < applyWindow {
+	if c.applying {
 		c.mu.Unlock()
-		return ErrInProgress
+		if op, active := c.operationActive(time.Now()); active {
+			return inProgressError(op, time.Now())
+		}
+		return fmt.Errorf(
+			"%w: another apply is starting in this process",
+			ErrInProgress)
 	}
-	c.applyingSince = time.Now()
+	c.applying = true
+	c.applyingTag = tag
+	c.applyingStarted = time.Now()
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.applying = false
+		c.applyingTag = ""
+		c.applyingStarted = time.Time{}
+		c.mu.Unlock()
+	}()
 	// Cross-process guard: the operation state file blocks a
 	// second Apply/Rollback/snapshot from any process (including
 	// this daemon after its restart) until the operation really
@@ -384,20 +402,14 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 	// operationWindow expiry. The old 10-minute in-memory window
 	// expired mid-operation (helper timeout is 3600s + stop tail) and a
 	// second update could interleave with the first.
-	release, err := c.acquireOperation("update", tag)
+	op, err := c.acquireOperationHandle("update", tag, PhasePreparing)
 	if err != nil {
-		c.mu.Lock()
-		c.applyingSince = time.Time{}
-		c.mu.Unlock()
 		return err
 	}
 	started := false
 	defer func() {
 		if !started {
-			release()
-			c.mu.Lock()
-			c.applyingSince = time.Time{}
-			c.mu.Unlock()
+			op.Release()
 		}
 	}()
 
@@ -411,7 +423,9 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 	// failed attempt never leaves a phantom target/rollback
 	// state behind. (Moving the snapshot after the start
 	// would race the installer replacing the binary.)
-	snapshotCleanup, snapshotCommit, err := c.snapshotPreviousTx(tag)
+	op.Touch(PhaseSnapshot)
+	snapshotCleanup, snapshotCommit, err := c.snapshotPreviousTx(tag,
+		func() { op.Touch(PhaseSnapshot) })
 	if err != nil {
 		return fmt.Errorf("update: could not snapshot current binary for rollback: %w", err)
 	}
@@ -428,9 +442,12 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 		// for exactly this tag, verifies it against the
 		// release SHA256SUMS.txt and runs it; the request
 		// file carries nothing but the validated tag.
+		op.Touch(PhasePreparing)
 		if err := c.writeUpdateRequest("update", tag); err != nil {
 			return fail(err)
 		}
+		// Request landed: the helper owns the operation now.
+		op.Handoff(PhaseWaitingHelper)
 		started = true
 		snapshotCommit()
 		return nil
@@ -440,12 +457,18 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 		return fail(err)
 	}
 	script := filepath.Join(dir, "install-rmd-panel.sh")
+	op.Touch(PhaseDownloading)
 	if err := c.fetchVerified(ctx, tag, script); err != nil {
 		_ = os.RemoveAll(dir)
 		return fail(err)
 	}
 	// --collect removes the unit afterwards; a still-running unit of the same
 	// name makes systemd-run fail, which is the cross-process guard.
+	// Mark the handoff BEFORE launching: a crash after launch
+	// must not leave a daemon-owned phase that stale-clears
+	// under the running installer (its own guard snapshot/
+	// create at arm time is the backstop, not the plan).
+	op.Handoff(PhaseInstalling)
 	err = c.run("systemd-run", "--unit="+updateUnit, "--collect", "--quiet",
 		"--setenv=RMD_PANEL_RELEASE_TAG="+tag,
 		"--setenv=WHITEPRIVATEDNS_REF="+tag,
@@ -605,7 +628,12 @@ func (c *Checker) writeUpdateRequest(action, tag string) error {
 			return nil
 		})
 		if !cleared {
-			return ErrInProgress
+			if op, active := c.operationActive(time.Now()); active {
+				return inProgressError(op, time.Now())
+			}
+			return fmt.Errorf(
+				"%w: an update request is already waiting for the helper",
+				ErrInProgress)
 		}
 	}
 	raw, err := json.Marshal(map[string]any{
@@ -750,15 +778,32 @@ func Newer(a, b string) bool {
 // InProgress reports whether an update/rollback/snapshot
 // operation is running in ANY process: the persisted operation
 // state is authoritative (it survives the daemon restart the
-// update itself causes); the in-memory window only covers the
-// moments before the state file lands.
+// update itself causes); the in-process flag only covers the
+// moments inside an Apply call before the guard lands. Round
+// 48: no time window -- once the guard clears, the operation
+// is over and this answers false immediately.
 func (c *Checker) InProgress() bool {
-	c.mu.Lock()
-	recent := time.Since(c.applyingSince) < applyWindow
-	c.mu.Unlock()
-	if recent {
-		return true
-	}
-	_, active := c.operationActive(time.Now())
+	_, active := c.Operation()
 	return active
+}
+
+// Operation returns the running operation's status (action,
+// tag, phase, start, last heartbeat) for the panel UI, and
+// whether one is running at all.
+func (c *Checker) Operation() (OperationStatus, bool) {
+	if op, active := c.operationActive(time.Now()); active {
+		return op.status(), true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.applying {
+		return OperationStatus{
+			Action: "update", Tag: c.applyingTag,
+			Phase:     PhasePreparing,
+			StartedAt: c.applyingStarted.Unix(),
+			UpdatedAt: c.applyingStarted.Unix(),
+			Heartbeat: true,
+		}, true
+	}
+	return OperationStatus{}, false
 }

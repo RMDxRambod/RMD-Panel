@@ -144,10 +144,16 @@ class UpdateJournalTest(Round7Base):
             def __exit__(self, *a):
                 return False
         try:
+            # Round 48: the locked phase never downloads; the
+            # prepared status/payload come from outside the lock.
             ok, message = master._apply_panel_update_locked(
                 self.panel_app, conn,
-                opener=lambda url: Resp(),
-                install_dir=self.tmp)
+                install_dir=self.tmp,
+                status={"available": True, "version": "9.9.9",
+                        "sha256": hashlib.sha256(
+                            b"zip").hexdigest(),
+                        "zip_url": "https://example.invalid/z"},
+                payload=b"zip")
         finally:
             master.panel_update_status = orig_status
             master._create_update_backup = orig_backup

@@ -180,9 +180,10 @@ class RescueMechanicsTest(unittest.TestCase):
 
 
 class PanelToNodeRescueTest(unittest.TestCase):
-    def test_dot_refused_healthy_control_verified_ready(self):
-        refused = ConnectionRefusedError(errno.ECONNREFUSED,
-                                         "refused")
+    def test_dot_timeout_healthy_control_verified_ready(self):
+        # Round 48: only silent failures rescue; a definite
+        # refused is pinned in the round48 parity tests.
+        refused = TimeoutError(errno.ETIMEDOUT, "timed out")
         out = ProbeHarness(failures={
             (NODE_IP, 853): refused}).run(dot_port=853,
                                            doh_port=0)
@@ -196,9 +197,10 @@ class PanelToNodeRescueTest(unittest.TestCase):
         self.assertNotIn("externally verified",
                          out["dot_error"])
 
-    def test_dot_refused_wrong_record_definite(self):
-        refused = ConnectionRefusedError(errno.ECONNREFUSED,
-                                         "refused")
+    def test_dot_timeout_wrong_record_definite(self):
+        # Round 48: only silent failures rescue; a definite
+        # refused is pinned in the round48 parity tests.
+        refused = TimeoutError(errno.ETIMEDOUT, "timed out")
         wrong = {"A": [WRONG_IP], "AAAA": []}
         out = ProbeHarness(
             providers={host: dict(wrong)
@@ -210,9 +212,10 @@ class PanelToNodeRescueTest(unittest.TestCase):
         self.assertIn("public record mismatch",
                       out["dot_error"])
 
-    def test_dot_refused_unverifiable_record_not_ready(self):
-        refused = ConnectionRefusedError(errno.ECONNREFUSED,
-                                         "refused")
+    def test_dot_timeout_unverifiable_record_not_ready(self):
+        # Round 48: only silent failures rescue; a definite
+        # refused is pinned in the round48 parity tests.
+        refused = TimeoutError(errno.ETIMEDOUT, "timed out")
         failures = {(NODE_IP, 853): refused}
         for ip in PINNED:
             failures[(ip, 443)] = refused
@@ -222,9 +225,10 @@ class PanelToNodeRescueTest(unittest.TestCase):
         self.assertTrue(out["dot_inconclusive"], out)
         self.assertIn("two-provider quorum", out["dot_error"])
 
-    def test_doh_443_refused_healthy_control_verified(self):
-        refused = ConnectionRefusedError(errno.ECONNREFUSED,
-                                         "refused")
+    def test_doh_443_timeout_healthy_control_verified(self):
+        # Round 48: only silent failures rescue; a definite
+        # refused is pinned in the round48 parity tests.
+        refused = TimeoutError(errno.ETIMEDOUT, "timed out")
         out = ProbeHarness(failures={
             (NODE_IP, 443): refused}).run(doh_port=443,
                                            dot_port=0)
@@ -244,8 +248,9 @@ class PanelToNodeRescueTest(unittest.TestCase):
         self.assertIn("hung candidate", out["dot_error"])
 
     def test_hung_candidate_deadline_control_rescues(self):
-        refused = ConnectionRefusedError(errno.ECONNREFUSED,
-                                         "refused")
+        # Round 48: only silent failures rescue; a definite
+        # refused is pinned in the round48 parity tests.
+        refused = TimeoutError(errno.ETIMEDOUT, "timed out")
         deadline = OSError("external probe deadline exceeded")
         out = ProbeHarness(failures={
             (NODE_IP, 853): refused,

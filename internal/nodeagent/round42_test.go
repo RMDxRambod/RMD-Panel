@@ -34,8 +34,11 @@ func writeFirewallStatus42(t *testing.T, cfg *InstanceConfig, st firewallStatus)
 
 func TestRound42StaleFirewallStatusNeverOK(t *testing.T) {
 	now := time.Now()
+	// Round 48: a fresh OK must also prove the relay ports.
 	fresh := firewallStatus{OK: true, Ports: []int{853, 8443},
-		PlainOK: true, PlainPort: 53, CheckedAt: now.Unix()}
+		PlainOK: true, PlainPort: 53,
+		RelayOK: true, RelayPorts: []int{80, 443, 5222, 5223, 2099, 8393},
+		CheckedAt: now.Unix()}
 	cfg := firewallTestConfig(t)
 	writeFirewallStatus42(t, cfg, fresh)
 	if st := cfg.loadFirewallStatus(); !st.OK || st.Stale {
@@ -55,6 +58,9 @@ func TestRound42StaleFirewallStatusNeverOK(t *testing.T) {
 			PlainOK: true, PlainPort: 53, CheckedAt: now.Unix()}},
 		{"pre-plain status", firewallStatus{OK: true,
 			Ports: []int{853, 8443}, CheckedAt: now.Unix()}},
+		{"pre-relay status", firewallStatus{OK: true,
+			Ports: []int{853, 8443}, PlainOK: true, PlainPort: 53,
+			CheckedAt: now.Unix()}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -23,10 +23,12 @@ import (
 // cannot verify (control also fails, split-horizon with no
 // fallback, local egress block, custom port).
 func TestRound36ExternalRefusedWithHealthyControlNotReady(t *testing.T) {
-	stubProbeLegs(t, dialErr(), nil)
+	// Round 48: a definite refused is definite on BOTH legs
+	// (DoH 8443 has no control, but refusal is an answer).
+	stubProbeLegs(t, refusedErr(), nil)
 	p := ProbeTransportsExternal(context.Background(),
 		"dns.node.example", 853, 8443)
-	if p.DoTOK || p.DoHOK || p.DoTInconclusive || !p.DoHInconclusive ||
+	if p.DoTOK || p.DoHOK || p.DoTInconclusive || p.DoHInconclusive ||
 		!p.DoTNetworkFailure || !p.DoHNetworkFailure {
 		t.Fatalf("refused node misclassified: %+v", p)
 	}
@@ -39,9 +41,9 @@ func TestRound36ExternalRefusedWithHealthyControlNotReady(t *testing.T) {
 		}
 	}
 
-	// Control also failing: the panel cannot verify, so
-	// inconclusive (ready on the node's internal probe with
-	// a warning) remains the honest verdict.
+	// Control also failing on a silent failure: the panel
+	// cannot verify, so inconclusive remains the honest
+	// verdict (a refused leg stays not-ready, round 48).
 	stubProbeLegs(t, dialErr(), dialErr())
 	p = ProbeTransportsExternal(context.Background(),
 		"dns.node.example", 853, 8443)

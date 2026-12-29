@@ -814,6 +814,9 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 		action, ruleName = h.matcher.Match(domain)
 	}
 
+	// logAction overrides the action label for the one proxied qtype
+	// that is answered from upstream (SRV, below).
+	logAction := ""
 	switch action {
 	case matcher.ActionBlock:
 		m := new(dns.Msg)
@@ -828,6 +831,20 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 		return m
 
 	case matcher.ActionProxy:
+		// SRV is discovery, not traffic (round 48). Sinking it empty
+		// broke every service that finds its endpoint by SRV inside a
+		// proxied zone — _xmpp-client._tcp for game chat above all:
+		// the client never learned the host/port, so it never connected,
+		// while the HTTPS names beside it worked. The SRV record itself
+		// (target name + port) goes upstream and is answered for real;
+		// what must not ride along is the target's real address in the
+		// additional section, which filterBailiwick strips when the
+		// target is proxied/blocked for this client. The client's next
+		// query — the target's A — gets the ordinary proxy answer.
+		if q.Qtype == dns.TypeSRV {
+			logAction = "PROXY_SRV"
+			break
+		}
 		publicIP := h.publicIP.Load().(string)
 		// No usable public IP: fail closed. Falling through would hand the
 		// client the real upstream address and silently bypass the proxy.
@@ -871,10 +888,11 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 			h.logQuery(start, clientIP, accountName, proto, domain, ruleName, "PROXY_IPV6_SINK", false)
 			return m
 		}
-		// Every remaining qtype (TXT/MX/CNAME/SRV/PTR/...) sinks
+		// Every remaining qtype (TXT/MX/CNAME/PTR/...) sinks
 		// empty too. Falling through to upstream handed back the
 		// REAL records of a proxied name — CNAME target, mail and
 		// text records included — defeating the proxy entirely.
+		// SRV is the one exception, handled at the top of this case.
 		m := new(dns.Msg)
 		m.SetReply(r)
 		h.logQuery(start, clientIP, accountName, proto, domain, ruleName, "PROXY_QTYPE_SINK", false)
@@ -919,7 +937,22 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 		// that fetched the answer — an ECS echo, a DO bit, an AD the client
 		// never asked to see — is replayed to this client.
 		if cachedResp, stale := h.cache.LookupRequest(r); cachedResp != nil {
+			// Round 48: the cache key carries no client policy, but
+			// filterBailiwick's verdict does. An answer cached for a
+			// client whose policy sends a CNAME target (or an SRV/MX
+			// additional address) direct carries the real address;
+			// serving it verbatim to a client whose policy proxies
+			// that target bypassed their rules entirely. Re-filter
+			// every hit for the client asking: a full cached chain
+			// truncates at the CNAME for a proxy-policy client, and
+			// a truncated cached chain still gives a direct-policy
+			// client the CNAME to re-query. Same for a forced-direct
+			// name's additional AAAA cached from upstream.
+			h.filterBailiwick(cachedResp, r, activeClient)
 			rule, act := "Cached", "CACHED"
+			if logAction != "" {
+				act = logAction + "_CACHED"
+			}
 			if stale {
 				// Logged apart from a live hit: the client's experience is
 				// identical, but an operator seeing a lot of these is looking at an
@@ -986,8 +1019,26 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 		h.cache.ClampTTLs(resp)
 	}
 	normalizeUpstreamReply(resp, r)
-	h.logQuery(start, clientIP, accountName, proto, domain, ruleName, action.String(), shared)
+	if logAction == "" {
+		logAction = action.String()
+	}
+	h.logQuery(start, clientIP, accountName, proto, domain, ruleName, logAction, shared)
 	return resp
+}
+
+// matchForClient is the matcher verdict for one name under one
+// client's policy (the global verdict when there is no client, e.g.
+// a background cache refresh). Every per-client filtering decision
+// in filterBailiwick goes through it, so the chain, answer and
+// additional checks cannot disagree about whose policy applies.
+func (h *Handler) matchForClient(domain string, activeClient *database.Client) (matcher.Action, string) {
+	if h.matcher == nil {
+		return matcher.ActionDirect, "Direct"
+	}
+	if activeClient != nil {
+		return h.matcher.MatchForClientProfile(domain, activeClient.ProfilePlan, activeClient.CustomPolicies)
+	}
+	return h.matcher.Match(domain)
 }
 
 // filterBailiwick strips records an upstream answer has no
@@ -997,11 +1048,57 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 // A CNAME chain that lands on a proxied/blocked name is truncated
 // at the CNAME — the client re-queries the target and gets the
 // sink/proxy answer instead of the real address riding along.
+//
+// Round 48 extends the same per-client policy to address records
+// wherever they ride: an A/AAAA/HTTPS/SVCB record whose owner is
+// proxied or blocked for this client is dropped from the answer
+// and additional sections alike (the additional A behind an
+// SRV/MX target was a straight bypass around the relay, and a
+// proxied SRV answer must not carry the target's real address),
+// and a forced-direct name never carries AAAA/HTTPS/SVCB in any
+// section — sinking only the AAAA *query* left the additional
+// section handing the console the IPv6 path the sink exists to
+// withhold. It runs on fresh upstream answers, on cache hits
+// (whose stored form was filtered for whoever fetched it, under
+// their policy, not this client's) and on background refreshes.
 func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Client) {
-	if len(req.Question) != 1 {
+	if resp == nil || len(req.Question) != 1 {
 		return
 	}
 	norm := func(s string) string { return strings.ToLower(dns.Fqdn(s)) }
+	_, qRule := h.matchForClient(strings.TrimSuffix(norm(req.Question[0].Name), "."), activeClient)
+	qForcedDirect := matcher.IsForcedDirectRule(qRule)
+	// addressAllowed reports whether an address-bearing record may
+	// reach this client. Non-address records are not its business.
+	// Verdicts are memoised per owner: a CDN answer carries many
+	// address records under one name.
+	type verdict struct {
+		act  matcher.Action
+		rule string
+	}
+	verdicts := map[string]verdict{}
+	addressAllowed := func(rr dns.RR) bool {
+		switch rr.Header().Rrtype {
+		case dns.TypeA, dns.TypeAAAA, dns.TypeHTTPS, dns.TypeSVCB:
+		default:
+			return true
+		}
+		owner := strings.TrimSuffix(norm(rr.Header().Name), ".")
+		v, ok := verdicts[owner]
+		if !ok {
+			v.act, v.rule = h.matchForClient(owner, activeClient)
+			verdicts[owner] = v
+		}
+		act, rule := v.act, v.rule
+		if act == matcher.ActionProxy || act == matcher.ActionBlock {
+			return false
+		}
+		if (qForcedDirect || matcher.IsForcedDirectRule(rule)) &&
+			rr.Header().Rrtype != dns.TypeA {
+			return false
+		}
+		return true
+	}
 	chain := map[string]bool{norm(req.Question[0].Name): true}
 	// Expand the CNAME chain from the answer itself, truncating
 	// where it crosses into proxy/block territory for this client.
@@ -1017,14 +1114,7 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 				continue
 			}
 			targetDomain := strings.TrimSuffix(target, ".")
-			var act matcher.Action
-			if h.matcher == nil {
-				act = matcher.ActionDirect
-			} else if activeClient != nil {
-				act, _ = h.matcher.MatchForClientProfile(targetDomain, activeClient.ProfilePlan, activeClient.CustomPolicies)
-			} else {
-				act, _ = h.matcher.Match(targetDomain)
-			}
+			act, _ := h.matchForClient(targetDomain, activeClient)
 			if act == matcher.ActionProxy || act == matcher.ActionBlock {
 				continue // do not admit the target into the chain
 			}
@@ -1042,6 +1132,9 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 	}
 	for _, rr := range resp.Answer {
 		if !chain[norm(rr.Header().Name)] {
+			continue
+		}
+		if !addressAllowed(rr) {
 			continue
 		}
 		answer = append(answer, rr)
@@ -1081,9 +1174,23 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 			extra = append(extra, rr)
 			continue
 		}
-		if referenced[norm(rr.Header().Name)] {
-			extra = append(extra, rr)
+		if !referenced[norm(rr.Header().Name)] {
+			continue
 		}
+		if !addressAllowed(rr) {
+			continue
+		}
+		// An additional CNAME whose target is proxied/blocked for
+		// this client is the same bypass one hop removed: a stub
+		// that follows it lands on the real chain without ever
+		// asking this resolver about the target.
+		if cn, ok := rr.(*dns.CNAME); ok {
+			act, _ := h.matchForClient(strings.TrimSuffix(norm(cn.Target), "."), activeClient)
+			if act == matcher.ActionProxy || act == matcher.ActionBlock {
+				continue
+			}
+		}
+		extra = append(extra, rr)
 	}
 	resp.Extra = extra
 }

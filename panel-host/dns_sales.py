@@ -3091,9 +3091,12 @@ def test_gateway(app, conn, scope, gateway_id, lang="fa"):
                        "Merchant credentials are incomplete.")
     callback = gateway_callback_url(
         app, conn, scope, gateway_id, "test")
+    # Round 48: Rialit's minimum is 50,000 -- a flat 1,000
+    # test invoice could never succeed there.
+    amount = gw.test_amount(gateway_id)
     try:
         result = gw.create_payment(
-            gateway_id, config, 1000,
+            gateway_id, config, amount,
             "test-%s-%d" % (scope, app.now()), callback,
             http=app.gateway_http(), lang=lang)
     except Exception as exc:
@@ -3101,14 +3104,37 @@ def test_gateway(app, conn, scope, gateway_id, lang="fa"):
                        if lang == "fa" else
                        ("Gateway test failed: %s" % str(exc)[:200]))
     url = result[0] if result else ""
+    note = result[2] if result and len(result) > 2 else ""
+    # Card-note gateways (Residesh) return no payment link:
+    # the note IS the payment instruction. Dropping it and
+    # still claiming "a test link was created" was a false
+    # success -- show the note (plain, our <code> markup
+    # stripped, gateway fields unescaped back to text), and
+    # neither url nor note is a failure, not a success.
+    plain_note = html.unescape(re.sub(
+        r"</?code>", "", note or "")).strip()
+    if not url and not plain_note:
+        return False, (("تست درگاه لینک پرداختی برنگرداند."
+                        ) if lang == "fa" else
+                       "Gateway test returned no payment link.")
     if lang != "fa":
-        return True, ("✅ Gateway responded and a test link "
-                      "was created"
-                      + (":\n" + url if url else "")
-                      + "\nThis link is only a test; do not pay it.")
-    return True, ("✅ درگاه پاسخ داد و لینک تست ساخته شد"
-                  + (":\n" + url if url else "")
-                  + "\nاین لینک فقط برای تست است؛ پرداختش نکنید.")
+        if url:
+            return True, ("✅ Gateway responded and a test "
+                          "link was created:\n" + url
+                          + "\nThis link is only a test; "
+                          "do not pay it.")
+        return True, ("✅ Gateway responded; it has no "
+                      "payment page, the test payment "
+                      "instruction is:\n" + plain_note
+                      + "\nThis is only a test; do not pay it.")
+    if url:
+        return True, ("✅ درگاه پاسخ داد و لینک تست ساخته شد:\n"
+                      + url
+                      + "\nاین لینک فقط برای تست است؛ "
+                      "پرداختش نکنید.")
+    return True, ("✅ درگاه پاسخ داد؛ صفحهٔ پرداخت ندارد و "
+                  "دستور پرداخت تست این است:\n" + plain_note
+                  + "\nاین فقط تست است؛ پرداختش نکنید.")
 
 
 SELL_MODES = ("both", "dns", "panel")
@@ -12993,6 +13019,9 @@ class DnsSalesBot:
         external = order_external_amount(order)
         callback = gateway_callback_url(
             self.app, conn, self.scope, gateway_id, order["id"])
+        # Snapshot the conversion rate from the SAME config
+        # the create call prices with (round 48).
+        gateway_rate = gw.configured_rate(gateway_id, config)
         try:
             result = gw.create_payment(
                 gateway_id, config, external, order["id"], callback,
@@ -13023,8 +13052,9 @@ class DnsSalesBot:
                 message_id)
             return
         conn.execute(
-            "UPDATE sales_orders SET gateway_ref=?,updated_at=? "
-            "WHERE id=?", (ref, self.app.now(), order["id"]))
+            "UPDATE sales_orders SET gateway_ref=?,"
+            "gateway_rate=?,updated_at=? WHERE id=?",
+            (ref, gateway_rate, self.app.now(), order["id"]))
         self.clear_session(conn, user_id)
         conn.commit()
         label = gw.gateway_label(gateway_id, lang, config)
@@ -17076,11 +17106,14 @@ def handle_reseller_wallet(app, req, conn, reseller):
                     conn.commit()
                     callback = gateway_callback_url(
                         app, conn, MAIN, gateway_id, order["id"])
+                    gateway_config = (
+                        settings.get("gateways") or {}).get(
+                            gateway_id)
+                    gateway_rate = gw.configured_rate(
+                        gateway_id, gateway_config)
                     try:
                         result = gw.create_payment(
-                            gateway_id,
-                            (settings.get("gateways") or {}).get(
-                                gateway_id),
+                            gateway_id, gateway_config,
                             amount, order["id"], callback,
                             http=app.gateway_http(), lang=lang)
                         url, ref = result[0], result[1]
@@ -17093,8 +17126,9 @@ def handle_reseller_wallet(app, req, conn, reseller):
                     else:
                         conn.execute(
                             "UPDATE sales_orders SET gateway_ref=?,"
-                            "updated_at=? WHERE id=?",
-                            (ref, now, order["id"]))
+                            "gateway_rate=?,updated_at=? "
+                            "WHERE id=?",
+                            (ref, gateway_rate, now, order["id"]))
                         conn.commit()
                         if url:
                             return master.redirect(req, url)
@@ -20074,10 +20108,12 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None,
         body += ('<div class="card"><h2>%s</h2>'
                  '<p class="muted small">%s</p>%s</div>' % (
                      L("تست درگاه", "Gateway test"),
-                     L("لینک تست ۱٬۰۰۰ تومانی ساخته می‌شود؛ "
+                     L("لینک تست ۱٬۰۰۰ تومانی ساخته می‌شود "
+                       "(ریالیت: حداقل ۵۰٬۰۰۰ تومان)؛ "
                        "پرداختش نکنید.",
-                       "Creates a 1,000 Toman test link; do not "
-                       "pay it."), test_rows))
+                       "Creates a 1,000 Toman test link "
+                       "(Rialit: its 50,000 Toman minimum); "
+                       "do not pay it."), test_rows))
 
     elif tab == "plans":
         body += _offers_html(conn, lang, scope, base, csrf,

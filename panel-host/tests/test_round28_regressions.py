@@ -89,11 +89,13 @@ class ExternalProbeUnitTest(unittest.TestCase):
 
     def test_inconclusive_only_network_and_control_real_port(self):
         # Round 29: a custom dot_port has no control endpoint
-        # (dns.google serves only 853), so a network failure is
-        # explicitly inconclusive without dialling a control.
+        # (dns.google serves only 853), so a silent network
+        # failure is explicitly inconclusive without dialling
+        # a control. Round 48: a definite refused on a custom
+        # port is definite not-ready (round48 parity tests).
         out, calls = self._probe_with_failures(
-            ConnectionRefusedError(111, "Connection refused"),
-            ConnectionRefusedError(111, "Connection refused"))
+            TimeoutError("timed out"),
+            TimeoutError("timed out"))
         self.assertTrue(out["dot_inconclusive"], out)
         self.assertTrue(out["doh_inconclusive"], out)
         self.assertNotIn(("8.8.4.4", 8853), calls)

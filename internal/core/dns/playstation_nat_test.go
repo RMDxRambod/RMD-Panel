@@ -24,8 +24,9 @@ import (
 //     IPv6 path this IPv4 product lacks;
 //   - a proxied PSN account name's A query returns the node address
 //     and its AAAA is sunk, as before;
-//   - profile/upload hosts inside the vetoed dl tree return the node
-//     address (proxied), while a package host returns the real one.
+//   - profile/upload hosts and (round 48) package hosts inside the
+//     dl tree return the node address: the downloads veto no longer
+//     sends Sony's package tree direct, where downloads stalled.
 func TestPlayStationNATAndProfileAnswers(t *testing.T) {
 	const (
 		nodeIP = "198.51.100.1" // relay address proxied A answers carry
@@ -114,8 +115,9 @@ func TestPlayStationNATAndProfileAnswers(t *testing.T) {
 	wantA("image.api.playstation.com", nodeIP)
 	wantA("ca.account.sony.com", nodeIP)
 
-	// Downloads veto: packages direct (real), profile/upload proxied.
-	wantA("gs2.ww.prod.dl.playstation.net", realIP)
+	// Round 48: packages proxied like profile/upload — the seeded
+	// real address for the package host must not be served.
+	wantA("gs2.ww.prod.dl.playstation.net", nodeIP)
 	wantA("psn-rsc.prod.dl.playstation.net", nodeIP)
 	wantA("a.upload.dl.playstation.net", nodeIP)
 }

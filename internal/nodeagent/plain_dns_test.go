@@ -130,9 +130,14 @@ func TestFirewallPlainForeignOwnerSkippedAndReported(t *testing.T) {
 		t.Fatalf("foreign owner not reported: %v", err)
 	}
 	joined := strings.Join(f.calls, "\n")
-	if strings.Contains(joined, "allow 53/udp") ||
-		strings.Contains(joined, "allow 53/tcp") {
-		t.Fatalf("plain port opened for foreign service:\n%s", joined)
+	// Round 48 per-rule preflight: only the foreign-owned
+	// UDP rule is skipped; TCP 53 (no proven foreign owner)
+	// is still opened for the node itself.
+	if strings.Contains(joined, "allow 53/udp") {
+		t.Fatalf("plain UDP opened for foreign service:\n%s", joined)
+	}
+	if !strings.Contains(joined, "ufw allow 53/tcp") {
+		t.Fatalf("plain TCP rule skipped too:\n%s", joined)
 	}
 	// Transport rules still applied.
 	if !strings.Contains(joined, "ufw allow 853/tcp") {

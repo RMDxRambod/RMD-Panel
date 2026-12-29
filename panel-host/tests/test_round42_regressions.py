@@ -498,14 +498,16 @@ class PublicRecordProbeTest(unittest.TestCase):
                             (tamper, out))
 
     def test_no_public_check_when_direct_leg_fails(self):
-        # Round 46 (was round 43 definite): a panel-to-node
-        # DoT failure with a healthy control now enters the
-        # public-record rescue too; a quorum-verified record
-        # makes it ok AND inconclusive with the explicit
-        # warning, never a claimed outside dial.
-        refused = ConnectionRefusedError(111, "refused")
+        # Round 46 (was round 43 definite): a silent
+        # panel-to-node DoT failure with a healthy control
+        # enters the public-record rescue; a quorum-verified
+        # record makes it ok AND inconclusive with the
+        # explicit warning, never a claimed outside dial.
+        # Round 48: a definite refused is not rescued (see
+        # round48 parity tests), so this uses a timeout.
+        timeout = TimeoutError("timed out")
         harness = ProbeHarness(failures={
-            (NODE_IP, 853): refused, (NODE_IP, 8443): refused})
+            (NODE_IP, 853): timeout, (NODE_IP, 8443): timeout})
         out = harness.run()
         self.assertTrue(out["dot_ok"], out)
         self.assertTrue(out["dot_inconclusive"], out)

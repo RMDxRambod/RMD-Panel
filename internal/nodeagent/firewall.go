@@ -32,6 +32,18 @@ import (
 // "ready". When another service already owns the plain DNS
 // port, the plain rules are skipped and that owner is reported
 // honestly instead of opening the port for the other service.
+//
+// Round 48: the SNI relay ports get the same treatment. The
+// node binds TCP 80/443 (HTTP/HTTPS relay) on every install
+// shape and 5222/5223/2099/8393 (game chat / Riot relay)
+// unless --disable-extra-ports (or a per-port -1 in the
+// config) switched them off, yet the firewall automation
+// never opened them: DNS answered, the relayed game traffic
+// was refused by the host firewall, and nothing reported
+// why. The exact configured relay ports are now opened with
+// the same safety rules — a port another service provably
+// owns is skipped and named, never opened for that service,
+// and --disable-extra-ports still opens only 53/80/443.
 
 type firewallStatus struct {
 	OK    bool   `json:"ok"`
@@ -57,9 +69,19 @@ type firewallStatus struct {
 	// path verdict, separate from the DoT/DoH one. A status
 	// written before plain rules existed has PlainPort 0 and
 	// reads stale (plain opening unproven), never plain-OK.
-	PlainOK    bool     `json:"plain_ok"`
-	PlainError string   `json:"plain_error,omitempty"`
-	PlainPort  int      `json:"plain_port,omitempty"`
+	PlainOK    bool   `json:"plain_ok"`
+	PlainError string `json:"plain_error,omitempty"`
+	PlainPort  int    `json:"plain_port,omitempty"`
+	// RelayOK/RelayError/RelayPorts (round 48): the SNI
+	// relay verdict (TCP 80/443 always, plus the enabled
+	// game relay ports), separate from plain and DoT/DoH.
+	// A status written before relay rules existed has no
+	// RelayPorts and reads stale (relay opening unproven),
+	// never relay-OK, so the helper re-runs once after the
+	// upgrade and opens them.
+	RelayOK    bool     `json:"relay_ok"`
+	RelayError string   `json:"relay_error,omitempty"`
+	RelayPorts []int    `json:"relay_ports,omitempty"`
 	Rules      []string `json:"rules,omitempty"`
 }
 
@@ -82,14 +104,50 @@ func (c *InstanceConfig) plainDNSPort() int {
 	return StandardDNSPort
 }
 
+// relayPorts is the exact TCP relay port set this node
+// binds (round 48): HTTP/HTTPS SNI relay always (80/443 by
+// default, also under --disable-extra-ports — that shape is
+// exactly 53/80/443), plus each game relay port still
+// enabled in the config. TransportsDisabled
+// (--disable-extra-ports) binds no game port, so none is
+// opened; a game port normalised to 0 was switched off with
+// -1 and is likewise never opened. DoH/DoT panel toggles do
+// not affect the relay: it binds either way.
+func (c *InstanceConfig) relayPorts() []int {
+	httpPort, httpsPort := StandardHTTPPort, StandardHTTPSPort
+	if c != nil {
+		if c.HTTPPort >= 1 && c.HTTPPort <= 65535 {
+			httpPort = c.HTTPPort
+		}
+		if c.HTTPSPort >= 1 && c.HTTPSPort <= 65535 {
+			httpsPort = c.HTTPSPort
+		}
+	}
+	ports := []int{httpPort, httpsPort}
+	if c == nil || c.TransportsDisabled {
+		return ports
+	}
+	for _, p := range []int{
+		c.GameChatXMPPPort, c.GameChatTLSPort,
+		c.RiotRTMPort, c.RiotPatcherPort,
+	} {
+		if p >= 1 && p <= 65535 {
+			ports = append(ports, p)
+		}
+	}
+	sort.Ints(ports)
+	return ports
+}
+
 // firewallRules is the exact rule set: plain UDP+TCP always
 // (the main subscriber path, wanted even when DoH/DoT are
-// switched off), plus the desired DoT/DoH TCP ports.
+// switched off), the relay TCP ports (round 48), plus the
+// desired DoT/DoH TCP ports.
 func (c *InstanceConfig) firewallRules(transportPorts []int) []fwRule {
 	plain := c.plainDNSPort()
 	rules := []fwRule{{"udp", plain}, {"tcp", plain}}
 	seen := map[fwRule]bool{rules[0]: true, rules[1]: true}
-	for _, p := range transportPorts {
+	for _, p := range append(c.relayPorts(), transportPorts...) {
 		r := fwRule{"tcp", p}
 		if !seen[r] {
 			seen[r] = true
@@ -220,7 +278,8 @@ func (e *firewallEnsurer) runCmd(ctx context.Context, name string, args ...strin
 }
 
 // EnsureTransportFirewall opens the exact plain-DNS
-// (UDP+TCP) and DoT/DoH TCP ports in the host firewall and
+// (UDP+TCP), relay (TCP 80/443 + enabled game ports) and
+// DoT/DoH TCP ports in the host firewall and
 // persists the outcome for heartbeat reporting. It must run
 // as root (installer / root helper). The install command
 // that reaches it is unchanged.
@@ -296,23 +355,26 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 	// raw iptables rules beside firewalld) reported OK while
 	// one layer still refused the ports. A detection-tool
 	// failure is an explicit error, never read as "inactive".
-	// The rule set is the plain UDP+TCP DNS path (always)
-	// plus the desired DoT/DoH TCP ports; PlainOK tracks the
-	// plain verdict separately so a DoT/DoH failure never
-	// reads as a plain-path failure and vice versa.
+	// The rule set is the plain UDP+TCP DNS path (always),
+	// the relay TCP ports (round 48) plus the desired
+	// DoT/DoH TCP ports; PlainOK and RelayOK track their
+	// verdicts separately so a DoT/DoH failure never reads
+	// as a plain-path or relay failure and vice versa.
 	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	ports, portsErr := cfg.transportPorts()
 	plainPort := cfg.plainDNSPort()
+	relayPorts := cfg.relayPorts()
 	rules := cfg.firewallRules(ports)
 	st := firewallStatus{Ports: ports, PlainPort: plainPort,
-		CheckedAt: e.now().Unix()}
+		RelayPorts: relayPorts, CheckedAt: e.now().Unix()}
 	for _, r := range rules {
 		st.Rules = append(st.Rules, r.spec())
 	}
 	var warnings []string
 	plainApplied := false
-	var plainErrs []string
+	relayApplied := false
+	var plainErrs, relayErrs, skippedErrs []string
 	finish := func(err error) error {
 		st.OK = err == nil
 		if err != nil {
@@ -324,6 +386,12 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 		if len(plainErrs) > 0 {
 			st.PlainOK = false
 			st.PlainError = strings.Join(plainErrs, "؛ ")
+		}
+		st.RelayOK = len(relayErrs) == 0 && err == nil ||
+			len(relayErrs) == 0 && relayApplied
+		if len(relayErrs) > 0 {
+			st.RelayOK = false
+			st.RelayError = strings.Join(relayErrs, "؛ ")
 		}
 		// Round 29: a status-write failure is never swallowed
 		// — claiming OK while the heartbeat keeps reporting
@@ -343,6 +411,7 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 	if portsErr != nil {
 		// Corrupt desired file: error, no firewall change.
 		plainErrs = append(plainErrs, portsErr.Error())
+		relayErrs = append(relayErrs, portsErr.Error())
 		return finish(portsErr)
 	}
 	if e.euid() != 0 {
@@ -350,40 +419,67 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 			"بازکردن فایروال برای %s به دسترسی root نیاز دارد؛ نصب/آپدیت/نصب مجدد نود را با sudo اجرا کنید یا همین پورت‌ها را در فایروال سرور باز کنید",
 			joinRules(rules))
 		plainErrs = append(plainErrs, err.Error())
+		relayErrs = append(relayErrs, err.Error())
 		return finish(err)
 	}
 
-	// Plain-port preflight: if another service provably owns
-	// UDP/TCP on the DNS port at our bind address, opening
-	// the firewall would open it for THAT service and the
-	// node listener could not bind anyway. Skip only the
-	// plain rules, name the owner, touch nothing of theirs.
-	applyRules := rules
-	if e.portOwner != nil {
-		var foreign []string
-		for _, proto := range []string{"udp", "tcp"} {
-			if owner, known := e.portOwner(ctx, proto, plainPort, cfg.BindIP); known &&
-				!ourProcessNames[owner] {
-				foreign = append(foreign, fmt.Sprintf(
-					"%s %d دست سرویس دیگری است (%s) و نود روی آن bind نمی‌شود؛ قانون فایروال مسیر ساده زده نشد تا پورت برای آن سرویس باز نشود؛ آن سرویس را متوقف کنید یا BindIP/پورت DNS نود را عوض کنید",
-					strings.ToUpper(proto), plainPort, owner))
-			}
-		}
-		if len(foreign) > 0 {
-			plainErrs = append(plainErrs, foreign...)
-			applyRules = nil
-			for _, r := range rules {
-				if r.port != plainPort {
-					applyRules = append(applyRules, r)
-				}
-			}
-		}
+	// Port-owner preflight (round 48, was plain-only): if
+	// another service provably owns one of our ports at our
+	// bind address, opening the firewall would open it for
+	// THAT service and the node listener could not bind
+	// anyway. Skip only that rule, name the owner, touch
+	// nothing of theirs. This is what makes opening the
+	// relay ports safe on a shared host: an nginx on 443 or
+	// an ejabberd on 5222 is never exposed by us, and the
+	// conflict is reported instead of a false OK.
+	relaySet := map[int]bool{}
+	for _, p := range relayPorts {
+		relaySet[p] = true
 	}
 	isPlain := func(r fwRule) bool { return r.port == plainPort }
+	isRelay := func(r fwRule) bool {
+		return r.proto == "tcp" && relaySet[r.port] && !isPlain(r)
+	}
+	applyRules := rules
+	if e.portOwner != nil {
+		applyRules = nil
+		for _, r := range rules {
+			owner, known := e.portOwner(ctx, r.proto, r.port, cfg.BindIP)
+			if known && !ourProcessNames[owner] {
+				msg := fmt.Sprintf(
+					"%s دست سرویس دیگری است (%s) و نود روی آن bind نمی‌شود؛ قانون فایروال این پورت زده نشد تا پورت برای آن سرویس باز نشود؛ آن سرویس را متوقف کنید یا BindIP/پورت نود را عوض کنید",
+					r.label(), owner)
+				if isPlain(r) {
+					plainErrs = append(plainErrs, msg)
+				}
+				if isRelay(r) {
+					relayErrs = append(relayErrs, msg)
+				}
+				if !isPlain(r) && !isRelay(r) {
+					// A DoT/DoH port owned by another
+					// service: overall failure below via
+					// the skipped-rule error list; the
+					// relay verdict itself stays clean.
+					skippedErrs = append(skippedErrs, msg)
+				}
+				continue
+			}
+			applyRules = append(applyRules, r)
+		}
+	}
 	noteFailure := func(r fwRule, err error) {
 		if isPlain(r) {
 			plainErrs = append(plainErrs, err.Error())
 		}
+		if isRelay(r) {
+			relayErrs = append(relayErrs, err.Error())
+		}
+	}
+	// noteGlobalFailure: a backend detection failure proves
+	// nothing about any rule, so every verdict carries it.
+	noteGlobalFailure := func(err error) {
+		plainErrs = append(plainErrs, err.Error())
+		relayErrs = append(relayErrs, err.Error())
 	}
 
 	var errs []error
@@ -473,7 +569,7 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 			default:
 				ferr := fmt.Errorf("تشخیص وضعیت firewalld ناموفق بود: %v (%s)؛ در حال اجرا بودنش مشخص نیست و OK اعلام نمی‌شود", runErr, out)
 				errs = append(errs, ferr)
-				plainErrs = append(plainErrs, ferr.Error())
+				noteGlobalFailure(ferr)
 			}
 		}
 	}
@@ -501,7 +597,7 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 					"خواندن زنجیره INPUT در %s ناموفق بود: %v (%s)؛ ترتیب قوانین مشخص نیست و OK اعلام نمی‌شود؛ دستی بررسی کنید: sudo %s -S INPUT",
 					tool, listErr, truncateFirewallOut(listing), tool)
 				errs = append(errs, ferr)
-				plainErrs = append(plainErrs, ferr.Error())
+				noteGlobalFailure(ferr)
 				continue
 			}
 			ok := true
@@ -552,7 +648,7 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 					"خواندن قوانین nftables ناموفق بود: %v؛ %s را در فایروال سرور باز کنید",
 					err, joinRules(applyRules))
 				errs = append(errs, ferr)
-				plainErrs = append(plainErrs, ferr.Error())
+				noteGlobalFailure(ferr)
 			} else {
 				// Only native input chains: ufw/firewalld-owned
 				// chains are covered by their manager rules above
@@ -610,6 +706,7 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 			ferr := fmt.Errorf("%s", firewalldInactiveProblem)
 			errs = append(errs, ferr)
 			plainErrs = append(plainErrs, firewalldInactiveProblem)
+			relayErrs = append(relayErrs, firewalldInactiveProblem)
 		}
 	}
 	if ufwProblem != "" {
@@ -622,32 +719,41 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 		} else {
 			errs = append([]error{fmt.Errorf("%s", ufwProblem)}, errs...)
 			plainErrs = append(plainErrs, ufwProblem)
+			relayErrs = append(relayErrs, ufwProblem)
 		}
 	}
-	// The plain rules really landed when at least one backend
-	// opened everything asked of it and no plain failure was
-	// recorded; a transport-only failure then keeps PlainOK.
+	// The plain/relay rules really landed when at least one
+	// backend opened everything asked of it and no failure
+	// for that verdict was recorded; a transport-only
+	// failure then keeps PlainOK/RelayOK.
 	plainApplied = activeOK > 0 && len(plainErrs) == 0 &&
+		len(applyRules) > 0
+	relayApplied = activeOK > 0 && len(relayErrs) == 0 &&
 		len(applyRules) > 0
 	if len(errs) > 0 {
 		return finish(errors.Join(errs...))
 	}
-	if len(plainErrs) > 0 {
-		// Plain preflight refused (foreign owner) while the
-		// transport rules applied cleanly.
-		return finish(fmt.Errorf("%s", strings.Join(plainErrs, "؛ ")))
+	if len(plainErrs)+len(relayErrs)+len(skippedErrs) > 0 {
+		// Owner preflight refused some rule (foreign owner)
+		// while the rest applied cleanly: overall not OK,
+		// with the clean verdicts still reading OK.
+		all := append(append(append([]string{},
+			plainErrs...), relayErrs...), skippedErrs...)
+		return finish(fmt.Errorf("%s", strings.Join(all, "؛ ")))
 	}
 	if activeOK == 0 {
 		if len(recordedInactive) > 0 {
 			err := fmt.Errorf("%s غیرفعال است و قانون فقط ثبت شد؛ ورودی %s هنوز از این مسیر باز نشده است؛ اگر فایروال ارائه‌دهنده فعال است همین پورت‌ها را همان‌جا باز کنید",
 				strings.Join(recordedInactive, " و "), joinRules(applyRules))
 			plainErrs = append(plainErrs, err.Error())
+			relayErrs = append(relayErrs, err.Error())
 			return finish(err)
 		}
 		err := fmt.Errorf(
-			"ابزار فایروال روی این سرور پیدا نشد (ufw/firewalld/iptables/nftables نیست)؛ اگر فایروال ارائه‌دهنده فعال است ورودی %s را همان‌جا باز کنید، وگرنه DNS ساده و DoT/DoH از بیرون وصل نمی‌شود",
+			"ابزار فایروال روی این سرور پیدا نشد (ufw/firewalld/iptables/nftables نیست)؛ اگر فایروال ارائه‌دهنده فعال است ورودی %s را همان‌جا باز کنید، وگرنه DNS ساده و relay و DoT/DoH از بیرون وصل نمی‌شود",
 			joinRules(applyRules))
 		plainErrs = append(plainErrs, err.Error())
+		relayErrs = append(relayErrs, err.Error())
 		return finish(err)
 	}
 	return finish(nil)
@@ -902,6 +1008,7 @@ func (c *InstanceConfig) loadFirewallStatusAt(now time.Time) firewallStatus {
 	stale := func(reason string) firewallStatus {
 		st.OK = false
 		st.PlainOK = false
+		st.RelayOK = false
 		st.Stale = true
 		st.Error = reason
 		if st.PlainError == "" {
@@ -930,6 +1037,19 @@ func (c *InstanceConfig) loadFirewallStatusAt(now time.Time) firewallStatus {
 	if st.PlainPort != c.plainDNSPort() || !st.PlainOK {
 		st.PlainOK = false
 		return stale(fmt.Sprintf("وضعیت فایروال کهنه است: آخرین OK بازبودن DNS ساده (UDP و TCP %d) را ثابت نمی‌کند و OK اعلام نمی‌شود؛ helper ریشه باید دوباره اجرا شود / firewall status is stale: the last OK does not prove plain DNS (UDP+TCP %d) is open and is not reported OK; the root helper must run again", c.plainDNSPort(), c.plainDNSPort()))
+	}
+	// A pre-relay status (round 48: no RelayPorts, or a
+	// relay port enabled since) proves nothing about the
+	// relay ports customers' game traffic needs: stale
+	// until the helper re-runs and covers them.
+	relayCovered := map[int]bool{}
+	for _, port := range st.RelayPorts {
+		relayCovered[port] = true
+	}
+	for _, port := range c.relayPorts() {
+		if !st.RelayOK || !relayCovered[port] {
+			return stale(fmt.Sprintf("وضعیت فایروال کهنه است: آخرین OK بازبودن پورت‌های relay (TCP %s) را ثابت نمی‌کند و OK اعلام نمی‌شود؛ helper ریشه باید دوباره اجرا شود / firewall status is stale: the last OK does not prove the relay ports (TCP %s) are open and is not reported OK; the root helper must run again", joinPorts(c.relayPorts()), joinPorts(c.relayPorts())))
+		}
 	}
 	covered := map[int]bool{}
 	for _, port := range st.Ports {

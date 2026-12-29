@@ -183,8 +183,11 @@ class NodeReinstallPanelTest(unittest.TestCase):
         self.assertEqual(row["reinstall_new_token"], 0)
         self.assertEqual(row["reinstall_requested_at"],
                          self.clock[0])
+        # Round 48: stored expiry is the 24-hour offline
+        # queue bound; the 30-minute execution window starts
+        # at first heartbeat delivery (asserted below).
         self.assertEqual(row["reinstall_expires_at"],
-                         self.clock[0] + 1800)
+                         self.clock[0] + 86400)
         uuid.UUID(row["reinstall_id"])  # a real uuid
         page = self.client.get("/admin/nodes")["body"]
         self.assertIn("وضعیت نصب مجدد", page)
@@ -273,9 +276,28 @@ class NodeReinstallPanelTest(unittest.TestCase):
         self.assertEqual(resp["status"], 302, resp["body"][:300])
         first_id = self.gateway("node2")["reinstall_id"]
 
-        # Deadline passes with no node report: unknown, never
-        # success, and the directive is no longer delivered.
-        self.clock[0] += 1801
+        # Round 48: two hours offline is still queued (24-hour
+        # bound), not expired; first heartbeat delivers it
+        # with a fresh 30-minute execution window.
+        self.clock[0] += 7200
+        page = self.client.get("/admin/nodes")["body"]
+        self.assertIn("در انتظار", page)
+        self.assertIn("صف آفلاین ۲۴ ساعته", page)
+        body = json.loads(
+            self.heartbeat(final, "inst-2")["body"])
+        self.assertEqual(body["reinstall"]["id"], first_id)
+        self.assertEqual(body["reinstall"]["expires_at"],
+                         self.clock[0] + 1800)
+        # Re-delivery never extends the execution window.
+        self.clock[0] += 600
+        body = json.loads(
+            self.heartbeat(final, "inst-2")["body"])
+        self.assertEqual(body["reinstall"]["expires_at"],
+                         self.clock[0] - 600 + 1800)
+
+        # Execution deadline passes with no node report:
+        # unknown, never success, directive no longer sent.
+        self.clock[0] += 1201
         page = self.client.get("/admin/nodes")["body"]
         self.assertIn("نامشخص/ناموفق", page)
         self.assertIn("موفقیت تأیید نشده است", page)
@@ -296,9 +318,10 @@ class NodeReinstallPanelTest(unittest.TestCase):
         self.assertEqual(row["reinstall_state"], "pending")
         self.assertEqual(row["reinstall_id"], second_id)
 
-        # A late terminal report for the current id, even after
-        # its deadline, replaces "unknown" with the truth.
-        self.clock[0] += 1801
+        # A late terminal report for the current id, even
+        # after its 24-hour queue bound, replaces "unknown"
+        # with the truth.
+        self.clock[0] += 86401
         page = self.client.get("/admin/nodes")["body"]
         self.assertIn("نامشخص/ناموفق", page)
         self.report(final, "inst-2", second_id, "succeeded",

@@ -3,6 +3,7 @@ package update
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -89,9 +90,9 @@ func TestNonRootApplyUsesRootHelperRequest(t *testing.T) {
 	if !c.RollbackAvailable() {
 		t.Fatal("previous binary snapshot missing")
 	}
-	// A second apply while the request is fresh is refused.
-	c.applyingSince = c.applyingSince.Add(-applyWindow)
-	if err := c.Apply(context.Background(), "v2.2.1"); err != ErrInProgress {
+	// A second apply while the request is fresh is refused
+	// (round 48: by the guard alone, no in-memory window).
+	if err := c.Apply(context.Background(), "v2.2.1"); !errors.Is(err, ErrInProgress) {
 		t.Fatalf("second Apply = %v, want ErrInProgress", err)
 	}
 }

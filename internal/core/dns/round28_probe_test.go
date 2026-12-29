@@ -40,7 +40,14 @@ func stubProbeLegs(t *testing.T, nodeErr, controlErr error) *[]probeCall {
 	return calls
 }
 
-func dialErr() error { return stageErr(probeStageDial, errors.New("connect: connection refused")) }
+// dialErr is a generic dial-stage transport failure (silent
+// timeout). Round 48: it used to read "connection refused",
+// but a definite refused now has its own verdict (never
+// record-rescued), so generic-failure tests use a timeout
+// and refused-specific tests build refusedErr() explicitly.
+func dialErr() error {
+	return stageErr(probeStageDial, errors.New("dial tcp: i/o timeout"))
+}
 
 func TestRound28ExternalInconclusiveOnlyDial(t *testing.T) {
 	conclusive := map[string]error{

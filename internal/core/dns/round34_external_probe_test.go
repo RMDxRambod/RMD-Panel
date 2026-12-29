@@ -87,7 +87,11 @@ func TestRound34PanelToNodePathDefiniteNotReady(t *testing.T) {
 		calls := r34StubLegs(t, nodeErr, nil)
 		p := ProbeTransportsExternalWithFallback(context.Background(),
 			r34Host, 853, 8443, r34NodeIP)
-		if p.DoTOK || p.DoHOK || p.DoTInconclusive || !p.DoHInconclusive ||
+		// Round 48: DoH 8443 (no control) is inconclusive
+		// for silent failures, definite for a refused dial.
+		wantDoHInconclusive := !isConnectionRefusedProbeError(nodeErr)
+		if p.DoTOK || p.DoHOK || p.DoTInconclusive ||
+			p.DoHInconclusive != wantDoHInconclusive ||
 			!p.DoTNetworkFailure || !p.DoHNetworkFailure {
 			t.Fatalf("nodeErr %v: verdict wrong: %+v", nodeErr, p)
 		}

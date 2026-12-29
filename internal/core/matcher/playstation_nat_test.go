@@ -12,8 +12,9 @@ import "testing"
 // hosts the NAT test binds against (us.np.stun.playstation.net shape,
 // UDP 3478/3479) answered with the node address, where nothing listens
 // on UDP. These tests pin the split: NAT/test/push names direct,
-// account/profile/store HTTPS proxied, packages vetoed direct, and
-// profile/upload hosts inside the vetoed tree exempt.
+// account/profile/store HTTPS proxied, and (round 48) the package
+// tree proxied too — the downloads veto's direct leg stalled console
+// downloads on subscriber lines.
 
 func TestPlayStationNATPlaneIsForcedDirect(t *testing.T) {
 	m := NewMatcher()
@@ -72,14 +73,18 @@ func TestPlayStationAccountPlaneStaysProxied(t *testing.T) {
 	}
 }
 
-func TestPlayStationDownloadsVetoExemptsProfileAndUpload(t *testing.T) {
+func TestPlayStationDownloadTreeStaysProxied(t *testing.T) {
 	m := NewMatcher()
 
-	// Packages go direct under the default veto...
-	mustMatch(t, m, "gs2.ww.prod.dl.playstation.net", ActionDirect)
-	mustMatch(t, m, "gst.prod.dl.playstation.net", ActionDirect)
+	// Round 48: packages ride the relay. The veto sent them direct
+	// and console downloads stalled or never started on the direct
+	// leg while sign-in through the relay worked.
+	mustMatch(t, m, "gs2.ww.prod.dl.playstation.net", ActionProxy)
+	mustMatch(t, m, "gst.prod.dl.playstation.net", ActionProxy)
+	mustMatch(t, m, "dl.playstation.net", ActionProxy)
+	mustMatchClient(t, m, "gs2.ww.prod.dl.playstation.net", []string{"enable_playstation"}, ActionProxy)
 
-	// ...but profile/avatar resources and uploads inside the same tree
+	// Profile/avatar resources and uploads inside the same tree
 	// stay proxied, or setting a profile picture fails on the direct
 	// leg while sign-in through the relay works.
 	for _, d := range []string{
@@ -93,9 +98,11 @@ func TestPlayStationDownloadsVetoExemptsProfileAndUpload(t *testing.T) {
 		})
 	}
 
-	// The exemption lifts the veto only: with PlayStation unselected
-	// the same hosts are direct like everything else.
+	// With PlayStation unselected the same hosts are direct like
+	// everything else: proxied by the preset, not by an exemption
+	// that creates a claim of its own.
 	mustMatchClient(t, m, "a.upload.dl.playstation.net", []string{"enable_steam"}, ActionDirect)
+	mustMatchClient(t, m, "gs2.ww.prod.dl.playstation.net", []string{"enable_steam"}, ActionDirect)
 }
 
 // The STUN/TURN label guard generalises the PlayStation fix to every

@@ -325,10 +325,14 @@ func gwComma(n int64) string {
 	return out
 }
 
-// gwRound is Python round(x, digits) (half-to-even).
-func gwRound(x float64, digits int) float64 {
+// gwCeil is the host's math.ceil(x * 10**digits) / 10**digits
+// (round 48): a crypto invoice amount is always rounded UP to
+// the gateway's precision, never half-to-even down — rounding
+// down under-collected the order (and could round a small
+// amount to zero), while the host panel already ceiled.
+func gwCeil(x float64, digits int) float64 {
 	p := math.Pow(10, float64(digits))
-	return math.RoundToEven(x*p) / p
+	return math.Ceil(x*p) / p
 }
 
 // gatewayBaseURL validates an operator base_url and returns it
@@ -354,7 +358,7 @@ func tronadoCreate(ctx context.Context, cfg *salesGatewayConfig,
 	if !ok || tronPrice == 0 {
 		return "", "", "", fmt.Errorf("tronado price unavailable")
 	}
-	tronAmount := gwRound(float64(amount)/tronPrice, 6)
+	tronAmount := gwCeil(float64(amount)/tronPrice, 6)
 	wage, _ := gwInt(cfg.field("wage_percent_optional"))
 	if wage < 0 {
 		wage = 0
@@ -634,7 +638,7 @@ func nowpaymentsCreate(ctx context.Context, cfg *salesGatewayConfig,
 	if !ok {
 		return "", "", "", fmt.Errorf("nowpayments rate missing")
 	}
-	usd := gwRound(float64(amount)/rate, 2)
+	usd := gwCeil(float64(amount)/rate, 2)
 	if usd <= 0 {
 		return "", "", "", fmt.Errorf("nowpayments amount too small")
 	}
@@ -819,7 +823,7 @@ func plisioCreate(ctx context.Context, cfg *salesGatewayConfig,
 	if !ok {
 		return "", "", "", fmt.Errorf("plisio rate missing")
 	}
-	trx := gwRound(float64(amount)/rate, 6)
+	trx := gwCeil(float64(amount)/rate, 6)
 	// The host appends "?json=true"; our callback URL already
 	// carries a query, so join with the right separator.
 	sep := "?"

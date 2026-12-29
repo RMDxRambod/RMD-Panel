@@ -2,6 +2,7 @@ package update
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 )
 
@@ -73,12 +75,104 @@ type UpdateState struct {
 	BackupDir string `json:"backup_dir,omitempty"`
 }
 
+// Operation phases recorded in the guard (round 48). The
+// daemon-owned phases heartbeat by progress touches from this
+// process; the shell-owned phases are touched by the root
+// helper / installer. A manual click must be able to see WHAT
+// is running, not just that something is.
+const (
+	PhasePreparing         = "preparing"
+	PhaseSnapshot          = "snapshot"
+	PhaseDownloading       = "downloading"
+	PhaseVerifying         = "verifying"
+	PhaseWaitingHelper     = "waiting-helper"
+	PhaseHelperDownloading = "helper-downloading"
+	PhaseInstalling        = "installing"
+	PhaseHealthCheck       = "health-check"
+	PhaseRollingBack       = "rolling-back"
+)
+
+// heartbeatStaleWindow bounds a daemon-owned phase with no
+// progress touch: every daemon phase is internally bounded
+// well below it (snapshot copy touches as it writes, downloads
+// carry 30s client timeouts, systemctl queries 5s), so a
+// heartbeat older than this means the owner wedged or died
+// before handoff and the guard recovers in minutes instead of
+// wedging updates for the whole operationWindow. Shell-owned
+// phases never stale-clear on heartbeat: a legacy helper (the
+// first hop) writes no heartbeat at all and its download may
+// legitimately run far longer; operationWindow still bounds
+// them, and the heartbeat there is visibility, not a lease.
+const heartbeatStaleWindow = 5 * time.Minute
+
+func daemonOwnedPhase(phase string) bool {
+	switch phase {
+	case PhasePreparing, PhaseSnapshot, PhaseDownloading,
+		PhaseVerifying:
+		return true
+	}
+	return false
+}
+
 // operationState is the persisted cross-process guard record.
+// Round 48: ID makes compare-delete survive heartbeat rewrites
+// (the old exact-bytes compare meant any heartbeat update
+// would have stranded the guard), Phase/UpdatedAt/Heartbeat
+// make the running operation visible and a wedged pre-handoff
+// owner recoverable. Legacy records without these fields keep
+// the old operationWindow behaviour.
 type operationState struct {
+	ID        string `json:"id,omitempty"`
 	Action    string `json:"action"`
 	Tag       string `json:"tag,omitempty"`
+	Phase     string `json:"phase,omitempty"`
 	StartedAt int64  `json:"started_at"`
+	UpdatedAt int64  `json:"updated_at,omitempty"`
+	Heartbeat bool   `json:"heartbeat,omitempty"`
 	PID       int    `json:"pid,omitempty"`
+}
+
+// OperationStatus is the public view of the running operation,
+// served to the panel so a manual click sees the current
+// action/phase instead of a bare "in progress".
+type OperationStatus struct {
+	Action    string `json:"action"`
+	Tag       string `json:"tag,omitempty"`
+	Phase     string `json:"phase,omitempty"`
+	StartedAt int64  `json:"started_at"`
+	UpdatedAt int64  `json:"updated_at,omitempty"`
+	Heartbeat bool   `json:"heartbeat,omitempty"`
+}
+
+func (op operationState) status() OperationStatus {
+	return OperationStatus{
+		Action: op.Action, Tag: op.Tag, Phase: op.Phase,
+		StartedAt: op.StartedAt, UpdatedAt: op.UpdatedAt,
+		Heartbeat: op.Heartbeat,
+	}
+}
+
+// inProgressError wraps ErrInProgress with what is actually
+// running (action, tag, phase, age, last heartbeat).
+func inProgressError(op operationState, now time.Time) error {
+	phase := op.Phase
+	if phase == "" {
+		phase = "unknown"
+	}
+	what := op.Action
+	if op.Tag != "" {
+		what += " " + op.Tag
+	}
+	msg := fmt.Sprintf("%s is in phase %q", what, phase)
+	if op.StartedAt > 0 {
+		msg += fmt.Sprintf(", started %s ago",
+			now.Sub(time.Unix(op.StartedAt, 0)).Round(time.Second))
+	}
+	if op.UpdatedAt > 0 {
+		msg += fmt.Sprintf(", last heartbeat %s ago",
+			now.Sub(time.Unix(op.UpdatedAt, 0)).Round(time.Second))
+	}
+	return fmt.Errorf("%w: %s", ErrInProgress, msg)
 }
 
 func (c *Checker) operationPath() string {
@@ -237,6 +331,24 @@ func (c *Checker) operationActiveRawLocked(now time.Time) (operationState, []byt
 		}
 		return op, nil, false
 	}
+	// Round 48: a daemon-owned phase whose progress heartbeat
+	// went stale is a wedged/dead pre-handoff owner (every such
+	// phase touches far more often than the window). Recover
+	// now instead of blocking retries for operationWindow.
+	// Shell-owned phases and legacy records (no heartbeat)
+	// never take this path.
+	if op.Heartbeat && daemonOwnedPhase(op.Phase) &&
+		op.UpdatedAt > 0 &&
+		now.Unix()-op.UpdatedAt >
+			int64(heartbeatStaleWindow/time.Second) {
+		if c.clearOperationMatchingLocked(func(got []byte) bool {
+			return bytes.Equal(got, raw)
+		}) {
+			_ = os.Remove(filepath.Join(c.installDir(), updateRequestName))
+			_ = syncDir(c.installDir())
+		}
+		return op, nil, false
+	}
 	// Unclaimed-request recovery: the helper claims by moving
 	// the request file away, so a request still present past
 	// claimWindow while the helper service is not running was
@@ -258,17 +370,160 @@ func (c *Checker) operationActiveRawLocked(now time.Time) (operationState, []byt
 	return op, raw, true
 }
 
-// acquireOperation takes the cross-process guard or returns
-// ErrInProgress. The returned release removes the guard; callers
-// that hand the operation to the helper/installer keep it until
-// that side finishes (it clears the file) or MarkHealthy runs.
-// Check-and-create runs under the guard flock (round 10), so a
-// concurrent clear cannot slip a fresh guard into a rename
-// window and two operations can never both believe they hold it.
+// operationHandle is one acquired guard: progress touches
+// (phase + heartbeat) and release are scoped to this
+// operation's ID, so heartbeat rewrites by the helper/
+// installer never strand the guard and an expired owner's
+// release never lifts a successor's guard (round 48).
+type operationHandle struct {
+	c      *Checker
+	id     string
+	record []byte
+
+	mu        sync.Mutex
+	phase     string
+	lastTouch time.Time
+	handedOff bool
+	released  bool
+}
+
+// Touch records progress: phase + heartbeat, throttled to one
+// write per 10s per phase. Progress -- not a background
+// goroutine -- is the heartbeat, so a wedged owner stops
+// touching and its daemon-owned phase goes stale. A touch
+// never recreates a cleared guard and never rewrites a
+// successor's record (ID compare under the guard flock).
+func (h *operationHandle) Touch(phase string) {
+	h.mu.Lock()
+	if h.handedOff || h.released {
+		h.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if phase == h.phase && now.Sub(h.lastTouch) < 10*time.Second {
+		h.mu.Unlock()
+		return
+	}
+	h.phase = phase
+	h.lastTouch = now
+	h.mu.Unlock()
+	h.c.touchOperation(h.id, phase, true)
+}
+
+// Handoff marks the operation as owned by the helper/
+// installer from here: phase is recorded with heartbeat OFF
+// (the shell side turns it back on when it touches; a legacy
+// helper that never touches must not look stale), and this
+// process stops touching so it cannot mask a dead helper.
+func (h *operationHandle) Handoff(phase string) {
+	h.mu.Lock()
+	if h.handedOff || h.released {
+		h.mu.Unlock()
+		return
+	}
+	h.handedOff = true
+	h.phase = phase
+	h.lastTouch = time.Now()
+	h.mu.Unlock()
+	h.c.touchOperation(h.id, phase, false)
+}
+
+// Release removes only THIS operation's guard (by ID).
+func (h *operationHandle) Release() {
+	h.mu.Lock()
+	if h.released {
+		h.mu.Unlock()
+		return
+	}
+	h.released = true
+	h.mu.Unlock()
+	h.c.clearOperationIf(h.record)
+}
+
+// touchOperation rewrites the guard's phase/heartbeat iff it
+// still carries id, atomically (tmp+rename) under the guard
+// flock. Best-effort: a failed touch never fails the update.
+func (c *Checker) touchOperation(id, phase string, heartbeat bool) {
+	_ = c.withOperationLock(func() error {
+		raw, err := readStateFileBounded(c.operationPath(), 64<<10)
+		if err != nil {
+			return nil
+		}
+		var op operationState
+		if json.Unmarshal(raw, &op) != nil || op.ID != id {
+			return nil
+		}
+		op.Phase = phase
+		op.UpdatedAt = time.Now().Unix()
+		op.Heartbeat = heartbeat
+		op.PID = os.Getpid()
+		out, err := json.Marshal(op)
+		if err != nil {
+			return nil
+		}
+		tmp := c.operationPath() + ".tmp"
+		f, err := os.OpenFile(tmp,
+			os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		if err != nil {
+			return nil
+		}
+		if _, err := f.Write(append(out, '\n')); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return nil
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return nil
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(tmp)
+			return nil
+		}
+		if err := os.Rename(tmp, c.operationPath()); err != nil {
+			_ = os.Remove(tmp)
+			return nil
+		}
+		_ = syncDir(c.installDir())
+		return nil
+	})
+}
+
+func newOperationID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%d-%d", time.Now().UnixNano(), os.Getpid())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// acquireOperation takes the cross-process guard or returns a
+// detailed ErrInProgress. Callers that hand the operation to
+// the helper/installer keep it until that side finishes (it
+// clears the file) or MarkHealthy runs. Check-and-create runs
+// under the guard flock (round 10), so a concurrent clear
+// cannot slip a fresh guard into a rename window and two
+// operations can never both believe they hold it.
 func (c *Checker) acquireOperation(action, tag string) (func(), error) {
+	phase := PhasePreparing
+	if action == "snapshot" {
+		phase = PhaseSnapshot
+	}
+	h, err := c.acquireOperationHandle(action, tag, phase)
+	if err != nil {
+		return nil, err
+	}
+	return h.Release, nil
+}
+
+func (c *Checker) acquireOperationHandle(action, tag, phase string) (*operationHandle, error) {
+	now := time.Now()
+	id := newOperationID()
 	raw, err := json.Marshal(operationState{
-		Action: action, Tag: tag,
-		StartedAt: time.Now().Unix(), PID: os.Getpid(),
+		ID: id, Action: action, Tag: tag, Phase: phase,
+		StartedAt: now.Unix(), UpdatedAt: now.Unix(),
+		Heartbeat: daemonOwnedPhase(phase), PID: os.Getpid(),
 	})
 	if err != nil {
 		return nil, err
@@ -276,18 +531,25 @@ func (c *Checker) acquireOperation(action, tag string) (func(), error) {
 	record := append(raw, '\n')
 	var acquireErr error
 	lockErr := c.withOperationLock(func() error {
-		if _, active := func() (operationState, bool) {
-			op, _, active := c.operationActiveRawLocked(time.Now())
-			return op, active
-		}(); active {
-			acquireErr = ErrInProgress
+		if op, _, active := c.operationActiveRawLocked(time.Now()); active {
+			acquireErr = inProgressError(op, time.Now())
 			return nil
 		}
 		f, err := os.OpenFile(c.operationPath(),
 			os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			if os.IsExist(err) {
-				acquireErr = ErrInProgress
+				// Lost a race outside the flock discipline
+				// (legacy writer): report what is there.
+				var op operationState
+				if got, rerr := readStateFileBounded(
+					c.operationPath(), 64<<10); rerr == nil {
+					_ = json.Unmarshal(got, &op)
+				}
+				if op.Action == "" {
+					op.Action = "update"
+				}
+				acquireErr = inProgressError(op, time.Now())
 			} else {
 				acquireErr = fmt.Errorf(
 					"update: could not record operation state: %w", err)
@@ -333,10 +595,10 @@ func (c *Checker) acquireOperation(action, tag string) (func(), error) {
 	if acquireErr != nil {
 		return nil, acquireErr
 	}
-	// Release removes only THIS operation's record: if it
-	// expired and another operation took the guard meanwhile,
-	// the old owner's release must not lift the new guard.
-	return func() { c.clearOperationIf(record) }, nil
+	return &operationHandle{
+		c: c, id: id, record: record,
+		phase: phase, lastTouch: now,
+	}, nil
 }
 
 // clearOperation removes the guard record currently on disk
@@ -353,10 +615,25 @@ func (c *Checker) clearOperation() {
 // against every acquirer/clearer, with no rename-aside window
 // in which the guard is absent (round 10).
 func (c *Checker) clearOperationIf(expected []byte) bool {
+	// Round 48: heartbeat rewrites change the guard bytes, so
+	// identity is the operation ID when the expected record
+	// carries one; legacy records keep exact-bytes compare.
+	var want operationState
+	wantID := ""
+	if json.Unmarshal(expected, &want) == nil {
+		wantID = want.ID
+	}
 	cleared := false
 	_ = c.withOperationLock(func() error {
 		cleared = c.clearOperationMatchingLocked(
-			func(got []byte) bool { return bytes.Equal(got, expected) })
+			func(got []byte) bool {
+				if wantID != "" {
+					var cur operationState
+					return json.Unmarshal(got, &cur) == nil &&
+						cur.ID == wantID
+				}
+				return bytes.Equal(got, expected)
+			})
 		return nil
 	})
 	return cleared
@@ -497,15 +774,31 @@ func (c *Checker) saveState(st UpdateState) error {
 // duration: a snapshot racing an apply/rollback would swap .prev
 // and the checksum state under the running operation.
 func (c *Checker) SnapshotPrevious(target string) error {
-	release, err := c.acquireOperation("snapshot", target)
+	op, err := c.acquireOperationHandle("snapshot", target, PhaseSnapshot)
 	if err != nil {
 		return err
 	}
-	defer release()
-	return c.snapshotPrevious(target)
+	defer op.Release()
+	return c.snapshotPrevious(target,
+		func() { op.Touch(PhaseSnapshot) })
 }
 
-func (c *Checker) snapshotPrevious(target string) error {
+// touchWriter reports copy progress as operation heartbeat
+// touches (throttled inside Touch).
+type touchWriter struct {
+	w     io.Writer
+	touch func()
+}
+
+func (t touchWriter) Write(p []byte) (int, error) {
+	n, err := t.w.Write(p)
+	if t.touch != nil {
+		t.touch()
+	}
+	return n, err
+}
+
+func (c *Checker) snapshotPrevious(target string, touch func()) error {
 	src := filepath.Join(c.installDir(), binaryName)
 	in, err := os.Open(src)
 	if err != nil {
@@ -518,7 +811,9 @@ func (c *Checker) snapshotPrevious(target string) error {
 		return err
 	}
 	hash := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(out, hash), in); err != nil {
+	if _, err := io.Copy(touchWriter{
+		w: io.MultiWriter(out, hash), touch: touch,
+	}, in); err != nil {
 		_ = out.Close()
 		_ = os.Remove(tmp)
 		return err
@@ -553,7 +848,7 @@ func (c *Checker) snapshotPrevious(target string) error {
 // .prev silently replaced by a snapshot of an update that
 // never ran. commit drops the renamed-aside copy once the
 // operation has really started.
-func (c *Checker) snapshotPreviousTx(target string) (cleanup func() error, commit func(), err error) {
+func (c *Checker) snapshotPreviousTx(target string, touch func()) (cleanup func() error, commit func(), err error) {
 	priorState, err := c.loadStateStrict()
 	if err != nil {
 		return nil, nil, err
@@ -590,7 +885,7 @@ func (c *Checker) snapshotPreviousTx(target string) (cleanup func() error, commi
 		note(syncDir(c.installDir()))
 		return first
 	}
-	if err := c.snapshotPrevious(target); err != nil {
+	if err := c.snapshotPrevious(target, touch); err != nil {
 		if rerr := restore(); rerr != nil {
 			return nil, nil, fmt.Errorf("%w (also restoring prior snapshot: %v)", err, rerr)
 		}
@@ -613,6 +908,10 @@ func (c *Checker) RollbackAvailable() bool {
 }
 
 func (c *Checker) verifyPreviousBinary() error {
+	return c.verifyPreviousBinaryTouch(nil)
+}
+
+func (c *Checker) verifyPreviousBinaryTouch(touch func()) error {
 	info, err := os.Stat(c.previousBinaryPath())
 	if err != nil {
 		return err
@@ -634,7 +933,7 @@ func (c *Checker) verifyPreviousBinary() error {
 		}
 		defer f.Close()
 		hash := sha256.New()
-		if _, err := io.Copy(hash, f); err != nil {
+		if _, err := io.Copy(touchWriter{w: hash, touch: touch}, f); err != nil {
 			return err
 		}
 		if hex.EncodeToString(hash.Sum(nil)) != st.PreviousSHA256 {
@@ -753,20 +1052,22 @@ func (c *Checker) Rollback() error {
 	}
 	// Cross-process guard for the whole rollback (helper window
 	// up to 3600s + stop tail), not the old 10-minute in-memory window.
-	release, err := c.acquireOperation("rollback", "")
+	op, err := c.acquireOperationHandle("rollback", "", PhasePreparing)
 	if err != nil {
 		return err
 	}
 	started := false
 	defer func() {
 		if !started {
-			release()
+			op.Release()
 		}
 	}()
 	if reason := c.canApply(); reason != "" {
 		return fmt.Errorf("%s", reason)
 	}
-	if err := c.verifyPreviousBinary(); err != nil {
+	op.Touch(PhaseVerifying)
+	if err := c.verifyPreviousBinaryTouch(
+		func() { op.Touch(PhaseVerifying) }); err != nil {
 		return fmt.Errorf("update: no usable previous version is stored for rollback: %w", err)
 	}
 	st, err := c.loadStateStrict()
@@ -778,9 +1079,11 @@ func (c *Checker) Rollback() error {
 		// restart + health check (it re-verifies the .prev
 		// checksum from the state file before touching the
 		// binary). Record intent only after the request lands.
+		op.Touch(PhasePreparing)
 		if err := c.writeUpdateRequest("rollback", ""); err != nil {
 			return err
 		}
+		op.Handoff(PhaseWaitingHelper)
 		// The request has landed: the helper may claim it at
 		// any moment, so the rollback is live from here. A
 		// saveState failure must NOT release the operation
@@ -803,6 +1106,10 @@ func (c *Checker) Rollback() error {
 	// restart and verify the service actually stays up; the
 	// state file records RolledBack only from inside the unit
 	// AFTER that health check passes, never on mere launch.
+	// Handoff before launch, same reasoning as Apply: a
+	// daemon-owned phase must not stale-clear under the
+	// running rollback unit.
+	op.Handoff(PhaseRollingBack)
 	script := fmt.Sprintf(
 		"set -e; staged=$(mktemp %q); cp -f %q \"$staged\"; chmod 755 \"$staged\"; "+
 			"sync \"$staged\" 2>/dev/null || true; "+

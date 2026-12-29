@@ -286,7 +286,10 @@ class TrickleProbeTest(unittest.TestCase):
             out = panel._external_transport_probe(
                 HOSTNAME, 0, 8853)
         self.assertEqual(len(calls), 8, calls)
-        self.assertTrue(out["dot_inconclusive"], out)
+        # Round 48: every candidate refused on a custom port
+        # is a definite not-ready, not inconclusive.
+        self.assertFalse(out["dot_inconclusive"], out)
+        self.assertTrue(out["dot_network"], out)
 
 
 class ClaimPanelTest(unittest.TestCase):

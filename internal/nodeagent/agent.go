@@ -83,6 +83,11 @@ type Agent struct {
 	mu      sync.Mutex
 	tenants map[string]*tenantRuntime // every runtime ever created (active + retired), internal keys
 	serving bool
+	// bindErr is the last shared-listener bind failure
+	// (round 48): a port conflict no longer kills the
+	// daemon, so this is what heartbeat reports as the
+	// degraded reason until a reconcile binds cleanly.
+	bindErr string
 	// tenantGC is the last deleted-tenant GC sweep report,
 	// surfaced in status.json (see tenant.go).
 	tenantGC TenantGCStatus
@@ -581,17 +586,21 @@ func (a *Agent) prepare() error {
 	}
 
 	sniSettings := database.SNIProxySettings{
-		Enabled:             true,
-		HTTPPort:            a.cfg.HTTPPort,
-		HTTPSPort:           a.cfg.HTTPSPort,
-		GameChatTLSPort:     a.cfg.GameChatTLSPort,
-		GameChatXMPPPort:    a.cfg.GameChatXMPPPort,
-		RiotRTMPort:         a.cfg.RiotRTMPort,
-		RiotPatcherPort:     a.cfg.RiotPatcherPort,
-		Timeout:             120 * time.Second,
+		Enabled:          true,
+		HTTPPort:         a.cfg.HTTPPort,
+		HTTPSPort:        a.cfg.HTTPSPort,
+		GameChatTLSPort:  a.cfg.GameChatTLSPort,
+		GameChatXMPPPort: a.cfg.GameChatXMPPPort,
+		RiotRTMPort:      a.cfg.RiotRTMPort,
+		RiotPatcherPort:  a.cfg.RiotPatcherPort,
+		// Round 48: 120 s severed silent-but-healthy game
+		// presence/chat relays; fragmentation now cuts inside
+		// the SNI name (two gaps), so a 2 ms gap costs ~4 ms
+		// per TLS connection instead of the old ~315 ms.
+		Timeout:             15 * time.Minute,
 		EnableFragmentation: true,
 		FragmentSize:        2,
-		FragmentDelayMs:     5,
+		FragmentDelayMs:     2,
 	}
 	a.proxyServer = proxy.NewServer(sniSettings, a.cfg.BindIP, a.cfg.Domain, nil)
 	a.proxyServer.SetRouter(a)
@@ -1488,6 +1497,17 @@ func (a *Agent) reconcileLocked() {
 			return
 		}
 		a.serving = true
+		if a.bindErr != "" {
+			// Listeners recovered (the conflicting process
+			// went away): the stale bind error must not
+			// linger in heartbeat as a phantom failure.
+			for _, conn := range a.connections {
+				if conn.lastErr == a.bindErr {
+					conn.lastErr = ""
+				}
+			}
+			a.bindErr = ""
+		}
 		log.Printf("[Node] serving on %s (DNS %d, HTTP %d, HTTPS %d)", a.cfg.BindIP, a.cfg.DNSPort, a.cfg.HTTPPort, a.cfg.HTTPSPort)
 	} else if !shouldServe && a.serving {
 		a.proxyServer.Stop()
@@ -1504,6 +1524,7 @@ func (a *Agent) reconcileLocked() {
 // markBindFailureLocked records a shared-listener bind failure on the
 // connections that wanted to serve. Caller holds agent.mu.
 func (a *Agent) markBindFailureLocked(err error) {
+	a.bindErr = err.Error()
 	for _, conn := range a.connections {
 		if a.connAnyTenantServableLocked(conn) {
 			conn.state = "degraded"
@@ -2481,12 +2502,32 @@ func (a *Agent) Run(ctx context.Context, joinCode string) error {
 	}
 	defer a.closeLog()
 
-	// Conflict check before anything else: a second process on the
-	// same IP/port fails here with a clear error, before it can join,
-	// heartbeat or half-start. Logical nodes and panel connections
-	// inside this process never bind separately.
-	if err := a.cfg.PreflightBinds(); err != nil {
+	// Round 48: one daemon per data dir. The bind-conflict
+	// path below keeps heartbeat alive in degraded state,
+	// which is only safe if a second copy of THIS instance
+	// (same identity/credential) cannot also heartbeat and
+	// flap the panel state: the duplicate fails here, the
+	// first process keeps the lock for its whole life.
+	releaseDaemon, err := a.acquireDaemonLock()
+	if err != nil {
 		return err
+	}
+	defer releaseDaemon()
+
+	// Bind conflict check. Round 48: a conflict (another
+	// service already on 53/80/443/...) is NOT fatal any
+	// more. Dying here crash-looped under systemd, the
+	// panel saw a plain offline node, and neither reinstall
+	// nor update could reach it. Instead the daemon stays
+	// up degraded: join/heartbeat continue, the bind error
+	// rides heartbeat health, reconcile retries the bind
+	// every tick, and the panel can still push reinstall /
+	// update. `node check` still reports the conflict as a
+	// hard failure for the installer.
+	var bindErr error
+	if err := a.cfg.PreflightBinds(); err != nil {
+		bindErr = err
+		log.Printf("[Node] bind conflict, continuing degraded with heartbeat alive: %v", err)
 	}
 	if err := a.prepare(); err != nil {
 		return err
@@ -2504,6 +2545,9 @@ func (a *Agent) Run(ctx context.Context, joinCode string) error {
 	// heartbeats below confirm or correct them per panel.
 	a.mu.Lock()
 	a.reconcileLocked()
+	if bindErr != nil && !a.serving {
+		a.markBindFailureLocked(bindErr)
+	}
 	a.mu.Unlock()
 	a.writeStatus()
 
@@ -2542,6 +2586,38 @@ func (a *Agent) Run(ctx context.Context, joinCode string) error {
 	<-ctx.Done()
 	wg.Wait()
 	return nil
+}
+
+// acquireDaemonLock takes the per-instance daemon lock in
+// the data dir (round 48). Non-blocking: a second daemon on
+// the same data dir is a clear fatal error, never a second
+// heartbeat identity.
+func (a *Agent) acquireDaemonLock() (func(), error) {
+	dir := a.cfg.DataDir
+	if dir == "" {
+		return nil, fmt.Errorf("node data dir is not configured")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("node data dir: %w", err)
+	}
+	path := filepath.Join(dir, "daemon.lock")
+	f, err := openInstanceLockFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("daemon lock %s: %w", path, err)
+	}
+	if err := verifyInstanceLockFile(f, path); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := tryLockFile(f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf(
+			"another rmd-node daemon is already running for this instance (data dir %s); refusing to start a second copy", dir)
+	}
+	return func() {
+		unlockFile(f)
+		_ = f.Close()
+	}, nil
 }
 
 func (a *Agent) reconcileTick() {

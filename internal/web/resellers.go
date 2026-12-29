@@ -822,6 +822,23 @@ func (ws *WebServer) deleteResellerCascade(reseller *database.Reseller, now int6
 	if err != nil {
 		return err
 	}
+	// Round 48: the deleted reseller's bot must stop receiving
+	// updates at Telegram too. The cascade committed, so this
+	// is best-effort (a Telegram failure cannot un-delete the
+	// tenant, and the webhook secret is already gone with the
+	// row, so anything still delivered is refused here) — but
+	// it must be deleteWebhook, never a re-registering sync.
+	if strings.TrimSpace(reseller.BotToken) != "" {
+		ctx, cancel := context.WithTimeout(context.Background(),
+			15*time.Second)
+		if err := ws.telegramCall(ctx, reseller.BotToken,
+			"deleteWebhook",
+			map[string]any{"drop_pending_updates": false},
+			nil); err != nil {
+			log.Printf("[Resellers] deleteWebhook after deleting reseller %s failed: %v", reseller.ID, err)
+		}
+		cancel()
+	}
 	if ws.sessions != nil {
 		ws.sessions.DeleteForUser("reseller:" + reseller.ID)
 	}

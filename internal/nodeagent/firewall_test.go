@@ -160,6 +160,8 @@ func TestFirewallIptablesIdempotentExactRule(t *testing.T) {
 	listing := "-P INPUT DROP\n" +
 		"-A INPUT -p udp -m udp --dport 53 -m comment --comment rmd-node-dns -j ACCEPT\n" +
 		"-A INPUT -p tcp -m tcp --dport 53 -m comment --comment rmd-node-dns -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 80 -m comment --comment rmd-node-dns -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 443 -m comment --comment rmd-node-dns -j ACCEPT\n" +
 		"-A INPUT -p tcp -m tcp --dport 853 -m comment --comment rmd-node-dns -j ACCEPT\n" +
 		"-A INPUT -p tcp -m tcp --dport 8443 -m comment --comment rmd-node-dns -j ACCEPT\n"
 	f2 := &fakeFirewall{

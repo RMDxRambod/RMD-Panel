@@ -21,7 +21,7 @@ import (
 // hung candidates (sequential resolve/A/AAAA at 4s inside
 // an 8s deadline, OpenDNS pinned at its plain-DNS
 // resolvers), a pure leg/control deadline read definite,
-// and a standard-port refused/timeout beside a healthy
+// and a standard-port timeout beside a healthy
 // control never entered the rescue at all.
 
 func TestRound46OpenDNSPinAndBudgets(t *testing.T) {
@@ -158,13 +158,14 @@ func TestRound46HealthyControlRescueVerified(t *testing.T) {
 	r34Lookup(t, func(string) []net.IP {
 		return []net.IP{net.ParseIP(r34NodeIP)}
 	})
+	// Round 48: only the silent timeout is rescue-eligible;
+	// a definite refused is covered by round48 tests.
 	for name, nodeErr := range map[string]error{
-		"refused": dialErr(),
 		"timeout": stageErr(probeStageDial,
 			fmt.Errorf("dial tcp %s:853: %w", r34NodeIP, syscall.ETIMEDOUT)),
 	} {
 		// Standard DoT 853 + DoH 443, healthy same-port
-		// controls, node leg refused/timeout.
+		// controls, node leg timing out.
 		r34StubLegs(t, nodeErr, nil)
 		stubPublicRecordBoth(t,
 			publicRecordAnswer{ips: []string{r34NodeIP}})

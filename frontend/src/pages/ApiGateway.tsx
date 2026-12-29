@@ -289,6 +289,7 @@ const API_SCOPES = [
   'policies:write',
   'nodes:write',
   'webhooks:write',
+  'plans:write',
   'admin',
 ] as const
 

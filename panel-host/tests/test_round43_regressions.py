@@ -38,13 +38,14 @@ from test_round42_regressions import (  # noqa: E402
 
 
 def egress_failures():
-    # Panel egress to 853/8443 filtered: node legs AND the
-    # DoT control (dns.google:853 via 8.8.4.4) all refused.
-    refused = ConnectionRefusedError(errno.ECONNREFUSED,
-                                     "refused")
-    return {(NODE_IP, 853): refused,
-            (NODE_IP, 8443): refused,
-            ("8.8.4.4", 853): refused}
+    # Panel egress to 853/8443 filtered (silent SYN-drop):
+    # node legs AND the DoT control (dns.google:853 via
+    # 8.8.4.4) all time out. Round 48: a definite connection
+    # refused is NOT this shape and is never rescued.
+    timeout = TimeoutError(errno.ETIMEDOUT, "timed out")
+    return {(NODE_IP, 853): timeout,
+            (NODE_IP, 8443): timeout,
+            ("8.8.4.4", 853): timeout}
 
 
 class InconclusivePublicRecordTest(unittest.TestCase):

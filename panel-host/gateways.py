@@ -92,6 +92,7 @@ import http.client
 import inspect
 import ipaddress
 import json
+import math
 import secrets
 import socket
 import ssl
@@ -592,6 +593,48 @@ def _exact_note(config, amount):
     if (config or {}).get("_lang") == "en":
         return "Exact amount payable: {:,} Toman".format(amount)
     return "مبلغ دقیق قابل پرداخت: {:,} تومان".format(amount)
+
+
+def test_amount(gateway_id):
+    """Panel gateway-test invoice amount (round 48): 1,000
+    Toman normally, but Rialit refuses anything under its
+    50,000 minimum, so its test invoice is exactly that
+    minimum -- the old flat 1,000 test could never succeed
+    for Rialit and read as a broken gateway."""
+    return 50000 if gateway_id == "rialit" else 1000
+
+
+_RATE_FIELDS = {"nowpayments": "toman_per_usd",
+                "plisio": "toman_per_trx"}
+
+
+def configured_rate(gateway_id, config):
+    """Currently configured conversion rate for a rate-based
+    gateway (NOWPayments/Plisio), or 0. Callers snapshot this
+    on the order at payment creation (round 48, server
+    parity): verify must judge the paid crypto amount against
+    the rate the invoice was priced with, so an admin rate
+    edit between create and callback can neither reject a
+    correctly paid invoice nor accept an underpaid one."""
+    field = _RATE_FIELDS.get(gateway_id)
+    if not field:
+        return 0.0
+    rate = _num((config or {}).get(field))
+    if rate is None or rate <= 0 or not math.isfinite(rate):
+        return 0.0
+    return rate
+
+
+def _order_rate(gateway_id, config, order):
+    """Rate verify judges against: the order's creation
+    snapshot (gateway_rate) when present and sane, else the
+    configured rate (legacy orders created before the
+    snapshot existed)."""
+    snapshot = _num((order or {}).get("gateway_rate"))
+    if snapshot is not None and snapshot > 0 and \
+            math.isfinite(snapshot):
+        return snapshot
+    return configured_rate(gateway_id, config)
 
 
 def create_payment(gateway_id, config, amount_toman, order_id,
@@ -1131,7 +1174,7 @@ def _nowpayments_verify(config, amount, order, params, http):
     if actually is None or expected is None or expected <= 0 or \
             actually < expected - 0.000001:
         return False, ""
-    rate = _num(config.get("toman_per_usd")) or 0
+    rate = _order_rate("nowpayments", config, order)
     price_usd = _num(params.get("price_amount"))
     if not rate or price_usd is None or \
             price_usd * rate < amount * 0.98:
@@ -1216,7 +1259,7 @@ def _plisio_verify(config, amount, order, params, http):
         return False, ""
     if not order.get("gateway_ref"):
         return False, ""
-    rate = _num(config.get("toman_per_trx")) or 0
+    rate = _order_rate("plisio", config, order)
     paid_trx = _num(params.get("source_amount"))
     if paid_trx is None:
         paid_trx = _num(params.get("amount"))

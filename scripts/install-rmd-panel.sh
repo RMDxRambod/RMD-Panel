@@ -307,6 +307,7 @@ require_real_backups_dir() {
 # the exact bytes it snapshotted -- a guard created/replaced
 # meanwhile has different bytes and survives.
 OPERATION_GUARD_SNAPSHOT=""
+OPERATION_GUARD_ID=""
 
 # secure_lock_open <fd> <path> [root|any]: open the lock file
 # on <fd> without following a symlink and without truncating
@@ -377,13 +378,30 @@ with_operation_guard_lock() {
         "$@"
     fi
 }
+# Guard field extraction (round 48): the guard record carries
+# id/phase/updated_at/heartbeat so the panel can show WHAT is
+# running. Identity is the id: heartbeat rewrites change the
+# bytes, so the old exact-bytes compare-delete would strand
+# the guard after the first heartbeat. Legacy records without
+# an id keep exact-bytes compare and get no heartbeat rewrite
+# (a legacy helper's snapshot must keep matching).
+operation_guard_field() { # <json> <field>
+    printf '%s' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([A-Za-z0-9._-]*\)\".*/\1/p" | head -n 1
+}
+operation_guard_num() { # <json> <field>
+    printf '%s' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p" | head -n 1
+}
 _clear_operation_guard_locked() {
     local current=""
     if [ -f "${INSTALL_DIR}/.update-operation.json" ] \
         && [ ! -L "${INSTALL_DIR}/.update-operation.json" ]; then
         current="$(cat "${INSTALL_DIR}/.update-operation.json" 2>/dev/null || true)"
     fi
-    if [ "${current}" = "${OPERATION_GUARD_SNAPSHOT}" ]; then
+    if [ -n "${OPERATION_GUARD_ID}" ]; then
+        if [ "$(operation_guard_field "${current}" id)" = "${OPERATION_GUARD_ID}" ]; then
+            rm -f "${INSTALL_DIR}/.update-operation.json" 2>/dev/null || true
+        fi
+    elif [ "${current}" = "${OPERATION_GUARD_SNAPSHOT}" ]; then
         rm -f "${INSTALL_DIR}/.update-operation.json" 2>/dev/null || true
     fi
 }
@@ -391,6 +409,42 @@ clear_operation_guard_if_unchanged() {
     [ -n "${OPERATION_GUARD_SNAPSHOT}" ] || return 0
     with_operation_guard_lock _clear_operation_guard_locked || true
     OPERATION_GUARD_SNAPSHOT=""
+    OPERATION_GUARD_ID=""
+}
+# update_operation_guard_phase <phase>: heartbeat touch under
+# the guard flock, only for the exact operation id this run
+# snapshotted/created. Best-effort: never fails the install,
+# never rewrites a successor's or a legacy record.
+_touch_operation_guard_locked() {
+    local phase="$1" guard="${INSTALL_DIR}/.update-operation.json"
+    local current id action tag started tmp
+    [ -f "${guard}" ] && [ ! -L "${guard}" ] || return 0
+    current="$(cat "${guard}" 2>/dev/null || true)"
+    id="$(operation_guard_field "${current}" id)"
+    [ -n "${id}" ] && [ "${id}" = "${OPERATION_GUARD_ID}" ] || return 0
+    action="$(operation_guard_field "${current}" action)"
+    case "${action}" in update|rollback|installer|snapshot) : ;; *) return 0 ;; esac
+    tag="$(operation_guard_field "${current}" tag)"
+    case "${tag}" in *[!A-Za-z0-9.-]*) tag="" ;; esac
+    started="$(operation_guard_num "${current}" started_at)"
+    case "${started}" in ''|*[!0-9]*) started="$(date +%s)" ;; esac
+    tmp="$(mktemp "${INSTALL_DIR}/.update-operation.XXXXXX" 2>/dev/null || true)"
+    [ -n "${tmp}" ] || return 0
+    if printf '{"id":"%s","action":"%s","tag":"%s","phase":"%s","started_at":%s,"updated_at":%s,"heartbeat":true,"pid":%s}\n' \
+        "${id}" "${action}" "${tag}" "${phase}" "${started}" \
+        "$(date +%s)" "$$" > "${tmp}"; then
+        chmod 0644 "${tmp}" 2>/dev/null || true
+        atomic_replace "${tmp}" "${guard}" 2>/dev/null || rm -f "${tmp}"
+    else
+        rm -f "${tmp}"
+    fi
+    return 0
+}
+update_operation_guard_phase() {
+    [ -n "${OPERATION_GUARD_ID}" ] || return 0
+    case "$1" in *[!a-z-]*) return 0 ;; esac
+    with_operation_guard_lock _touch_operation_guard_locked "$1" || true
+    return 0
 }
 acquire_shell_operation_guard() {
     [ "${OPERATION_GUARD_ACQUIRED}" = "1" ] && return 0
@@ -416,6 +470,7 @@ acquire_shell_operation_guard() {
         return 1
     fi
     OPERATION_GUARD_SNAPSHOT="$(cat "${_snap_file}" 2>/dev/null || true)"
+    OPERATION_GUARD_ID="$(operation_guard_field "${OPERATION_GUARD_SNAPSHOT}" id)"
     rm -f "${_snap_file}"
     OPERATION_GUARD_SNAP_FILE=""
     if [ -z "${OPERATION_GUARD_SNAPSHOT}" ]; then
@@ -440,9 +495,12 @@ _acquire_shell_operation_guard_locked() {
     # the lock instead of snapshotting emptiness (compare-delete
     # of an empty snapshot would match a later empty/new guard).
     rm -f "${guard}" 2>/dev/null || true
-    local content
-    content="$(printf '{"action":"installer","tag":"","started_at":%s,"pid":%s}' \
-        "$(date +%s)" "$$")"
+    local content _guard_id _now
+    _guard_id="$(random_hex 8 2>/dev/null || true)"
+    case "${_guard_id}" in ''|*[!A-Za-z0-9-]*) _guard_id="$(date +%s)-$$" ;; esac
+    _now="$(date +%s)"
+    content="$(printf '{"id":"%s","action":"installer","tag":"","phase":"downloading","started_at":%s,"updated_at":%s,"heartbeat":true,"pid":%s}' \
+        "${_guard_id}" "${_now}" "${_now}" "$$")"
     # O_EXCL via noclobber: never write through a planted link.
     if ( set -C; printf '%s\n' "${content}" > "${guard}" ) 2>/dev/null; then
         chmod 0644 "${guard}" 2>/dev/null || true
@@ -456,8 +514,10 @@ _acquire_shell_operation_guard_locked() {
     return 0
 }
 arm_txn() {
+    update_operation_guard_phase installing
     acquire_shell_operation_guard \
         || die "قفل عملیات آپدیت پنل گرفته نشد (operation guard)؛ نصب بدون guard ادامه پیدا نمی‌کند و چیزی تغییر نکرد. چند دقیقه صبر کنید و دوباره اجرا کنید."
+    update_operation_guard_phase installing
     TXN_ARMED=1
 }
 disarm_txn() {
@@ -594,6 +654,7 @@ cleanup_fresh_install() {
 run_txn_rollback() {
     [ "${TXN_ARMED}" = "1" ] || return 0
     TXN_ARMED=0
+    update_operation_guard_phase rolling-back
     [ "${BASHPID:-$$}" = "$$" ] || return 0
     warn "عملیات قطع شد؛ برگشت خودکار به نسخهٔ قبلی پنل…"
     if [ "${TXN_BINARY_REPLACED:-0}" = "1" ] \
@@ -1127,6 +1188,7 @@ panel_identity_probe() { # panel_identity_probe <port> <admin_path> [expected_ve
 # Sets HEALTH_RESULT=ok|timeout|failed|loopback and, when the
 # daemon answers on its real (DB) port, updates PANEL_PORT.
 panel_health_check() { # panel_health_check [expected_version]
+    update_operation_guard_phase health-check
     HEALTH_RESULT="timeout"
     local expected="${1:-${EXPECTED_PANEL_VERSION:-}}"
     local deadline_sec="${RMD_PANEL_HEALTH_DEADLINE_SEC:-390}"
@@ -2184,6 +2246,16 @@ OPERATION_SNAPSHOT=""
 if [ -f "${OPERATION}" ] && [ ! -L "${OPERATION}" ]; then
     OPERATION_SNAPSHOT="$(cat "${OPERATION}" 2>/dev/null || true)"
 fi
+# Round 48: guard identity is its id (heartbeat rewrites
+# change the bytes); legacy records without an id keep the
+# exact-bytes compare and receive no heartbeat rewrite.
+operation_field() { # <json> <field>
+    printf '%s' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([A-Za-z0-9._-]*\)\".*/\1/p" | head -n 1
+}
+operation_num() { # <json> <field>
+    printf '%s' "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p" | head -n 1
+}
+OPERATION_ID="$(operation_field "${OPERATION_SNAPSHOT}" id)"
 clear_operation() {
     [ -n "${OPERATION_SNAPSHOT}" ] || return 0
     # Compare-delete under the SAME flock the daemon takes
@@ -2197,11 +2269,54 @@ clear_operation() {
         if [ -f "${OPERATION}" ] && [ ! -L "${OPERATION}" ]; then
             current="$(cat "${OPERATION}" 2>/dev/null || true)"
         fi
-        if [ "${current}" = "${OPERATION_SNAPSHOT}" ]; then
+        if [ -n "${OPERATION_ID}" ]; then
+            if [ "$(operation_field "${current}" id)" = "${OPERATION_ID}" ]; then
+                rm -f "${OPERATION}"
+            fi
+        elif [ "${current}" = "${OPERATION_SNAPSHOT}" ]; then
             rm -f "${OPERATION}"
         fi
     )
     OPERATION_SNAPSHOT=""
+    OPERATION_ID=""
+}
+# operation_heartbeat <phase>: phase + heartbeat touch under
+# the guard flock for exactly this operation id. The wait-loop
+# touch (installing) never overwrites an installer-owned
+# phase (installing/health-check/rolling-back recorded by the
+# installer itself). Best-effort; never fails the operation.
+operation_heartbeat() {
+    [ -n "${OPERATION_ID}" ] || return 0
+    case "$1" in *[!a-z-]*) return 0 ;; esac
+    (
+        secure_lock_open 8 "${INSTALL_DIR}/.update-operation.lock" any || exit 0
+        flock -w 30 8 || exit 0
+        [ -f "${OPERATION}" ] && [ ! -L "${OPERATION}" ] || exit 0
+        current="$(cat "${OPERATION}" 2>/dev/null || true)"
+        [ "$(operation_field "${current}" id)" = "${OPERATION_ID}" ] || exit 0
+        if [ "$1" = "installing" ]; then
+            case "$(operation_field "${current}" phase)" in
+                health-check|rolling-back) exit 0 ;;
+            esac
+        fi
+        op_action="$(operation_field "${current}" action)"
+        case "${op_action}" in update|rollback|installer|snapshot) : ;; *) exit 0 ;; esac
+        op_tag="$(operation_field "${current}" tag)"
+        case "${op_tag}" in *[!A-Za-z0-9.-]*) op_tag="" ;; esac
+        op_started="$(operation_num "${current}" started_at)"
+        case "${op_started}" in ''|*[!0-9]*) op_started="$(date +%s)" ;; esac
+        tmp="$(mktemp "${INSTALL_DIR}/.update-operation.XXXXXX" 2>/dev/null || true)"
+        [ -n "${tmp}" ] || exit 0
+        if printf '{"id":"%s","action":"%s","tag":"%s","phase":"%s","started_at":%s,"updated_at":%s,"heartbeat":true,"pid":%s}\n' \
+            "${OPERATION_ID}" "${op_action}" "${op_tag}" "$1" \
+            "${op_started}" "$(date +%s)" "$$" > "${tmp}"; then
+            chmod 0644 "${tmp}" 2>/dev/null || true
+            atomic_replace "${tmp}" "${OPERATION}" 2>/dev/null || rm -f "${tmp}"
+        else
+            rm -f "${tmp}"
+        fi
+    )
+    return 0
 }
 action="$(sed -n 's/.*"action"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' "${PROCESSING}" | head -n 1)"
 tag="$(sed -n 's/.*"tag"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9.-]*\)".*/\1/p' "${PROCESSING}" | head -n 1)"
@@ -2479,6 +2594,7 @@ restore_file() { # restore_file <src> <dest> <mode>
 # already in place but unhealthy rolls back through exactly the
 # same path as a rollback request.
 do_rollback() {
+    operation_heartbeat rolling-back
     # A systemd stop during the swap/health/rescue must not
     # strand a half-swapped set: ignore TERM and finish inside
     # TimeoutStopSec (health 390 + rescue stop/health ~405).
@@ -2798,6 +2914,7 @@ update)
         fi
         fail "update ${tag} is not newer than running ${current_version}; downgrade/replay refused"
     fi
+    operation_heartbeat helper-downloading
     work="$(mktemp -d /tmp/rmd-panel-update.XXXXXX)" || fail "mktemp failed"
     trap 'rm -rf "${work}"' EXIT
     base="https://github.com/RMDxRambod/RMD-Panel/releases/download/${tag}"
@@ -2840,16 +2957,26 @@ update)
     # rollback inside TimeoutStopSec instead of dying first and
     # leaving the outcome unrecorded. The shared deadline caps
     # the installer's download/health phases (see installer).
+    operation_heartbeat installing
     RMD_PANEL_LOCK_HELD=1 \
         RMD_PANEL_INSTALL_DEADLINE_EPOCH="${HELPER_DEADLINE}" \
         bash "${work}/install-rmd-panel.sh" &
     installer_pid=$!
     trap 'kill -TERM "${installer_pid}" 2>/dev/null || true' TERM INT
-    installer_rc=0
-    while :; do
-        wait "${installer_pid}" && installer_rc=0 || installer_rc=$?
-        kill -0 "${installer_pid}" 2>/dev/null || break
+    # Round 48: heartbeat while the installer runs (its own
+    # phase touches win; this only proves the operation is
+    # alive during the installer's pre-arm download).
+    _hb_last=$(date +%s)
+    while kill -0 "${installer_pid}" 2>/dev/null; do
+        sleep 5
+        _hb_now=$(date +%s)
+        if [ $((_hb_now - _hb_last)) -ge 30 ]; then
+            _hb_last=${_hb_now}
+            operation_heartbeat installing
+        fi
     done
+    installer_rc=0
+    wait "${installer_pid}" && installer_rc=0 || installer_rc=$?
     trap - TERM INT
     if [ "${installer_rc}" = "0" ]; then
         rm -f "${PROCESSING}"
@@ -3439,6 +3566,7 @@ while [ "${_dl_attempt}" -lt 3 ]; do
         *)
             DOWNLOAD_URL="${RELEASE_URL//\{arch\}/${ARCH}}" ;;
     esac
+    update_operation_guard_phase downloading
     info "در حال دانلود پنل (${ARCH}${_dl_tag:+، ریلیز ${_dl_tag}})…"
     # Round 47: resume (-C -) so a cut/slow GitHub connection
     # continues from the bytes already on disk across curl

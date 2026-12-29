@@ -62,9 +62,22 @@ const (
 	// parseable ClientHello or Host header.
 	handshakeTimeout = 5 * time.Second
 
-	// defaultIdleTimeout applies when settings.Timeout is unset, so a relay is
-	// never left without a deadline.
-	defaultIdleTimeout = 120 * time.Second
+	// minIdleTimeout is the shortest inactivity window a relay may be
+	// reaped on, and the default when settings.Timeout is unset. Round 48:
+	// the old 120 s killed long-lived game presence/chat sessions that are
+	// legitimately silent for minutes at a time (TCP keepalive probes do
+	// not count as relay activity, so a healthy peer was severed anyway).
+	// The floor applies to a configured value too: every shipped wiring
+	// hard-coded 120 s, so honouring a smaller setting would keep the bug
+	// on exactly the installs that never chose it. Established relays are
+	// still bounded by the per-tenant/source caps and revalidated every
+	// relayRevalidateInterval, so a longer idle window does not pin a
+	// revoked or over-quota session.
+	minIdleTimeout     = 15 * time.Minute
+	defaultIdleTimeout = minIdleTimeout
+	// maxIdleTimeout bounds a configured value so a relay slot cannot be
+	// held idle for an unbounded (or deadline-overflowing) span.
+	maxIdleTimeout = time.Hour
 
 	// meterFlushBytes is how much one direction of a relay accumulates before it
 	// reports usage. Accounting only at close would leave a long-lived stream
@@ -446,10 +459,10 @@ func NewServer(
 // settings.Timeout was parsed from the config and stored but never applied, so a
 // client could open a relay, fall silent and hold two sockets open forever.
 func (s *Server) idleTimeout() time.Duration {
-	if s.settings.Timeout > 0 {
-		return s.settings.Timeout
+	if s.settings.Timeout <= 0 {
+		return defaultIdleTimeout
 	}
-	return defaultIdleTimeout
+	return min(max(s.settings.Timeout, minIdleTimeout), maxIdleTimeout)
 }
 
 func (s *Server) Start() error { return s.start(false) }
@@ -947,7 +960,7 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	idle := s.idleTimeout()
 	_ = targetConn.SetWriteDeadline(time.Now().Add(idle))
 	if isTLS && s.settings.EnableFragmentation && s.settings.FragmentSize > 0 {
-		err = SendFragmented(targetConn, buf[:n], s.settings.FragmentSize, s.settings.FragmentDelayMs)
+		err = SendFragmented(targetConn, buf[:n], hostname, s.settings.FragmentSize, s.settings.FragmentDelayMs)
 	} else {
 		_, err = targetConn.Write(buf[:n])
 	}
@@ -1163,8 +1176,8 @@ func (s *Server) dialVetted(ctx context.Context, addrs []netip.Addr, port int) (
 // download, a store page or a patch stream is one-directional
 // at the application layer for minutes at a time (the client
 // sends nothing but TCP ACKs, which no Read ever sees), so a
-// per-direction deadline half-closed the target socket 120s
-// into every long download — the server read the FIN as the
+// per-direction deadline half-closed the target socket one
+// idle window into every long download — the server read the FIN as the
 // client leaving and aborted, and the subscriber saw a
 // download that reliably died at two minutes. Either
 // direction moving bytes now refreshes the shared clock; the

@@ -652,15 +652,23 @@ class ExternalProbeClassificationTest(Round36Base):
                 (NODE_IP, 8443): exc}).run(fallback_ip=NODE_IP)
             self.assertFalse(out["dot_ok"], out)
             self.assertFalse(out["doh_ok"], out)
-            # Round 46: panel-to-node enters the rescue; the
-            # record is unverifiable in this harness, so
-            # not-ready inconclusive.
-            self.assertTrue(out["dot_inconclusive"], out)
-            self.assertTrue(out["doh_inconclusive"], out)
+            # Round 48: refused is definite (healthy control /
+            # custom 8443); silent timeout/reset enter the
+            # rescue and stay not-ready inconclusive here.
+            refused_case = isinstance(
+                exc, ConnectionRefusedError)
+            self.assertEqual(out["dot_inconclusive"],
+                             not refused_case, out)
+            self.assertEqual(out["doh_inconclusive"],
+                             not refused_case, out)
             # Network-class: hysteresis absorbs a transient.
             self.assertTrue(out["dot_network"], out)
             self.assertTrue(out["doh_network"], out)
-            self.assertIn("inconclusive", out["doh_error"])
+            if refused_case:
+                self.assertIn("does not rescue",
+                              out["doh_error"])
+            else:
+                self.assertIn("inconclusive", out["doh_error"])
             for label, port, error in (
                     ("DoT", 853, out["dot_error"]),):
                 self.assertIn(
@@ -676,9 +684,12 @@ class ExternalProbeClassificationTest(Round36Base):
                     "check the node listener", error)
                 self.assertIn(
                     "this panel host's egress IP", error)
-                self.assertIn("inconclusive", error)
-                self.assertIn(
-                    "قابل راستی‌آزمایی نیست", error)
+                if refused_case:
+                    self.assertIn("does not rescue", error)
+                else:
+                    self.assertIn("inconclusive", error)
+                    self.assertIn(
+                        "قابل راستی‌آزمایی نیست", error)
                 self.assertNotIn("; ", error)
             self.assertIn(HOSTNAME, out["doh_error"])
 
@@ -693,8 +704,12 @@ class ExternalProbeClassificationTest(Round36Base):
             (CONTROL_DOT_IP, 853): refused,
             (CONTROL_DOH_IP, 8443): refused}).run(
                 fallback_ip=NODE_IP)
+        # DoT refused + failed control: inconclusive, not
+        # rescued. DoH 8443 refused: definite (round 48).
         self.assertTrue(out["dot_inconclusive"], out)
-        self.assertTrue(out["doh_inconclusive"], out)
+        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertFalse(out["dot_ok"], out)
+        self.assertFalse(out["doh_ok"], out)
         # Split-horizon with no fallback: never dialled.
         harness = self._harness(resolve=_split_resolve)
         out = harness.run()
@@ -712,15 +727,26 @@ class ExternalProbeClassificationTest(Round36Base):
         self.assertTrue(out["dot_inconclusive"], out)
         self.assertTrue(out["doh_inconclusive"], out)
         self.assertIn("local egress block", out["doh_error"])
-        # Custom ports: no same-port control exists.
+        # Custom ports: no same-port control exists; a silent
+        # failure is inconclusive, a definite refused is
+        # definite not-ready (round 48).
+        timeout = TimeoutError("timed out")
         out = self._harness(failures={
-            (NODE_IP, 8853): refused,
-            (NODE_IP, 9443): refused}).run(
+            (NODE_IP, 8853): timeout,
+            (NODE_IP, 9443): timeout}).run(
                 doh_port=9443, dot_port=8853,
                 fallback_ip=NODE_IP)
         self.assertTrue(out["dot_inconclusive"], out)
         self.assertTrue(out["doh_inconclusive"], out)
         self.assertIn("no valid same-port control", out["doh_error"])
+        out = self._harness(failures={
+            (NODE_IP, 8853): refused,
+            (NODE_IP, 9443): refused}).run(
+                doh_port=9443, dot_port=8853,
+                fallback_ip=NODE_IP)
+        self.assertFalse(out["dot_inconclusive"], out)
+        self.assertFalse(out["doh_inconclusive"], out)
+        self.assertIn("does not rescue", out["doh_error"])
 
     def _seed_gateway(self, conn, **overrides):
         from test_private_dns_1069 import CERT_OK, HOSTNAME

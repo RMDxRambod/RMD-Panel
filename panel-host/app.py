@@ -70,11 +70,16 @@ NODE_HEARTBEAT_INTERVAL_SECONDS = 30
 NODE_STALE_CREDENTIAL_TTL_SECONDS = 7 * 24 * 3600
 NODE_ONLINE_WINDOW_SECONDS = 120
 # Panel-requested node reinstall: the directive rides the node's
-# heartbeat answer and must be picked up within this window
-# (server parity: pending 30 minutes); a running request with
-# no report for the running deadline (45 minutes) reads
-# unknown instead of pretending success, and a fresh request
-# may then be made.
+# heartbeat answer. Round 48 (server parity): an undelivered
+# request may wait in queue for an offline node for up to 24
+# hours; the 30-minute execution window starts at first
+# heartbeat delivery, and re-delivery never extends it. A
+# request the node never picks up within the queue bound
+# expires and is never delivered. A running request with no
+# report for the running deadline (45 minutes) reads unknown
+# instead of pretending success, and a fresh request may then
+# be made.
+NODE_REINSTALL_QUEUE_TTL_SECONDS = 24 * 60 * 60
 NODE_REINSTALL_TTL_SECONDS = 30 * 60
 NODE_REINSTALL_RUNNING_DEADLINE_SECONDS = 45 * 60
 NODE_REINSTALL_STATES = ("running", "succeeded", "failed",
@@ -1901,6 +1906,11 @@ CREATE TABLE IF NOT EXISTS sales_orders (
     wallet_reserved INTEGER NOT NULL DEFAULT 0,
     gateway_ref TEXT NOT NULL DEFAULT '',
     gateway_txn TEXT NOT NULL DEFAULT '',
+    -- Round 48: conversion-rate snapshot at payment creation
+    -- for rate-based gateways (NOWPayments toman_per_usd,
+    -- Plisio toman_per_trx); verify judges against this, not
+    -- today's configured rate. 0 = legacy/no snapshot.
+    gateway_rate REAL NOT NULL DEFAULT 0,
     -- Per-order gateway-callback attempt budget (claimed
     -- atomically before any verify call): bounds verify-API
     -- hammering / callback probing for one order.
@@ -3166,6 +3176,7 @@ def _migrate_db_inner(conn):
                  "INTEGER NOT NULL DEFAULT 0"),
                 ("gateway_ref", "TEXT NOT NULL DEFAULT ''"),
                 ("gateway_txn", "TEXT NOT NULL DEFAULT ''"),
+                ("gateway_rate", "REAL NOT NULL DEFAULT 0"),
                 ("gateway_callback_attempts",
                  "INTEGER NOT NULL DEFAULT 0"),
                 ("gateway_callback_window_at", "INTEGER"),
@@ -6746,6 +6757,9 @@ def restore_central_backup(app, conn, data, trusted_secrets=False):
                 if "INT" in decl and not isinstance(
                         item[key], int):
                     item[key] = int(item[key])
+                elif ("REAL" in decl or "FLOA" in decl) and \
+                        not isinstance(item[key], (int, float)):
+                    item[key] = float(item[key])
                 elif "TEXT" in decl and isinstance(
                         item[key], int):
                     item[key] = str(item[key])
@@ -9520,7 +9534,7 @@ MSG_FA = {
     "reseller_disabled": "نماینده غیرفعال شد؛ کاربرانش در تنظیمات بعدی "
                          "غیرفعال می‌شوند.",
     "reseller_deleted": "نماینده حذف شد؛ کاربرانش به مدیر منتقل شدند.",
-    "node_reinstall_requested": "درخواست نصب مجدد نود ثبت شد؛ در اتصال خودکار بعدی به نود می‌رسد و نتیجه فقط وقتی موفق است که خود نود گزارش کند.",
+    "node_reinstall_requested": "درخواست نصب مجدد نود ثبت شد؛ اگر نود آفلاین باشد تا ۲۴ ساعت در صف می‌ماند و در اولین اتصال خودکار به نود می‌رسد و نتیجه فقط وقتی موفق است که خود نود گزارش کند.",
     "node_benchmark_requested": "درخواست بنچمارک آپ‌استریم ثبت شد؛ در اتصال خودکار بعدی به نود می‌رسد و تأخیرها فقط وقتی نمایش داده می‌شوند که خود نود گزارش کند (نود قدیمی بدون پشتیبانی بنچمارک نتیجه‌ای برنمی‌گرداند).",
     "gateway_credential_rotated": "تعویض کلید اتصال شروع شد؛ کلید اتصالٔ جدید در اتصال خودکار بعدی تحویل و قدیمی بعد از اولین استفاده از جدید باطل می‌شود.",
     "advanced_saved": "تنظیمات پیشرفته ذخیره شد؛ در اتصال خودکار بعدی نودها اعمال می‌شود.",
@@ -9585,7 +9599,7 @@ MSG_EN = {
                          "in the next config.",
     "reseller_deleted": "Reseller deleted; its users moved to the "
                         "admin.",
-    "node_reinstall_requested": "Node reinstall requested; it reaches the node on its next heartbeat and only counts as successful when the node itself reports success.",
+    "node_reinstall_requested": "Node reinstall requested; if the node is offline it stays queued for up to 24 hours and reaches the node on its first heartbeat, and only counts as successful when the node itself reports success.",
     "node_benchmark_requested": "Upstream benchmark requested; it reaches the node on its next heartbeat and latencies show only when the node itself reports them (an older node build without benchmark support returns no result).",
     "gateway_credential_rotated": "Credential rotation started; the new credential is delivered on the next heartbeat and the old one dies when the new one is first used.",
     "advanced_saved": "Advanced settings saved; they apply on the nodes' next heartbeat.",
@@ -11318,7 +11332,7 @@ API_SCOPES = ("read", "clients:write", "resellers:write",
               "wallet:write", "orders:write", "orders:read",
               "tickets:write", "tickets:read",
               "nodes:write", "webhooks:write", "cache:write",
-              "policies:write", "admin")
+              "policies:write", "plans:write", "admin")
 API_DEFAULT_RATE_LIMIT = 120
 WEBHOOK_EVENTS = ("client.created", "client.renewed",
                   "client.deleted", "order.paid", "wallet.charged",
@@ -20629,6 +20643,63 @@ def _reinstall_directive(gateway, now):
     }
 
 
+def _reinstall_directive_for_heartbeat(conn, gateway, now):
+    """Heartbeat call site (round 48): stamp first delivery of
+    a pending request so the 30-minute execution window starts
+    NOW, not at request time -- an offline node's queued
+    request (up to 24 hours) must not arrive already expired.
+    ``reinstall_status_updated_at IS NULL`` is the undelivered
+    marker; stamping sets it (the node's first report
+    overwrites it). Re-delivery never extends the window. If
+    the stamp cannot be persisted the directive is withheld
+    this heartbeat rather than delivered with a window the
+    panel would not honour."""
+    directive = _reinstall_directive(gateway, now)
+    if directive is None:
+        return None
+    if (_row_value(gateway, "reinstall_state") or
+            "pending") != "pending":
+        return directive
+    if _row_value(gateway, "reinstall_status_updated_at"):
+        return directive  # already delivered; window running
+    # The host marker is NULL vs stamped (unlike the server's
+    # updated==requested), so the stamp is plain delivery
+    # time; a node report in the same second still lands.
+    delivered_at = now
+    try:
+        cur = conn.execute(
+            "UPDATE gateways SET reinstall_expires_at=?,"
+            "reinstall_status_updated_at=?,updated_at=? "
+            "WHERE id=? AND reinstall_id=? "
+            "AND reinstall_state='pending' "
+            "AND reinstall_status_updated_at IS NULL "
+            "AND enabled=1 "
+            "AND (reinstall_expires_at IS NULL "
+            "OR reinstall_expires_at>=?)",
+            (now + NODE_REINSTALL_TTL_SECONDS, delivered_at,
+             now, gateway["id"], directive["id"], now))
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
+    if cur.rowcount == 0:
+        # Lost a race (concurrent heartbeat stamped first, or
+        # the request changed): answer from the fresh row, and
+        # withhold if it is somehow still undelivered.
+        fresh = get_gateway(conn, gateway["id"])
+        if fresh is None or (
+                (_row_value(fresh, "reinstall_state") or
+                 "pending") == "pending" and not _row_value(
+                     fresh, "reinstall_status_updated_at")):
+            return None
+        return _reinstall_directive(fresh, now)
+    directive["expires_at"] = now + NODE_REINSTALL_TTL_SECONDS
+    return directive
+
+
 def _sanitize_reinstall_message(message):
     """Node-reported reinstall message, safe to store and show:
     control characters dropped, any token-shaped value redacted,
@@ -20668,6 +20739,15 @@ def _record_reinstall_status(conn, gateway, fields, now, ip=""):
     # plausible window, else stamp the panel's receipt time.
     updated_at = reported_at if requested_at <= reported_at \
         <= now + 300 else now
+    # Round 48: while pending, reinstall_status_updated_at is
+    # the panel's delivery stamp, not a node report; a report
+    # stamped in the same second as the request must not be
+    # rejected by the monotonic check below.
+    if stored == "pending":
+        delivered = _row_value(
+            gateway, "reinstall_status_updated_at")
+        if delivered:
+            updated_at = max(updated_at, int(delivered))
     # Conditional on the CURRENT row, not the snapshot read
     # before this heartbeat: a concurrent heartbeat may have
     # already landed a terminal state (or a newer report), and
@@ -21342,7 +21422,8 @@ def _start_node_reinstall(conn, gateway, now, new_token,
         "COALESCE(reinstall_status_updated_at,"
         "reinstall_requested_at,0)<?))",
         (request_id, 1 if new_token else 0, now,
-         now + NODE_REINSTALL_TTL_SECONDS, now, gateway["id"],
+         now + NODE_REINSTALL_QUEUE_TTL_SECONDS, now,
+         gateway["id"],
          owner_reseller_id, now,
          now - NODE_REINSTALL_RUNNING_DEADLINE_SECONDS))
     if cur.rowcount == 0:
@@ -21486,15 +21567,26 @@ def _node_reinstall_panel_html(lang, gateway, now, csrf,
             bits.append(esc(
                 ("requested %s" if en else "درخواست %s")
                 % fmt_ts(requested, lang)))
+        delivered = bool(updated) and state == "pending"
         if expires and state in ("pending", "running",
                                  "expired"):
-            bits.append(esc(
-                ("deadline %s" if en else "مهلت تا %s")
-                % fmt_ts(expires, lang)))
+            if state == "pending" and not delivered:
+                label = ("queued until %s (24-hour offline "
+                         "queue)" if en else
+                         "در صف تا %s (صف آفلاین ۲۴ ساعته)")
+            elif state == "pending":
+                label = ("execution deadline %s" if en else
+                         "مهلت اجرا تا %s")
+            else:
+                label = ("deadline %s" if en else "مهلت تا %s")
+            bits.append(esc(label % fmt_ts(expires, lang)))
         if updated:
             bits.append(esc(
-                ("last node report %s" if en else
-                 "آخرین گزارش نود %s") % fmt_ts(updated, lang)))
+                (("delivered to the node %s" if delivered else
+                  "last node report %s") if en else
+                 ("تحویل به نود %s" if delivered else
+                  "آخرین گزارش نود %s"))
+                % fmt_ts(updated, lang)))
         message = _sanitize_reinstall_message(
             _row_value(gateway, "reinstall_message"))
         status_html = (
@@ -21508,14 +21600,19 @@ def _node_reinstall_panel_html(lang, gateway, now, csrf,
         % ("Actions" if en else "عملیات",
            "Reinstall node" if en else "نصب مجدد نود",
            "The request reaches the node on its next heartbeat "
-           "(about 30 seconds while online) and the node "
-           "reinstalls itself; it may disconnect briefly. "
+           "(about 30 seconds while online; an offline node "
+           "keeps it queued for up to 24 hours, and the "
+           "30-minute execution window starts at delivery) "
+           "and the node reinstalls itself; it may disconnect "
+           "briefly. "
            "Either way the node identity, users, usage and "
            "remaining time are preserved, and success is only "
            "shown when the node itself reports it."
            if en else
            "درخواست در اتصال خودکار بعدی نود (وقتی آنلاین است "
-           "حدود ۳۰ ثانیه) به آن می‌رسد و نود خودش را دوباره "
+           "حدود ۳۰ ثانیه؛ اگر نود آفلاین باشد تا ۲۴ ساعت در "
+           "صف می‌ماند و مهلت اجرای ۳۰ دقیقه‌ای از لحظهٔ تحویل "
+           "شروع می‌شود) به آن می‌رسد و نود خودش را دوباره "
            "نصب می‌کند؛ ممکن است مدت کوتاهی قطع شود. در هر دو "
            "حالت هویت نود، کاربران، مصرف و زمان باقی‌مانده حفظ "
            "می‌شود و موفقیت فقط وقتی نشان داده می‌شود که خود "
@@ -21531,11 +21628,14 @@ def _node_reinstall_panel_html(lang, gateway, now, csrf,
         return head + '<p class="muted small">%s</p>' % esc(
             "A reinstall is already pending/running for this "
             "node, so a second request cannot be made until it "
-            "reports a result or its 30-minute deadline passes."
+            "reports a result or its deadline passes (an "
+            "undelivered request may stay queued for an "
+            "offline node for up to 24 hours)."
             if en else
             "نصب مجدد این نود از قبل در انتظار/در حال انجام "
-            "است؛ تا وقتی نتیجه گزارش شود یا مهلت ۳۰ دقیقه‌ای‌اش "
-            "بگذرد، درخواست دومی نمی‌شود ثبت کرد.")
+            "است؛ تا وقتی نتیجه گزارش شود یا مهلتش بگذرد "
+            "(درخواست تحویل‌نشده برای نود آفلاین تا ۲۴ ساعت در "
+            "صف می‌ماند)، درخواست دومی نمی‌شود ثبت کرد.")
     if not _row_value(gateway, "enabled"):
         return head + '<p class="muted small">%s</p>' % esc(
             _reinstall_error_text("disabled", lang))
@@ -22680,7 +22780,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.1.3"
+PANEL_VERSION = "1.1.4"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23948,12 +24048,11 @@ def _recover_update_journal(app, install_dir, conn=None,
         with _update_lock(app):
             return _recover_update_journal_locked(
                 app, install_dir, conn=conn, startup=startup)
-    except _UpdateBusy:
+    except _UpdateBusy as exc:
         logger.info("update in progress; journal recovery "
                     "deferred")
-        return ("آپدیت یا برگشت دیگری همین حالا در حال انجام "
-                "است؛ بازیابی journal به بعد از پایان آن موکول "
-                "شد.")
+        return (_update_busy_message(app, exc.info)
+                + " بازیابی journal به بعد از پایان آن موکول شد.")
     except _UpdateFenced:
         logger.warning("journal recovery fenced by stale "
                        "lock takeover")
@@ -24243,7 +24342,16 @@ def _update_backup_dir(app):
 
 
 class _UpdateBusy(Exception):
-    """Another update/rollback already holds the update lock."""
+    """Another update/rollback already holds the update lock.
+
+    Round 48: carries the holder snapshot (action/phase/
+    version/ages) captured at raise time, so the busy message
+    says WHAT is running instead of a bare "try again later"
+    that left the admin guessing for 10+ minutes."""
+
+    def __init__(self, info=None):
+        super().__init__("update busy")
+        self.info = info or {}
 
 
 _UPDATE_FENCED_MESSAGE = (
@@ -24269,6 +24377,59 @@ class _UpdateFenced(Exception):
 _UPDATE_LOCK_FENCE = contextvars.ContextVar(
     "rmd_update_lock_fence", default=None)
 
+# Round 48: the single-flight background run owned by THIS
+# thread ({token, action, phase, version, started_mono,
+# progress_mono, ...} on the app object). Prepare/download
+# runs outside the update lock, so the lock lease cannot see
+# it: progress touches bump this record instead, and the
+# single-flight takeover decision reads it. Before this, a
+# wedged prepare phase was un-takeoverable forever because
+# takeover required a stale LOCK and prepare holds no lock.
+_UPDATE_RUN_CTX = contextvars.ContextVar(
+    "rmd_update_run", default=None)
+
+_UPDATE_PHASE_LABELS_FA = {
+    "prepare": "آماده‌سازی و بررسی نسخه",
+    "download": "دانلود زیپ رسمی",
+    "recovery": "بازیابی آپدیت قبلی",
+    "backup": "ساخت بکاپ قبل از آپدیت",
+    "extract": "استخراج و بررسی نسخهٔ تازه",
+    "verify": "بررسی سلامت نسخهٔ تازه",
+    "sync": "نصب فایل‌های نسخهٔ تازه",
+    "health": "Restart و بررسی سلامت",
+    "rollback": "برگشت به بکاپ قبلی",
+    "restore": "بازگردانی فایل‌ها",
+}
+
+
+def _update_phase_label(phase):
+    return _UPDATE_PHASE_LABELS_FA.get(
+        str(phase or ""), str(phase or "در حال انجام"))
+
+
+def _update_run_touch(phase=None, version=None):
+    """Record progress on this thread's single-flight run."""
+    run = _UPDATE_RUN_CTX.get()
+    if run is None:
+        return
+    run["progress_mono"] = time.monotonic()
+    run["progress_wall"] = int(time.time())
+    if phase:
+        run["phase"] = phase
+    if version:
+        run["version"] = str(version)
+
+
+def _update_phase(phase, action=None, version=None):
+    """Record the current operation phase everywhere a busy
+    contender or the update page can see it: the lock owner
+    sidecar (cross-worker) and the single-flight run record."""
+    _update_run_touch(phase=phase, version=version)
+    lock = _UPDATE_LOCK_FENCE.get()
+    if lock is not None:
+        lock.describe(action=action, phase=phase,
+                      version=version)
+
 
 def _touch_update_lock():
     """Record holder progress (lease heartbeat) if this thread
@@ -24277,6 +24438,10 @@ def _touch_update_lock():
     download, a hung verify subprocess or a stuck fsync stops
     touching and its lease goes stale, while a live holder
     touches at every phase/file boundary."""
+    # Round 48: progress also feeds the single-flight run
+    # record, so prepare/download (no lock held) is visible
+    # and its wedge is takeover-able like a locked phase.
+    _update_run_touch()
     lock = _UPDATE_LOCK_FENCE.get()
     if lock is not None:
         lock.touch()
@@ -24349,6 +24514,11 @@ class _update_lock:
         self._fence_prev = None
         self._entered = False
         self.took_over = False
+        # Round 48: what this holder is doing, for the busy
+        # message / update page (owner sidecar fields).
+        self.action = ""
+        self.phase = ""
+        self.version = ""
 
     # -- lease metadata -------------------------------------------
     def _stale_seconds(self):
@@ -24363,12 +24533,26 @@ class _update_lock:
             return None
         return value if isinstance(value, dict) else None
 
+    def describe(self, action=None, phase=None, version=None):
+        if action:
+            self.action = str(action)
+        if phase:
+            self.phase = str(phase)
+        if version:
+            self.version = str(version)
+        if self._fh is not None or self._excl:
+            if self._path_inode() == self._inode:
+                self._write_owner("held")
+                self._last_touch = time.monotonic()
+
     def _write_owner(self, state="held"):
         payload = {
             "token": self.token, "pid": os.getpid(),
             "state": state, "inode": self._inode,
             "started_at": int(self._started_wall),
             "progress_at": int(time.time()),
+            "action": self.action, "phase": self.phase,
+            "version": self.version,
         }
         tmp = "%s.tmp-%s-%d" % (self.owner_path, self.token,
                                 threading.get_ident())
@@ -24571,7 +24755,8 @@ class _update_lock:
                 self._finish_acquire()
                 return self
             if not self._takeover_allowed():
-                raise _UpdateBusy()
+                raise _UpdateBusy(
+                    _update_operation_info(self.app))
             # Provably stale: rename the wedged holder's lock
             # file aside (its fd keeps the old inode; fencing
             # stops it at its next mutation boundary) and flock
@@ -24586,14 +24771,16 @@ class _update_lock:
                 except OSError:
                     pass
             if not renamed:
-                raise _UpdateBusy()
+                raise _UpdateBusy(
+                    _update_operation_info(self.app))
             for suffix in ("", ".excl"):
                 try:
                     os.remove(stale_path + suffix)
                 except OSError:
                     pass
             if not self._acquire_once(fcntl):
-                raise _UpdateBusy()
+                raise _UpdateBusy(
+                    _update_operation_info(self.app))
             self.took_over = True
             logger.warning(
                 "update lock taken over from a stale holder")
@@ -24721,6 +24908,121 @@ def _update_lock_stale(app):
             return probe._takeover_allowed()
     except Exception:
         return False
+
+
+def _peek_update_journal(app):
+    """Read-only journal peek: never renames a corrupt file
+    (that mutation belongs under the update lock)."""
+    try:
+        with open(_update_journal_path(app),
+                  encoding="utf-8") as fh:
+            journal = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return journal if isinstance(journal, dict) else None
+
+
+def _update_operation_info(app):
+    """Snapshot of the running update operation, from every
+    place that can know: journal (pending health/syncing),
+    lock owner sidecar (cross-worker holder), single-flight
+    run record (this worker, incl. prepare/download which
+    holds no lock). {} when nothing is running. Round 48:
+    the busy message and update page read this instead of
+    telling the admin a bare "try again later"."""
+    info = {}
+    journal = _peek_update_journal(app)
+    if journal:
+        state = str(journal.get("state") or "")
+        info.update({
+            "action": "update",
+            "phase": "health" if state == "pending_health"
+                     else "sync",
+            "version": str(journal.get("version") or ""),
+            "started_wall": int(journal.get("started_at")
+                                or 0),
+            "progress_wall": int(journal.get("started_at")
+                                 or 0),
+            "journal_state": state,
+            "source": "journal",
+        })
+    probe = _update_lock(app)
+    owner = probe._read_json(probe.owner_path)
+    if owner and owner.get("state") == "held" and \
+            owner.get("inode") == probe._path_inode():
+        info.update({
+            "action": str(owner.get("action") or
+                          info.get("action") or "update"),
+            "phase": str(owner.get("phase") or
+                         info.get("phase") or ""),
+            "version": str(owner.get("version") or
+                           info.get("version") or ""),
+            "started_wall": int(owner.get("started_at")
+                                or info.get("started_wall")
+                                or 0),
+            "progress_wall": int(owner.get("progress_at")
+                                 or info.get("progress_wall")
+                                 or 0),
+            "source": "lock",
+        })
+    run = getattr(app, "_panel_update_run", None)
+    if isinstance(run, dict) and run:
+        info.update({
+            "action": str(run.get("action") or
+                          info.get("action") or "update"),
+            "phase": str(run.get("phase") or
+                         info.get("phase") or ""),
+            "version": str(run.get("version") or
+                           info.get("version") or ""),
+            "started_wall": int(run.get("started_wall")
+                                or info.get("started_wall")
+                                or 0),
+            "progress_wall": int(run.get("progress_wall")
+                                 or info.get("progress_wall")
+                                 or 0),
+            "source": "run",
+        })
+    return info
+
+
+def _fa_age(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "%d ثانیه" % seconds
+    if seconds < 3600:
+        return "%d دقیقه" % (seconds // 60)
+    return "%d ساعت و %d دقیقه" % (seconds // 3600,
+                                    (seconds % 3600) // 60)
+
+
+def _update_busy_message(app, info=None):
+    """Informative busy message (round 48): what operation,
+    which version, which phase, since when, last progress.
+    Keeps the «در حال انجام است» substring the auto-update
+    backoff detection relies on."""
+    if info is None:
+        info = _update_operation_info(app)
+    action = ("برگشت" if info.get("action") == "rollback"
+              else "آپدیت")
+    version = str(info.get("version") or "")
+    phase = _update_phase_label(info.get("phase"))
+    now = int(time.time())
+    parts = []
+    if info.get("started_wall"):
+        parts.append("از %s پیش شروع شده"
+                     % _fa_age(now - info["started_wall"]))
+    if info.get("progress_wall"):
+        parts.append("آخرین پیشرفت %s پیش بوده"
+                     % _fa_age(now - info["progress_wall"]))
+    detail = ("؛ " + "، ".join(parts)) if parts else ""
+    return (
+        "%s%s همین حالا در حال انجام است (مرحله: %s%s)؛ "
+        "نیازی به Restart دستی در cPanel نیست و نتیجه در "
+        "همین صفحه نمایش داده می‌شود. اگر پیشرفت متوقف "
+        "شده باشد، تلاش بعدی خودکار آن را تحویل می‌گیرد."
+        % (action,
+           (" نسخه %s" % version) if version else "",
+           phase, detail))
 
 
 def _blacklisted_versions(conn):
@@ -25748,6 +26050,7 @@ def _prepare_panel_update(app, conn, opener=None,
     در حال انجام است», freed only by manual cPanel upload).
     Downloading is not a mutation; only backup/sync need the
     lock. Returns (status, payload, error_message)."""
+    _update_phase("prepare", action="update")
     status = panel_update_status(app, conn, force=True,
                                  opener=opener)
     if status.get("blacklisted"):
@@ -25786,6 +26089,8 @@ def _prepare_panel_update(app, conn, opener=None,
         return None, None, (
             "پوشه پنل قابل نوشتن نیست؛ آپدیت خودکار "
             "روی این هاست ممکن نیست.")
+    _update_phase("download", action="update",
+                  version=status.get("version"))
     try:
         payload = _download_update_zip_cached(
             app, status, opener=opener)
@@ -25815,26 +26120,39 @@ def apply_panel_update(app, conn, opener=None, install_dir=None,
     update lock (cache-first, persistent resume, prefetch);
     the lock covers only journal recovery + backup + sync, so
     a cut/slow GitHub can never wedge the panel behind the
-    lock or force a manual cPanel upload/Restart. A pending
-    journal still goes straight to the locked recovery path.
+    lock or force a manual cPanel upload/Restart.
+    Round 48: a pending journal no longer drags prepare/
+    download back under the lock (the round-47 hole: journal
+    present -> status=None -> download under lock, wedging
+    behind cut GitHub again). Journal recovery is its own
+    short locked pass first; only when it clears (or blocks
+    with its message) does prepare run, still outside the
+    lock, and the locked apply re-proves everything.
     """
     if probe_host:
         _remember_probe_host(app, conn, probe_host)
-    status = payload = None
-    if not os.path.exists(_update_journal_path(app)):
+    install_dir0 = install_dir or os.path.dirname(
+        os.path.abspath(__file__))
+    try:
+        if os.path.exists(_update_journal_path(app)):
+            with _update_lock(app):
+                _update_phase("recovery", action="update")
+                recover_error = \
+                    _recover_update_journal_locked(
+                        app, install_dir0, conn=conn)
+            if recover_error:
+                return False, recover_error
         status, payload, error = _prepare_panel_update(
             app, conn, opener=opener, install_dir=install_dir)
         if error:
             return False, error
-    try:
         with _update_lock(app):
             return _apply_panel_update_locked(
                 app, conn, opener=opener, install_dir=install_dir,
                 probe_host=probe_host, status=status,
                 payload=payload)
-    except _UpdateBusy:
-        return False, ("آپدیت یا برگشت دیگری همین حالا در حال "
-                       "انجام است؛ چند لحظه بعد دوباره تلاش کنید.")
+    except _UpdateBusy as exc:
+        return False, _update_busy_message(app, exc.info)
     except _UpdateFenced:
         return False, _UPDATE_FENCED_MESSAGE
 
@@ -25851,36 +26169,49 @@ def _apply_panel_update_locked(app, conn, opener=None,
         _remember_probe_host(app, conn, probe_host)
     # Already under _update_lock: recovery must run here, not
     # busy-defer past a pending journal into a second update.
+    _update_phase("recovery", action="update",
+                  version=(status or {}).get("version"))
     recover_error = _recover_update_journal_locked(
         app, install_dir0, conn=conn)
     if recover_error:
         return False, recover_error
     _touch_update_lock()
-    if status is None:
-        # Direct/legacy entry (pending journal at click time):
-        # resolve + download here, cache-first with resume.
-        status, payload, error = _prepare_panel_update(
-            app, conn, opener=opener, install_dir=install_dir)
-        if error:
-            return False, error
-    else:
-        # Prepared outside the lock: re-prove under it, since
-        # another worker may have applied/blacklisted meanwhile.
-        if str(status.get("version") or "") in \
-                _blacklisted_versions(conn):
-            return False, (
-                "نسخه %s قبلاً خراب نصب شد و در لیست سیاه "
-                "است؛ آپدیت خودکار آن را دوباره نصب نمی‌کند."
-                % status.get("version"))
-        if _version_tuple(status.get("version")) <= \
-                _version_tuple(PANEL_VERSION):
-            return False, "نسخه تازه‌ای نیست؛ پنل به‌روز است."
-        if payload is None:
-            try:
-                payload = _download_update_zip_cached(
-                    app, status, opener=opener)
-            except _UpdateDownloadError as exc:
-                return False, _update_download_error_message(exc)
+    if status is None or payload is None:
+        # Round 48: NEVER resolve/download under the lock.
+        # apply_panel_update prepares outside it; a direct
+        # locked entry without a prepared payload is a caller
+        # bug, reported plainly instead of wedging the lock
+        # behind a cut/slow GitHub.
+        return False, (
+            "آپدیت آماده نشده بود (دانلود خارج از قفل انجام "
+            "نشده)؛ چیزی تغییر نکرد. دوباره تلاش کنید.")
+    # Prepared outside the lock: re-prove under it, since
+    # another worker may have applied/blacklisted meanwhile
+    # (including the journal recovery just above confirming
+    # or rolling back this very version).
+    if str(status.get("version") or "") in \
+            _blacklisted_versions(conn):
+        return False, (
+            "نسخه %s قبلاً خراب نصب شد و در لیست سیاه "
+            "است؛ آپدیت خودکار آن را دوباره نصب نمی‌کند."
+            % status.get("version"))
+    if _version_tuple(status.get("version")) <= \
+            _version_tuple(PANEL_VERSION):
+        return False, "نسخه تازه‌ای نیست؛ پنل به‌روز است."
+    try:
+        _disk_version = _staged_panel_version(install_dir0)
+    except Exception:
+        _disk_version = ""
+    if _disk_version and _version_tuple(_disk_version) >= \
+            _version_tuple(status.get("version")):
+        # The tree on disk already IS this version (recovery
+        # confirmed it, or a manual extract landed it) while
+        # this worker still runs older code: reinstalling the
+        # same version over itself is not an update.
+        return False, (
+            "نسخه %s همین حالا روی هاست نصب است و Restart و "
+            "بررسی سلامت آن خودکار انجام می‌شود؛ نصب دوباره "
+            "لازم نیست." % status.get("version"))
     install_dir = install_dir or os.path.dirname(
         os.path.abspath(__file__))
     if not os.access(install_dir, os.W_OK):
@@ -25895,6 +26226,8 @@ def _apply_panel_update_locked(app, conn, opener=None,
     shortfall = _update_disk_shortfall(app, install_dir, payload)
     if shortfall:
         return False, shortfall
+    _update_phase("backup", action="update",
+                  version=status.get("version"))
     try:
         backup_path = _create_update_backup(app, install_dir)
     except _UpdateFenced:
@@ -25904,12 +26237,18 @@ def _apply_panel_update_locked(app, conn, opener=None,
     _touch_update_lock()
     staging = tempfile.mkdtemp(prefix="rmd-update-")
     sync_started = False
+    _update_phase("extract", action="update",
+                  version=status.get("version"))
     try:
         _extract_update_zip(payload, staging,
                             strip_prefix="panel-host/",
                             max_total=100 * 1024 * 1024)
         _compile_staged_panel(staging)
+        _update_phase("verify", action="update",
+                      version=status.get("version"))
         _verify_staged_panel(app, conn, staging, status["version"])
+        _update_phase("sync", action="update",
+                      version=status.get("version"))
         sync_started = True
         _sync_staged_panel(
             staging, install_dir,
@@ -26044,9 +26383,8 @@ def rollback_panel_update(app, conn, install_dir=None):
         with _update_lock(app):
             return _rollback_panel_update_locked(
                 app, conn, install_dir=install_dir)
-    except _UpdateBusy:
-        return False, ("آپدیت یا برگشت دیگری همین حالا در حال "
-                       "انجام است؛ چند لحظه بعد دوباره تلاش کنید.")
+    except _UpdateBusy as exc:
+        return False, _update_busy_message(app, exc.info)
     except _UpdateFenced:
         return False, _UPDATE_FENCED_MESSAGE
 
@@ -26056,6 +26394,7 @@ def _rollback_panel_update_locked(app, conn, install_dir=None):
         os.path.abspath(__file__))
     # Already under _update_lock: recovery must run here, not
     # busy-defer past a pending journal into a second update.
+    _update_phase("recovery", action="rollback")
     recover_error = _recover_update_journal_locked(
         app, install_dir0, conn=conn)
     if recover_error:
@@ -26069,6 +26408,7 @@ def _rollback_panel_update_locked(app, conn, install_dir=None):
     if not os.access(install_dir, os.W_OK):
         return False, "پوشه پنل قابل نوشتن نیست؛ برگشت ممکن نیست."
     # Snapshot the current tree before touching anything.
+    _update_phase("backup", action="rollback")
     try:
         snapshot_path = _create_update_backup(app, install_dir)
     except _UpdateFenced:
@@ -26077,6 +26417,7 @@ def _rollback_panel_update_locked(app, conn, install_dir=None):
         return False, ("اسنپ‌شات وضعیت فعلی ساخته نشد (%s)؛ "
                        "برگشت انجام نشد و چیزی تغییر نکرد." % exc)
     _touch_update_lock()
+    _update_phase("restore", action="rollback")
     try:
         _restore_backup_zip(app, backup_path, install_dir)
     except _UpdateFenced:
@@ -26119,6 +26460,122 @@ def _rollback_panel_update_locked(app, conn, install_dir=None):
                      os.path.basename(snapshot_path)))
 
 
+def _claim_update_run(app, action):
+    """Single-flight claim for a background update/rollback.
+
+    Returns (run, "") on claim, (None, busy_message) when a
+    live run refuses the click. Round 48: the takeover
+    decision is progress-based, not lock-based. Prepare/
+    download holds NO update lock, so the old rule (run old
+    AND lock lease stale) could never take over a wedged
+    prepare -- the flag refused every click forever. Now a
+    run whose progress heartbeat (touched at every phase/
+    download chunk/file boundary) is stale past the lease
+    window is wedged in ANY phase and a fresh click takes
+    over; the wedged thread is fenced by run token (it
+    cannot clear the new run) and by the lock lease +
+    re-prove checks if it wakes inside a mutation. A live,
+    progressing run still refuses, with an informative
+    message naming its phase/version/ages."""
+    lock = getattr(app, "_panel_update_kick_lock", None)
+    if lock is None:
+        lock = app._panel_update_kick_lock = threading.Lock()
+        app._panel_update_running = False
+    with lock:
+        if getattr(app, "_panel_update_running", False):
+            stale = _update_cfg_seconds(
+                app, "update_lock_stale_seconds", 300, 5, 3600)
+            run = getattr(app, "_panel_update_run", None)
+            wedged = False
+            if isinstance(run, dict) and run:
+                progress = run.get("progress_mono") or 0
+                wedged = bool(progress) and \
+                    time.monotonic() - progress > stale
+            else:
+                # Legacy flag shape (no run record): the old
+                # lock-lease evidence is all there is.
+                started = getattr(
+                    app, "_panel_update_started_at", 0) or 0
+                wedged = bool(started) and \
+                    time.monotonic() - started > stale and \
+                    _update_lock_stale(app)
+            if not wedged:
+                return None, _update_busy_message(app)
+            logger.warning(
+                "background panel %s wedged (no progress); "
+                "starting a takeover run", action)
+        now_mono = time.monotonic()
+        run = {
+            "token": secrets.token_hex(8),
+            "action": action,
+            "phase": "prepare" if action == "update"
+                     else "rollback",
+            "version": "",
+            "started_mono": now_mono,
+            "started_wall": int(time.time()),
+            "progress_mono": now_mono,
+            "progress_wall": int(time.time()),
+        }
+        app._panel_update_running = True
+        app._panel_update_run_token = run["token"]
+        app._panel_update_started_at = now_mono
+        app._panel_update_run = run
+        return run, ""
+
+
+def _finish_update_run(app, run):
+    lock = getattr(app, "_panel_update_kick_lock", None)
+    if lock is None:
+        return
+    with lock:
+        if getattr(app, "_panel_update_run_token",
+                   None) == run["token"]:
+            app._panel_update_running = False
+            app._panel_update_run = None
+
+
+def _run_update_thread(app, run, work, fail_message):
+    """Daemon thread body shared by update/rollback kicks:
+    own DB connection, run record in context (progress/
+    phase), result stored for the update page."""
+    def _thread():
+        ctx_token = _UPDATE_RUN_CTX.set(run)
+        conn = None
+        try:
+            conn = app.db()
+            ok, message = work(conn)
+            _store_update_result(app, conn, ok, message)
+        except Exception as exc:
+            logger.exception("background panel %s failed",
+                             run["action"])
+            try:
+                if conn is None:
+                    conn = app.db()
+                _store_update_result(
+                    app, conn, False,
+                    fail_message % exc)
+            except Exception:
+                logger.exception(
+                    "storing background update result failed")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            _UPDATE_RUN_CTX.reset(ctx_token)
+            _finish_update_run(app, run)
+
+    try:
+        threading.Thread(target=_thread, daemon=True).start()
+    except Exception:
+        logger.exception("background panel %s start failed",
+                         run["action"])
+        _finish_update_run(app, run)
+        return False
+    return True
+
+
 def _kick_panel_update(app, probe_host=""):
     """Run a manual update off the request path. Returns
     (started, message).
@@ -26134,16 +26591,10 @@ def _kick_panel_update(app, probe_host=""):
     in the panel_update_last_result setting (shown on the
     update page), and the pending-health journal + watcher +
     hot-reload wrapper finish the restart automatically.
-    Single-flight per app; the cross-worker _update_lock still
-    refuses a second apply/rollback. cfg['periodic_sync']
-    (tests / tiny installs) keeps the old inline behaviour.
-    Round 36: the single-flight flag itself must not wedge the
-    panel -- if the background run is older than the lock lease
-    stale window AND the lock lease is provably stale (wedged
-    holder), a fresh click starts a new run that takes the lock
-    over; a live, progressing run still refuses the click. Run
-    tokens stop a wedged-then-woken thread from clearing the
-    new run's flag."""
+    Single-flight per app (progress-based takeover, round 48);
+    the cross-worker _update_lock still refuses a second
+    apply/rollback. cfg['periodic_sync'] (tests / tiny
+    installs) keeps the old inline behaviour."""
     if app.cfg.get("periodic_sync"):
         conn = app.db()
         try:
@@ -26153,71 +26604,15 @@ def _kick_panel_update(app, probe_host=""):
             return ok, message
         finally:
             conn.close()
-    lock = getattr(app, "_panel_update_kick_lock", None)
-    if lock is None:
-        lock = app._panel_update_kick_lock = threading.Lock()
-        app._panel_update_running = False
-    run_token = secrets.token_hex(8)
-    with lock:
-        if app._panel_update_running:
-            started = getattr(
-                app, "_panel_update_started_at", 0) or 0
-            stale = _update_cfg_seconds(
-                app, "update_lock_stale_seconds", 300, 5, 3600)
-            wedged = started and \
-                time.monotonic() - started > stale and \
-                _update_lock_stale(app)
-            if not wedged:
-                return False, (
-                    "آپدیت یا برگشت دیگری همین حالا در "
-                    "حال انجام است؛ چند لحظه بعد دوباره "
-                    "تلاش کنید.")
-            logger.warning(
-                "background panel update wedged; starting a "
-                "takeover run")
-        app._panel_update_running = True
-        app._panel_update_run_token = run_token
-        app._panel_update_started_at = time.monotonic()
-
-    def _thread():
-        conn = None
-        try:
-            conn = app.db()
-            ok, message = apply_panel_update(
-                app, conn, probe_host=probe_host)
-            _store_update_result(app, conn, ok, message)
-        except Exception as exc:
-            logger.exception("background panel update failed")
-            try:
-                if conn is None:
-                    conn = app.db()
-                _store_update_result(
-                    app, conn, False,
-                    "آپدیت ناموفق بود (%s)؛ چیزی به‌عنوان موفقیت "
-                    "ثبت نشد و می‌توانید دوباره تلاش کنید."
-                    % exc)
-            except Exception:
-                logger.exception(
-                    "storing background update result failed")
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-            with lock:
-                if getattr(app, "_panel_update_run_token",
-                           None) == run_token:
-                    app._panel_update_running = False
-
-    try:
-        threading.Thread(target=_thread, daemon=True).start()
-    except Exception:
-        logger.exception("background panel update start failed")
-        with lock:
-            if getattr(app, "_panel_update_run_token",
-                       None) == run_token:
-                app._panel_update_running = False
+    run, busy = _claim_update_run(app, "update")
+    if run is None:
+        return False, busy
+    if not _run_update_thread(
+            app, run,
+            lambda conn: apply_panel_update(
+                app, conn, probe_host=probe_host),
+            "آپدیت ناموفق بود (%s)؛ چیزی به‌عنوان موفقیت "
+            "ثبت نشد و می‌توانید دوباره تلاش کنید."):
         return False, ("شروع آپدیت در پس‌زمینه ناموفق بود؛ "
                        "دوباره تلاش کنید.")
     return True, ("⏳ آپدیت در پس‌زمینه شروع شد؛ دانلود، بررسی "
@@ -26230,7 +26625,9 @@ def _kick_panel_update(app, probe_host=""):
 def _kick_panel_rollback(app):
     """Round 39: manual rollback off the request path, sharing
     the update single-flight flag so apply/rollback never race
-    and LiteSpeed cannot 503 the POST mid-restore."""
+    and LiteSpeed cannot 503 the POST mid-restore. Round 48:
+    same progress-based takeover + informative busy message
+    as the update kick."""
     if app.cfg.get("periodic_sync"):
         conn = app.db()
         try:
@@ -26239,67 +26636,14 @@ def _kick_panel_rollback(app):
             return ok, message
         finally:
             conn.close()
-    lock = getattr(app, "_panel_update_kick_lock", None)
-    if lock is None:
-        lock = app._panel_update_kick_lock = threading.Lock()
-        app._panel_update_running = False
-    run_token = object()
-    with lock:
-        if getattr(app, "_panel_update_running", False):
-            # Round 47: same wedged escape as _kick_panel_update;
-            # a stuck rollback thread must not refuse forever.
-            started = getattr(
-                app, "_panel_update_started_at", 0) or 0
-            stale = _update_cfg_seconds(
-                app, "update_lock_stale_seconds", 300, 5, 3600)
-            wedged = started and \
-                time.monotonic() - started > stale and \
-                _update_lock_stale(app)
-            if not wedged:
-                return False, ("آپدیت یا برگشت دیگری همین حالا در "
-                               "حال انجام است؛ چند لحظه بعد دوباره "
-                               "تلاش کنید.")
-        app._panel_update_running = True
-        app._panel_update_run_token = run_token
-        app._panel_update_started_at = time.monotonic()
-
-    def _thread():
-        conn = None
-        try:
-            conn = app.db()
-            ok, message = rollback_panel_update(app, conn)
-            _store_update_result(app, conn, ok, message)
-        except Exception as exc:
-            logger.exception("background panel rollback failed")
-            try:
-                if conn is None:
-                    conn = app.db()
-                _store_update_result(
-                    app, conn, False,
-                    "برگشت ناموفق بود (%s)؛ چیزی به‌عنوان موفقیت "
-                    "ثبت نشد و می‌توانید دوباره تلاش کنید." % exc)
-            except Exception:
-                logger.exception(
-                    "storing background rollback result failed")
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-            with lock:
-                if getattr(app, "_panel_update_run_token",
-                           None) is run_token:
-                    app._panel_update_running = False
-
-    try:
-        threading.Thread(target=_thread, daemon=True).start()
-    except Exception:
-        logger.exception("background panel rollback start failed")
-        with lock:
-            if getattr(app, "_panel_update_run_token",
-                       None) is run_token:
-                app._panel_update_running = False
+    run, busy = _claim_update_run(app, "rollback")
+    if run is None:
+        return False, busy
+    if not _run_update_thread(
+            app, run,
+            lambda conn: rollback_panel_update(app, conn),
+            "برگشت ناموفق بود (%s)؛ چیزی به‌عنوان موفقیت "
+            "ثبت نشد و می‌توانید دوباره تلاش کنید."):
         return False, ("شروع برگشت در پس‌زمینه ناموفق بود؛ "
                        "دوباره تلاش کنید.")
     return True, ("⏳ برگشت به بکاپ قبلی در پس‌زمینه شروع شد؛ "
@@ -26521,6 +26865,22 @@ def handle_panel_update(app, req, conn):
             "ok" if _ok else "err",
             ("Last update result: " if en else
              "نتیجهٔ آخرین آپدیت: ") + _text)
+    # Round 48: live operation status (phase/version/ages)
+    # on the page itself, so a manual click is never the only
+    # way to learn what is running. Journal-only pending
+    # health already has its banner above.
+    operation_html = ""
+    _op_info = _update_operation_info(app)
+    if _op_info.get("source") in ("run", "lock"):
+        operation_html = alert_html("warn", _update_busy_message(
+            app, _op_info) if not en else (
+            "⏳ %s%s in progress (phase: %s); no manual cPanel "
+            "restart is needed and the result will show here."
+            % ("Rollback" if _op_info.get("action") == "rollback"
+               else "Update",
+               (" " + _op_info["version"])
+               if _op_info.get("version") else "",
+               _op_info.get("phase") or "working")))
     check_error_html = ""
     if status.get("check_failed") and status.get("check_error"):
         check_error_html = (
@@ -26534,6 +26894,7 @@ def handle_panel_update(app, req, conn):
         + (alert_html("ok" if message_ok else "err", message)
            if message else "")
         + last_result_html
+        + operation_html
         + pending_html
         + '<div class="card"><h2>%s</h2>'
           '<p>%s: <b title="%s">%s</b> · %s: '
@@ -29369,6 +29730,26 @@ def _sync_reseller_bot(app, conn, reseller_id, previous_token=""):
         pass
 
 
+def _delete_reseller_bot_webhook(app, token_enc):
+    """deleteWebhook for a deleted reseller's bot (round 48).
+
+    Best-effort and delete-only: the old delete path ran the
+    full bot sync while the reseller still existed and was
+    enabled, which RE-REGISTERED the webhook (setWebhook) for
+    a tenant that was then deleted, leaving Telegram calling
+    a dead scope forever. Never setWebhook here."""
+    try:
+        token = decrypt_secret(app, token_enc) or "" \
+            if token_enc else ""
+        if token:
+            telegram_api_call(
+                token, "deleteWebhook",
+                {"drop_pending_updates": False}, timeout=8,
+                transport=app.telegram_transport())
+    except Exception:
+        pass
+
+
 def _settle_billing_for_users(conn, user_rows, now):
     for reseller_id in {row[0] for row in user_rows if row[0]}:
         settle_reseller_billing(conn, reseller_id, now)
@@ -30307,7 +30688,14 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
     if action == "delete":
         # Settle PAYG up to the deletion instant first.
         settle_reseller_billing(conn, reseller_id, now)
-        _sync_reseller_bot(app, conn, reseller_id)
+        # Round 48: do NOT sync the bot here -- the reseller
+        # is still enabled at this point, so sync re-registered
+        # its webhook (setWebhook) right before the row was
+        # deleted. Capture the token and deleteWebhook only,
+        # after the delete commits (server parity).
+        _deleted_bot_token_enc = \
+            reseller["bot_token_enc"] \
+            if "bot_token_enc" in reseller.keys() else ""
         conn.execute(
             "UPDATE gateways SET enabled=0,credential_hash='',"
             + _REINSTALL_CLEAR_SQL +
@@ -30519,6 +30907,8 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
         conn.execute("DELETE FROM resellers WHERE id=?", (reseller_id,))
         _bump_all_gateway_configs(conn, now)
         conn.commit()
+        _delete_reseller_bot_webhook(
+            app, _deleted_bot_token_enc)
         return redirect(req, "/admin/resellers?msg=reseller_deleted")
     return _resellers_error(req, "Invalid action." if en else
                            "عملیات نامعتبر.", status=404)
@@ -38251,7 +38641,16 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     verified record makes it ok AND inconclusive with an
     explicit warning (never a claimed outside dial), a
     proven-wrong record stays definite, and an unverifiable
-    record stays not-ready. A gaierror
+    record stays not-ready. Round 48 (Go parity): a definite
+    connection refused at dial stage is NEVER rescued by the
+    verified record -- the record proves where the hostname
+    points, not that a refusing port accepts (live: DoH 8443
+    refused from outside while record + internal probe read
+    ready). Only silent failures (timeout/filtering) keep
+    the rescue; a refused leg beside a healthy control or on
+    a custom port is definite not-ready, and beside a failed
+    control it stays inconclusive but not ready, with the
+    record not consulted for it. A gaierror
     on the CONTROL leg is inconclusive (round 33: the panel
     resolver failing on the control name proves the panel
     cannot verify). Each leg
@@ -38624,6 +39023,24 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         return _is_deadline(exc) and bool(
             getattr(exc, "_hung_candidate", False))
 
+    def _tag_dial_refused(exc):
+        # Round 48: mark a CONNECT-phase refusal (the dial
+        # itself was actively refused: listener down or a
+        # node/provider firewall REJECTs the port). Only the
+        # dial stage counts -- a TLS-stage error mentioning
+        # refusal is the definite TLS answer it already is.
+        try:
+            if getattr(exc, "errno", None) == \
+                    _errno.ECONNREFUSED or \
+                    "connection refused" in str(exc).lower():
+                exc._dial_refused = True
+        except Exception:
+            pass
+        return exc
+
+    def _is_connection_refused(exc):
+        return bool(getattr(exc, "_dial_refused", False))
+
     def _is_network_error(exc):
         """Transport-level failure that may become
         inconclusive. The internal leg deadline is excluded
@@ -38682,6 +39099,12 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         def rank(exc):
             if _is_deadline(exc):
                 return 0
+            # Round 48: a definite connection refused
+            # outranks a timeout/egress failure on another
+            # address, so one refused address cannot be
+            # laundered into a rescue-eligible timeout.
+            if _is_connection_refused(exc):
+                return 2
             if _local_egress_block(exc):
                 return 2
             if _is_network_failure(exc):
@@ -38691,7 +39114,10 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             return 3
         best = None
         for exc in errors:
-            if best is None or rank(exc) > rank(best):
+            if best is None or rank(exc) > rank(best) or (
+                    rank(exc) == rank(best)
+                    and _is_connection_refused(exc)
+                    and not _is_connection_refused(best)):
                 best = exc
         return best
 
@@ -38767,6 +39193,7 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 if _connecting:
                     _hung_connects += 1
                     _tag_hung_candidate(exc)
+                    _tag_dial_refused(exc)
                 errors.append(exc)
         return _pick_error(errors)
 
@@ -38845,6 +39272,7 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 if _connecting:
                     _hung_connects += 1
                     _tag_hung_candidate(exc)
+                    _tag_dial_refused(exc)
                 errors.append(exc)
             finally:
                 # Round 30: close on every path -- a failed /
@@ -38968,9 +39396,31 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             return
         if not _is_network_error(exc):
             return
+        # Round 48: a definite connection refused is never
+        # rescued by a verified public record (see docstring).
+        refused = _is_connection_refused(exc)
         if port not in standard_ports:
+            if refused:
+                # No same-port control exists (DoH 8443 /
+                # custom port), but an active refusal is
+                # still a definite answer: the listener is
+                # down or a firewall REJECTs the port. Not
+                # inconclusive, and the public-record rescue
+                # must not lift it to ready.
+                out[prefix + "_error"] += (
+                    " (connection refused on TCP %d is a "
+                    "definite not-ready: the node listener "
+                    "is down or a node/provider firewall "
+                    "refuses TCP %d, and a verified public "
+                    "record does not rescue a refusing "
+                    "port. Next steps: test TCP %d from "
+                    "outside this host, check the node "
+                    "listener and node/provider firewall "
+                    "rules for TCP %d)"
+                    % (port, port, port, port))
+                return
             # Round 29: no control exists for a custom port,
-            # so a transport failure is explicitly
+            # so a silent transport failure is explicitly
             # inconclusive -- no egress claim.
             out[prefix + "_inconclusive"] = True
             _inconclusive_legs.append(prefix)
@@ -38997,7 +39447,12 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             # anything, so the round-36 definite verdict
             # stands. ``_network`` is already set above, so
             # hysteresis absorbs a transient either way.
-            if _proven:
+            # Round 48: only a silent failure (timeout) is
+            # rescue-eligible; a definite connection refused
+            # beside a healthy control is the node/provider
+            # refusing customers, and no verified record
+            # rescues it to ready.
+            if _proven and not refused:
                 out[prefix + "_inconclusive"] = True
                 _inconclusive_legs.append(prefix)
             out[prefix + "_error"] += (
@@ -39018,16 +39473,29 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                    "/ از این پنل قابل راستی‌آزمایی نیست, "
                    "so the public A/AAAA record is checked "
                    "over DoH/443 before a final verdict"
-                   % label if _proven else ""))
+                   % label if _proven and not refused else
+                   ", and a verified public record does not "
+                   "rescue a refusing port"
+                   if refused else ""))
         elif _control_inconclusive(control_exc):
             out[prefix + "_inconclusive"] = True
-            _inconclusive_legs.append(prefix)
+            # Round 48: the control could not verify either,
+            # so a refused leg stays inconclusive -- but ok
+            # stays False and the public record is not even
+            # consulted for it: a refusing port must never
+            # read ready on the record plus internal probe.
+            if not refused:
+                _inconclusive_legs.append(prefix)
             out[prefix + "_error"] += (
                 " (control %s probe also failed: %s, panel "
                 "outbound TCP %d appears blocked, external "
                 "%s verification inconclusive "
-                "/ از این پنل قابل راستی‌آزمایی نیست)"
-                % (label, control_exc, port, label))
+                "/ از این پنل قابل راستی‌آزمایی نیست%s)"
+                % (label, control_exc, port, label,
+                   ", and connection refused is not rescued "
+                   "by a verified public record, so this "
+                   "transport stays not ready"
+                   if refused else ""))
         else:
             # Control answered with a definite error (or hit
             # only our deadline): panel egress TCP is proven
@@ -42090,7 +42558,8 @@ def handle_api_node_heartbeat(app, req, conn):
                 gateway["update_issued_at"] or 0)
             if "update_issued_at" in gateway.keys() else 0,
         }
-    reinstall = _reinstall_directive(gateway, now)
+    reinstall = _reinstall_directive_for_heartbeat(
+        conn, gateway, now)
     if reinstall is not None:
         body["reinstall"] = reinstall
     benchmark = _benchmark_directive(gateway, now)
@@ -43528,10 +43997,11 @@ REST_ENDPOINTS = (
      "definitions + PAYG prices [read]"),
     ("POST", "plans", "Create a plan/offer {owner,kind,title_fa,"
      "title_en,duration_months/days,price,traffic_cap_gb/bytes,"
-     "max_clients,max_users,enabled} [admin]"),
+     "max_clients,max_users,enabled} [plans:write]"),
     ("GET", "plans/{id}", "One plan [read]"),
-    ("PUT", "plans/{id}", "Update a plan (partial) [admin]"),
-    ("DELETE", "plans/{id}", "Delete a plan [admin]"),
+    ("PUT", "plans/{id}", "Update a plan (partial) [plans:write]"),
+    ("PATCH", "plans/{id}", "Update a plan (partial) [plans:write]"),
+    ("DELETE", "plans/{id}", "Delete a plan [plans:write]"),
     ("GET", "policies", "Gaming category catalog and access policy [read]"),
     ("POST", "policies", "Toggle one gaming category globally: "
      "{key, enabled}; syncs to every node [policies:write]"),
@@ -44371,9 +44841,12 @@ def _rest_required_scope(method, rest):
         # server panel and the published scope table); reply/close
         # still need tickets:write below.
         return "read"
-    if rest.startswith("api-keys") or rest.startswith(
-            ("plans", "offers")):
+    if rest.startswith("api-keys"):
         return "admin"
+    if rest.startswith(("plans", "offers")):
+        # Round 48 parity: plan/offer writes carry their own
+        # plans:write scope (server panel), not admin-only.
+        return "plans:write"
     if rest.startswith("webhooks"):
         return "webhooks:write"
     if rest.startswith("clients"):

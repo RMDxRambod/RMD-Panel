@@ -234,6 +234,15 @@ export interface PolicyEntry {
   locked?: boolean
 }
 
+export interface UpdateOperation {
+  action: string
+  tag?: string
+  phase?: string
+  started_at: number
+  updated_at?: number
+  heartbeat?: boolean
+}
+
 export interface UpdateStatus {
   current: string
   latest: string
@@ -242,6 +251,7 @@ export interface UpdateStatus {
   can_apply: boolean
   blocked_reason?: string
   in_progress: boolean
+  operation?: UpdateOperation
   checked_at?: string
   error?: string
 }

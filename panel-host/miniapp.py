@@ -1688,6 +1688,7 @@ class MiniApp:
                 self.app, conn, self.scope, gateway_id, order["id"])
             config = (settings.get("gateways") or {}).get(
                 gateway_id) or {}
+            gateway_rate = gw.configured_rate(gateway_id, config)
             try:
                 result = gw.create_payment(
                     gateway_id, config, external, order["id"],
@@ -1707,10 +1708,11 @@ class MiniApp:
                 raise MiniAppError("ساخت لینک پرداخت ناموفق بود؛ "
                                    "روش دیگری را انتخاب کنید.")
             cur = conn.execute(
-                "UPDATE sales_orders SET gateway_ref=?,updated_at=? "
+                "UPDATE sales_orders SET gateway_ref=?,"
+                "gateway_rate=?,updated_at=? "
                 "WHERE id=? AND status IN "
                 "('pending','awaiting_payment')",
-                (ref, self.app.now(), order["id"]))
+                (ref, gateway_rate, self.app.now(), order["id"]))
             if cur.rowcount != 1:
                 # Rejected/cancelled/approved while the link
                 # was being minted: never hand out a live
@@ -2319,6 +2321,7 @@ class MiniApp:
                 self.app, conn, self.scope, gateway_id, order["id"])
             config = (settings.get("gateways") or {}).get(
                 gateway_id) or {}
+            gateway_rate = gw.configured_rate(gateway_id, config)
             try:
                 result = gw.create_payment(
                     gateway_id, config, external, order["id"],
@@ -2333,9 +2336,9 @@ class MiniApp:
                     "را بزنید.")
             cur = conn.execute(
                 "UPDATE sales_orders SET gateway_ref=?,"
-                "updated_at=? WHERE id=? AND status IN "
-                "('pending','awaiting_payment')",
-                (ref, self.app.now(), order["id"]))
+                "gateway_rate=?,updated_at=? WHERE id=? "
+                "AND status IN ('pending','awaiting_payment')",
+                (ref, gateway_rate, self.app.now(), order["id"]))
             if cur.rowcount != 1:
                 conn.rollback()
                 _release_claim()

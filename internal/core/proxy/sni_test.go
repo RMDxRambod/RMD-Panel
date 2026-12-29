@@ -86,7 +86,7 @@ func TestSendFragmentedWholeWrites(t *testing.T) {
 	// means no fragmentation at all: one write, unchanged bytes.
 	for _, size := range []int{0, -1, 1000, 5000} {
 		r := &recorder{}
-		if err := SendFragmented(r, data, size, 10); err != nil {
+		if err := SendFragmented(r, data, "", size, 10); err != nil {
 			t.Fatalf("SendFragmented(chunk=%d) returned %v", size, err)
 		}
 		if r.count() != 1 || r.total != len(data) {
@@ -100,7 +100,7 @@ func TestSendFragmentedSplits(t *testing.T) {
 	data := bytes.Repeat([]byte("x"), 1000)
 
 	r := &recorder{}
-	if err := SendFragmented(r, data, 100, 0); err != nil {
+	if err := SendFragmented(r, data, "", 100, 0); err != nil {
 		t.Fatalf("SendFragmented returned %v", err)
 	}
 	if r.count() != 10 || r.total != len(data) {
@@ -113,7 +113,7 @@ func TestSendFragmentedSplits(t *testing.T) {
 	// third party, which is amplification the operator did not ask for.
 	big := bytes.Repeat([]byte("x"), handshakeBufSize)
 	r = &recorder{}
-	if err := SendFragmented(r, big, 1, 0); err != nil {
+	if err := SendFragmented(r, big, "", 1, 0); err != nil {
 		t.Fatalf("SendFragmented returned %v", err)
 	}
 	if r.count() > maxFragments {
@@ -126,7 +126,7 @@ func TestSendFragmentedSplits(t *testing.T) {
 	// Every chunk but the last must be the same size, and none larger, so the
 	// rounding that enforces the cap cannot produce an oversized final write.
 	r = &recorder{}
-	if err := SendFragmented(r, data, 30, 0); err != nil {
+	if err := SendFragmented(r, data, "", 30, 0); err != nil {
 		t.Fatalf("SendFragmented returned %v", err)
 	}
 	for i, n := range r.writes {
@@ -138,22 +138,25 @@ func TestSendFragmentedSplits(t *testing.T) {
 
 // TestSendFragmentedBudget checks the total sleep, which is what pins a relay
 // goroutine. 100 chunks at 500 ms each is 50 s of held sockets per connection
-// from a single config value.
+// from a single config value. The bound allows generous timer overshoot per
+// gap (round 48: the budget itself is 25 ms, so a strict 2x bound flakes on
+// a loaded machine) while staying orders of magnitude under the uncapped
+// cost.
 func TestSendFragmentedBudget(t *testing.T) {
 	data := bytes.Repeat([]byte("x"), 1000)
 	start := time.Now()
-	if err := SendFragmented(&recorder{}, data, 10, 500); err != nil {
+	if err := SendFragmented(&recorder{}, data, "", 10, 500); err != nil {
 		t.Fatalf("SendFragmented returned %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 2*maxFragmentBudget {
-		t.Errorf("SendFragmented took %v, want at most the %v budget", elapsed, maxFragmentBudget)
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Errorf("SendFragmented took %v, want within the %v budget plus timer slack", elapsed, maxFragmentBudget)
 	}
 }
 
 func TestSendFragmentedWriteError(t *testing.T) {
 	data := bytes.Repeat([]byte("x"), 1000)
 	r := &recorder{failAt: 2}
-	if err := SendFragmented(r, data, 100, 0); err == nil {
+	if err := SendFragmented(r, data, "", 100, 0); err == nil {
 		t.Fatal("SendFragmented returned nil, want the underlying write error")
 	}
 	if r.count() != 2 {

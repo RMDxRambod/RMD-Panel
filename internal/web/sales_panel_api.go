@@ -1394,7 +1394,8 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			return nil, err
 		}
 		order := &salesBotOrder{
-			ID: sbRandomHex(8), Kind: "gateway_test", Price: 1000,
+			ID: sbRandomHex(8), Kind: "gateway_test",
+			Price: gatewayTestAmount(in.ID),
 			PayMethod: "online", Status: "awaiting_payment",
 			CreatedAt: rt.now, UpdatedAt: rt.now,
 		}
@@ -1413,7 +1414,7 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			}
 			return nil, err
 		}
-		return map[string]any{"pay_url": payURL, "note": note, "order_id": order.ID}, nil
+		return map[string]any{"pay_url": payURL, "note": note, "order_id": order.ID, "amount": order.Price}, nil
 
 	case "join_test":
 		results := []map[string]any{}

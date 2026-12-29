@@ -56,7 +56,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  whiteprivatedns node usage  -config <node.json> [-tenant <name>]    per-node usage (today/month/total), no subscriber data")
 		fmt.Fprintln(stdout, "  whiteprivatedns node apply-staged-update -config <node.json> -unit <rmd-node-x.service>   apply a staged update (systemd oneshot)")
 		fmt.Fprintln(stdout, "  whiteprivatedns node apply-reinstall-request -config <node.json> -unit <rmd-node-x.service>   run a panel-requested reinstall (root helper oneshot)")
-		fmt.Fprintln(stdout, "  whiteprivatedns node ensure-firewall -config <node.json>   open inbound TCP 853/8443 for DoT/DoH in the host firewall (root; installer/update helper)")
+		fmt.Fprintln(stdout, "  whiteprivatedns node ensure-firewall -config <node.json>   open inbound plain DNS, relay (80/443 + game) and DoT/DoH ports in the host firewall (root; installer/update helper)")
 		fmt.Fprintln(stdout, "  whiteprivatedns node rotate-credential -config <node.json> [-panel <name>]   reinstall --new-token: fresh credential per approved panel connection (or only -panel), same identity (service must be stopped; restart it after)")
 		fmt.Fprintln(stdout, "Management is outbound only (join + heartbeat); inbound is DNS 53, HTTP 80, HTTPS/SNI 443 on bind_ip.")
 		return 0
@@ -128,7 +128,7 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "node ensure-firewall:", err)
 			return 1
 		}
-		fmt.Fprintln(stdout, "DoT/DoH firewall ports ensured")
+		fmt.Fprintln(stdout, "node firewall ports ensured")
 		return 0
 	case "rotate-credential":
 		return RotateCredentialsCLI(cfg, stdout, stderr, *panelFlag)

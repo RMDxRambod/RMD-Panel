@@ -61,8 +61,8 @@ import "strings"
 //     sanctioned-region subscriber actually needs relayed; forcing them
 //     direct to "fix NAT" would re-block sign-in and profile edits. Only
 //     the STUN, connection-test and push/communication names below leave
-//     the proxy, and the dl.playstation.net bulk tree is the downloads
-//     veto's business (downloads.go), not this list's.
+//     the proxy; the dl.playstation.net package tree stays proxied too
+//     (round 48, downloads.go).
 type forcedDirectGroup struct {
 	rule    string
 	domains []string

@@ -82,7 +82,6 @@ func TestDownloadVetoCoversSubdomains(t *testing.T) {
 
 	for _, d := range []string{
 		"valve.cs.download.steamcontent.com",
-		"gs2.ww.prod.dl.playstation.net",
 		"blzddist1.cdn.blizzard.com",
 		"cdn.gog.com",
 		"patches.rockstargames.com",

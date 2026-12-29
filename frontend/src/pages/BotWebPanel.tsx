@@ -202,7 +202,11 @@ export default function BotWebPanel() {
         }
       } else if (vars.action === 'gateway_test') {
         if (r.result?.pay_url) void message.success(L('Test payment link created', 'لینک پرداخت تست ساخته شد'))
-        else if (r.result?.note) void message.info(friendlyApiError(String(r.result.note)))
+        // Card-note gateways (Residesh) return no pay_url: the
+        // note IS the payment instruction. Show it plainly
+        // (strip our <code> markup) instead of claiming a link
+        // was created.
+        else if (r.result?.note) void message.info(String(r.result.note).replace(/<\/?code>/g, ''))
         else void message.warning(L('Gateway test returned no payment link', 'تست درگاه لینک پرداختی برنگرداند'))
       } else if (!vars.silent) {
         void message.success(L('Saved', 'ذخیره شد'))
@@ -1629,7 +1633,9 @@ function GatewayCard({ ctx, gw }: { ctx: Ctx; gw: Gateway }) {
               }
             }}
           >
-            {L('Test gateway (1,000 Toman link)', 'تست درگاه (لینک ۱٬۰۰۰ تومانی)')}
+            {gw.id === 'rialit'
+              ? L('Test gateway (50,000 Toman link)', 'تست درگاه (لینک ۵۰٬۰۰۰ تومانی)')
+              : L('Test gateway (1,000 Toman link)', 'تست درگاه (لینک ۱٬۰۰۰ تومانی)')}
           </Button>
         </Space>
       </Space>

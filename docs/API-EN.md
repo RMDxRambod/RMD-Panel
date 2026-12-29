@@ -63,7 +63,7 @@ binary backup download are not JSON and stay as they are.
 
 Scopes: `read`, `clients:write`, `resellers:write`, `wallet:write`, `orders:write`,
 `tickets:write`, `nodes:write`, `webhooks:write`, `cache:write` (cache flush),
-`policies:write` (policy toggles), `admin` (everything, incl. key management;
+`policies:write` (policy toggles), `plans:write` (sales plans), `admin` (everything, incl. key management;
 `api-keys` reads/writes always need `admin`, webhook reads need `webhooks:write`).
 The legacy master key keeps working as `admin`.
 
@@ -124,6 +124,8 @@ curl -X POST https://panel.example.com/ADMIN_PATH/api/v2/resellers/RESELLER_ID/w
   Pay as you go panels keep their behaviour, and Edit reseller shows
   the model type and the user cap for both models,
   `GET /resellers/{id}/wallet`, charge via `POST /resellers/{id}/wallet/charge` `{"amount":100000}` (host) or `POST /resellers/{id}/wallet` `{"action":"credit","amount":100000}` (server)
+- Plans: `GET /plans`, `GET /plans/{id}` (`read`, or `plans:write`);
+  `POST /plans`, `PUT|PATCH|DELETE /plans/{id}` (`plans:write`)
 - Orders: `GET /orders`, `GET /orders/{id}`
 - Tickets: `GET /tickets`, `GET /tickets/{id}`, `POST /tickets/{id}/reply`, `POST /tickets/{id}/close`
 - API keys: `GET|POST /api-keys`, `GET /api-keys/{id}`,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -107,7 +108,7 @@ func TestApplyRunsVerifiedScriptUnderSystemdRun(t *testing.T) {
 			t.Fatalf("command %q lacks %q", joined, want)
 		}
 	}
-	if err := c.Apply(context.Background(), "v2.2.1"); err != ErrInProgress {
+	if err := c.Apply(context.Background(), "v2.2.1"); !errors.Is(err, ErrInProgress) {
 		t.Fatalf("second Apply = %v, want ErrInProgress", err)
 	}
 }

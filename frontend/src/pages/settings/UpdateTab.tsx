@@ -42,7 +42,14 @@ export default function UpdateTab() {
     onError: (e) => void message.error(errText(e, t('shared.failed'))),
   })
 
-  const status = useQuery({ queryKey: ['update-status'], queryFn: () => request<UpdateStatus>('/api/update/status'), retry: false })
+  const status = useQuery({
+    queryKey: ['update-status'],
+    queryFn: () => request<UpdateStatus>('/api/update/status'),
+    retry: false,
+    // Round 48: while an operation runs, keep its phase /
+    // heartbeat live instead of showing a frozen snapshot.
+    refetchInterval: (q) => (q.state.data?.in_progress ? 5000 : false),
+  })
   const check = useMutation({
     mutationFn: () => post<UpdateStatus>('/api/update/status', {}),
     onSuccess: (s) => {
@@ -83,6 +90,18 @@ export default function UpdateTab() {
           </Descriptions>
           {st.error && <Alert type="warning" showIcon title={friendlyApiError(st.error)} />}
           {busy && <Alert type="info" showIcon title={t('update.updating')} />}
+          {st.in_progress && st.operation && (
+            <Alert
+              type="info"
+              showIcon
+              title={
+                i18n.language === 'fa'
+                  ? `عملیات ${st.operation.action === 'rollback' ? 'برگشت' : 'آپدیت'}${st.operation.tag ? ` ${st.operation.tag}` : ''} در حال انجام است`
+                  : `${st.operation.action === 'rollback' ? 'Rollback' : 'Update'}${st.operation.tag ? ` ${st.operation.tag}` : ''} in progress`
+              }
+              description={operationPhaseText(st.operation.phase, st.operation.started_at, st.operation.updated_at, i18n.language === 'fa')}
+            />
+          )}
           {st.available ? (
             <Alert
               type="success"
@@ -119,7 +138,7 @@ export default function UpdateTab() {
                 : ''}
             </Typography.Text>
             {settings.data?.rollback_available && (
-              <Button danger disabled={busy} onClick={() => setRollbackOpen(true)}>
+              <Button danger disabled={busy || st.in_progress} onClick={() => setRollbackOpen(true)}>
                 {i18n.language === 'fa' ? 'بازگردانی نسخهٔ قبلی' : 'Rollback'}
               </Button>
             )}
@@ -154,4 +173,33 @@ export default function UpdateTab() {
       />
     </Card>
   )
+}
+
+// Round 48: human phase + ages for the running operation, so
+// a manual click sees what stage the update is in and whether
+// it is still making progress (heartbeat), not just "busy".
+function operationPhaseText(phase: string | undefined, startedAt: number, updatedAt: number | undefined, fa: boolean): string {
+  const labels: Record<string, [string, string]> = {
+    preparing: ['آماده‌سازی', 'Preparing'],
+    snapshot: ['گرفتن نسخهٔ پشتیبان برای برگشت', 'Snapshotting previous version'],
+    downloading: ['دانلود', 'Downloading'],
+    verifying: ['بررسی سلامت فایل‌ها', 'Verifying'],
+    'waiting-helper': ['در انتظار شروع نصب‌کنندهٔ سیستمی', 'Waiting for the system installer'],
+    'helper-downloading': ['دانلود نصب‌کننده', 'Downloading the installer'],
+    installing: ['نصب نسخهٔ تازه', 'Installing'],
+    'health-check': ['بررسی سلامت نسخهٔ تازه', 'Health check'],
+    'rolling-back': ['برگشت به نسخهٔ قبلی', 'Rolling back'],
+  }
+  const label = labels[phase ?? '']?.[fa ? 0 : 1] ?? phase ?? (fa ? 'در حال انجام' : 'In progress')
+  const now = Math.floor(Date.now() / 1000)
+  const age = (ts?: number) => {
+    if (!ts) return ''
+    const sec = Math.max(0, now - ts)
+    if (sec < 60) return fa ? `${sec} ثانیه` : `${sec}s`
+    return fa ? `${Math.floor(sec / 60)} دقیقه` : `${Math.floor(sec / 60)}m`
+  }
+  const parts = [fa ? `مرحله: ${label}` : `Phase: ${label}`]
+  if (startedAt) parts.push(fa ? `از ${age(startedAt)} پیش شروع شده` : `started ${age(startedAt)} ago`)
+  if (updatedAt) parts.push(fa ? `آخرین پیشرفت ${age(updatedAt)} پیش` : `last progress ${age(updatedAt)} ago`)
+  return parts.join(' · ')
 }
