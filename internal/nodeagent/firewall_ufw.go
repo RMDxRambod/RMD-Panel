@@ -192,6 +192,12 @@ func (e *firewallEnsurer) ensureUFW(ctx context.Context, rules []fwRule, st *fir
 				numberedRules++
 			}
 		}
+		if numberedRules > 0 {
+			// Numbered rules prove the stored list is
+			// non-empty; do not let a blank `show added`
+			// reading downgrade head insertion to append.
+			storedCount, storedKnown = numberedRules, true
+		}
 		var failures []string
 		for _, r := range rules {
 			insertHead := (numErr != nil || ufwDenyBeforeAllowRule(numbered, r)) &&

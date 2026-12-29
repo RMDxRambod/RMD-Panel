@@ -1146,14 +1146,14 @@ type nodeReport struct {
 		ACMEStatus string `json:"acme_status"`
 		// Hostname/Shared: the gateway's shared DoT hostname
 		// reported by the node (round 20 multi-panel).
-		Hostname       string `json:"hostname"`
-		Shared         bool   `json:"shared"`
-		DoHProbeOK     bool   `json:"doh_probe_ok"`
-		DoTProbeOK     bool   `json:"dot_probe_ok"`
-		ProbeCheckedAt int64  `json:"probe_checked_at"`
-		ProbeError     string `json:"probe_error"`
-		FirewallOK     bool   `json:"firewall_ok"`
-		FirewallError  string `json:"firewall_error"`
+		Hostname        string `json:"hostname"`
+		Shared          bool   `json:"shared"`
+		DoHProbeOK      bool   `json:"doh_probe_ok"`
+		DoTProbeOK      bool   `json:"dot_probe_ok"`
+		ProbeCheckedAt  int64  `json:"probe_checked_at"`
+		ProbeError      string `json:"probe_error"`
+		FirewallOK      bool   `json:"firewall_ok"`
+		FirewallError   string `json:"firewall_error"`
 		FirewallWarning string `json:"firewall_warning"`
 		// Round 42 structured per-listener state.
 		Listeners []nodeTransportListener `json:"listeners"`

@@ -49,9 +49,9 @@ type UpdateState struct {
 	// Round 47: the health window must start at swap, not at
 	// snapshot -- a daemon restart during a >10min download
 	// otherwise rolled back a healthy in-flight update.
-	Phase           string `json:"phase,omitempty"`
-	Healthy         bool   `json:"healthy,omitempty"`
-	RolledBack      bool   `json:"rolled_back,omitempty"`
+	Phase      string `json:"phase,omitempty"`
+	Healthy    bool   `json:"healthy,omitempty"`
+	RolledBack bool   `json:"rolled_back,omitempty"`
 	// FailedVersion is the release that was rolled back. The
 	// automatic updater must never re-apply it: without this, the
 	// old binary booted, saw the same "newer" release, installed
@@ -540,7 +540,7 @@ func (c *Checker) snapshotPrevious(target string) error {
 	}
 	return c.saveState(UpdateState{
 		PreviousVersion: c.current, TargetVersion: target,
-		StartedAt:      time.Now().Unix(), Phase: "downloading",
+		StartedAt: time.Now().Unix(), Phase: "downloading",
 		PreviousSHA256: hex.EncodeToString(hash.Sum(nil)),
 	})
 }
@@ -742,7 +742,10 @@ func (c *Checker) Rollback() error {
 	if op, raw, active := c.operationActiveRaw(time.Now()); active &&
 		op.Action == "update" {
 		if st, err := c.loadStateStrict(); err == nil &&
-			DecideRollback(st, time.Now()) {
+			(DecideRollback(st, time.Now()) ||
+				(st.Phase == "downloading" && st.StartedAt > 0 &&
+					time.Now().Unix()-st.StartedAt >
+						int64(HealthWindow/time.Second))) {
 			if c.clearOperationIf(raw) {
 				_ = os.Remove(filepath.Join(c.installDir(), updateRequestName))
 			}
