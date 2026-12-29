@@ -906,18 +906,16 @@ func probeDoT(ctx context.Context, host string, port int) error {
 	if err != nil {
 		return err
 	}
-	// Round 26: try every vetted address; a dead first A/AAAA
-	// record must not fail a healthy hostname. Failures fold
-	// by rank (aggregateProbeErr): a definite answer on any
-	// address outranks transport failures.
+	// Round 50: EVERY vetted A/AAAA must answer. Returning on
+	// the first success hid a dead/refused second record:
+	// customers resolving that address got connection refused
+	// while the panel read ready. Failures fold by rank.
 	var best error
 	for _, ip := range ips {
 		recordProbeDialed(ctx, ip)
-		err := probeDoTAddr(ctx, host, ip, port, req, raw, nil)
-		if err == nil {
-			return nil
+		if err := probeDoTAddr(ctx, host, ip, port, req, raw, nil); err != nil {
+			best = aggregateProbeErr(best, err)
 		}
-		best = aggregateProbeErr(best, err)
 	}
 	return best
 }
@@ -974,14 +972,13 @@ func probeDoH(ctx context.Context, host string, port int) error {
 	if err != nil {
 		return err
 	}
+	// Round 50: every vetted A/AAAA must answer (see probeDoT).
 	var best error
 	for _, ip := range ips {
 		recordProbeDialed(ctx, ip)
-		err := probeDoHAddr(ctx, host, ip, port, req, raw, nil)
-		if err == nil {
-			return nil
+		if err := probeDoHAddr(ctx, host, ip, port, req, raw, nil); err != nil {
+			best = aggregateProbeErr(best, err)
 		}
-		best = aggregateProbeErr(best, err)
 	}
 	return best
 }
@@ -1179,8 +1176,11 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 		return finish(v)
 	}
 	v := externalLegVerdict{
-		msg:     fmt.Sprintf("external %s %s:%d%s: %v", label, host, port, via, err),
-		network: isNetworkProbeFailure(err),
+		msg: fmt.Sprintf("external %s %s:%d%s: %v", label, host, port, via, err),
+		// Round 50: a definite connection refused drops ready
+		// at once; hysteresis must not keep advertising a
+		// refusing port for two more probe rounds.
+		network: isNetworkProbeFailure(err) && !isConnectionRefusedProbeError(err),
 	}
 	// Round 46: a definite leg that may still be rescued by
 	// a verified public record (healthy control + node

@@ -4503,6 +4503,11 @@ def _apply_panel_product(conn, reseller_id, offer, now,
         if wallet is not None and int(
                 wallet["balance_micro"] or 0) <= 0:
             master._set_wallet_suspended(conn, wallet, True, now)
+        elif wallet is not None:
+            # Round 50: renewal/conversion with a positive
+            # balance must unsuspend at once, not at the next
+            # billing pass.
+            master._set_wallet_suspended(conn, wallet, False, now)
     master._bump_all_gateway_configs(conn, now)
     # Flip suspension under the renewed term/caps at once.
     master.bill_reseller_wallet(conn, reseller_id, now)
@@ -12010,12 +12015,33 @@ class DnsSalesBot:
                 if cur.rowcount == 0:
                     return True
             token = settings["token"]
-            if isinstance(update.get("callback_query"), dict):
-                return self.handle_callback(
-                    conn, settings, token, update["callback_query"])
-            if isinstance(update.get("message"), dict):
-                return self.handle_message(
-                    conn, settings, token, update["message"])
+            try:
+                if isinstance(update.get("callback_query"), dict):
+                    return self.handle_callback(
+                        conn, settings, token,
+                        update["callback_query"])
+                if isinstance(update.get("message"), dict):
+                    return self.handle_message(
+                        conn, settings, token, update["message"])
+            except Exception:
+                # Round 50: a transient handler failure (DB
+                # locked, network, crash) must not eat the
+                # update forever: release the claim so
+                # Telegram's retry reprocesses it, like the
+                # Go panel's durable inbox.
+                if isinstance(update_id, int) and \
+                        not isinstance(update_id, bool):
+                    try:
+                        conn.rollback()
+                        conn.execute(
+                            "DELETE FROM "
+                            "sales_processed_updates WHERE "
+                            "scope=? AND update_id=?",
+                            (self.scope, update_id))
+                        conn.commit()
+                    except Exception:
+                        pass
+                raise
             return False
         finally:
             conn.close()

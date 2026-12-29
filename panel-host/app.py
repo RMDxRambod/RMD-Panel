@@ -8711,12 +8711,19 @@ def process_auto_update(app, conn, opener=None):
             + _AUTO_UPDATE_RETRY_SECONDS)
         conn.commit()
 
-    try:
-        status = panel_update_status(app, conn, opener=opener,
-                                     inline_refresh=True)
-    except Exception:
-        _short_backoff()
-        raise
+    # Round 50: cache-first like prepare; a verified cached
+    # zip must not wait on a trickling GitHub check.
+    _cached_first = _cached_update_status(app)
+    if _cached_first and str(_cached_first.get("version")) \
+            not in _blacklisted_versions(conn):
+        status = dict(_cached_first)
+    else:
+        try:
+            status = panel_update_status(
+                app, conn, opener=opener, inline_refresh=True)
+        except Exception:
+            _short_backoff()
+            raise
     if not status.get("available"):
         # Round 47: GitHub cut now, but a prefetched verified
         # zip is cached -- apply from cache, no network.
@@ -11494,21 +11501,40 @@ def api_rate_limit_check(conn, identity, now):
     reset_at = window + 60
     if limit <= 0:
         return True, 0, 0, reset_at
-    conn.execute(
-        "INSERT INTO api_rate_buckets(api_key_id,window_start,count)"
-        " VALUES(?,?,1) ON CONFLICT(api_key_id,window_start) "
-        "DO UPDATE SET count=count+1",
-        (identity["id"], window))
-    row = conn.execute(
-        "SELECT count FROM api_rate_buckets WHERE api_key_id=? "
-        "AND window_start=?", (identity["id"], window)).fetchone()
-    count = int(row[0]) if row else 1
-    # Opportunistic cleanup of old buckets for this key.
-    conn.execute(
-        "DELETE FROM api_rate_buckets WHERE api_key_id=? "
-        "AND window_start<?", (identity["id"], window - 3600))
-    conn.commit()
-    return count <= limit, limit, max(0, limit - count), reset_at
+    # Round 50: bookkeeping must never 503 a valid request.
+    # Auth starts a read snapshot; a writer committing before
+    # this INSERT yields SQLITE_BUSY_SNAPSHOT, which
+    # busy_timeout cannot heal. Retry briefly on a fresh
+    # snapshot, then allow (rate limit is abuse control, not
+    # correctness).
+    for _attempt in range(4):
+        try:
+            conn.execute(
+                "INSERT INTO api_rate_buckets"
+                "(api_key_id,window_start,count) VALUES(?,?,1) "
+                "ON CONFLICT(api_key_id,window_start) "
+                "DO UPDATE SET count=count+1",
+                (identity["id"], window))
+            row = conn.execute(
+                "SELECT count FROM api_rate_buckets "
+                "WHERE api_key_id=? AND window_start=?",
+                (identity["id"], window)).fetchone()
+            count = int(row[0]) if row else 1
+            conn.execute(
+                "DELETE FROM api_rate_buckets "
+                "WHERE api_key_id=? AND window_start<?",
+                (identity["id"], window - 3600))
+            conn.commit()
+            return (count <= limit, limit,
+                    max(0, limit - count), reset_at)
+        except sqlite3.OperationalError:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if _attempt == 3:
+                return True, limit, limit, reset_at
+            time.sleep(0.05 * (_attempt + 1))
 
 
 def normalize_webhook_events(value):
@@ -22780,7 +22806,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.1.9"
+PANEL_VERSION = "1.2.0"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22949,9 +22975,9 @@ _UPDATE_DOWNLOAD_DEADLINE_SECONDS = 300.0
 # 1.1.5: api.github.com trickled 3 bytes and ate the whole
 # 60s fetch budget before the direct-asset fallback even
 # started, so the update looked locked for minutes.
-_UPDATE_FETCH_DEADLINE_SECONDS = 25.0
-_UPDATE_DOWNLOAD_MIN_BPS = 4096.0
-_UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 30.0
+_UPDATE_FETCH_DEADLINE_SECONDS = 15.0
+_UPDATE_DOWNLOAD_MIN_BPS = 16384.0
+_UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 20.0
 
 
 def _read_resp_chunk(resp, size):
@@ -23433,7 +23459,9 @@ def _prune_update_cache(app, keep=""):
         path = os.path.join(cache_dir, name)
         if path == keep or path == keep[:-4] + ".json":
             continue
-        if name.endswith((".zip", ".part", ".json")):
+        # Round 50: never prune a .part -- a parallel worker
+        # may be downloading/resuming into it right now.
+        if name.endswith((".zip", ".json")):
             try:
                 os.remove(path)
             except OSError:
@@ -23453,6 +23481,40 @@ def _cached_update_status(app):
         return None
     best = None
     for name in names:
+        if name.endswith(".zip"):
+            # Round 50: zip+meta are not written atomically;
+            # a kill/Restart between them (live 1.1.9) left a
+            # verified zip invisible. Recover from the zip
+            # itself: version+sha prefix from the filename,
+            # full sha from hashing the file, accepted only
+            # when the prefix matches that hash.
+            m = re.fullmatch(
+                r"([0-9][0-9A-Za-z._-]*)-([0-9a-f]{16})\.zip",
+                name)
+            if not m:
+                continue
+            version = m.group(1)
+            if _version_tuple(version) <= \
+                    _version_tuple(PANEL_VERSION):
+                continue
+            try:
+                with open(os.path.join(cache_dir, name),
+                          "rb") as fh:
+                    payload = fh.read(50 * 1024 * 1024 + 1)
+            except OSError:
+                continue
+            if len(payload) > 50 * 1024 * 1024:
+                continue
+            sha = hashlib.sha256(payload).hexdigest()
+            if not sha.startswith(m.group(2)):
+                continue
+            status = {"version": version, "sha256": sha,
+                      "zip_url": "", "available": True,
+                      "blacklisted": False}
+            if best is None or _version_tuple(version) > \
+                    _version_tuple(best["version"]):
+                best = status
+            continue
         if not name.endswith(".json"):
             continue
         try:
@@ -23483,9 +23545,53 @@ def _cached_update_status(app):
 def fetch_panel_update(opener=None, error_out=None):
     """Latest release info for the master panel, or None.
 
-    When ``error_out`` (a list) is given, the failure detail is
-    appended to it so the dashboard can show WHY the check
-    failed instead of a bare check_failed flag (round 34)."""
+    Round 50: direct latest/download assets FIRST (version +
+    SHA256SUMS in parallel), API only as fallback. Live, the
+    API leg trickled for its whole budget before the direct
+    path even started, so prepare looked locked for minutes
+    even though the direct assets answer fine. The zip is
+    pinned to the official checksum either way."""
+    base = ("https://github.com/%s/releases/latest/download/"
+            % UPDATE_REPO)
+    try:
+        import concurrent.futures as _cf
+        with _cf.ThreadPoolExecutor(max_workers=2) as _ex:
+            _fv = _ex.submit(_fetch_update_bytes,
+                             base + "panel-version.json",
+                             64 * 1024, opener)
+            _fs = _ex.submit(_fetch_update_bytes,
+                             base + "SHA256SUMS.txt",
+                             256 * 1024, opener)
+            info = json.loads(_fv.result().decode("utf-8"))
+            sums = _fs.result().decode("utf-8", "replace")
+        _touch_update_lock()
+        version = str(info.get("version") or "").strip()
+        sha = ""
+        for line in sums.splitlines():
+            bits = line.split()
+            if len(bits) >= 2 and \
+                    bits[-1].lstrip("*") == PANEL_ZIP_ASSET and \
+                    re.fullmatch(r"[0-9a-fA-F]{64}", bits[0]):
+                sha = bits[0].lower()
+        if re.fullmatch(r"\d+\.\d+\.\d+", version) and sha:
+            return {"version": version,
+                    "current": PANEL_VERSION,
+                    "available": _version_tuple(version) >
+                    _version_tuple(PANEL_VERSION),
+                    "zip_url": base + PANEL_ZIP_ASSET,
+                    "sha256": sha,
+                    "release_url":
+                    "https://github.com/%s/releases/latest"
+                    % UPDATE_REPO,
+                    "published_at": ""}
+        if error_out is not None:
+            error_out.append(
+                "direct release answer had no usable "
+                "version/checksum")
+    except Exception as exc:
+        if error_out is not None:
+            error_out.append("%s: %s" % (
+                type(exc).__name__, exc))
     try:
         release = json.loads(_fetch_update_bytes(
             "https://api.github.com/repos/%s/releases/latest"
@@ -23496,12 +23602,6 @@ def fetch_panel_update(opener=None, error_out=None):
                   for a in release.get("assets") or []
                   if isinstance(a, dict)}
         version = str(release.get("tag_name") or "").lstrip("v")
-        version_url = assets.get("panel-version.json") or ""
-        if _safe_update_url(version_url):
-            info = json.loads(_fetch_update_bytes(version_url,
-                64 * 1024, opener=opener).decode("utf-8"))
-            version = str(info.get("version") or version)
-        _touch_update_lock()
         zip_url = assets.get(PANEL_ZIP_ASSET) or ""
         sums_url = assets.get("SHA256SUMS.txt") or ""
         sha = ""
@@ -23527,63 +23627,12 @@ def fetch_panel_update(opener=None, error_out=None):
                 "published_at": str(
                     release.get("published_at") or "")}
     except Exception as exc:
-        if error_out is not None:
-            error_out.append("%s: %s" % (
-                type(exc).__name__, exc))
-    # Round 34: a release answer without a safe zip asset is
-    # also a failed check, with a reason worth showing.
-    if error_out is not None and not error_out:
-        error_out.append(
-            "release answer had no usable version/zip asset")
-    # Round 33: api.github.com is rate-limited per IP (60/h
-    # unauthenticated) and shared-host egress IPs are shared
-    # with every other tenant -- a 403 there read as "no
-    # update" for days on a panel stuck at 1.0.67. The direct
-    # latest/download asset has no API rate limit; use it as
-    # the discovery fallback (version only -- applying still
-    # needs the zip + checksum from a full API answer).
-    try:
-        base = ("https://github.com/%s/releases/latest/download/"
-                % UPDATE_REPO)
-        info = json.loads(_fetch_update_bytes(base + "panel-version.json",
-            64 * 1024, opener=opener).decode("utf-8"))
-        version = str(info.get("version") or "").strip()
-        if re.fullmatch(r"\d+\.\d+\.\d+", version):
-            # Round 37: the mirror is apply-usable too -- fetch
-            # the official checksum from the same latest
-            # release; the caller pins the zip bytes to it, so
-            # an API outage no longer strands the update.
-            sha = ""
-            try:
-                sums = _fetch_update_bytes(base + "SHA256SUMS.txt",
-                    256 * 1024, opener=opener).decode("utf-8", "replace")
-                for line in sums.splitlines():
-                    bits = line.split()
-                    if len(bits) >= 2 and \
-                            bits[-1].lstrip("*") == \
-                            PANEL_ZIP_ASSET and re.fullmatch(
-                                r"[0-9a-fA-F]{64}", bits[0]):
-                        sha = bits[0].lower()
-            except Exception:
-                sha = ""
-            return {"version": version,
-                    "current": PANEL_VERSION,
-                    "available": _version_tuple(version) >
-                    _version_tuple(PANEL_VERSION),
-                    "zip_url": base + PANEL_ZIP_ASSET if sha
-                    else "", "sha256": sha,
-                    "release_url":
-                    "https://github.com/%s/releases/latest"
-                    % UPDATE_REPO,
-                    "published_at": ""}
-    except Exception as exc:
         logger.warning("panel update check failed",
                        exc_info=True)
         if error_out is not None:
             error_out.append("%s: %s" % (
                 type(exc).__name__, exc))
     return None
-
 
 def _kick_update_check(app):
     """Refresh the cached update status on a daemon thread.
@@ -23779,7 +23828,9 @@ def panel_update_status(app, conn, force=False, opener=None,
 
 _UPDATE_CORE_MODULES = ("app.py", "dns_sales.py", "miniapp.py",
                         "gateways.py")
-_UPDATE_SKIP_DIRS = ("__pycache__", "panel-data", "tmp")
+_UPDATE_SKIP_DIRS = ("__pycache__", "panel-data", "tmp",
+                     "venv", "virtualenv", "uploads",
+                     "node_modules", "screenshots")
 
 
 def _compile_staged_panel(staging):
@@ -24550,7 +24601,7 @@ class _update_lock:
     # -- lease metadata -------------------------------------------
     def _stale_seconds(self):
         return _update_cfg_seconds(
-            self.app, "update_lock_stale_seconds", 300, 5, 3600)
+            self.app, "update_lock_stale_seconds", 120, 5, 3600)
 
     def _read_json(self, path):
         try:
@@ -25257,6 +25308,7 @@ def _create_update_backup(app, install_dir):
         break
     if not backup_path:
         raise OSError("could not allocate a unique backup name")
+    _backup_deadline = time.monotonic() + 180
     protected = _update_protected_paths(app, install_dir)
     backup_rel = _rel_inside(backup_dir, install_dir)
     try:
@@ -25279,6 +25331,17 @@ def _create_update_backup(app, install_dir):
                     if name == ".rmd-sync-journal.json" or \
                             ".rmd-tmp-" in name:
                         continue
+                    # Round 50: manual archives/screenshots left
+                    # in the install tree bloated the pre-update
+                    # backup (live panel-host carried manual
+                    # .tgz backups); rollback needs code, not
+                    # nested archives.
+                    if name.lower().endswith(
+                            (".zip", ".tgz", ".tar.gz", ".tar",
+                             ".gz", ".7z", ".rar")):
+                        continue
+                    if rel.split(os.sep)[0] == "screenshots":
+                        continue
                     if os.path.islink(full):
                         continue
                     if os.path.abspath(full) == \
@@ -25289,8 +25352,22 @@ def _create_update_backup(app, install_dir):
                         continue
                     if _is_protected_rel(rel, protected):
                         continue
+                    if time.monotonic() > _backup_deadline:
+                        raise TimeoutError(
+                            "pre-update backup exceeded 180s")
+                    _assert_update_fence()
                     _touch_update_lock()
-                    zf.write(full, rel)
+                    # Stream large files so the lease heartbeat
+                    # keeps moving inside one big file (zf.write
+                    # touched nothing until the file finished).
+                    with open(full, "rb") as _src, \
+                            zf.open(rel, "w") as _dst:
+                        while True:
+                            _chunk = _src.read(256 * 1024)
+                            if not _chunk:
+                                break
+                            _dst.write(_chunk)
+                            _touch_update_lock()
         if not _valid_update_backup(backup_path,
                                     require_core=False):
             raise ValueError("backup validation failed")
@@ -25356,6 +25433,7 @@ def _extract_update_zip(payload_or_path, staging, strip_prefix="",
             if name.endswith("/"):
                 continue
             written = 0
+            _touch_update_lock()
             with zf.open(info) as fh_in, \
                     open(target, "wb") as fh_out:
                 while True:
@@ -26599,7 +26677,7 @@ def _claim_update_run(app, action):
     with lock:
         if getattr(app, "_panel_update_running", False):
             stale = _update_cfg_seconds(
-                app, "update_lock_stale_seconds", 300, 5, 3600)
+                app, "update_lock_stale_seconds", 120, 5, 3600)
             run = getattr(app, "_panel_update_run", None)
             wedged = False
             if isinstance(run, dict) and run:
@@ -31642,15 +31720,32 @@ def handle_reseller_login(app, req, conn):
             "این حساب نمایندگی غیرفعال یا منقضی است.", status=403)
     token = secrets.token_urlsafe(32)
     ttl = session_ttl_seconds(conn)
-    conn.execute(
-        "INSERT INTO reseller_sessions(token_hash,reseller_id,"
-        "created_at,expires_at,last_seen) VALUES(?,?,?,?,?)",
-        (hashlib.sha256(token.encode()).hexdigest(), reseller["id"],
-         app.now(), app.now() + ttl, app.now()))
-    app.clear_attempts(conn, [("reseller_login", req.ip, ""),
-                              ("reseller_login", req.ip,
-                               login_subject)])
-    conn.commit()
+    # Round 50: same session-write retry as master login; the
+    # pbkdf2 pause lets a competing writer commit first and a
+    # correct reseller login 503'd under normal traffic.
+    for _attempt in range(4):
+        try:
+            conn.execute(
+                "INSERT INTO reseller_sessions"
+                "(token_hash,reseller_id,created_at,expires_at,"
+                "last_seen) VALUES(?,?,?,?,?)",
+                (hashlib.sha256(token.encode()).hexdigest(),
+                 reseller["id"], app.now(),
+                 app.now() + ttl, app.now()))
+            app.clear_attempts(
+                conn, [("reseller_login", req.ip, ""),
+                       ("reseller_login", req.ip,
+                        login_subject)])
+            conn.commit()
+            break
+        except sqlite3.OperationalError:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if _attempt == 3:
+                raise
+            time.sleep(0.05 * (_attempt + 1))
     req.set_cookie("wpd_reseller_session", token, max_age=ttl)
     # Rotate the CSRF token at sign-in (like the master login): a
     # token planted/fixated before login must not stay valid for
@@ -35720,7 +35815,10 @@ def _clean_theme_css(css, inline=False):
 _THEME_DROP_TAGS = frozenset((
     "script", "iframe", "object", "embed", "form", "noscript",
     "template", "svg", "math", "base", "link", "meta", "title",
-    "applet", "frame", "frameset", "param"))
+    "applet", "frame", "frameset", "param",
+    # Round 50: raw-text elements swallow the injected
+    # register-IP form that follows the theme HTML.
+    "plaintext", "xmp", "noembed", "noframes", "textarea"))
 # Drop tags that are void: no subtree follows them.
 _THEME_DROP_VOID = frozenset((
     "embed", "base", "link", "meta", "frame", "param"))
@@ -35728,7 +35826,9 @@ _THEME_DROP_VOID = frozenset((
 # raw text up to the matching end tag, so the subtree drop
 # must too.
 _THEME_DROP_RAW = frozenset(("script", "iframe", "noscript",
-                             "title"))
+                             "title", "plaintext", "xmp",
+                             "noembed", "noframes",
+                             "textarea"))
 _THEME_VOID_TAGS = frozenset((
     "area", "br", "col", "hr", "img", "input", "source",
     "track", "wbr"))
@@ -39326,7 +39426,9 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                                 raise OSError(
                                     "external probe deadline "
                                     "exceeded")
-                return None
+                if not node_leg:
+                    return None
+                continue
             except Exception as exc:  # try next vetted address
                 if (watchdog["fired"] or time.monotonic() >= deadline) \
                         and not _is_deadline(exc):
@@ -39408,7 +39510,9 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                         raise OSError(
                             "invalid DoH answer HTTP %d"
                             % resp.status)
-                return None
+                if not node_leg:
+                    return None
+                continue
             except Exception as exc:
                 if (watchdog["fired"] or time.monotonic() >= deadline) \
                         and not _is_deadline(exc):
@@ -39505,7 +39609,11 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         out[prefix + "_error"] = (
             "external %s %s:%d%s: %s"
             % (label, host, port, _via(leg_key), exc))
-        out[prefix + "_network"] = _is_network_failure(exc)
+        # Round 50 (Go parity): definite refused drops ready
+        # at once, no hysteresis hold.
+        out[prefix + "_network"] = (
+            _is_network_failure(exc)
+            and not _is_connection_refused(exc))
         note = _leg(leg_key)["note"]
         if note and note not in out[prefix + "_error"]:
             out[prefix + "_error"] += " (%s)" % note

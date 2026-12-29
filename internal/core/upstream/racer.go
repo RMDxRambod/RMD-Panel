@@ -846,6 +846,10 @@ func (p *UpstreamPool) LookupIP(ctx context.Context, host string) ([]netip.Addr,
 			results <- result{addrs, err}
 		}(qtype)
 	}
+	// Round 50: return on the FIRST family that answers.
+	// Waiting for both meant a dropped AAAA leg delayed
+	// every relay connection by the full pool timeout
+	// even though A had already answered.
 	var out []netip.Addr
 	var lastErr error
 	seen := map[netip.Addr]bool{}
@@ -860,6 +864,9 @@ func (p *UpstreamPool) LookupIP(ctx context.Context, host string) ([]netip.Addr,
 				seen[a] = true
 				out = append(out, a)
 			}
+		}
+		if len(out) > 0 {
+			return out, nil
 		}
 	}
 	if len(out) == 0 {

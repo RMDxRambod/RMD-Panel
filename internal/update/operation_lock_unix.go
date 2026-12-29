@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+	"time"
 )
 
 // lockOperationFile opens (creating if needed) the guard lock
@@ -41,9 +42,28 @@ func lockOperationFile(path string) (*os.File, error) {
 			_ = f.Chmod(0o600)
 		}
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		_ = f.Close()
-		return nil, err
+	// Round 50: bounded wait. A wedged holder must not block
+	// Apply/Touch/stale-recovery forever (recovery itself
+	// needs this flock).
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		err := syscall.Flock(int(f.Fd()),
+			syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if err != syscall.EWOULDBLOCK {
+			_ = f.Close()
+			return nil, err
+		}
+		if time.Now().After(deadline) {
+			_ = f.Close()
+			return nil, fmt.Errorf(
+				"operation lock %s busy for 30s; "+
+					"another update operation is wedged",
+				path)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	return f, nil
 }

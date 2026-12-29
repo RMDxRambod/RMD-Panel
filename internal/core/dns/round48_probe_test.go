@@ -33,7 +33,7 @@ func TestRound48RefusedDoH8443NotRescuedByRecord(t *testing.T) {
 		publicRecordAnswer{ips: []string{r34NodeIP}})
 	p := ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 0, 8443, r34NodeIP)
-	if p.DoHOK || p.DoHInconclusive || !p.DoHNetworkFailure {
+	if p.DoHOK || p.DoHInconclusive || p.DoHNetworkFailure {
 		t.Fatalf("refused 8443 must be definite not-ready: %+v", p)
 	}
 	if calls.Load() != 0 {
@@ -57,8 +57,8 @@ func TestRound48RefusedHealthyControlNotRescued(t *testing.T) {
 	p := ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 853, 443, r34NodeIP)
 	if p.DoTOK || p.DoHOK || p.DoTInconclusive ||
-		p.DoHInconclusive || !p.DoTNetworkFailure ||
-		!p.DoHNetworkFailure {
+		p.DoHInconclusive || p.DoTNetworkFailure ||
+		p.DoHNetworkFailure {
 		t.Fatalf("refused beside healthy control rescued: %+v", p)
 	}
 	if calls.Load() != 0 {
