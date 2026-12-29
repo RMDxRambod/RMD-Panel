@@ -1177,10 +1177,7 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 	}
 	v := externalLegVerdict{
 		msg: fmt.Sprintf("external %s %s:%d%s: %v", label, host, port, via, err),
-		// Round 50: a definite connection refused drops ready
-		// at once; hysteresis must not keep advertising a
-		// refusing port for two more probe rounds.
-		network: isNetworkProbeFailure(err) && !isConnectionRefusedProbeError(err),
+		network: isNetworkProbeFailure(err),
 	}
 	// Round 46: a definite leg that may still be rescued by
 	// a verified public record (healthy control + node
