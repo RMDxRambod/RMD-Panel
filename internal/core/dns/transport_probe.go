@@ -997,7 +997,8 @@ func controlCannotVerify(cerr error) bool {
 func runExternalLeg(leg func(func(context.Context) error) error,
 	label, host string, port int, standard, fallbackAllowed bool, fallbackIP string,
 	fn func(context.Context, string, int) error,
-	control func() error) externalLegVerdict {
+	control func() error,
+	verifyPublic func() publicRecordVerdict) externalLegVerdict {
 	// Per-leg note/dialed state: a DoT split-horizon note can
 	// never leak into the DoH leg or vice versa.
 	note := ""
@@ -1030,12 +1031,39 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 		return v
 	}
 	if err == nil {
-		// Round 40: fallback-IP success never verified the
-		// public hostname record: unverified, not ok.
-		v := externalLegVerdict{ok: note == "", inconclusive: note != ""}
-		if note != "" {
-			v.msg = fmt.Sprintf("external %s %s:%d%s: %s",
-				label, host, port, via, note)
+		if note == "" {
+			// Resolved through this panel's resolver and the
+			// leg succeeded: externally verified as before.
+			return finish(externalLegVerdict{ok: true})
+		}
+		// Round 40: fallback-IP success alone never verified
+		// the public hostname record. Round 42: the record is
+		// now verified against this gateway's proven IPs via
+		// the two fixed public DoH resolvers on 443 (see
+		// public_record_probe.go). Only a unanimous subset
+		// record plus this successful direct proven-IP leg
+		// reads ok; a unanimous wrong record/NXDOMAIN is a
+		// definite not-ready; disagreement/failure stays
+		// inconclusive. No public-record address is dialled.
+		if verifyPublic == nil {
+			return finish(externalLegVerdict{inconclusive: true,
+				msg: fmt.Sprintf("external %s %s:%d%s: %s",
+					label, host, port, via, note)})
+		}
+		verdict := verifyPublic()
+		v := externalLegVerdict{
+			msg: fmt.Sprintf("external %s %s:%d%s: %s, %s",
+				label, host, port, via, note, verdict.msg),
+		}
+		switch verdict.state {
+		case publicRecordOK:
+			v.ok = true
+		case publicRecordWrong:
+			// Hard failure: ready drops at once, no
+			// hysteresis, never inconclusive.
+			v.ok, v.inconclusive, v.network = false, false, false
+		default:
+			v.inconclusive = true
 		}
 		return finish(v)
 	}
@@ -1112,6 +1140,24 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 // resolver answers the node hostname with a non-public address
 // (or fails), on the standard ports, and never for control legs.
 func ProbeTransportsExternalWithFallback(ctx context.Context, host string, dotPort, dohPort int, fallbackIP string) TransportProbe {
+	return ProbeTransportsExternalWithFallbackIPs(ctx, host, dotPort, dohPort,
+		fallbackIP, []string{fallbackIP})
+}
+
+// ProbeTransportsExternalWithFallbackIPs is
+// ProbeTransportsExternalWithFallback with the gateway's full
+// proven-IP set (round 42): fallbackIP is the one proven
+// address the split-horizon leg dials directly, and provenIPs
+// is every proven public address of this same gateway the
+// public A/AAAA record may legitimately contain. When the
+// direct leg succeeds, the public record is verified against
+// provenIPs via cloudflare-dns.com and dns.google DoH on 443
+// before the leg may read ok (public_record_probe.go).
+func ProbeTransportsExternalWithFallbackIPs(ctx context.Context, host string, dotPort, dohPort int, fallbackIP string, provenIPs []string) TransportProbe {
+	verifier := &publicRecordVerifier{}
+	verifyPublic := func() publicRecordVerdict {
+		return verifier.verify(ctx, strings.ToLower(strings.TrimSpace(host)), provenIPs)
+	}
 	probe := TransportProbe{Hostname: strings.ToLower(strings.TrimSpace(host))}
 	var errs []string
 	// Round 27/28: each leg gets its own bounded budget inside
@@ -1142,7 +1188,7 @@ func ProbeTransportsExternalWithFallback(ctx context.Context, host string, dotPo
 			}
 		}
 		v := runExternalLeg(leg, "DoT", host, dotPort,
-			dotPort == 853, dotPort == 853, fallbackIP, getProbeDoT(), control)
+			dotPort == 853, dotPort == 853, fallbackIP, getProbeDoT(), control, verifyPublic)
 		probe.DoTOK, probe.DoTInconclusive, probe.DoTNetworkFailure =
 			v.ok, v.inconclusive, v.network
 		if v.msg != "" {
@@ -1167,7 +1213,7 @@ func ProbeTransportsExternalWithFallback(ctx context.Context, host string, dotPo
 		}
 		v := runExternalLeg(leg, "DoH", host, dohPort,
 			standard, dohPort == 8443 || dohPort == 443,
-			fallbackIP, getProbeDoH(), control)
+			fallbackIP, getProbeDoH(), control, verifyPublic)
 		probe.DoHOK, probe.DoHInconclusive, probe.DoHNetworkFailure =
 			v.ok, v.inconclusive, v.network
 		if v.msg != "" {

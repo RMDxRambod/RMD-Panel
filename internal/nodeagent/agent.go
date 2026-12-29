@@ -339,6 +339,58 @@ func (a *Agent) secondaryPublicIP() string {
 	return a.cfg.SecondaryPublicIP
 }
 
+// localInterfaceIPs lists the addresses really assigned to
+// this host's interfaces. A var seam so round-42 tests can
+// model an assigned PublicIP deterministically.
+var localInterfaceIPs = func() []net.IP {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	var out []net.IP
+	for _, addr := range addrs {
+		if ipnet, ok := addr.(*net.IPNet); ok {
+			out = append(out, ipnet.IP)
+		}
+	}
+	return out
+}
+
+// extraTLSBindHosts is the round-42 same-host extra DoT/DoH
+// bind list: SecondaryBindIP (config-validated as assigned to
+// this host) plus PublicIP/SecondaryPublicIP only when really
+// assigned to a local interface and distinct from the primary
+// bind. A NAT public address that is not assigned locally is
+// never bind-attempted, so no spurious bind error is reported
+// for the normal NAT shape.
+func extraTLSBindHosts(cfg *InstanceConfig) []string {
+	if cfg == nil {
+		return nil
+	}
+	assigned := map[string]bool{}
+	for _, ip := range localInterfaceIPs() {
+		assigned[ip.String()] = true
+	}
+	seen := map[string]bool{cfg.BindIP: true, "": true, "0.0.0.0": true, "::": true}
+	var out []string
+	add := func(raw string, requireAssigned bool) {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil {
+			return
+		}
+		name := ip.String()
+		if seen[name] || (requireAssigned && !assigned[name]) {
+			return
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	add(cfg.SecondaryBindIP, false)
+	add(cfg.PublicIP, true)
+	add(cfg.SecondaryPublicIP, true)
+	return out
+}
+
 func (a *Agent) publicIPForSelf() string {
 	if a.multiPanel() {
 		return a.cfg.PublicIP
@@ -502,7 +554,24 @@ func (a *Agent) prepare() error {
 	if a.cfg.SecondaryBindIP != "" {
 		a.dnsServer.SetExtraBindHosts(a.cfg.SecondaryBindIP)
 	}
+	// Round 42: DoT/DoH also bind best-effort on the other
+	// addresses of this same host (SecondaryBindIP, and the
+	// PublicIP/SecondaryPublicIP when really assigned to a
+	// local interface), so a hostname record pointing at the
+	// second address reaches the listeners beside a specific
+	// primary bind. Internal only: never delivered as
+	// Secondary DNS, and a failed extra bind is reported, not
+	// fatal (another instance may own that address).
+	a.dnsServer.SetExtraTLSBindHosts(extraTLSBindHosts(a.cfg)...)
 	a.dnsServer.SetTransportHostname(a.knownTransportDomain())
+	// Round 42: ask the root firewall helper at boot, before
+	// any panel heartbeat directive arrives (the panel may be
+	// unreachable after a reboot that reset runtime firewall
+	// rules). The request follows the persisted desired
+	// state only, so both-off/corrupt desired writes nothing.
+	if a.requestFirewallHelper() {
+		a.firewallReqAt = time.Now()
+	}
 
 	sniSettings := database.SNIProxySettings{
 		Enabled:             true,

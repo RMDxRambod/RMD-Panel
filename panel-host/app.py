@@ -18247,8 +18247,11 @@ def _is_public_probe_ip(value):
     ranges included) and the blocked transition ranges are
     never dialled, so they never count as a usable fallback.
     """
+    text = normalize_ip(str(value or "").strip())
+    if "%" in text:
+        return ""
     try:
-        addr = ipaddress.ip_address(str(value or "").strip())
+        addr = ipaddress.ip_address(text)
     except ValueError:
         return ""
     if addr.is_loopback or addr.is_private \
@@ -18942,6 +18945,16 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
             # Checked first: the split-horizon fallback note
             # rides along in the same error when the verified
             # IP was dialled, and must not reclassify it.
+            if "public record mismatch" in own_error:
+                # Round 42: both fixed DoH providers agreed
+                # the public record is wrong/NXDOMAIN -- a
+                # definite not-ready with the current record
+                # and the expected proven IP, admin only (the
+                # buyer branches above already returned).
+                return (("%s is not ready: %s"
+                         % (label, own_error)) if en else
+                        ("%s آماده نیست: %s"
+                         % (label, own_error)))
             if "panel-to-node" in own_error:
                 return (("%s is not ready: %s"
                          % (label, own_error)) if en else
@@ -19275,25 +19288,33 @@ def parse_registered_ips(raw):
     return out[-16:]
 
 
-def registered_ip_conflict(conn, node_id, ips, exclude_user_id=""):
-    """First of ``ips`` already registered to ANOTHER user on the
-    same logical node, else None.
+def registered_ip_conflict(conn, gateway_id, ips,
+                           exclude_user_id=""):
+    """First of ``ips`` already registered to ANOTHER user on
+    the same gateway, else None.
 
-    One IP on two accounts of one node makes the node matcher
-    ambiguous (the second account silently shares/steals the
-    first one's access), so every write path -- admin/reseller
-    user form, REST create/update/ips-add, portal/mini-app
-    registration and the heartbeat IP sync -- rejects or drops
-    a conflicting IP. Callers run this under BEGIN IMMEDIATE
-    (or an already-held write transaction) so the check and
-    the INSERT/UPDATE it guards are one atomic step."""
-    wanted = [ip for ip in (ips or []) if ip]
-    if not wanted or not node_id:
+    Round 42: the scope is the gateway (the physical node
+    server), not one logical node -- every logical node of a
+    gateway feeds the same node matcher, so one IP on two
+    accounts of two logical nodes of one gateway is just as
+    ambiguous as on one logical node (the second account
+    silently shares/steals the first one's access). The same
+    IP on a DIFFERENT gateway is fine. Every write path --
+    admin/reseller user form, REST create/update/ips-add,
+    portal/mini-app registration and the heartbeat IP sync --
+    rejects or drops a conflicting IP. Callers run this under
+    BEGIN IMMEDIATE (or an already-held write transaction) so
+    the check and the INSERT/UPDATE it guards are one atomic
+    step."""
+    wanted = [normalize_ip(ip) for ip in (ips or []) if ip]
+    if not wanted or not gateway_id:
         return None
     rows = conn.execute(
-        "SELECT registered_ip FROM node_users WHERE node_id=? "
-        "AND id<>? AND registered_ip<>''",
-        (node_id, exclude_user_id or "")).fetchall()
+        "SELECT u.registered_ip FROM node_users u "
+        "JOIN nodes n ON n.id=u.node_id "
+        "WHERE n.gateway_id=? AND u.id<>? "
+        "AND u.registered_ip<>''",
+        (gateway_id, exclude_user_id or "")).fetchall()
     taken = set()
     for row in rows:
         taken.update(parse_registered_ips(row[0]))
@@ -19305,9 +19326,9 @@ def registered_ip_conflict(conn, node_id, ips, exclude_user_id=""):
 
 def _ip_conflict_message(lang, ip):
     return ("IP %s is already registered to another subscription "
-            "on this node; remove it there first or use a "
+            "on this server; remove it there first or use a "
             "different IP." % ip if lang == "en" else
-            "IP %s قبلاً برای اشتراک دیگری روی همین نود ثبت شده "
+            "IP %s قبلاً برای اشتراک دیگری روی همین سرور ثبت شده "
             "است؛ اول از آن اشتراک حذفش کنید یا IP دیگری "
             "بگذارید." % ip)
 
@@ -22316,7 +22337,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.94"
+PANEL_VERSION = "1.0.95"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -26735,7 +26756,7 @@ def handle_node_user_create(app, req, conn):
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     conflict = registered_ip_conflict(
-        conn, node["id"],
+        conn, node["gateway_id"],
         parse_registered_ips(values["registered_ip"]))
     if conflict:
         conn.rollback()
@@ -26810,7 +26831,7 @@ def handle_node_user_action(app, req, conn, user_id, action):
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
         conflict = registered_ip_conflict(
-            conn, user["node_id"],
+            conn, gateway_id,
             parse_registered_ips(values["registered_ip"]),
             user_id)
         if conflict:
@@ -31062,9 +31083,12 @@ def _reseller_check_user_values(app, conn, reseller, node_id, values,
             values["expires_at"] = cap_expiry
     # Registered-IP conflict, under the same write lock: a
     # reseller must not take over / duplicate another user's
-    # IP on the same node (whoever that user belongs to).
+    # IP on the same gateway (round 42: gateway scope, across
+    # every logical node of that server, whoever that user
+    # belongs to).
+    _node = get_logical_node(conn, node_id)
     conflict = registered_ip_conflict(
-        conn, node_id,
+        conn, _node["gateway_id"] if _node else "",
         parse_registered_ips(values.get("registered_ip") or ""),
         existing_user_id or "")
     if conflict:
@@ -35418,6 +35442,9 @@ def apply_registered_ip_change(conn, user_id, current_ip,
         (user_id,)).fetchone()
     if user is None:
         return "missing", [], None
+    # Round 42: canonical form here too, so a mapped spelling
+    # from any caller can never register beside the dotted one.
+    current_ip = normalize_ip(str(current_ip or ""))
     ips = parse_registered_ips(user["registered_ip"])
     cap = max(1, int(user["max_clients"] or 1))
     action = (action or "register").strip()
@@ -35425,13 +35452,26 @@ def apply_registered_ip_change(conn, user_id, current_ip,
         # Old clients / crafted posts: never delete for a buyer.
         return "delete_disabled", ips, user
     if current_ip not in ips:
-        conflict = conn.execute(
-            "SELECT registered_ip FROM node_users WHERE "
-            "node_id=? AND id<>? AND registered_ip<>''",
-            (user["node_id"], user["id"])).fetchall()
-        if any(current_ip in parse_registered_ips(row[0])
-               for row in conflict):
-            return "conflict", ips, user
+        # Round 42: gateway scope -- another account on ANY
+        # logical node of this gateway holding the IP blocks
+        # it, not only accounts on this user's logical node.
+        _node = conn.execute(
+            "SELECT gateway_id FROM nodes WHERE id=?",
+            (user["node_id"],)).fetchone()
+        if _node is not None:
+            if registered_ip_conflict(
+                    conn, _node[0], [current_ip], user["id"]):
+                return "conflict", ips, user
+        else:
+            # Orphan user (logical node row gone): keep the old
+            # same-node bucket rather than dropping the check.
+            conflict = conn.execute(
+                "SELECT registered_ip FROM node_users WHERE "
+                "node_id=? AND id<>? AND registered_ip<>''",
+                (user["node_id"], user["id"])).fetchall()
+            if any(current_ip in parse_registered_ips(row[0])
+                   for row in conflict):
+                return "conflict", ips, user
     if current_ip in ips:
         return "already", ips, user
     if len(ips) < cap:
@@ -37034,7 +37074,8 @@ _EXTERNAL_PROBE_RESOLVE_SLOTS = threading.BoundedSemaphore(4)
 
 def _external_transport_probe(host, doh_port, dot_port=853,
                               override_url="",
-                              fallback_ip=""):
+                              fallback_ip="",
+                              proven_ips=None):
     """Panel-side DoT/DoH probe (rounds 25-30).
 
     Returns dict(dot_ok, doh_ok, dot_error, doh_error,
@@ -37129,6 +37170,32 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     DoH 8443 and, round 34, DoH 443) -- a custom port plus a
     self-reported server_ip would otherwise be a port-scan
     oracle against that address.
+
+    Round 42 public-record verification: a successful direct
+    fallback leg (proven IP + SNI hostname) proves the
+    listener, not the public A/AAAA record customers resolve,
+    so it used to stay inconclusive forever (round 40). Now
+    that success is followed by one shared check of the
+    hostname's public A and AAAA records at two fixed trusted
+    DoH providers on TCP 443 -- cloudflare-dns.com and
+    dns.google, dialled only at their pinned anycast
+    addresses (1.1.1.1/1.0.0.1 and 8.8.8.8/8.8.4.4) with full
+    TLS verification of the provider hostname, a bounded
+    deadline and body cap, and strict DNS question matching
+    (id, QR, qname, qtype, qclass). This panel's split
+    resolver is not involved, and no address from the public
+    record is ever dialled -- only the pinned provider
+    addresses and the gateway's proven IP. External ok only
+    when BOTH providers agree on the exact record set, that
+    set is a non-empty subset of this gateway's proven IPs
+    (``proven_ips`` plus the fallback, no extra/wrong AAAA),
+    and the direct leg succeeded. Unanimous wrong record,
+    empty record or NXDOMAIN is a definite not-ready whose
+    admin message names the current record and the expected
+    proven IP(s). Any disagreement between the providers, or
+    either lookup failing, is inconclusive and not ready.
+    Secondary DNS delivery stays empty and no public resolver
+    is ever handed to a buyer, whatever the record contains.
     """
     import base64 as _b64
     import contextlib as _contextlib
@@ -37155,6 +37222,16 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     # Round 31: the fallback is vetted exactly like a resolved
     # address; a private/garbage fallback is simply absent.
     _fallback = _is_public_probe_ip(fallback_ip)
+    # Round 42: every proven public address of THIS gateway
+    # (caller-supplied from its authenticated heartbeat record,
+    # never user input, never a typed guide value), vetted and
+    # canonicalised exactly like the fallback. The public
+    # A/AAAA record must be a subset of this set.
+    _proven = []
+    for _candidate in ([_fallback] + list(proven_ips or [])):
+        _vetted = _is_public_probe_ip(_candidate)
+        if _vetted and _vetted not in _proven:
+            _proven.append(_vetted)
     # Round 34: per-leg state, keyed by leg name ("dot",
     # "doh", "control-dot", ...). The old note dict was keyed
     # only by hostname, and both node legs share the hostname,
@@ -37166,6 +37243,9 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     # "dialled" records the exact addresses that leg dialled
     # so the admin error names the real destination IP.
     _leg_state = {}
+    # Round 42: node legs that succeeded only via the fallback
+    # substitution, awaiting the shared public-record verdict.
+    _fallback_success_legs = []
 
     def _leg(key):
         return _leg_state.setdefault(
@@ -37651,7 +37731,12 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 # Round 40: dialled only the fallback IP; the
                 # public hostname record was never verified,
                 # so this is unverified, never verified-ready.
+                # Round 42: provisional inconclusive -- the
+                # shared public-record check after both legs
+                # upgrades it to ok, definite not-ready, or
+                # leaves it inconclusive (see docstring).
                 out[prefix + "_inconclusive"] = True
+                _fallback_success_legs.append(prefix)
             else:
                 out[prefix + "_ok"] = True
             if note:
@@ -37734,6 +37819,374 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 "a definite error: %s)"
                 % (label, port, control_exc))
 
+
+    # Round 42: fixed trusted DoH providers for the public
+    # A/AAAA record check, dialled ONLY at these pinned
+    # anycast addresses on 443 (TLS SNI/Host = provider
+    # hostname), so this panel's split-horizon resolver is not
+    # involved and no DNS answer can redirect the dial. The
+    # public record's own addresses are never dialled.
+    _public_record_providers = (
+        ("cloudflare-dns.com", ("1.1.1.1", "1.0.0.1")),
+        ("dns.google", ("8.8.8.8", "8.8.4.4")),
+    )
+    _host_clean = str(host or "").strip().lower().rstrip(".")
+
+    def _parse_wire_name(body, offset):
+        """(name, next_offset) for a DNS wire name, compression
+        pointers followed with loop/bounds checks."""
+        labels = []
+        next_offset = None
+        seen_pointers = set()
+        while True:
+            if offset >= len(body):
+                raise OSError("truncated DNS name")
+            length = body[offset]
+            if length == 0:
+                if next_offset is None:
+                    next_offset = offset + 1
+                break
+            if length & 0xC0 == 0xC0:
+                if offset + 1 >= len(body):
+                    raise OSError("truncated DNS pointer")
+                pointer = ((length & 0x3F) << 8) | body[offset + 1]
+                if next_offset is None:
+                    next_offset = offset + 2
+                if pointer in seen_pointers \
+                        or pointer >= len(body) \
+                        or len(seen_pointers) >= 16:
+                    raise OSError("bad DNS pointer")
+                seen_pointers.add(pointer)
+                offset = pointer
+                continue
+            if length & 0xC0:
+                raise OSError("bad DNS label")
+            offset += 1
+            if offset + length > len(body):
+                raise OSError("truncated DNS label")
+            try:
+                labels.append(body[offset:offset + length]
+                              .decode("ascii").lower())
+            except UnicodeDecodeError:
+                raise OSError("non-ASCII DNS label")
+            offset += length
+            if sum(len(x) + 1 for x in labels) > 254:
+                raise OSError("DNS name too long")
+        return ".".join(labels), next_offset
+
+    def _public_record_query(provider_host, pinned_ips, qtype,
+                             deadline):
+        """One A/AAAA question to one fixed DoH provider.
+
+        Returns (ips, nxdomain). Raises on any transport, TLS,
+        HTTP, size-cap or question-matching failure -- the
+        caller reads that provider as failed, never as a
+        record verdict."""
+        query_id = secrets.randbits(16)
+        wire = _struct.pack("!HHHHHH", query_id, 0x0100, 1, 0, 0, 0)
+        wire += b"".join(
+            bytes([len(label)]) + label.encode("ascii")
+            for label in _host_clean.split(".")) + b"\x00"
+        wire += _struct.pack("!HH", qtype, 1)
+        errors = []
+        for pinned in pinned_ips:
+            watchdog = {"fired": False}
+            raw = None
+            conn = None
+            try:
+                ctx = _ssl.create_default_context()
+                raw = _socket.create_connection(
+                    (pinned, 443), timeout=_timeout(deadline))
+                with _deadline_watchdog(raw, deadline) as watchdog:
+                    tls = ctx.wrap_socket(
+                        raw, server_hostname=provider_host)
+                    _settimeout = getattr(tls, "settimeout", None)
+                    if callable(_settimeout):
+                        _settimeout(_timeout(deadline))
+                    conn = _http.HTTPConnection(
+                        provider_host, 443,
+                        timeout=_timeout(deadline))
+                    conn.sock = tls
+                    path = "/dns-query?dns=" + _b64.urlsafe_b64encode(
+                        wire).decode().rstrip("=")
+                    conn.request("GET", path, headers={
+                        "Accept": "application/dns-message",
+                        "Host": provider_host})
+                    resp = conn.getresponse()
+                    # Size cap: one byte past it proves overflow.
+                    body = resp.read(
+                        _EXTERNAL_PROBE_MAX_DOH_BODY + 1)
+                    if watchdog["fired"]:
+                        raise OSError(
+                            "external probe deadline exceeded")
+                    if resp.status != 200:
+                        raise OSError(
+                            "public-record DoH HTTP %d from %s"
+                            % (resp.status, provider_host))
+                    if len(body) > _EXTERNAL_PROBE_MAX_DOH_BODY:
+                        raise OSError(
+                            "public-record DoH answer from %s "
+                            "exceeds %d bytes"
+                            % (provider_host,
+                               _EXTERNAL_PROBE_MAX_DOH_BODY))
+                return _parse_public_record_answer(
+                    provider_host, body, query_id, qtype)
+            except Exception as exc:
+                if watchdog["fired"] and not _is_deadline(exc):
+                    exc = OSError(
+                        "external probe deadline exceeded")
+                errors.append(exc)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                elif raw is not None:
+                    try:
+                        raw.close()
+                    except Exception:
+                        pass
+        raise errors[-1] if errors else OSError(
+            "external probe deadline exceeded")
+
+    def _parse_public_record_answer(provider_host, body,
+                                    query_id, qtype):
+        """Strict DNS answer parse: question must match exactly
+        (id, QR, opcode, no truncation, qname, qtype, qclass),
+        every section is bounds-checked, and A/AAAA answers
+        must belong to the hostname or its CNAME chain."""
+        def _bad(reason):
+            return OSError(
+                "invalid public-record DoH answer from %s: %s"
+                % (provider_host, reason))
+        if len(body) < 12:
+            raise _bad("short answer")
+        (rid, flags, qdcount, ancount, nscount,
+         arcount) = _struct.unpack("!HHHHHH", body[:12])
+        if rid != query_id or not flags & 0x8000:
+            raise _bad("answer does not match the question")
+        if flags & 0x7800:
+            raise _bad("non-zero opcode")
+        if flags & 0x0200:
+            raise _bad("truncated answer")
+        if qdcount != 1:
+            raise _bad("question count is not 1")
+        try:
+            qname, offset = _parse_wire_name(body, 12)
+        except OSError as exc:
+            raise _bad(str(exc))
+        if offset + 4 > len(body):
+            raise _bad("truncated question")
+        rqtype, rqclass = _struct.unpack(
+            "!HH", body[offset:offset + 4])
+        offset += 4
+        if qname != _host_clean or rqtype != qtype or rqclass != 1:
+            raise _bad("answer does not match the question")
+        rcode = flags & 0x000F
+        if rcode == 3:
+            return [], True
+        if rcode != 0:
+            raise _bad("rcode %d" % rcode)
+        records = []
+        try:
+            for _i in range(ancount):
+                owner, offset = _parse_wire_name(body, offset)
+                if offset + 10 > len(body):
+                    raise OSError("truncated answer record")
+                rtype, rclass, _ttl, rdlen = _struct.unpack(
+                    "!HHIH", body[offset:offset + 10])
+                offset += 10
+                if offset + rdlen > len(body):
+                    raise OSError("truncated answer data")
+                rdata_at = offset
+                offset += rdlen
+                if rclass != 1:
+                    raise OSError("answer class is not IN")
+                records.append((owner, rtype, rdata_at, rdlen))
+            for count in (nscount, arcount):
+                for _i in range(count):
+                    _owner, offset = _parse_wire_name(body, offset)
+                    if offset + 10 > len(body):
+                        raise OSError("truncated record")
+                    rdlen = _struct.unpack(
+                        "!H", body[offset + 8:offset + 10])[0]
+                    offset += 10
+                    if offset + rdlen > len(body):
+                        raise OSError("truncated record data")
+                    offset += rdlen
+        except OSError as exc:
+            raise _bad(str(exc))
+        if offset != len(body):
+            raise _bad("trailing bytes")
+        # CNAME chain from the hostname; A/AAAA answers outside
+        # it are an unrelated answer, never a record verdict.
+        allowed = {_host_clean}
+        changed = True
+        while changed:
+            changed = False
+            for owner, rtype, rdata_at, _rdlen in records:
+                if rtype == 5 and owner in allowed:
+                    try:
+                        target, _next = _parse_wire_name(
+                            body, rdata_at)
+                    except OSError as exc:
+                        raise _bad(str(exc))
+                    if target and target not in allowed:
+                        allowed.add(target)
+                        changed = True
+        ips = []
+        for owner, rtype, rdata_at, rdlen in records:
+            if rtype == 5:
+                if owner not in allowed:
+                    raise _bad("unrelated CNAME answer")
+            elif rtype in (1, 28):
+                if owner not in allowed:
+                    raise _bad("unrelated address answer")
+                want = 4 if rtype == 1 else 16
+                if rdlen != want:
+                    raise _bad("bad address record length")
+                ips.append(normalize_ip(str(_ipaddr.ip_address(
+                    body[rdata_at:rdata_at + rdlen]))))
+        # A CNAME with no address of this family (the usual
+        # AAAA answer for a CNAME to an IPv4-only target) is
+        # simply no record of this family, not a failure --
+        # the combined A+AAAA set is judged by the caller.
+        return ips, False
+
+    def _verify_public_record():
+        """(state, admin message): state is ok | wrong |
+        inconclusive, per the round-42 rules in the docstring.
+        One shared check for both transports, asked once."""
+        proven_sorted = sorted(_proven)
+        proven_text = ",".join(proven_sorted)
+        if not proven_sorted:
+            return ("inconclusive",
+                    "public A/AAAA record for %s could not be "
+                    "verified: no proven public IP of this "
+                    "gateway is known, external verification "
+                    "inconclusive / از این پنل قابل "
+                    "راستی‌آزمایی نیست" % _host_clean)
+        if not valid_domain(_host_clean):
+            return ("inconclusive",
+                    "public A/AAAA record could not be verified: "
+                    "%r is not a valid hostname, external "
+                    "verification inconclusive / از این پنل "
+                    "قابل راستی‌آزمایی نیست" % _host_clean)
+        deadline = (time.monotonic()
+                    + _EXTERNAL_PROBE_LEG_SECONDS + 2.0)
+        answers = []
+        for provider_host, pinned_ips in _public_record_providers:
+            answer = {"provider": provider_host, "ips": [],
+                      "nxdomain": False, "error": ""}
+            try:
+                found = []
+                nxdomain = 0
+                for qtype in (1, 28):
+                    got, is_nx = _public_record_query(
+                        provider_host, pinned_ips, qtype, deadline)
+                    if is_nx:
+                        nxdomain += 1
+                    else:
+                        found.extend(got)
+                if nxdomain == 2:
+                    answer["nxdomain"] = True
+                elif nxdomain == 1:
+                    answer["error"] = (
+                        "inconsistent NXDOMAIN for one "
+                        "address family")
+                else:
+                    answer["ips"] = sorted(set(found))
+            except Exception as exc:
+                answer["error"] = str(exc).replace(
+                    "; ", ", ")[:300]
+            answers.append(answer)
+
+        def _describe(answer):
+            if answer["error"]:
+                return "%s lookup failed (%s)" % (
+                    answer["provider"], answer["error"])
+            if answer["nxdomain"]:
+                return "%s answered NXDOMAIN" % answer["provider"]
+            if not answer["ips"]:
+                return ("%s answered no A/AAAA record"
+                        % answer["provider"])
+            return "%s answered %s" % (
+                answer["provider"], ",".join(answer["ips"]))
+
+        detail = (_describe(answers[0]) + " and "
+                  + _describe(answers[1]))
+        if answers[0]["nxdomain"] and answers[1]["nxdomain"]:
+            return ("wrong",
+                    "public record for %s is NXDOMAIN at both "
+                    "cloudflare-dns.com and dns.google (%s), so "
+                    "customers cannot resolve this hostname and "
+                    "this transport is not ready. Next step: "
+                    "create the public A record %s -> %s (and no "
+                    "AAAA record unless it is also a proven "
+                    "address of this same gateway), then wait "
+                    "for propagation. Secondary DNS stays empty"
+                    % (_host_clean, detail, _host_clean,
+                       proven_text))
+        if answers[0]["error"] or answers[1]["error"] \
+                or answers[0]["nxdomain"] != answers[1]["nxdomain"] \
+                or answers[0]["ips"] != answers[1]["ips"]:
+            return ("inconclusive",
+                    "public A/AAAA record for %s could not be "
+                    "verified unanimously (%s), so external "
+                    "verification stays inconclusive / از این "
+                    "پنل قابل راستی‌آزمایی نیست and no "
+                    "public-record address was dialled. Next "
+                    "step: check the public A/AAAA record for "
+                    "%s points only at this gateway (%s) and "
+                    "test from outside this host"
+                    % (_host_clean, detail, _host_clean,
+                       proven_text))
+        record = answers[0]["ips"]
+        proven_set = set(proven_sorted)
+        unproven = [ip for ip in record if ip not in proven_set]
+        extra_aaaa = [ip for ip in unproven if ":" in ip]
+        if record and not unproven:
+            return ("ok",
+                    "public A/AAAA record for %s verified via "
+                    "cloudflare-dns.com and dns.google on 443 "
+                    "(%s), exactly a subset of this gateway's "
+                    "proven IP(s) %s with no extra AAAA, and "
+                    "the direct proven-IP leg with SNI %s "
+                    "succeeded, so this transport is externally "
+                    "verified. Secondary DNS stays empty"
+                    % (_host_clean, detail, proven_text,
+                       _host_clean))
+        if not record:
+            return ("wrong",
+                    "public record for %s has no A/AAAA address "
+                    "at either cloudflare-dns.com or dns.google "
+                    "(%s), so customers cannot resolve this "
+                    "hostname and this transport is not ready. "
+                    "Next step: create the public A record "
+                    "%s -> %s (and no AAAA record unless it is "
+                    "also a proven address of this same "
+                    "gateway). Secondary DNS stays empty"
+                    % (_host_clean, detail, _host_clean,
+                       proven_text))
+        extra = ""
+        if extra_aaaa:
+            extra = (", including extra/wrong AAAA %s that is "
+                     "not a proven address of this gateway"
+                     % ",".join(extra_aaaa))
+        return ("wrong",
+                "public A/AAAA record for %s points at %s (%s), "
+                "which is not a proven IP of this gateway "
+                "(proven: %s)%s, so customers resolving the "
+                "public record do not reach this node and this "
+                "transport is not ready, and no public-record "
+                "address was dialled. Next step: fix the "
+                "public record so %s resolves only to %s and "
+                "remove any other A/AAAA record. Secondary "
+                "DNS stays empty"
+                % (_host_clean, ",".join(unproven), detail,
+                   proven_text, extra, _host_clean, proven_text))
+
     if dot_port:
         # Split-horizon fallback only on the standard port
         # (scan-oracle limit, see docstring).
@@ -37754,6 +38207,30 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             "doh", (443,),
             lambda: _probe_doh("cloudflare-dns.com", 443,
                                leg_key="control-doh"))
+    if _fallback_success_legs:
+        # Round 42: one shared public-record verdict for every
+        # leg that succeeded only via the fallback. Definite
+        # wrong record is non-network (no hysteresis: the
+        # public record is proven wrong, not a transient);
+        # inconclusive preserves the streak like every other
+        # inconclusive verdict.
+        _state, _message = _verify_public_record()
+        for _prefix in _fallback_success_legs:
+            if _state == "ok":
+                out[_prefix + "_ok"] = True
+                out[_prefix + "_inconclusive"] = False
+                out[_prefix + "_error"] += " -- " + _message
+            elif _state == "wrong":
+                out[_prefix + "_ok"] = False
+                out[_prefix + "_inconclusive"] = False
+                out[_prefix + "_network"] = False
+                out[_prefix + "_error"] += (
+                    " -- public record mismatch: " + _message)
+            else:
+                out[_prefix + "_ok"] = False
+                out[_prefix + "_inconclusive"] = True
+                out[_prefix + "_network"] = False
+                out[_prefix + "_error"] += " -- " + _message
     override = _valid_doh_override_url(override_url)
     if override:
         out["override_skipped"] = False
@@ -37782,10 +38259,12 @@ _EXTERNAL_PROBE_SEM = threading.BoundedSemaphore(4)
 # lease on the gateway row before any network probe, only the
 # lease holder probes and writes the verdict (token-guarded),
 # and a crashed holder's lease simply expires.
-# Lease length: worst case probe is 5 legs x 8s = 40s plus a
-# verdict write that may wait out the 10s SQLite busy timeout;
-# 75s covers that with margin, and the semaphore wait happens
-# BEFORE claiming so queueing never eats the lease.
+# Lease length: worst case probe is 5 legs x 8s = 40s plus
+# the round-42 shared public-record check (one 10s deadline
+# for both fixed DoH providers) plus a verdict write that may
+# wait out the 10s SQLite busy timeout; 75s covers that with
+# margin, and the semaphore wait happens BEFORE claiming so
+# queueing never eats the lease.
 _EXTERNAL_PROBE_CLAIM_LEASE_SECONDS = 75
 # How long a probe thread may queue for a semaphore slot
 # before giving up (the next heartbeat re-kicks it; checked_at
@@ -38005,16 +38484,22 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
     # heartbeat's secondary_public_ip is the same class of
     # authenticated report. Operator-typed guide values are
     # still never a fallback source on their own.
-    fallback_ip = ""
+    # Round 42: the full proven set of this gateway (same
+    # authenticated sources, same order) -- the public
+    # A/AAAA record must be a subset of it, and the fallback
+    # dialled directly is its first entry.
+    proven_ips = []
     for _candidate in (
             [reported_ip] + _gateway_proven_ips(gateway)
             + [(fields.get("secondary_public_ip")
                 or "").strip()]):
-        fallback_ip = _is_public_probe_ip(_candidate)
-        if fallback_ip:
-            break
+        _vetted = _is_public_probe_ip(_candidate)
+        if _vetted and _vetted not in proven_ips:
+            proven_ips.append(_vetted)
+    fallback_ip = proven_ips[0] if proven_ips else ""
     snapshot = {
         "fallback_ip": fallback_ip,
+        "proven_ips": proven_ips,
         "host": host,
         "doh_port": probe_doh_port,
         "dot_port": probe_dot_port,
@@ -38074,7 +38559,9 @@ def _maybe_external_transport_probe(app, gateway, fields, now):
                         host, probe_doh_port, probe_dot_port,
                         override_url=probe_override_url,
                         fallback_ip=snapshot.get(
-                            "fallback_ip", ""))
+                            "fallback_ip", ""),
+                        proven_ips=snapshot.get(
+                            "proven_ips", []))
                 except Exception as exc:
                     # Round 28: never crash silently -- record
                     # the failure and advance checked_at like
@@ -38274,6 +38761,22 @@ def _write_external_probe_verdict(conn, gid, snapshot, result,
                 "OR COALESCE(last_reported_ip,'')=? "
                 "OR COALESCE(last_reported_secondary_ip,'')=?)")
             params.extend([snapshot["fallback_ip"]] * 3)
+            # Round 42: the public-record verdict was judged
+            # against the whole proven set, so every address
+            # in it must still be a proven column of this
+            # gateway when the verdict lands -- a gateway that
+            # moved mid-probe must not inherit an ok (or a
+            # definite mismatch) judged against the old set.
+            for _proven_ip in list(
+                    snapshot.get("proven_ips") or [])[:8]:
+                if _proven_ip == snapshot["fallback_ip"]:
+                    continue
+                guards.append(
+                    "(COALESCE(server_ip,'')=? "
+                    "OR COALESCE(last_reported_ip,'')=? "
+                    "OR COALESCE(last_reported_secondary_ip,'')"
+                    "=?)")
+                params.extend([_proven_ip] * 3)
         if snapshot["doh_port"]:
             guards.append("COALESCE(doh_port,0) IN (0,?)")
             params.append(snapshot["doh_port"])
@@ -39193,13 +39696,15 @@ def handle_api_node_heartbeat(app, req, conn):
             "FROM node_users u JOIN nodes n "
             "ON n.id=u.node_id WHERE n.gateway_id=?",
             (gateway["id"],)).fetchall()
-        # (node_id, ip) -> owning user, for the conflict rule:
-        # a heartbeat must never move another account's IP on
-        # the same node onto this account.
+        # ip -> owning user, for the conflict rule (round 42:
+        # gateway scope -- gateway_users already spans every
+        # logical node of this gateway): a heartbeat must never
+        # move another account's IP anywhere on this gateway
+        # onto this account.
         ip_owners = {}
         for _row in gateway_users:
             for _ip in parse_registered_ips(_row[3]):
-                ip_owners.setdefault((_row[6], _ip), _row[0])
+                ip_owners.setdefault(_ip, _row[0])
         by_id = {row[0]: row for row in gateway_users}
         by_username = {}
         for row in gateway_users:
@@ -39250,10 +39755,10 @@ def handle_api_node_heartbeat(app, req, conn):
                     else reported_ips[-16:]
                 kept = []
                 for _ip in ips:
-                    _owner = ip_owners.get((row[6], _ip))
+                    _owner = ip_owners.get(_ip)
                     if _owner is not None and _owner != user_id:
                         continue
-                    ip_owners[(row[6], _ip)] = user_id
+                    ip_owners[_ip] = user_id
                     kept.append(_ip)
                 joined = ",".join(kept)
                 if joined != (row[3] or ""):
@@ -40537,7 +41042,16 @@ def _rest_body(req):
 
 
 def _rest_parse_ips(value, max_clients=0):
-    """Strict multi-IP parse for the REST API: (ips, error)."""
+    """Strict multi-IP parse for the REST API: (ips, error).
+
+    Round 42: IPv4-mapped forms canonicalise through
+    normalize_ip (``::ffff:1.2.3.4`` and ``::ffff:102:304``
+    are the dotted address, never a second spelling of it),
+    and private/loopback addresses are rejected -- a
+    registered IP is the buyer's public address, and a LAN
+    address registered through the API could never match on
+    the node while still blocking that address gateway-wide.
+    """
     if value is None or value == "":
         return [], ""
     if isinstance(value, list):
@@ -40549,14 +41063,24 @@ def _rest_parse_ips(value, max_clients=0):
     for part in parts:
         try:
             if "/" in part:
-                network = ipaddress.ip_network(part, strict=False)
+                network = ipaddress.ip_network(
+                    normalize_digits(part), strict=False)
                 if network.num_addresses != 1:
                     return None, "registered_ips must be host IPs"
-                item = network.network_address.compressed
+                item = normalize_ip(
+                    str(network.network_address))
             else:
-                item = ipaddress.ip_address(part).compressed
+                item = normalize_ip(part)
+                if "%" in item:
+                    raise ValueError("zone id")
+                ipaddress.ip_address(item)
         except Exception:
             return None, "registered_ips contains an invalid IP"
+        if "%" in item:
+            return None, "registered_ips contains an invalid IP"
+        if is_private_ip(item):
+            return None, ("registered_ips must be public IPs, "
+                          "not private or loopback addresses")
         if item not in ips:
             ips.append(item)
     if len(ips) > 16:
@@ -42590,8 +43114,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                     req, 400, "bad_request",
                     "registered_ips exceed max_clients")
             conflict = registered_ip_conflict(
-                conn, fresh_user["node_id"], merged,
-                fresh_user["id"])
+                conn, gateway_id, merged, fresh_user["id"])
             if conflict:
                 conn.rollback()
                 return _rest_fail(
@@ -43796,7 +44319,8 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
             expires_at = check_values["expires_at"]
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
-        conflict = registered_ip_conflict(conn, node["id"], ips)
+        conflict = registered_ip_conflict(
+            conn, node["gateway_id"], ips)
         if conflict:
             conn.rollback()
             return json_respond(req, 409, {
@@ -44102,7 +44626,7 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
             conflict = registered_ip_conflict(
-                conn, user["node_id"],
+                conn, gateway_id,
                 parse_registered_ips(updates["registered_ip"]),
                 user["id"])
             if conflict:

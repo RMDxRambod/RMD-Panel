@@ -2459,10 +2459,17 @@ class MiniApp:
             manual_ip = master.normalize_digits(
                 body.get("manual_ip") or "").strip()
             try:
-                addr = ipaddress.ip_address(manual_ip or req.ip)
+                # Round 42: canonicalise first (normalize_ip
+                # unmaps ::ffff:a.b.c.d), so the mapped form
+                # registers as the dotted address and the
+                # public check judges the real address -- a
+                # mapped CGNAT/private form used to read as
+                # global in its IPv6 spelling.
+                addr = ipaddress.ip_address(
+                    master.normalize_ip(manual_ip or req.ip))
                 if manual_ip and not addr.is_global:
                     raise ValueError("not public")
-                current_ip = str(addr)
+                current_ip = master.normalize_ip(str(addr))
             except ValueError:
                 raise MiniAppError(
                     "این IP معتبر و عمومی نیست؛ IP ایران خودت را "

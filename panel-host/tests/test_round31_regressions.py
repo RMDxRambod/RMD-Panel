@@ -188,7 +188,7 @@ class SplitHorizonProbeTest(unittest.TestCase):
                 self.sock = None
 
             def request(self, method, path, headers=None):
-                seen["headers"] = headers
+                seen.setdefault("headers", []).append(headers)
 
             def getresponse(self):
                 return FakeResp()
@@ -230,14 +230,27 @@ class SplitHorizonProbeTest(unittest.TestCase):
                 HOSTNAME, 8443, 853, fallback_ip=NODE_IP)
         self.assertFalse(out["dot_ok"], out)
         self.assertFalse(out["doh_ok"], out)
-        self.assertEqual(dials, [(NODE_IP, 853),
-                                 (NODE_IP, 8443)])
+        # Round 42: the direct fallback legs dial only the
+        # verified IP, then the shared public-record check
+        # dials only the pinned provider addresses on 443 --
+        # here their answers fail question matching, so the
+        # verdict stays inconclusive, never ok.
+        self.assertEqual(dials[:2], [(NODE_IP, 853),
+                                     (NODE_IP, 8443)])
+        self.assertTrue(all(
+            port == 443 and ip in ("1.1.1.1", "1.0.0.1",
+                                   "8.8.8.8", "8.8.4.4")
+            for ip, port in dials[2:]), dials)
+        self.assertTrue(out["dot_inconclusive"], out)
+        self.assertTrue(out["doh_inconclusive"], out)
         # SNI/Host stay the hostname, not the fallback IP.
-        self.assertEqual(seen["sni"], [HOSTNAME, HOSTNAME])
-        self.assertEqual(seen["headers"]["Host"],
+        self.assertEqual(seen["sni"][:2], [HOSTNAME, HOSTNAME])
+        self.assertEqual(seen["headers"][0]["Host"],
                          "%s:8443" % HOSTNAME)
         self.assertIn("split-horizon", out["dot_error"])
         self.assertIn("split-horizon", out["doh_error"])
+        self.assertIn("could not be verified unanimously",
+                      out["dot_error"])
 
 
 class HeartbeatReportTruncationTest(unittest.TestCase):
@@ -714,7 +727,7 @@ class VerdictDbTest(unittest.TestCase):
         done = threading.Event()
 
         def fake_probe(host, doh_port, dot_port,
-                       override_url="", fallback_ip=""):
+                       override_url="", fallback_ip="", proven_ips=None):
             captured["fallback_ip"] = fallback_ip
             captured["ports"] = (doh_port, dot_port)
             done.set()

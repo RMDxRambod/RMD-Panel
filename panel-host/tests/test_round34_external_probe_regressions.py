@@ -469,7 +469,7 @@ class FallbackSourceTest(unittest.TestCase):
         done = threading.Event()
 
         def fake_probe(host, doh_port, dot_port,
-                       override_url="", fallback_ip=""):
+                       override_url="", fallback_ip="", proven_ips=None):
             captured["fallback_ip"] = fallback_ip
             done.set()
             return {"dot_ok": True, "doh_ok": True,

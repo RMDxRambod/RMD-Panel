@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -136,22 +137,48 @@ type Server struct {
 	// Cleared on a successful bind and on close/disable.
 	dotBindErr string
 	dohBindErr string
-	bindHost   string
+	// dotDeferErr/dohDeferErr are why a wanted TLS listener is
+	// deliberately NOT bound yet (round 42): no certificate
+	// config, or a certificate that is missing/expired/not
+	// covering certHostname. Defer used to be a log line only,
+	// so the heartbeat showed a generic not-running (or an
+	// unrelated acmeCertErr masked it). Recorded on every
+	// deferred start, cleared on a successful bind/disable.
+	dotDeferErr string
+	dohDeferErr string
+	bindHost    string
 	// extraBindHosts are additional plain-DNS addresses of the
 	// SAME host (legacy secondary listener): a second public IP
 	// assigned to this server, bound on UDP+TCP 53 internally
-	// only — never delivered as Secondary DNS. DoT/DoH and the
-	// SNI relay stay on bindHost; proxied answers still point
-	// at the primary public IP.
+	// only — never delivered as Secondary DNS.
 	extraBindHosts []string
-	extraServers   []*dns.Server
-	extraConns     []net.PacketConn
-	extraLns       []net.Listener
-	extraMu        sync.Mutex
-	extraServing   map[string]int
-	port           int
-	dotPort        int
-	dohPort        int
+	// extraTLSBindHosts are additional addresses of this SAME
+	// host (round 42: the node's SecondaryBindIP and its
+	// PublicIP when really assigned locally) where DoT/DoH
+	// also bind best-effort beside a specific primary
+	// bindHost, so a hostname record pointing at the second
+	// address still reaches the listeners. Never delivered
+	// as Secondary DNS, and a failed extra bind (address not
+	// assigned, another instance owns it) never takes the
+	// primary listener down: no SO_REUSEPORT, the kernel
+	// arbitrates between instances.
+	extraTLSBindHosts []string
+	dotExtraServers   []*dns.Server
+	dotExtraLns       []net.Listener
+	dotExtraServing   map[string]bool // actual bind address -> serving
+	dotExtraBindErrs  map[string]string
+	dohExtraServers   []*http.Server
+	dohExtraLns       []net.Listener
+	dohExtraServing   map[string]bool
+	dohExtraBindErrs  map[string]string
+	extraServers      []*dns.Server
+	extraConns        []net.PacketConn
+	extraLns          []net.Listener
+	extraMu           sync.Mutex
+	extraServing      map[string]int
+	port              int
+	dotPort           int
+	dohPort           int
 
 	// dotCertSource is the DoT/DoH listeners' dedicated certificate (the
 	// custom DoH/DoT domain). nil means both ride tlsConfig — the panel pair.
@@ -371,6 +398,40 @@ func (s *Server) SetExtraBindHosts(hosts ...string) {
 	}
 }
 
+// SetExtraTLSBindHosts records additional addresses of this
+// same host where DoT/DoH also bind best-effort (round 42).
+// Call before Start. Wildcards and duplicates of the primary
+// bind are dropped; a wildcard primary bind already covers
+// every address, so extra binds are then skipped entirely.
+func (s *Server) SetExtraTLSBindHosts(hosts ...string) {
+	s.tlsMu.Lock()
+	defer s.tlsMu.Unlock()
+	seen := map[string]bool{s.bindHost: true, "": true, "0.0.0.0": true, "::": true}
+	s.extraTLSBindHosts = nil
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		if ip := net.ParseIP(h); ip != nil {
+			h = ip.String()
+		}
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		s.extraTLSBindHosts = append(s.extraTLSBindHosts, h)
+	}
+}
+
+// extraTLSHostsLocked is the effective extra TLS bind list:
+// empty when the primary bind is a wildcard (it already
+// answers on the secondary/public address too). Caller holds
+// tlsMu.
+func (s *Server) extraTLSHostsLocked() []string {
+	if s.bindHost == "" || s.bindHost == "0.0.0.0" || s.bindHost == "::" {
+		return nil
+	}
+	return s.extraTLSBindHosts
+}
+
 // ExtraBindServing reports whether both UDP and TCP plain-DNS
 // listeners are really bound and serving on host. This is an
 // internal listener verdict only; the address is never
@@ -558,6 +619,7 @@ func (s *Server) certBindableLocked() bool {
 // Caller holds tlsMu.
 func (s *Server) closeDoTLocked() {
 	s.dotBindErr = ""
+	s.dotDeferErr = ""
 	s.dotServingGen.Store(0)
 	if s.dotLn != nil {
 		_ = s.dotLn.Close()
@@ -569,6 +631,19 @@ func (s *Server) closeDoTLocked() {
 		cancel()
 		s.dotServer = nil
 	}
+	// Round 42 extra binds close with the primary, always:
+	// a disabled/rebound transport must not keep answering
+	// on the secondary address behind the operator's back.
+	for _, ln := range s.dotExtraLns {
+		_ = ln.Close()
+	}
+	for _, srv := range s.dotExtraServers {
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+		_ = srv.ShutdownContext(ctx)
+		cancel()
+	}
+	s.dotExtraServers, s.dotExtraLns = nil, nil
+	s.dotExtraServing, s.dotExtraBindErrs = nil, nil
 }
 
 func (s *Server) EnsureTLSListeners() error {
@@ -602,6 +677,19 @@ func (s *Server) EnsureTLSListeners() error {
 		}
 		restartedDoH = s.dohServer != nil && s.dohIsServing()
 	}
+	// Round 42: a healthy primary with a missing extra bind
+	// (the secondary/public address was assigned after boot,
+	// or its bind failed transiently) retries the extra bind
+	// on the ensure tick, best-effort. A newly bound extra
+	// address can make the public hostname reachable, so it
+	// kicks a probe without invalidating the primary verdict.
+	extraBound := false
+	if s.dotWanted && s.dotPort > 0 && s.dotServer != nil && s.dotIsServing() {
+		extraBound = s.startExtraDoTLocked() || extraBound
+	}
+	if s.dohWanted && s.dohPort > 0 && s.dohServer != nil && s.dohIsServing() {
+		extraBound = s.startExtraDoHLocked() || extraBound
+	}
 	if restartedDoT || restartedDoH {
 		// Only the restarted transport loses its verdict; the
 		// healthy one's ready must not flap (round 27 audit).
@@ -612,6 +700,8 @@ func (s *Server) EnsureTLSListeners() error {
 			s.invalidateOneTransportProbe(true)
 		}
 		s.kickTransportProbe()
+	} else if extraBound {
+		s.kickTransportProbe()
 	}
 	return errors.Join(errs...)
 }
@@ -620,14 +710,30 @@ func (s *Server) EnsureTLSListeners() error {
 // here is a warning, not an error — the resolver still answers on 53 — so
 // Start discards the return; RebindTLS propagates it, because a rebind that
 // leaves the listener down must not read as success.
+//
+// Round 42: a wanted listener that does not bind is never
+// silent. A defer (no certificate config, or a certificate
+// that is not valid for certHostname) records dotDeferErr and
+// a bind failure records dotBindErr, both carried in the
+// structured listener status heartbeat; the two never mask
+// each other. Extra same-host addresses bind best-effort
+// after the primary attempt.
 func (s *Server) startDoT() error {
-	if s.tlsConfig == nil || !s.dotWanted || s.dotPort <= 0 {
+	if !s.dotWanted || s.dotPort <= 0 {
+		s.dotDeferErr = ""
+		return nil
+	}
+	if s.tlsConfig == nil {
+		s.dotDeferErr = fmt.Sprintf("DoT listener deferred: no TLS certificate config for hostname %q yet, so TCP %d is not bound; issue or install a valid certificate for this hostname", s.certHostname, s.dotPort)
+		log.Printf("[DNS] %s", s.dotDeferErr)
 		return nil
 	}
 	if !s.certBindableLocked() {
-		log.Printf("[DNS] DoT listener deferred: no valid certificate for %q yet (status %s)", s.certHostname, s.transportCertStatusLocked())
+		s.dotDeferErr = fmt.Sprintf("DoT listener deferred: no valid certificate for hostname %q yet (cert status %s), so TCP %d is not bound; issue or renew a certificate covering this hostname", s.certHostname, s.transportCertStatusLocked(), s.dotPort)
+		log.Printf("[DNS] %s", s.dotDeferErr)
 		return nil
 	}
+	s.dotDeferErr = ""
 	dotAddr := s.addr(s.dotPort)
 
 	// Its own copy of the TLS config, and this is not tidiness. http.Server
@@ -646,6 +752,10 @@ func (s *Server) startDoT() error {
 	if err != nil {
 		s.dotBindErr = fmt.Sprintf("DoT listener could not bind %s: %v (این پورت از بیرون وصل نمی‌شود؛ پورت را روی سرور آزاد کنید یا سرویس دیگری که آن را گرفته متوقف کنید)", dotAddr, err)
 		log.Printf("[DNS] Warning: could not bind DoT on %s: %v", dotAddr, err)
+		// The extra same-host binds are still attempted
+		// best-effort: the hostname record may point at the
+		// second address even while the primary is taken.
+		s.startExtraDoTLocked()
 		return fmt.Errorf("bind DoT %s: %w", dotAddr, err)
 	}
 	s.dotBindErr = ""
@@ -670,7 +780,71 @@ func (s *Server) startDoT() error {
 			log.Printf("[DNS] DoT listener stopped: %v", err)
 		}
 	}()
+	s.startExtraDoTLocked()
 	return nil
+}
+
+// startExtraDoTLocked binds DoT best-effort on every extra
+// same-host address not already serving (round 42). Caller
+// holds tlsMu and has proven the certificate bindable. It
+// reports whether a new extra listener came up. A failure is
+// recorded per address and logged once per change; it never
+// fails the primary listener (another instance may own that
+// address, or it may not be assigned yet).
+func (s *Server) startExtraDoTLocked() bool {
+	bound := false
+	for _, host := range s.extraTLSHostsLocked() {
+		addr := net.JoinHostPort(host, strconv.Itoa(s.dotPort))
+		if s.dotExtraServing[addr] {
+			continue
+		}
+		dotCfg := s.tlsConfig.Clone()
+		dotCfg.NextProtos = []string{alpnDoT}
+		applyDOTCertSource(dotCfg, s.dotCertSource)
+		ln, err := tls.Listen("tcp", addr, dotCfg)
+		if err != nil {
+			msg := fmt.Sprintf("DoT extra listener could not bind %s: %v (best-effort same-host address, primary DoT is unaffected)", addr, err)
+			if s.dotExtraBindErrs == nil {
+				s.dotExtraBindErrs = map[string]string{}
+			}
+			if s.dotExtraBindErrs[addr] != msg {
+				s.dotExtraBindErrs[addr] = msg
+				log.Printf("[DNS] Warning: %s", msg)
+			}
+			continue
+		}
+		delete(s.dotExtraBindErrs, addr)
+		srv := &dns.Server{
+			Listener:      netutil.LimitListener(ln, maxDoTConns),
+			Net:           "tcp-tls",
+			TLSConfig:     dotCfg,
+			Handler:       s.handler.ServeWithProto("DoT"),
+			IdleTimeout:   idle(dotIdleTimeout),
+			ReadTimeout:   streamReadTimeout,
+			WriteTimeout:  streamWriteTimeout,
+			MaxTCPQueries: -1,
+		}
+		if s.dotExtraServing == nil {
+			s.dotExtraServing = map[string]bool{}
+		}
+		actual := ln.Addr().String()
+		s.dotExtraServing[actual] = true
+		s.dotExtraServers = append(s.dotExtraServers, srv)
+		s.dotExtraLns = append(s.dotExtraLns, ln)
+		bound = true
+		go func() {
+			defer func() {
+				s.tlsMu.Lock()
+				delete(s.dotExtraServing, actual)
+				s.tlsMu.Unlock()
+			}()
+			log.Printf("[DNS] Starting extra DoT listener on %s (same-host address)", actual)
+			if err := srv.ActivateAndServe(); err != nil {
+				log.Printf("[DNS] Extra DoT listener %s stopped: %v", actual, err)
+			}
+		}()
+	}
+	return bound
 }
 
 // applyDOTCertSource points a cloned listener config at the dedicated DoH/DoT
@@ -729,39 +903,40 @@ func (s *Server) RebindTLS() error {
 // startHTTPS brings up the TLS dashboard, which is also where the DoH endpoint
 // lives. Optional in the same way DoT is; the error return follows the same
 // rule as startDoT's — Start discards it, RebindTLS propagates it.
+// Round 42: defer/bind reasons are recorded exactly like DoT,
+// and extra same-host addresses bind best-effort.
 func (s *Server) startHTTPS() error {
-	if s.tlsConfig == nil || s.webMux == nil || !s.dohWanted || s.dohPort <= 0 {
+	if !s.dohWanted || s.dohPort <= 0 {
+		s.dohDeferErr = ""
+		return nil
+	}
+	if s.tlsConfig == nil {
+		s.dohDeferErr = fmt.Sprintf("DoH listener deferred: no TLS certificate config for hostname %q yet, so TCP %d is not bound; issue or install a valid certificate for this hostname", s.certHostname, s.dohPort)
+		log.Printf("[DNS] %s", s.dohDeferErr)
+		return nil
+	}
+	if s.webMux == nil {
+		s.dohDeferErr = fmt.Sprintf("DoH listener deferred: no DoH handler is wired, so TCP %d is not bound", s.dohPort)
+		log.Printf("[DNS] %s", s.dohDeferErr)
 		return nil
 	}
 	if !s.certBindableLocked() {
-		log.Printf("[DNS] DoH listener deferred: no valid certificate for %q yet (status %s)", s.certHostname, s.transportCertStatusLocked())
+		s.dohDeferErr = fmt.Sprintf("DoH listener deferred: no valid certificate for hostname %q yet (cert status %s), so TCP %d is not bound; issue or renew a certificate covering this hostname", s.certHostname, s.transportCertStatusLocked(), s.dohPort)
+		log.Printf("[DNS] %s", s.dohDeferErr)
 		return nil
 	}
+	s.dohDeferErr = ""
 	dohAddr := s.addr(s.dohPort)
 
 	dohLn, err := net.Listen("tcp", dohAddr)
 	if err != nil {
 		s.dohBindErr = fmt.Sprintf("DoH listener could not bind %s: %v (این پورت از بیرون وصل نمی‌شود؛ پورت را روی سرور آزاد کنید یا سرویس دیگری که آن را گرفته متوقف کنید)", dohAddr, err)
 		log.Printf("[DNS] Warning: could not bind HTTPS/DoH on %s: %v", dohAddr, err)
+		s.startExtraDoHLocked()
 		return fmt.Errorf("bind HTTPS/DoH %s: %w", dohAddr, err)
 	}
 	s.dohBindErr = ""
-
-	dohCfg := s.tlsConfig.Clone()
-	dohCfg.NextProtos = []string{"h2", "http/1.1"}
-	applyDOTCertSource(dohCfg, s.dotCertSource)
-
-	s.dohServer = &http.Server{
-		Handler:           s.webMux,
-		TLSConfig:         dohCfg,
-		ReadHeaderTimeout: httpsHeaderTimeout,
-		// WriteTimeout must stay 0 here for the same reason it does on the
-		// plaintext server: the SSE query stream holds a response open for as
-		// long as the dashboard is watching, and a write deadline would sever it
-		// every minute.
-		WriteTimeout: 0,
-		IdleTimeout:  httpsIdleTimeout,
-	}
+	s.dohServer = s.newDoHServerLocked()
 	s.dohLn = dohLn
 	dohSrv := s.dohServer
 	gen := s.dohServeGen.Add(1)
@@ -773,7 +948,72 @@ func (s *Server) startHTTPS() error {
 			log.Printf("[DNS] HTTPS/DoH TLS server stopped: %v", err)
 		}
 	}()
+	s.startExtraDoHLocked()
 	return nil
+}
+
+// newDoHServerLocked builds one DoH http.Server with its own
+// TLS config clone. Caller holds tlsMu.
+func (s *Server) newDoHServerLocked() *http.Server {
+	dohCfg := s.tlsConfig.Clone()
+	dohCfg.NextProtos = []string{"h2", "http/1.1"}
+	applyDOTCertSource(dohCfg, s.dotCertSource)
+	return &http.Server{
+		Handler:           s.webMux,
+		TLSConfig:         dohCfg,
+		ReadHeaderTimeout: httpsHeaderTimeout,
+		// WriteTimeout must stay 0 here for the same reason it does on the
+		// plaintext server: the SSE query stream holds a response open for as
+		// long as the dashboard is watching, and a write deadline would sever it
+		// every minute.
+		WriteTimeout: 0,
+		IdleTimeout:  httpsIdleTimeout,
+	}
+}
+
+// startExtraDoHLocked is startExtraDoTLocked for DoH.
+func (s *Server) startExtraDoHLocked() bool {
+	bound := false
+	for _, host := range s.extraTLSHostsLocked() {
+		addr := net.JoinHostPort(host, strconv.Itoa(s.dohPort))
+		if s.dohExtraServing[addr] {
+			continue
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			msg := fmt.Sprintf("DoH extra listener could not bind %s: %v (best-effort same-host address, primary DoH is unaffected)", addr, err)
+			if s.dohExtraBindErrs == nil {
+				s.dohExtraBindErrs = map[string]string{}
+			}
+			if s.dohExtraBindErrs[addr] != msg {
+				s.dohExtraBindErrs[addr] = msg
+				log.Printf("[DNS] Warning: %s", msg)
+			}
+			continue
+		}
+		delete(s.dohExtraBindErrs, addr)
+		srv := s.newDoHServerLocked()
+		if s.dohExtraServing == nil {
+			s.dohExtraServing = map[string]bool{}
+		}
+		actual := ln.Addr().String()
+		s.dohExtraServing[actual] = true
+		s.dohExtraServers = append(s.dohExtraServers, srv)
+		s.dohExtraLns = append(s.dohExtraLns, ln)
+		bound = true
+		go func() {
+			defer func() {
+				s.tlsMu.Lock()
+				delete(s.dohExtraServing, actual)
+				s.tlsMu.Unlock()
+			}()
+			log.Printf("[DNS] Starting extra DoH listener on https://%s/dns-query (same-host address)", actual)
+			if err := srv.ServeTLS(netutil.LimitListener(ln, maxHTTPSConns), "", ""); err != nil && err != http.ErrServerClosed {
+				log.Printf("[DNS] Extra DoH listener %s stopped: %v", actual, err)
+			}
+		}()
+	}
+	return bound
 }
 
 // closeDoHLocked closes the DoH listener synchronously: http.Server
@@ -782,6 +1022,7 @@ func (s *Server) startHTTPS() error {
 // Caller holds tlsMu.
 func (s *Server) closeDoHLocked() {
 	s.dohBindErr = ""
+	s.dohDeferErr = ""
 	s.dohServingGen.Store(0)
 	if s.dohLn != nil {
 		_ = s.dohLn.Close()
@@ -791,6 +1032,14 @@ func (s *Server) closeDoHLocked() {
 		_ = s.dohServer.Close()
 		s.dohServer = nil
 	}
+	for _, ln := range s.dohExtraLns {
+		_ = ln.Close()
+	}
+	for _, srv := range s.dohExtraServers {
+		_ = srv.Close()
+	}
+	s.dohExtraServers, s.dohExtraLns = nil, nil
+	s.dohExtraServing, s.dohExtraBindErrs = nil, nil
 }
 
 // Running reports whether the plain-DNS listeners are up.
@@ -854,6 +1103,100 @@ func (s *Server) TransportBindError() string {
 		parts = append(parts, s.dohBindErr)
 	}
 	return strings.Join(parts, "; ")
+}
+
+// TransportListenerStatus is the structured per-listener
+// state the node heartbeat reports (round 42): the REAL bind
+// address(es) when serving, the certificate hostname/status,
+// and the defer reason and bind error side by side, so neither
+// an ACME certificate error nor a sibling transport can mask
+// why this listener refuses connections. State is one of
+// serving | deferred | bind_failed | disabled | stopped; a
+// wanted listener is never reported without a reason.
+type TransportListenerStatus struct {
+	Transport       string   `json:"transport"` // DoT | DoH
+	Wanted          bool     `json:"wanted"`
+	Serving         bool     `json:"serving"`
+	State           string   `json:"state"`
+	Port            int      `json:"port"`
+	BindAddress     string   `json:"bind_address,omitempty"`     // actual primary bind
+	BindAddresses   []string `json:"bind_addresses,omitempty"`   // actual primary + extra binds
+	IntendedAddress string   `json:"intended_address,omitempty"` // configured primary address
+	CertHostname    string   `json:"cert_hostname,omitempty"`
+	CertStatus      string   `json:"cert_status,omitempty"`
+	DeferReason     string   `json:"defer_reason,omitempty"`
+	BindError       string   `json:"bind_error,omitempty"`
+	ExtraBindErrors []string `json:"extra_bind_errors,omitempty"`
+}
+
+// TransportListenerStatuses snapshots both TLS listeners.
+func (s *Server) TransportListenerStatuses() []TransportListenerStatus {
+	s.tlsMu.Lock()
+	defer s.tlsMu.Unlock()
+	certStatus := s.transportCertStatusLocked()
+	build := func(transport string, wanted bool, port int,
+		ln net.Listener, serving bool, deferErr, bindErr string,
+		extraServing map[string]bool, extraErrs map[string]string) TransportListenerStatus {
+		st := TransportListenerStatus{
+			Transport: transport, Wanted: wanted && port > 0,
+			Serving: serving, Port: port,
+			CertHostname: s.certHostname, CertStatus: certStatus,
+			DeferReason: deferErr, BindError: bindErr,
+		}
+		if port > 0 {
+			st.IntendedAddress = s.addr(port)
+		}
+		if ln != nil {
+			st.BindAddress = ln.Addr().String()
+			st.BindAddresses = append(st.BindAddresses, st.BindAddress)
+		}
+		var extras []string
+		for addr, ok := range extraServing {
+			if ok {
+				extras = append(extras, addr)
+			}
+		}
+		sort.Strings(extras)
+		st.BindAddresses = append(st.BindAddresses, extras...)
+		var errAddrs []string
+		for addr := range extraErrs {
+			errAddrs = append(errAddrs, addr)
+		}
+		sort.Strings(errAddrs)
+		for _, addr := range errAddrs {
+			st.ExtraBindErrors = append(st.ExtraBindErrors, extraErrs[addr])
+		}
+		switch {
+		case !st.Wanted:
+			st.State = "disabled"
+			st.DeferReason, st.BindError = "", ""
+		case serving:
+			st.State = "serving"
+			st.DeferReason = ""
+		case bindErr != "":
+			st.State = "bind_failed"
+		case deferErr != "":
+			st.State = "deferred"
+		case !s.running:
+			st.State = "stopped"
+			st.DeferReason = fmt.Sprintf("%s listener is not bound: the DNS server is not running", transport)
+		default:
+			// Wanted, running, but no socket and no recorded
+			// reason (serve loop died between ticks): name it
+			// instead of reporting a silent not-running.
+			st.State = "deferred"
+			st.DeferReason = fmt.Sprintf("%s listener is not bound on %s (serve loop not running); the listener self-heal retries it", transport, st.IntendedAddress)
+		}
+		return st
+	}
+	return []TransportListenerStatus{
+		build("DoT", s.dotWanted, s.dotPort, s.dotLn,
+			s.dotServer != nil && s.dotIsServing(),
+			s.dotDeferErr, s.dotBindErr, s.dotExtraServing, s.dotExtraBindErrs),
+		build("DoH", s.dohWanted, s.dohPort, s.dohLn,
+			s.dohServer != nil && s.dohIsServing(),
+			s.dohDeferErr, s.dohBindErr, s.dohExtraServing, s.dohExtraBindErrs),
+	}
 }
 
 // SetTLSConfig installs (or replaces) the DoT/DoH certificate and
@@ -976,6 +1319,7 @@ func (s *Server) Stop() {
 	dotServer, dohServer := s.dotServer, s.dohServer
 	s.dotServer, s.dohServer = nil, nil
 	s.dotBindErr, s.dohBindErr = "", ""
+	s.dotDeferErr, s.dohDeferErr = "", ""
 	s.dotServingGen.Store(0)
 	s.dohServingGen.Store(0)
 	if s.dotLn != nil {
@@ -986,10 +1330,28 @@ func (s *Server) Stop() {
 		_ = s.dohLn.Close()
 		s.dohLn = nil
 	}
+	// Round 42 extra same-host TLS binds stop with the rest.
+	dotExtraServers, dohExtraServers := s.dotExtraServers, s.dohExtraServers
+	for _, ln := range s.dotExtraLns {
+		_ = ln.Close()
+	}
+	for _, ln := range s.dohExtraLns {
+		_ = ln.Close()
+	}
+	s.dotExtraServers, s.dotExtraLns = nil, nil
+	s.dohExtraServers, s.dohExtraLns = nil, nil
+	s.dotExtraServing, s.dotExtraBindErrs = nil, nil
+	s.dohExtraServing, s.dohExtraBindErrs = nil, nil
 	s.running = false
 	s.tlsMu.Unlock()
 	if dotServer != nil {
 		_ = dotServer.ShutdownContext(ctx)
+	}
+	for _, srv := range dotExtraServers {
+		_ = srv.ShutdownContext(ctx)
+	}
+	for _, srv := range dohExtraServers {
+		_ = srv.Close()
 	}
 	if dohServer != nil {
 		// Shutdown drains in-flight requests, which the SSE stream never

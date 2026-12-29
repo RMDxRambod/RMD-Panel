@@ -38,7 +38,12 @@ type firewallStatus struct {
 	// forever). OK follows the real opening; the warning is
 	// persisted and reported so the broken backend is never
 	// silent.
-	Warning   string   `json:"warning,omitempty"`
+	Warning string `json:"warning,omitempty"`
+	// Stale (round 42) is set by loadFirewallStatus when a
+	// persisted OK is too old (or for the wrong ports) to
+	// claim the firewall is open now. The helper never writes
+	// it; it is a read-side verdict only.
+	Stale     bool     `json:"stale,omitempty"`
 	Ports     []int    `json:"ports,omitempty"`
 	Backends  []string `json:"backends,omitempty"`
 	CheckedAt int64    `json:"checked_at"`
@@ -613,10 +618,27 @@ func nftAcceptUnrestricted(rule string, port int) bool {
 	return m != nil && nftPortSpecContains(m[1], port)
 }
 
+// firewallStatusFreshWindow bounds how long a persisted
+// helper OK may be reported as current (round 42). The helper
+// re-asserts every ~10 minutes while the node heartbeats, so
+// a status older than this means the helper is not running
+// (reboot/firewall reset, dead watcher) and the rules it
+// opened may no longer exist: reporting OK from the stale
+// file minted a false ready. A future stamp beyond clock-skew
+// tolerance is likewise not fresh forever.
+const firewallStatusFreshWindow = 30 * time.Minute
+
 // loadFirewallStatus reads the persisted outcome for heartbeat
 // reporting; a missing/corrupt file reads as unknown (not ok,
 // no error) so an old node never claims the firewall is open.
+// Round 42: a stale OK (too old, future-dated, or covering
+// different ports than currently desired) reads NOT ok with
+// the exact stale reason, never a silent OK.
 func (c *InstanceConfig) loadFirewallStatus() firewallStatus {
+	return c.loadFirewallStatusAt(time.Now())
+}
+
+func (c *InstanceConfig) loadFirewallStatusAt(now time.Time) firewallStatus {
 	raw, err := readStateFileBounded(c.firewallStatusPath(), 8192)
 	if err != nil {
 		return firewallStatus{}
@@ -625,7 +647,64 @@ func (c *InstanceConfig) loadFirewallStatus() firewallStatus {
 	if json.Unmarshal(raw, &st) != nil {
 		return firewallStatus{}
 	}
+	if !st.OK {
+		return st
+	}
+	stale := func(reason string) firewallStatus {
+		st.OK = false
+		st.Stale = true
+		st.Error = reason
+		return st
+	}
+	switch {
+	case st.CheckedAt <= 0:
+		return stale("وضعیت فایروال کهنه است (زمان بررسی ثبت نشده) و OK اعلام نمی‌شود؛ helper ریشه باید دوباره پورت‌های DoT/DoH را بررسی کند / firewall status is stale (no checked_at recorded) and is not reported OK; the root helper must re-check the DoT/DoH ports")
+	case st.CheckedAt > now.Unix()+300:
+		return stale(fmt.Sprintf("وضعیت فایروال کهنه/نامعتبر است (checked_at در آینده است: %d) و OK اعلام نمی‌شود؛ ساعت سرور و helper ریشه را بررسی کنید / firewall status is stale/invalid (checked_at %d is in the future) and is not reported OK; check the server clock and the root helper", st.CheckedAt, st.CheckedAt))
+	case now.Unix()-st.CheckedAt > int64(firewallStatusFreshWindow/time.Second):
+		return stale(fmt.Sprintf("وضعیت فایروال کهنه است (آخرین بررسی %d ثانیه پیش بوده) و OK اعلام نمی‌شود؛ ممکن است بعد از ری‌بوت/ریست فایروال قانون‌ها نباشند، helper ریشه باید دوباره اجرا شود / firewall status is stale (last checked %ds ago) and is not reported OK; after a reboot or firewall reset the rules may be gone and the root helper must run again", now.Unix()-st.CheckedAt, now.Unix()-st.CheckedAt))
+	}
+	// An OK for different ports than currently desired (port
+	// change, transport toggled on since) proves nothing about
+	// the ports customers need now.
+	ports, portsErr := c.transportPorts()
+	if portsErr != nil {
+		return stale(fmt.Sprintf("وضعیت فایروال قابل اعتماد نیست و OK اعلام نمی‌شود: %v / firewall status cannot be trusted and is not reported OK: %v", portsErr, portsErr))
+	}
+	covered := map[int]bool{}
+	for _, port := range st.Ports {
+		covered[port] = true
+	}
+	for _, port := range ports {
+		if !covered[port] {
+			return stale(fmt.Sprintf("وضعیت فایروال کهنه است: آخرین OK برای پورت‌های %s بوده ولی الان TCP %d لازم است و OK اعلام نمی‌شود؛ helper ریشه باید دوباره اجرا شود / firewall status is stale: the last OK covered ports %s but TCP %d is required now, so it is not reported OK; the root helper must run again", joinPorts(st.Ports), port, joinPorts(st.Ports), port))
+		}
+	}
 	return st
+}
+
+// requestFirewallHelper writes the root-helper request file
+// when the persisted desired state wants a transport open
+// (round 42). It never changes the desired state itself: a
+// missing desired file is the fresh-install default (both
+// on), a corrupt one or both-off writes nothing, so calling
+// it at boot or on an empty transports directive is safe and
+// cannot open ports an admin switched off. The daemon itself
+// is unprivileged and never touches firewall tools.
+func (a *Agent) requestFirewallHelper() bool {
+	if a == nil || a.cfg == nil || a.transportsDisabled || a.cfg.TransportsDisabled {
+		return false
+	}
+	ports, err := a.cfg.transportPorts()
+	if err != nil || len(ports) == 0 {
+		return false
+	}
+	if err := os.MkdirAll(a.cfg.DataDir, 0o700); err != nil {
+		return false
+	}
+	req, _ := json.Marshal(map[string]int64{
+		"requested_at": time.Now().Unix()})
+	return writeFileAtomic(a.cfg.firewallRequestPath(), req, 0o644) == nil
 }
 
 // persistTransportsDesired records the union desired state and,
@@ -657,9 +736,7 @@ func (a *Agent) persistTransportsDesired(dohOn, dotOn bool) {
 	}
 	if (dohOn || dotOn) &&
 		(changed || time.Since(a.firewallReqAt) > retryAfter) {
-		req, _ := json.Marshal(map[string]int64{
-			"requested_at": time.Now().Unix()})
-		if writeFileAtomic(a.cfg.firewallRequestPath(), req, 0o644) == nil {
+		if a.requestFirewallHelper() {
 			a.firewallReqAt = time.Now()
 		}
 	}

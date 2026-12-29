@@ -46,6 +46,10 @@ func r34StubLegs(t *testing.T, nodeErr, controlErr error) *[]probeCall {
 	oldDoT, oldDoH := getProbeDoT(), getProbeDoH()
 	setProbeLegs(fake, fake)
 	t.Cleanup(func() { setProbeLegs(oldDoT, oldDoH) })
+	// Round 42: public-record verification must not hit the
+	// live network in these tests; both providers failing
+	// keeps a fallback success inconclusive, as before.
+	stubPublicRecordFail(t)
 	return calls
 }
 

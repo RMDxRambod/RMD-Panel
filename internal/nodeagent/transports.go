@@ -343,7 +343,19 @@ func (a *Agent) applyTransportsLocked(t *RemoteTransports) {
 //   - The owner panel may change the hostname; if the owner
 //     connection no longer exists, another panel may take over.
 func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTransports) {
-	if t == nil || conn == nil {
+	if conn == nil {
+		return
+	}
+	if t == nil {
+		// Round 42: an empty transports directive (older panel,
+		// omitted block) must not skip the firewall helper
+		// request forever after a reboot. The request is
+		// written from the PERSISTED desired state only, so it
+		// cannot re-open a transport an admin switched off,
+		// and no want/error state is touched.
+		if time.Since(a.firewallReqAt) > time.Minute && a.requestFirewallHelper() {
+			a.firewallReqAt = time.Now()
+		}
 		return
 	}
 	if t.DoHEnabled != nil {
@@ -907,30 +919,29 @@ func (a *Agent) transportReportLocked() TransportReport {
 // status are the same truth in every panel; only the error
 // note is per panel (round 20).
 func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport {
-	errText := a.transportsErr
-	if conn != nil && conn.transportsErr != "" {
-		errText = conn.transportsErr
+	// Round 42: every current failure is reported at the same
+	// time. The old priority chain let whichever of
+	// transportsErr / TLSCertError / acmeCertErr was non-empty
+	// mask the listener bind/defer cause (and the probe and
+	// firewall errors behind it), so the panel named the wrong
+	// root reason. Parts are deduped (acmeCertErr often equals
+	// transportsErr verbatim) and joined; the structured
+	// Listeners field carries each cause separately regardless
+	// of the summary cap on the panel.
+	var parts []string
+	addPart := func(part string) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return
+		}
+		for _, seen := range parts {
+			if seen == part || strings.Contains(seen, part) {
+				return
+			}
+		}
+		parts = append(parts, part)
 	}
-	if errText == "" && a.cfg != nil && a.cfg.TLSCertError != "" &&
-		a.certNotAfter <= time.Now().Unix() {
-		// Round 31: the deferred manual-certificate reason
-		// survives heartbeat directives clearing transportsErr,
-		// until a valid (ACME) pair actually lands.
-		errText = a.cfg.TLSCertError
-	}
-	if errText == "" && a.acmeCertErr != "" {
-		// Round 35: the stored-pair defer reason survives the
-		// per-heartbeat transportsErr clearing in
-		// applyTransports, until a valid pair loads.
-		errText = a.acmeCertErr
-	}
-	if a.transportsDisabled || (a.cfg != nil && a.cfg.TransportsDisabled) {
-		// Round 35: name the real reason both listeners are
-		// unbound; a panel toggle cannot override the node's
-		// --disable-extra-ports install shape.
-		errText = "DoT/DoH روی این نود با --disable-extra-ports خاموش است و پورت‌های 853/8443 اصلاً bind نمی‌شوند؛ برای فعال‌شدن، نود را بدون این گزینه نصب/نصب مجدد کنید / DoT/DoH are disabled on this node by --disable-extra-ports and TCP 853/8443 are not bound at all; reinstall the node without that flag to enable them"
-	}
-	rep := TransportReport{Error: errText, CertExpiry: a.certNotAfter,
+	rep := TransportReport{CertExpiry: a.certNotAfter,
 		ACMEStatus: a.acmeStatus, Hostname: a.acmeDomain, Shared: a.multiPanel()}
 	// Desired union across panels; before the first panel
 	// directive the default is on (round 29 health gate).
@@ -938,24 +949,73 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 	if a.transportsKnown {
 		rep.DoHEnabled, rep.DoTEnabled = a.transportsDoH, a.transportsDoT
 	}
-	if a.transportsDisabled || (a.cfg != nil && a.cfg.TransportsDisabled) {
+	disabled := a.transportsDisabled || (a.cfg != nil && a.cfg.TransportsDisabled)
+	if disabled {
 		rep.DoHEnabled, rep.DoTEnabled = false, false
 	}
 	if a.dnsServer != nil {
 		rep.DoHRunning, rep.DoTRunning, rep.Available = a.dnsServer.TransportsState()
-		if rep.Error == "" {
-			// Round 36: a bind failure (port taken, permission)
-			// is the root reason a transport refuses; it used
-			// to live only in the node log while the panel
-			// showed a generic not-running.
-			rep.Error = a.dnsServer.TransportBindError()
+		for _, st := range a.dnsServer.TransportListenerStatuses() {
+			rep.Listeners = append(rep.Listeners, TransportListenerReport{
+				Transport: st.Transport, Wanted: st.Wanted,
+				Serving: st.Serving, State: st.State, Port: st.Port,
+				BindAddress: st.BindAddress, BindAddresses: st.BindAddresses,
+				IntendedAddress: st.IntendedAddress,
+				CertHostname:    st.CertHostname, CertStatus: st.CertStatus,
+				DeferReason: st.DeferReason, BindError: st.BindError,
+				ExtraBindErrors: st.ExtraBindErrors,
+			})
+			if !disabled {
+				addPart(st.BindError)
+				addPart(st.DeferReason)
+				for _, extraErr := range st.ExtraBindErrors {
+					addPart(extraErr)
+				}
+			}
 		}
 		probe := a.dnsServer.TransportProbeState()
 		rep.DoHProbeOK, rep.DoTProbeOK = probe.DoHOK, probe.DoTOK
 		rep.ProbeCheckedAt, rep.ProbeError = probe.CheckedAt, probe.Error
-		if probe.Error != "" && rep.Error == "" {
-			rep.Error = probe.Error
+	} else if !disabled {
+		// No DNS server yet: the listeners are deferred, and
+		// that is reported structured, never silent.
+		for _, l := range []struct {
+			name string
+			port int
+		}{{"DoT", StandardDoTPort}, {"DoH", StandardDoHPort}} {
+			reason := l.name + " listener deferred: the node DNS server has not started yet"
+			rep.Listeners = append(rep.Listeners, TransportListenerReport{
+				Transport: l.name, Wanted: true, State: "deferred",
+				Port: l.port, CertHostname: a.knownTransportDomain(),
+				DeferReason: reason,
+			})
+			addPart(reason)
 		}
+	}
+	// Certificate causes ride beside the bind/defer causes,
+	// never instead of them (round 42). The manual-pair reason
+	// (round 31) and the stored-pair reason (round 35) survive
+	// the per-heartbeat transportsErr clearing in
+	// applyTransports until a valid pair actually loads.
+	addPart(a.acmeCertErr)
+	if a.cfg != nil && a.certNotAfter <= time.Now().Unix() {
+		addPart(a.cfg.TLSCertError)
+	}
+	if conn != nil {
+		addPart(conn.transportsErr)
+	}
+	addPart(a.transportsErr)
+	if disabled {
+		// Round 35: name the real reason both listeners are
+		// unbound; a panel toggle cannot override the node's
+		// --disable-extra-ports install shape.
+		parts = []string{"DoT/DoH روی این نود با --disable-extra-ports خاموش است و پورت‌های 853/8443 اصلاً bind نمی‌شوند؛ برای فعال‌شدن، نود را بدون این گزینه نصب/نصب مجدد کنید / DoT/DoH are disabled on this node by --disable-extra-ports and TCP 853/8443 are not bound at all; reinstall the node without that flag to enable them"}
+	} else if (rep.DoTEnabled && !rep.DoTProbeOK) ||
+		(rep.DoHEnabled && !rep.DoHProbeOK) {
+		// A probe note on a fully probe-healthy node is not an
+		// error summary; a failing wanted transport's probe
+		// diagnosis rides beside the other causes.
+		addPart(rep.ProbeError)
 	}
 	if a.cfg != nil {
 		fw := a.cfg.loadFirewallStatus()
@@ -973,10 +1033,19 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 				a.dnsServer.KickTransportProbe()
 			}
 		}
-		if fw.Error != "" && rep.Error == "" {
-			rep.Error = fw.Error
+		if !disabled {
+			addPart(fw.Error)
+			// Round 42: a stale/failed firewall status
+			// re-asks the root helper (throttled), even when
+			// no transports directive arrives to do it.
+			if !fw.OK && (rep.DoHEnabled || rep.DoTEnabled) &&
+				time.Since(a.firewallReqAt) > time.Minute &&
+				a.requestFirewallHelper() {
+				a.firewallReqAt = time.Now()
+			}
 		}
 	}
+	rep.Error = strings.Join(parts, "; ")
 	// Ready only with a valid, unexpired certificate: an expired
 	// pair still bound to a socket is not ready.
 	if a.certNotAfter <= time.Now().Unix() {

@@ -148,7 +148,10 @@ class DbRound20Test(unittest.TestCase):
                     getattr(_ds.DnsSalesTest, name).__get__(self))
         _ds.DnsSalesTest.setUp(self)
 
-    def test_registered_ip_conflict_same_node_only(self):
+    def test_registered_ip_conflict_same_gateway_only(self):
+        # Round 42 supersedes the round-20 same-logical-node
+        # scope: node1 belongs to gw1, so gw1 is the scope and
+        # another gateway does not conflict.
         conn = self.conn()
         uid, node_id = "u-r20", "node1"
         conn.execute(
@@ -159,14 +162,14 @@ class DbRound20Test(unittest.TestCase):
         conn.commit()
         self.assertEqual(
             panel.registered_ip_conflict(
-                conn, node_id, ["203.0.113.9"],
+                conn, "gw1", ["203.0.113.9"],
                 exclude_user_id="someone-else"),
             "203.0.113.9")
         self.assertIsNone(panel.registered_ip_conflict(
-            conn, node_id, ["203.0.113.9"],
+            conn, "gw1", ["203.0.113.9"],
             exclude_user_id=uid))
         self.assertIsNone(panel.registered_ip_conflict(
-            conn, "other-node", ["203.0.113.9"]))
+            conn, "other-gateway", ["203.0.113.9"]))
         conn.close()
 
     def test_delivery_claim_single_winner_and_release(self):

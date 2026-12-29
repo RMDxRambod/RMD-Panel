@@ -386,8 +386,14 @@ type Gateway struct {
 	ExternalDoTFailStreak int    `json:"external_dot_fail_streak,omitempty"`
 	FirewallOK            bool   `json:"firewall_ok,omitempty"`
 	FirewallError         string `json:"firewall_error,omitempty"`
-	DoHPort               int    `json:"doh_port,omitempty"`
-	DoTPort               int    `json:"dot_port,omitempty"`
+	// TransportListenersJSON is the node's structured DoT/DoH
+	// listener state from its last heartbeat (round 42): real
+	// bind address(es), cert hostname/status, defer reason and
+	// bind error per transport. Admin diagnosis only; cleared
+	// from non-admin gateway views.
+	TransportListenersJSON string `json:"transport_listeners_json,omitempty"`
+	DoHPort                int    `json:"doh_port,omitempty"`
+	DoTPort                int    `json:"dot_port,omitempty"`
 	// RecentQueriesJSON is the node's last heartbeat query-log batch
 	// (admin-only display; never sent to resellers or buyers).
 	RecentQueriesJSON string `json:"recent_queries_json,omitempty"`

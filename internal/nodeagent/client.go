@@ -193,6 +193,29 @@ type TransportReport struct {
 	// panel shows the exact failure instead of a false ready.
 	FirewallOK    bool   `json:"firewall_ok"`
 	FirewallError string `json:"firewall_error,omitempty"`
+	// Round 42 structured per-listener state: real bind
+	// address(es), certificate hostname/status, defer reason
+	// and bind error side by side for DoT and DoH, so an ACME
+	// certificate error can never mask a bind/defer cause.
+	Listeners []TransportListenerReport `json:"listeners,omitempty"`
+}
+
+// TransportListenerReport mirrors dns.TransportListenerStatus
+// on the heartbeat wire.
+type TransportListenerReport struct {
+	Transport       string   `json:"transport"`
+	Wanted          bool     `json:"wanted"`
+	Serving         bool     `json:"serving"`
+	State           string   `json:"state"`
+	Port            int      `json:"port"`
+	BindAddress     string   `json:"bind_address,omitempty"`
+	BindAddresses   []string `json:"bind_addresses,omitempty"`
+	IntendedAddress string   `json:"intended_address,omitempty"`
+	CertHostname    string   `json:"cert_hostname,omitempty"`
+	CertStatus      string   `json:"cert_status,omitempty"`
+	DeferReason     string   `json:"defer_reason,omitempty"`
+	BindError       string   `json:"bind_error,omitempty"`
+	ExtraBindErrors []string `json:"extra_bind_errors,omitempty"`
 }
 
 type HealthReport struct {

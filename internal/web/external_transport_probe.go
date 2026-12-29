@@ -208,6 +208,11 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 	// (recordGatewayReport folded them in), so a fresh
 	// heartbeat report is a fallback source too.
 	fallbackIP := externalProbeFallbackIP(g)
+	// Round 42: the full proven-IP set of this gateway, for
+	// public A/AAAA record verification when the split-horizon
+	// fallback leg succeeds. Secondary DNS delivery stays
+	// empty whatever this set contains.
+	provenIPs := externalProbeProvenIPs(g)
 	go func(id, host string, dotPort, dohPort int) {
 		defer func() {
 			externalProbeMu.Lock()
@@ -216,7 +221,7 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		probe := coredns.ProbeTransportsExternalWithFallback(ctx, host, dotPort, dohPort, fallbackIP)
+		probe := coredns.ProbeTransportsExternalWithFallbackIPs(ctx, host, dotPort, dohPort, fallbackIP, provenIPs)
 		gatewayMu.Lock()
 		defer gatewayMu.Unlock()
 		cur, err := ws.db.GetGateway(id)
@@ -231,7 +236,8 @@ func (ws *WebServer) maybeExternalTransportProbe(g *database.Gateway) {
 		curDoT, curDoH := externalProbePorts(cur)
 		if curDoH != dohPort || curDoT != dotPort ||
 			cur.CertNotAfter != g.CertNotAfter ||
-			!externalProbeFallbackStillProven(cur, fallbackIP) {
+			!externalProbeFallbackStillProven(cur, fallbackIP) ||
+			!externalProbeProvenStillProven(cur, provenIPs) {
 			// Fallback IP included (rounds 31/34): the verdict
 			// may have been probed at that verified IP when the
 			// panel resolver answered split-horizon. The guard
@@ -293,6 +299,43 @@ func externalProbeFallbackIP(g *database.Gateway) string {
 		}
 	}
 	return ""
+}
+
+// externalProbeProvenIPs is every proven public address of
+// this gateway, deduped in fallback priority order (round 42):
+// the set the public A/AAAA record may legitimately contain.
+// Guide/typed values are never included (see
+// gatewayProvenProbeIPs).
+func externalProbeProvenIPs(g *database.Gateway) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, cand := range gatewayProvenProbeIPs(g) {
+		parsed := net.ParseIP(strings.TrimSpace(cand))
+		if parsed == nil || !coredns.IsPublicProbeIP(parsed) {
+			continue
+		}
+		ip := parsed.String()
+		if seen[ip] {
+			continue
+		}
+		seen[ip] = true
+		out = append(out, ip)
+	}
+	return out
+}
+
+// externalProbeProvenStillProven is the round-42 verdict-write
+// guard for the proven set: an ok verdict may rest on the
+// public record being a subset of these addresses, so if any
+// of them stopped being proven mid-probe (the gateway moved)
+// the verdict is stale and must not land.
+func externalProbeProvenStillProven(g *database.Gateway, provenIPs []string) bool {
+	for _, ip := range provenIPs {
+		if !externalProbeFallbackStillProven(g, ip) {
+			return false
+		}
+	}
+	return true
 }
 
 // externalProbeFallbackStillProven is the verdict-write guard

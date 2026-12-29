@@ -483,6 +483,7 @@ func (ws *WebServer) viewGatewayForRoleNodes(g *database.Gateway, now int64, rol
 	if role != roleAdmin {
 		v.RecentQueries = nil
 		v.RecentQueriesJSON = ""
+		v.TransportListenersJSON = ""
 		v.StatsJSON = ""
 		v.PublicKey, v.KeyFingerprint, v.InstanceID = "", "", ""
 		v.UpdateURL, v.UpdateSHA256, v.ACMEEmail = "", "", ""
@@ -1023,6 +1024,24 @@ func downloadEnabledFor(c *database.Client) bool {
 
 // --- join / heartbeat ------------------------------------------------------------
 
+// nodeTransportListener is one DoT/DoH listener's structured
+// heartbeat state (round 42).
+type nodeTransportListener struct {
+	Transport       string   `json:"transport"`
+	Wanted          bool     `json:"wanted"`
+	Serving         bool     `json:"serving"`
+	State           string   `json:"state"`
+	Port            int      `json:"port"`
+	BindAddress     string   `json:"bind_address,omitempty"`
+	BindAddresses   []string `json:"bind_addresses,omitempty"`
+	IntendedAddress string   `json:"intended_address,omitempty"`
+	CertHostname    string   `json:"cert_hostname,omitempty"`
+	CertStatus      string   `json:"cert_status,omitempty"`
+	DeferReason     string   `json:"defer_reason,omitempty"`
+	BindError       string   `json:"bind_error,omitempty"`
+	ExtraBindErrors []string `json:"extra_bind_errors,omitempty"`
+}
+
 type nodeReport struct {
 	JoinCode   string `json:"join_code"`
 	InstanceID string `json:"instance_id"`
@@ -1107,6 +1126,8 @@ type nodeReport struct {
 		ProbeError     string `json:"probe_error"`
 		FirewallOK     bool   `json:"firewall_ok"`
 		FirewallError  string `json:"firewall_error"`
+		// Round 42 structured per-listener state.
+		Listeners []nodeTransportListener `json:"listeners"`
 	} `json:"transports"`
 }
 
@@ -1157,6 +1178,36 @@ func sanitizeNodeReport(rep *nodeReport) {
 	rep.PublicKey = capNodeString(rep.PublicKey, 512)
 	rep.Health.LastError = capNodeString(rep.Health.LastError, nodeReportErrorCap)
 	rep.Transports.Error = capNodeString(rep.Transports.Error, nodeReportErrorCap)
+	rep.Transports.ProbeError = capNodeString(rep.Transports.ProbeError, nodeReportErrorCap)
+	rep.Transports.FirewallError = capNodeString(rep.Transports.FirewallError, nodeReportErrorCap)
+	// Round 42: at most the two real transports, every string
+	// capped, address/error lists bounded.
+	if len(rep.Transports.Listeners) > 4 {
+		rep.Transports.Listeners = rep.Transports.Listeners[:4]
+	}
+	for i := range rep.Transports.Listeners {
+		l := &rep.Transports.Listeners[i]
+		l.Transport = capNodeString(l.Transport, 16)
+		l.State = capNodeString(l.State, 32)
+		l.BindAddress = capNodeString(l.BindAddress, 64)
+		l.IntendedAddress = capNodeString(l.IntendedAddress, 64)
+		l.CertHostname = capNodeString(l.CertHostname, nodeReportStringCap)
+		l.CertStatus = capNodeString(l.CertStatus, 32)
+		l.DeferReason = capNodeString(l.DeferReason, nodeReportErrorCap)
+		l.BindError = capNodeString(l.BindError, nodeReportErrorCap)
+		if len(l.BindAddresses) > 8 {
+			l.BindAddresses = l.BindAddresses[:8]
+		}
+		for j := range l.BindAddresses {
+			l.BindAddresses[j] = capNodeString(l.BindAddresses[j], 64)
+		}
+		if len(l.ExtraBindErrors) > 8 {
+			l.ExtraBindErrors = l.ExtraBindErrors[:8]
+		}
+		for j := range l.ExtraBindErrors {
+			l.ExtraBindErrors[j] = capNodeString(l.ExtraBindErrors[j], nodeReportErrorCap)
+		}
+	}
 	if len(rep.Ports) > 16 {
 		ports := make(map[string]int, 16)
 		for k, v := range rep.Ports {
@@ -1442,6 +1493,16 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	g.ProbeError = capNodeString(rep.Transports.ProbeError, nodeReportErrorCap)
 	g.FirewallOK = rep.Transports.FirewallOK
 	g.FirewallError = capNodeString(rep.Transports.FirewallError, nodeReportErrorCap)
+	// Round 42: structured listener state, stored verbatim
+	// (sanitized above). An older node omitting it clears the
+	// field rather than leaving a stale bind address behind.
+	if len(rep.Transports.Listeners) > 0 {
+		if raw, err := json.Marshal(rep.Transports.Listeners); err == nil {
+			g.TransportListenersJSON = string(raw)
+		}
+	} else {
+		g.TransportListenersJSON = ""
+	}
 	if p := rep.Ports["doh"]; p >= 1 && p <= 65535 {
 		g.DoHPort = p
 	}

@@ -548,7 +548,7 @@ class ClaimPanelTest(unittest.TestCase):
         calls = []
 
         def fake_probe(host, doh_port, dot_port,
-                       override_url="", fallback_ip=""):
+                       override_url="", fallback_ip="", proven_ips=None):
             calls.append((host, doh_port, dot_port))
             return {"dot_ok": True, "doh_ok": True,
                     "dot_error": "", "doh_error": "",
