@@ -23573,7 +23573,7 @@ def fetch_panel_update(opener=None, error_out=None):
                     bits[-1].lstrip("*") == PANEL_ZIP_ASSET and \
                     re.fullmatch(r"[0-9a-fA-F]{64}", bits[0]):
                 sha = bits[0].lower()
-        if re.fullmatch(r"\d+\.\d+\.\d+", version) and sha:
+        if re.fullmatch(r"\d+\.\d+\.\d+", version):
             return {"version": version,
                     "current": PANEL_VERSION,
                     "available": _version_tuple(version) >
@@ -23602,6 +23602,17 @@ def fetch_panel_update(opener=None, error_out=None):
                   for a in release.get("assets") or []
                   if isinstance(a, dict)}
         version = str(release.get("tag_name") or "").lstrip("v")
+        _vurl = assets.get("panel-version.json") or ""
+        if _safe_update_url(_vurl):
+            try:
+                _vinfo = json.loads(_fetch_update_bytes(
+                    _vurl, 64 * 1024,
+                    opener=opener).decode("utf-8"))
+                _v = str(_vinfo.get("version") or "").strip()
+                if re.fullmatch(r"\d+\.\d+\.\d+", _v):
+                    version = _v
+            except Exception:
+                pass
         zip_url = assets.get(PANEL_ZIP_ASSET) or ""
         sums_url = assets.get("SHA256SUMS.txt") or ""
         sha = ""
@@ -39609,11 +39620,7 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         out[prefix + "_error"] = (
             "external %s %s:%d%s: %s"
             % (label, host, port, _via(leg_key), exc))
-        # Round 50 (Go parity): definite refused drops ready
-        # at once, no hysteresis hold.
-        out[prefix + "_network"] = (
-            _is_network_failure(exc)
-            and not _is_connection_refused(exc))
+        out[prefix + "_network"] = _is_network_failure(exc)
         note = _leg(leg_key)["note"]
         if note and note not in out[prefix + "_error"]:
             out[prefix + "_error"] += " (%s)" % note
