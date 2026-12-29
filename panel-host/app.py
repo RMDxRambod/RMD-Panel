@@ -22367,7 +22367,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.0.97"
+PANEL_VERSION = "1.0.98"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -37907,16 +37907,31 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     # hostname), so this panel's split-horizon resolver is not
     # involved and no DNS answer can redirect the dial. The
     # public record's own addresses are never dialled.
-    # Round 44: three fixed providers, 2-of-3 quorum, asked
+    # Round 44: fixed providers, 2-provider quorum, asked
     # in parallel. Live on the shared host one provider path
     # (or the sequential shared deadline) kept failing, so
     # the round-42/43 rescue never landed and a healthy node
     # stayed not-ready forever. One provider alone still
     # never mints a verdict.
+    # Round 45: five providers. The first three are dialled
+    # at the famous public-resolver addresses shared hosts
+    # commonly filter by IP (1.1.1.1 / 8.8.8.8 / 9.9.9.9),
+    # so on the live panel every rescue lookup could fail
+    # while ordinary HTTPS egress worked. AdGuard
+    # (unfiltered) and OpenDNS add fixed providers whose
+    # endpoint addresses are not those three, and each
+    # provider is also tried at its own hostname's vetted
+    # public addresses (TLS still authenticates the fixed
+    # provider hostname, so a split/rebinding resolver
+    # cannot substitute another service).
     _public_record_providers = (
         ("cloudflare-dns.com", ("1.1.1.1", "1.0.0.1")),
         ("dns.google", ("8.8.8.8", "8.8.4.4")),
         ("dns.quad9.net", ("9.9.9.9", "149.112.112.112")),
+        ("unfiltered.adguard-dns.com",
+         ("94.140.14.140", "94.140.14.141")),
+        ("doh.opendns.com",
+         ("208.67.222.222", "208.67.220.220")),
     )
     _host_clean = str(host or "").strip().lower().rstrip(".")
 
@@ -37976,8 +37991,33 @@ def _external_transport_probe(host, doh_port, dot_port=853,
             bytes([len(label)]) + label.encode("ascii")
             for label in _host_clean.split(".")) + b"\x00"
         wire += _struct.pack("!HH", qtype, 1)
-        errors = []
+        # Round 45: candidate dial addresses are this fixed
+        # provider hostname's own vetted public addresses
+        # first (cloudflare-dns.com resolves to ordinary
+        # Cloudflare anycast, not only 1.1.1.1), then the
+        # pinned anycast addresses. Every candidate is
+        # public-vetted and TLS verifies the provider
+        # hostname, so the panel resolver can at worst make
+        # this provider lookup fail -- it cannot redirect
+        # the query to another service or an internal host.
+        candidates = []
+        try:
+            for resolved in _resolve(
+                    provider_host, deadline,
+                    leg_key="public-record-" + provider_host):
+                vetted = _is_public_probe_ip(resolved)
+                if vetted and vetted not in candidates \
+                        and len(candidates) < 2:
+                    # Cap resolved candidates so the pinned
+                    # addresses always keep their slots.
+                    candidates.append(vetted)
+        except Exception:
+            pass
         for pinned in pinned_ips:
+            if pinned not in candidates:
+                candidates.append(pinned)
+        errors = []
+        for pinned in candidates[:4]:
             watchdog = {"fired": False}
             raw = None
             conn = None
@@ -38234,11 +38274,13 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                 continue
             _key = (bool(_a["nxdomain"]), tuple(_a["ips"]))
             _groups.setdefault(_key, []).append(_a)
-        _quorum = None
-        for _key, _members in _groups.items():
-            if len(_members) >= 2:
-                _quorum = _key
-                break
+        _quorums = [_key for _key, _members in _groups.items()
+                    if len(_members) >= 2]
+        # Round 45: a tied quorum (2 providers on the old
+        # record, 2 on the new, during propagation) is
+        # inconclusive, never an order-dependent definite
+        # verdict.
+        _quorum = _quorums[0] if len(_quorums) == 1 else None
         if _quorum is not None and _quorum[0]:
             return ("wrong",
                     "public record for %s is NXDOMAIN at at "
@@ -38254,7 +38296,7 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         if _quorum is None:
             return ("inconclusive",
                     "public A/AAAA record for %s could not be "
-                    "verified by a 2-of-3 provider quorum "
+                    "verified by a two-provider quorum "
                     "(%s), so external "
                     "verification stays inconclusive / از این "
                     "پنل قابل راستی‌آزمایی نیست and no "
@@ -38269,16 +38311,19 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         unproven = [ip for ip in record if ip not in proven_set]
         extra_aaaa = [ip for ip in unproven if ":" in ip]
         if record and not unproven:
+            _record_only = (
+                "public A/AAAA record for %s verified via "
+                "at least two fixed DoH providers on 443 "
+                "(%s), exactly a subset of this gateway's "
+                "proven IP(s) %s with no extra AAAA"
+                % (_host_clean, detail, proven_text))
             return ("ok",
-                    "public A/AAAA record for %s verified via "
-                    "at least two fixed DoH providers on 443 "
-                    "(%s), exactly a subset of this gateway's "
-                    "proven IP(s) %s with no extra AAAA, and "
-                    "the direct proven-IP leg with SNI %s "
-                    "succeeded, so this transport is externally "
-                    "verified. Secondary DNS stays empty"
-                    % (_host_clean, detail, proven_text,
-                       _host_clean))
+                    _record_only + ", and the direct "
+                    "proven-IP leg with SNI %s succeeded, so "
+                    "this transport is externally verified. "
+                    "Secondary DNS stays empty" % _host_clean,
+                    _record_only + ". Secondary DNS stays "
+                    "empty")
         if not record:
             return ("wrong",
                     "public record for %s has no A/AAAA address "
@@ -38346,7 +38391,10 @@ def _external_transport_probe(host, doh_port, dot_port=853,
         # never a claimed outside dial. A proven-wrong record
         # is definite not-ready either way; an unverifiable
         # record leaves the leg inconclusive and not ready.
-        _state, _message = _verify_public_record()
+        _verdict = _verify_public_record()
+        _state, _message = _verdict[0], _verdict[1]
+        _record_detail = _verdict[2] if len(_verdict) > 2 \
+            else _message
         for _prefix in _fallback_success_legs:
             if _state == "ok":
                 out[_prefix + "_ok"] = True
@@ -38375,7 +38423,7 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                     "the node's fresh internal probe plus "
                     "the verified public record, not on a "
                     "successful outside dial from this panel: "
-                    + _message)
+                    + _record_detail)
             elif _state == "wrong":
                 out[_prefix + "_ok"] = False
                 out[_prefix + "_inconclusive"] = False

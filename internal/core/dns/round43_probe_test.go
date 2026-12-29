@@ -138,7 +138,7 @@ func TestRound43InconclusiveUnverifiableRecordStaysPlainInconclusive(t *testing.
 		!p.DoTNetworkFailure || !p.DoHNetworkFailure {
 		t.Fatalf("unverifiable record must stay plain inconclusive: %+v", p)
 	}
-	if !strings.Contains(p.Error, "2-of-3 provider quorum") {
+	if !strings.Contains(p.Error, "two-provider quorum") {
 		t.Fatalf("record diagnosis missing: %q", p.Error)
 	}
 }

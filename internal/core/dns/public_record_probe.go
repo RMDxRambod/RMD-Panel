@@ -54,14 +54,26 @@ type publicRecordProvider struct {
 	ips  []string // pinned anycast addresses, dialled on 443
 }
 
-// Round 44: three fixed providers with a 2-of-3 quorum. One
+// Round 44: fixed providers with a two-provider quorum. One
 // provider path failing on a shared host (filtered egress,
 // propagation) must not veto two agreeing providers forever;
 // one provider alone still never mints a verdict.
+// Round 45: five providers. The first three are dialled at
+// the famous public-resolver addresses shared hosts commonly
+// filter by IP (1.1.1.1 / 8.8.8.8 / 9.9.9.9), so every rescue
+// lookup could fail while ordinary HTTPS egress worked.
+// AdGuard (unfiltered) and OpenDNS add fixed providers whose
+// endpoint addresses are not those three, and each provider
+// is also tried at its own hostname's vetted public
+// addresses (TLS still authenticates the fixed provider
+// hostname, so a split/rebinding resolver cannot substitute
+// another service).
 var publicRecordProviders = []publicRecordProvider{
 	{host: "cloudflare-dns.com", ips: []string{"1.1.1.1", "1.0.0.1"}},
 	{host: "dns.google", ips: []string{"8.8.8.8", "8.8.4.4"}},
 	{host: "dns.quad9.net", ips: []string{"9.9.9.9", "149.112.112.112"}},
+	{host: "unfiltered.adguard-dns.com", ips: []string{"94.140.14.140", "94.140.14.141"}},
+	{host: "doh.opendns.com", ips: []string{"208.67.222.222", "208.67.220.220"}},
 }
 
 type publicRecordState int
@@ -200,13 +212,21 @@ func verifyPublicRecord(ctx context.Context, host string, provenIPs []string) pu
 		key := quorumKey{a.nxdomain, strings.Join(a.ips, ",")}
 		groups[key] = append(groups[key], a)
 	}
+	// Round 45: a tied quorum (2 providers on the old
+	// record, 2 on the new, during propagation) is
+	// inconclusive, never a map-order-dependent definite
+	// verdict.
 	var quorum *publicRecordAnswer
+	quorums := 0
 	for _, members := range groups {
 		if len(members) >= 2 {
+			quorums++
 			m := members[0]
 			quorum = &m
-			break
 		}
+	}
+	if quorums != 1 {
+		quorum = nil
 	}
 	if quorum != nil && quorum.nxdomain {
 		return publicRecordVerdict{state: publicRecordWrong,
@@ -214,7 +234,7 @@ func verifyPublicRecord(ctx context.Context, host string, provenIPs []string) pu
 	}
 	if quorum == nil {
 		return publicRecordVerdict{state: publicRecordInconclusive,
-			msg: fmt.Sprintf("public A/AAAA record for %s could not be verified by a 2-of-3 provider quorum (%s), so external verification stays inconclusive / از این پنل قابل راستی‌آزمایی نیست and no public-record address was dialled. Next step: check the public A/AAAA record for %s points only at this gateway (%s) and test from outside this host", host, detail, host, provenText)}
+			msg: fmt.Sprintf("public A/AAAA record for %s could not be verified by a two-provider quorum (%s), so external verification stays inconclusive / از این پنل قابل راستی‌آزمایی نیست and no public-record address was dialled. Next step: check the public A/AAAA record for %s points only at this gateway (%s) and test from outside this host", host, detail, host, provenText)}
 	}
 	record := quorum.ips
 	var unproven, extraAAAA []string
@@ -297,7 +317,7 @@ func queryPublicRecordType(ctx context.Context, provider publicRecordProvider, h
 		return nil, false, err
 	}
 	var lastErr error
-	for _, pinned := range provider.ips {
+	for _, pinned := range publicRecordCandidates(ctx, provider) {
 		ips, nx, err := queryPublicRecordAt(ctx, provider.host, pinned, req, raw)
 		if err == nil {
 			return ips, nx, nil
@@ -308,6 +328,41 @@ func queryPublicRecordType(ctx context.Context, provider publicRecordProvider, h
 		}
 	}
 	return nil, false, lastErr
+}
+
+// publicRecordCandidates is the dial list for one fixed
+// provider: its own hostname's vetted public addresses first
+// (cloudflare-dns.com resolves to ordinary Cloudflare
+// anycast, not only 1.1.1.1), then the pinned anycast
+// addresses. Every candidate is public-vetted and TLS
+// verifies the provider hostname, so the panel resolver can
+// at worst make this provider lookup fail -- it cannot
+// redirect the query to another service or an internal host.
+func publicRecordCandidates(ctx context.Context, provider publicRecordProvider) []string {
+	var candidates []string
+	seen := map[string]bool{}
+	add := func(ip string) {
+		if ip != "" && !seen[ip] && len(candidates) < 4 {
+			seen[ip] = true
+			candidates = append(candidates, ip)
+		}
+	}
+	if addrs, err := net.DefaultResolver.LookupIPAddr(ctx, provider.host); err == nil {
+		for _, addr := range addrs {
+			// Cap resolved candidates so the pinned
+			// addresses always keep their slots.
+			if len(candidates) >= 2 {
+				break
+			}
+			if addr.IP != nil && isPublicProbeIP(addr.IP) {
+				add(canonicalProbeIP(addr.IP.String()))
+			}
+		}
+	}
+	for _, pinned := range provider.ips {
+		add(pinned)
+	}
+	return candidates
 }
 
 func queryPublicRecordAt(ctx context.Context, providerHost, pinnedIP string, req *dns.Msg, raw []byte) ([]string, bool, error) {

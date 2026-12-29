@@ -55,7 +55,9 @@ INTERNAL_IP = "10.10.34.35"
 WRONG_IP = "45.33.32.156"
 WRONG6 = "2606:4700:4700::1111"
 PINNED = ("1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4",
-          "9.9.9.9", "149.112.112.112")
+          "9.9.9.9", "149.112.112.112",
+          "94.140.14.140", "94.140.14.141",
+          "208.67.222.222", "208.67.220.220")
 
 
 def _wire_name(name):
@@ -87,14 +89,17 @@ class ProbeHarness:
     """
 
     def __init__(self, providers=None, failures=None,
-                 resolve_host=None):
+                 resolve_host=None, provider_resolve=None):
         correct = {"A": [NODE_IP], "AAAA": []}
         self.providers = providers or {
             "cloudflare-dns.com": dict(correct),
             "dns.google": dict(correct),
-            "dns.quad9.net": dict(correct)}
+            "dns.quad9.net": dict(correct),
+            "unfiltered.adguard-dns.com": dict(correct),
+            "doh.opendns.com": dict(correct)}
         self.failures = failures or {}
         self.resolve_host = resolve_host or (INTERNAL_IP,)
+        self.provider_resolve = provider_resolve or {}
         self.calls = []
         self.snis = []
         self.requests = []  # (host, path, headers)
@@ -150,6 +155,11 @@ class ProbeHarness:
                 HOSTNAME: harness.resolve_host,
                 "dns.google": ("8.8.4.4",),
                 "cloudflare-dns.com": ("1.1.1.1",),
+                "dns.quad9.net": ("9.9.9.9",),
+                "unfiltered.adguard-dns.com":
+                    ("94.140.14.140",),
+                "doh.opendns.com": ("208.67.222.222",),
+                **harness.provider_resolve,
             }[name]
             return [(socket.AF_INET6 if ":" in ip
                      else socket.AF_INET,
@@ -312,7 +322,11 @@ class PublicRecordProbeTest(unittest.TestCase):
             [("cloudflare-dns.com", 1),
              ("cloudflare-dns.com", 28),
              ("dns.google", 1), ("dns.google", 28),
-             ("dns.quad9.net", 1), ("dns.quad9.net", 28)])
+             ("dns.quad9.net", 1), ("dns.quad9.net", 28),
+             ("doh.opendns.com", 1),
+             ("doh.opendns.com", 28),
+             ("unfiltered.adguard-dns.com", 1),
+             ("unfiltered.adguard-dns.com", 28)])
         self.assertIn("cloudflare-dns.com", harness.snis)
         self.assertIn("dns.google", harness.snis)
         for host, _path, headers in harness.requests:
@@ -441,7 +455,7 @@ class PublicRecordProbeTest(unittest.TestCase):
             self.assertFalse(out["doh_ok"], out)
             self.assertTrue(out["dot_inconclusive"], out)
             self.assertTrue(out["doh_inconclusive"], out)
-            self.assertIn("2-of-3 provider quorum",
+            self.assertIn("two-provider quorum",
                           out["dot_error"])
             self.assertNotIn("; ", out["dot_error"])
 

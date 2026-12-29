@@ -69,13 +69,15 @@ class PublicRecordQuorumTest(unittest.TestCase):
         failures = egress_failures()
         refused = ConnectionRefusedError(errno.ECONNREFUSED,
                                          "refused")
-        for ip in ("1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"):
+        for ip in ("1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4",
+                   "94.140.14.140", "94.140.14.141",
+                   "208.67.222.222", "208.67.220.220"):
             failures[(ip, 443)] = refused
         out = ProbeHarness(failures=failures).run()
         self.assertFalse(out["dot_ok"], out)
         self.assertFalse(out["doh_ok"], out)
         self.assertTrue(out["dot_inconclusive"], out)
-        self.assertIn("2-of-3 provider quorum",
+        self.assertIn("two-provider quorum",
                       out["dot_error"])
 
 

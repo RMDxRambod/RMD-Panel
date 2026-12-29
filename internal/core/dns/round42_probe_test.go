@@ -193,7 +193,7 @@ func TestRound42PublicRecordDisagreementOrFailureInconclusive(t *testing.T) {
 			if p.DoTOK || p.DoHOK || !p.DoTInconclusive || !p.DoHInconclusive {
 				t.Fatalf("disagreement/failure not inconclusive: %+v", p)
 			}
-			if !strings.Contains(p.Error, "2-of-3 provider quorum") {
+			if !strings.Contains(p.Error, "two-provider quorum") {
 				t.Fatalf("diagnosis missing: %q", p.Error)
 			}
 		})
@@ -216,10 +216,12 @@ func TestRound42PublicRecordNotConsultedWhenDirectLegFails(t *testing.T) {
 }
 
 func TestRound42PublicRecordProvidersFixed(t *testing.T) {
-	if len(publicRecordProviders) != 3 ||
+	if len(publicRecordProviders) != 5 ||
 		publicRecordProviders[0].host != "cloudflare-dns.com" ||
 		publicRecordProviders[1].host != "dns.google" ||
-		publicRecordProviders[2].host != "dns.quad9.net" {
+		publicRecordProviders[2].host != "dns.quad9.net" ||
+		publicRecordProviders[3].host != "unfiltered.adguard-dns.com" ||
+		publicRecordProviders[4].host != "doh.opendns.com" {
 		t.Fatalf("providers = %+v", publicRecordProviders)
 	}
 	for _, provider := range publicRecordProviders {
