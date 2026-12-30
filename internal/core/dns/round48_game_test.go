@@ -251,8 +251,6 @@ func TestRound48CNAMECacheDoesNotCrossPolicies(t *testing.T) {
 func TestRound48DownloadTreesResolveToNode(t *testing.T) {
 	h := round48Handler(t)
 	for _, name := range []string{
-		"gs2.ww.prod.dl.playstation.net",
-		"dl.playstation.net",
 		"setup.rbxcdn.com",
 	} {
 		resp := round48Ask(t, h, round48ProxyIP, name, dns.TypeA)

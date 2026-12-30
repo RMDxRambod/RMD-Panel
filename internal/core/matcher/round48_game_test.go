@@ -11,17 +11,23 @@ import "testing"
 func TestRound48PlayStationAndRobloxDownloadsStayProxied(t *testing.T) {
 	m := NewMatcher()
 
+	// Round 55: PlayStation bulk tree is vetoed again (direct
+	// by default); Roblox setup stays proxied.
 	for _, d := range []string{
 		"dl.playstation.net",
 		"gs2.ww.prod.dl.playstation.net",
 		"gst.prod.dl.playstation.net",
 		"psn.dl.playstation.net",
+	} {
+		t.Run(d, func(t *testing.T) { mustMatch(t, m, d, ActionDirect) })
+	}
+	for _, d := range []string{
 		"setup.rbxcdn.com",
 		"version.setup.rbxcdn.com",
 	} {
 		t.Run(d, func(t *testing.T) { mustMatch(t, m, d, ActionProxy) })
 	}
-	mustMatchClient(t, m, "gs2.ww.prod.dl.playstation.net", []string{"enable_playstation"}, ActionProxy)
+	mustMatchClient(t, m, "gs2.ww.prod.dl.playstation.net", []string{"enable_playstation"}, ActionDirect)
 	mustMatchClient(t, m, "setup.rbxcdn.com", []string{"enable_roblox"}, ActionProxy)
 
 	// Proxied by their presets, not unconditionally: a client who did
@@ -29,11 +35,10 @@ func TestRound48PlayStationAndRobloxDownloadsStayProxied(t *testing.T) {
 	mustMatchClient(t, m, "gs2.ww.prod.dl.playstation.net", []string{"enable_steam"}, ActionDirect)
 	mustMatchClient(t, m, "setup.rbxcdn.com", []string{"enable_steam"}, ActionDirect)
 
-	// Neither tree may creep back into the veto set.
+	// Roblox setup may not creep back into the veto set.
 	for _, d := range PresetDownloads {
 		switch normalizeDomain(d) {
-		case "dl.playstation.net", "*.dl.playstation.net",
-			"setup.rbxcdn.com", "*.setup.rbxcdn.com":
+		case "setup.rbxcdn.com", "*.setup.rbxcdn.com":
 			t.Errorf("PresetDownloads contains %q again; round 48 removed it on live evidence", d)
 		}
 	}

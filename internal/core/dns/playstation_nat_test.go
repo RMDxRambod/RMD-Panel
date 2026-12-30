@@ -115,9 +115,9 @@ func TestPlayStationNATAndProfileAnswers(t *testing.T) {
 	wantA("image.api.playstation.com", nodeIP)
 	wantA("ca.account.sony.com", nodeIP)
 
-	// Round 48: packages proxied like profile/upload — the seeded
-	// real address for the package host must not be served.
-	wantA("gs2.ww.prod.dl.playstation.net", nodeIP)
+	// Round 55: bulk packages direct (seeded real address
+	// served); profile/upload inside the tree stay proxied.
+	wantA("gs2.ww.prod.dl.playstation.net", realIP)
 	wantA("psn-rsc.prod.dl.playstation.net", nodeIP)
 	wantA("a.upload.dl.playstation.net", nodeIP)
 }

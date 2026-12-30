@@ -56,15 +56,17 @@ const RuleDownloads = "Game & App Downloads"
 //   - steamstatic.com, eaassets-a.akamaihd.net, blzstatic.com — storefront images
 //     and library art. Small files, and precisely what the game preset was switched
 //     on for.
-//   - dl.playstation.net, setup.rbxcdn.com — vetoed until round 48 and
-//     removed on live evidence: on the subscriber lines this product
-//     serves, the direct leg to Sony's package tree and Roblox's client
-//     bootstrap is throttled or unreachable, so consoles and the Roblox
-//     launcher stalled or never came up while sign-in through the relay
-//     worked. These two trees stay proxied and their bytes ride the
-//     relay; that bandwidth cost is the accepted price of the download
-//     actually starting. Do not re-add them without evidence the direct
-//     leg works from a sanctioned-region line.
+//   - setup.rbxcdn.com — vetoed until round 48 and removed on live
+//     evidence: the direct leg to Roblox's client bootstrap is
+//     throttled or unreachable on subscriber lines.
+//   - dl.playstation.net was likewise removed in round 48, then
+//     re-added in round 55 on a same-line A/B: PS5 speed test
+//     23.3 kbps through the relay vs 4.6 Mbps direct minutes
+//     apart (NAT Type 3 both ways). Bulk packages/speed-test
+//     ride the direct leg by default again; profile/avatar and
+//     upload names inside the tree stay proxied via
+//     downloadVetoExempt, and a client whose direct leg is
+//     blocked can still enable downloads per-client.
 //   - rbxcdn.com beyond setup. — per-play asset streaming, which is latency work,
 //     not an install.
 //   - riotcdn.net beyond dyn. — the client's own images and the web store.
@@ -137,6 +139,10 @@ var PresetDownloads = []string{
 	// the launcher's own UI content, not the game.
 	"cdn.ubi.com",
 	"*.cdn.ubi.com",
+
+	// PlayStation bulk packages + console speed test (round 55).
+	"dl.playstation.net",
+	"*.dl.playstation.net",
 
 	// Rockstar Games Launcher patches. Social Club, the entitlement service and
 	// prod.ros.rockstargames.com all stay proxied.

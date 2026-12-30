@@ -1331,6 +1331,13 @@ func openingBytes(buf []byte) string {
 func tuneTCP(conn net.Conn) {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
+		// Round 55: relay legs cross a high-RTT, lossy
+		// mobile-hotspot path; small default socket
+		// buffers collapse the TCP window and bulk
+		// throughput fell to kbps. 1 MiB buffers let
+		// autotuning reach a usable window.
+		_ = tc.SetReadBuffer(1 << 20)
+		_ = tc.SetWriteBuffer(1 << 20)
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}

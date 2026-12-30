@@ -79,13 +79,12 @@ func TestPlayStationAccountPlaneStaysProxied(t *testing.T) {
 func TestPlayStationDownloadTreeStaysProxied(t *testing.T) {
 	m := NewMatcher()
 
-	// Round 48: packages ride the relay. The veto sent them direct
-	// and console downloads stalled or never started on the direct
-	// leg while sign-in through the relay worked.
-	mustMatch(t, m, "gs2.ww.prod.dl.playstation.net", ActionProxy)
-	mustMatch(t, m, "gst.prod.dl.playstation.net", ActionProxy)
-	mustMatch(t, m, "dl.playstation.net", ActionProxy)
-	mustMatchClient(t, m, "gs2.ww.prod.dl.playstation.net", []string{"enable_playstation"}, ActionProxy)
+	// Round 55: bulk packages/speed-test go direct by default
+	// (same-line A/B: 23.3 kbps relayed vs 4.6 Mbps direct).
+	mustMatch(t, m, "gs2.ww.prod.dl.playstation.net", ActionDirect)
+	mustMatch(t, m, "gst.prod.dl.playstation.net", ActionDirect)
+	mustMatch(t, m, "dl.playstation.net", ActionDirect)
+	mustMatchClient(t, m, "gs2.ww.prod.dl.playstation.net", []string{"enable_playstation"}, ActionDirect)
 
 	// Profile/avatar resources and uploads inside the same tree
 	// stay proxied, or setting a profile picture fails on the direct
