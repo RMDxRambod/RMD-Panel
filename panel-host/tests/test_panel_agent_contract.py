@@ -176,7 +176,7 @@ class PanelAgentContractTest(unittest.TestCase):
     def test_approved_config_tenants_clients_and_agent_usage(self):
         gateway_id, node_id, user_id, final, data = self.approved()
         self.assertEqual(data["node_id"], gateway_id)
-        self.assertEqual(data["heartbeat_interval_sec"], 30)
+        self.assertEqual(data["heartbeat_interval_sec"], 5)  # round 63 fast poll, config pending
         config = data["config"]
         self.assertTrue(config["enabled"])
         # Canonical agent shape: tenants[]/clients[].

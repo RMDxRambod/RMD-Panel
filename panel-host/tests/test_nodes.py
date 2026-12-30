@@ -151,7 +151,8 @@ class NodeModeTest(unittest.TestCase):
         self.assertEqual(data["gateway_id"], gateway_id)
         self.assertTrue(data["enabled"])
         self.assertRegex(credential, CREDENTIAL_RE)
-        self.assertEqual(data["heartbeat_interval_seconds"], 30)
+        # Round 63: config just delivered -> fast poll until applied.
+        self.assertEqual(data["heartbeat_interval_seconds"], 5)
         config = data["config"]
         self.assertEqual(data["config_version"],
                          config["config_version"])
