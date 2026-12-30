@@ -265,7 +265,7 @@ func isNATTraversalName(domain string) bool {
 }
 
 func isNATTraversalLabel(label string) bool {
-	for _, base := range []string{"stun", "turn"} {
+	for _, base := range []string{"stun", "turn", "nat", "ice", "webrtc"} {
 		if label == base || label == "_"+base {
 			return true
 		}

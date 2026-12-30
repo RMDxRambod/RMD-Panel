@@ -243,7 +243,7 @@ func newTenantRuntimeInternal(cfg *InstanceConfig, pool *upstream.UpstreamPool, 
 	// would proxy the legacy game set for whoever asks.
 	initialMatcher.SetAllowedPlans(nil)
 	initialMatcher.SetProxyEnabled(true)
-	t.cache = cache.NewCache(cfg.CacheSize, 60, 86400)
+	t.cache = cache.NewCache(cfg.CacheSize, 5, 3600) // round 64 TTL 5s..1h
 	t.cache.SetStaleWindow(30 * time.Second)
 	t.stats = service.NewStatsService(db, nil, t.cache.GetStats)
 	t.state.Store(&tenantState{

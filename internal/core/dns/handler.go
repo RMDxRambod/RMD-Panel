@@ -88,6 +88,75 @@ type Handler struct {
 	missMu   sync.Mutex
 	inflight map[string]*missCall
 	negFail  map[string]time.Time
+
+	// srvDirect remembers SRV targets whose port this relay
+	// cannot carry (round 64): the SRV answer is real, but the
+	// target's A used to get the proxy answer, so the client
+	// connected to the node IP on a port nobody listens on
+	// (Minecraft 25565 inside a proxied zone). Those targets
+	// resolve direct until the SRV TTL-ish window expires.
+	srvMu     sync.Mutex
+	srvDirect map[string]time.Time
+}
+
+// relayPorts are the TCP ports the SNI/Host relay listens on.
+var relayPorts = map[uint16]bool{
+	80: true, 443: true, 5222: true, 5223: true,
+	2099: true, 8393: true,
+}
+
+func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg) {
+	if resp == nil {
+		return
+	}
+	now := time.Now()
+	for _, rr := range resp.Answer {
+		srv, ok := rr.(*dns.SRV)
+		if !ok || relayPorts[srv.Port] {
+			continue
+		}
+		target := strings.TrimSuffix(
+			strings.ToLower(srv.Target), ".")
+		if target == "" || target == "." {
+			continue
+		}
+		ttl := time.Duration(srv.Hdr.Ttl) * time.Second
+		if ttl < time.Minute {
+			ttl = time.Minute
+		}
+		if ttl > 10*time.Minute {
+			ttl = 10 * time.Minute
+		}
+		h.srvMu.Lock()
+		if h.srvDirect == nil {
+			h.srvDirect = map[string]time.Time{}
+		}
+		if len(h.srvDirect) >= 4096 {
+			for k, until := range h.srvDirect {
+				if now.After(until) {
+					delete(h.srvDirect, k)
+				}
+			}
+		}
+		if len(h.srvDirect) < 4096 {
+			h.srvDirect[target] = now.Add(ttl)
+		}
+		h.srvMu.Unlock()
+	}
+}
+
+func (h *Handler) isSRVDirectTarget(domain string) bool {
+	h.srvMu.Lock()
+	defer h.srvMu.Unlock()
+	until, ok := h.srvDirect[domain]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(h.srvDirect, domain)
+		return false
+	}
+	return true
 }
 
 // missCall is one in-flight upstream exchange shared by every
@@ -756,12 +825,13 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 	// while a refusal clears itself the moment the limit is raised or the counter
 	// is reset. An unidentified "Public" source has no allowance to exceed, so
 	// this only ever applies to a client the access provider recognised.
-	if activeClient != nil && h.quota != nil && h.quota.QuotaExceeded(activeClient) {
-		m := new(dns.Msg)
-		m.SetRcode(r, dns.RcodeRefused)
-		h.logQuery(start, clientIP, accountName, proto, questionName(r), "Traffic quota exceeded", "QUOTA", false)
-		return m
-	}
+	// Round 64: quota is enforced after the matcher, below.
+	// Refusing here killed the WHOLE device DNS (Secondary is
+	// empty by design) including direct names that cost the
+	// node nothing; an exhausted allowance must degrade to
+	// direct-only, not blackhole the console.
+	quotaExceeded := activeClient != nil && h.quota != nil &&
+		h.quota.QuotaExceeded(activeClient)
 
 	q := r.Question[0]
 	qName := strings.ToLower(q.Name)
@@ -818,6 +888,17 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 		action, ruleName = h.matcher.MatchForClientProfile(domain, activeClient.ProfilePlan, activeClient.CustomPolicies)
 	} else {
 		action, ruleName = h.matcher.Match(domain)
+	}
+
+	if action == matcher.ActionProxy && h.isSRVDirectTarget(domain) {
+		action = matcher.ActionDirect
+		ruleName = "SRV direct target (unrelayable port)"
+	}
+	if quotaExceeded && action == matcher.ActionProxy {
+		m := new(dns.Msg)
+		m.SetRcode(r, dns.RcodeRefused)
+		h.logQuery(start, clientIP, accountName, proto, domain, "Traffic quota exceeded", "QUOTA", false)
+		return m
 	}
 
 	// logAction overrides the action label for the one proxied qtype
@@ -922,9 +1003,8 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 		// too -- a real AAAA or SVCB ipv6hint/h3 sent the console
 		// down a broken IPv6/QUIC leg on the leg that was
 		// supposed to be the fast direct one.
-		if (matcher.IsForcedDirectRule(ruleName) ||
-			ruleName == matcher.RuleDownloads) &&
-			(q.Qtype == dns.TypeAAAA || q.Qtype == dns.TypeHTTPS || q.Qtype == dns.TypeSVCB) {
+		// Round 64: every direct name sinks AAAA/HTTPS/SVCB (IPv4 single-DNS product; real AAAA/h3 sent consoles down broken IPv6/QUIC legs).
+		if q.Qtype == dns.TypeAAAA || q.Qtype == dns.TypeHTTPS || q.Qtype == dns.TypeSVCB {
 			m := new(dns.Msg)
 			m.SetReply(r)
 			h.logQuery(start, clientIP, accountName, proto, domain, ruleName, "DIRECT_IPV6_SINK", false)
@@ -959,6 +1039,9 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 			// a truncated cached chain still gives a direct-policy
 			// client the CNAME to re-query. Same for a forced-direct
 			// name's additional AAAA cached from upstream.
+			if q.Qtype == dns.TypeSRV {
+				h.rememberSRVDirectTargets(cachedResp)
+			}
 			h.filterBailiwick(cachedResp, r, activeClient)
 			rule, act := "Cached", "CACHED"
 			if logAction != "" {
@@ -998,6 +1081,9 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 	// served the same partial to every client for a full TTL, and a TC=1 over
 	// a connection transport is a protocol violation. The racer now refuses to
 	// hand one back as a winner; this gate is the second fence.
+	if resp != nil && q.Qtype == dns.TypeSRV {
+		h.rememberSRVDirectTargets(resp)
+	}
 	if resp != nil {
 		h.filterBailiwick(resp, r, activeClient)
 	}

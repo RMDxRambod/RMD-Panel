@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.15
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.15
+
+- **بازی و سرویس با DNS ساده**: تمام‌شدن سهمیه دیگر کل DNS دستگاه را نمی‌کشد و فقط پروکسی refuse می‌شود؛ AAAA و HTTPS/SVCB همهٔ نام‌های مستقیم سینک می‌شوند تا کنسول/گوشی روی مسیر IPv6/QUIC خراب نرود؛ هدف SRV با پورت غیرقابل‌رله (مثل 25565) مستقیم resolve می‌شود نه به IP نود؛ برچسب‌های nat/ice/webrtc داخل زون پروکسی مستقیم‌اند؛ پنجرهٔ TTL کش ۵ ثانیه تا ۱ ساعت شد؛ هاست‌های دانلود Epic تا download9 وتو شدند.
+- **آپدیت داخل پنل**: بدنهٔ کامل متادیتا (همان ۲۲ بایت panel-version.json) دیگر با deadline کشته نمی‌شود؛ پاسخ 416 با مجموع برابر بافر، همان بافر کامل را برمی‌گرداند؛ متادیتا ترتیبی و تک‌اتصاله گرفته می‌شود و SHA256SUMS فقط برای نسخهٔ تازه‌تر؛ claim چک آپدیت lease واقعی شد تا fetch موازی چند worker لین را خفه نکند؛ بنر «بازیابی آپدیت قبلی» بدون journal دیگر برنمی‌گردد.
+- **امنیت**: کلید read در پنل هاست دیگر موجودی کیف‌پول نمی‌خواند؛ کلید API لغوشده با PATCH دوباره زنده نمی‌شود؛ رنج‌های خاص IPv6 (NAT64 و site-local و ORCHID و SRv6) در وبهوک هاست public حساب نمی‌شوند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.15: quota exhaustion degrades to direct-only instead of killing the whole device DNS; AAAA/HTTPS/SVCB sink for every direct name; SRV targets on unrelayable ports resolve direct; nat/ice/webrtc labels are forced-direct; cache TTL window is 5s..1h; Epic download hosts through download9 vetoed. Complete metadata bodies survive the update deadline, 416 with matching total returns the held buffer, metadata fetch is sequential with sums only for a newer version, the update-check claim is a real lease, and the recovery banner no longer returns without a journal. Host read keys cannot read wallets, revoked API keys cannot be resurrected via PATCH, and special IPv6 ranges are not public for host webhooks. The node install command is unchanged.
+
 # RMD PANEL v1.2.14
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

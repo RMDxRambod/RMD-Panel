@@ -11666,6 +11666,27 @@ def _webhook_resolve(host, port, timeout=None, slots=None,
     return result.get("ips") or []
 
 
+_WEBHOOK_NON_GLOBAL_NETS = tuple(
+    ipaddress.ip_network(n) for n in (
+        "64:ff9b::/96", "64:ff9b:1::/48", "2001:20::/28",
+        "5f00::/16", "fec0::/10"))
+
+
+def _webhook_ip_is_public(ip):
+    # Round 64: Python is_global is True for NAT64 well-known
+    # (embeds an IPv4, possibly loopback), site-local fec0::/10,
+    # ORCHIDv2 and SRv6 SIDs -- same explicit list the server
+    # panel and gateways.py already enforce.
+    if ip is None or not ip.is_global:
+        return False
+    if (ip.is_private or ip.is_loopback or ip.is_link_local
+            or ip.is_multicast or ip.is_reserved
+            or ip.is_unspecified or ip.is_site_local):
+        return False
+    return not any(ip in net for net in _WEBHOOK_NON_GLOBAL_NETS
+                   if ip.version == net.version)
+
+
 def valid_webhook_url(url, allow_loopback=False):
     """Public https only; http/loopback only for an admin identity
     (local dev receiver). Returns (ok, error).
@@ -11699,7 +11720,7 @@ def valid_webhook_url(url, allow_loopback=False):
     except ValueError:
         ip = None
     if ip is not None:
-        if not ip.is_global:
+        if not _webhook_ip_is_public(ip):
             return False, "url host must be a public address"
         return True, ""
     # Hostnames are not resolved here: DNS answers differ per
@@ -11855,7 +11876,7 @@ def _webhook_http_post(app, url, body_bytes, headers, timeout=10):
             if not addr.is_loopback:
                 raise ValueError(
                     "webhook host resolves outside loopback")
-        elif not addr.is_global:
+        elif not _webhook_ip_is_public(addr):
             raise ValueError(
                 "webhook host resolves to a non-public address")
     path = parsed.path or "/"
@@ -22986,7 +23007,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.14"
+PANEL_VERSION = "1.2.15"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23582,6 +23603,14 @@ def _download_update_bytes(url, max_bytes, opener=None,
     _proxy_next = [False]
 
     def _check_progress(attempt, received, total):
+        # Round 64: a COMPLETE body is never killed by the
+        # deadline. Live: panel-version.json is exactly 22
+        # bytes; it arrived whole after the 45s metadata
+        # budget and was discarded as "deadline exceeded,
+        # received=22", so the update died at the gate while
+        # curl fetched the same file fine.
+        if total is not None and received >= total:
+            return
         now = time.monotonic()
         if now > deadline_at:
             raise _UpdateDownloadError(
@@ -23627,7 +23656,13 @@ def _download_update_bytes(url, max_bytes, opener=None,
     def _open_with_range(offset):
         req_headers = {
             "User-Agent": "RMD-PANEL",
-            "Accept": "application/vnd.github+json",
+            # Round 64: the zip/metadata assets are not the
+            # GitHub API; asking for the API media type on the
+            # asset lane is one more way the panel lane differs
+            # from curl's. Only the API endpoint gets it.
+            "Accept": ("application/vnd.github+json"
+                       if "/repos/" in url
+                       else "application/octet-stream"),
             "Connection": "close",
         }
         if offset > 0:
@@ -23711,6 +23746,24 @@ def _download_update_bytes(url, max_bytes, opener=None,
                         total_size = None
                         offset = 0
                     elif code == 416:
+                        # Round 64: 416 with Content-Range
+                        # "bytes */N" where N == what we already
+                        # hold means the buffer IS the whole
+                        # body (the 22-byte metadata case: first
+                        # attempt got it chunked without a clean
+                        # EOF, resume asked bytes=22-, server
+                        # said */22). Discarding it turned a
+                        # complete body into received=0.
+                        _cr416 = re.match(
+                            r"^\s*bytes\s+\*/(\d+)\s*$",
+                            _resp_header(resp, "Content-Range"),
+                            re.I)
+                        if _cr416 and int(_cr416.group(1)) == \
+                                len(buf) and buf and (
+                                not expected_sha or
+                                hashlib.sha256(buf).hexdigest()
+                                == expected_sha):
+                            return bytes(buf)
                         if expected_sha and hashlib.sha256(
                                 buf).hexdigest() == expected_sha:
                             return bytes(buf)
@@ -23858,6 +23911,16 @@ def _download_update_bytes(url, max_bytes, opener=None,
                         restarted_from_zero=_restarted[0],
                         rate_limited=True, retry_after=_ra_s)
             if exc.code == 416 and offset > 0:
+                _cr416 = re.match(
+                    r"^\s*bytes\s+\*/(\d+)\s*$",
+                    str((exc.headers or {}).get(
+                        "Content-Range") or ""), re.I)
+                if _cr416 and int(_cr416.group(1)) == \
+                        len(buf) and buf and (
+                        not expected_sha or
+                        hashlib.sha256(buf).hexdigest()
+                        == expected_sha):
+                    return bytes(buf)
                 if expected_sha and hashlib.sha256(
                         buf).hexdigest() == expected_sha:
                     return bytes(buf)
@@ -24302,22 +24365,27 @@ def fetch_panel_update(opener=None, error_out=None):
         return ""
 
     try:
-        import concurrent.futures as _cf
-        with _cf.ThreadPoolExecutor(max_workers=2) as _ex:
-            _fv = _ex.submit(_fetch_update_bytes,
-                             base + "panel-version.json",
-                             64 * 1024, opener)
-            _fs = _ex.submit(_fetch_update_bytes,
-                             base + "SHA256SUMS.txt",
-                             256 * 1024, opener)
-            info = json.loads(_fv.result().decode("utf-8"))
+        # Round 64: sequential, single-connection metadata.
+        # Version + SHA256SUMS used to race in parallel on the
+        # same filtered shared-host egress (and sums was
+        # fetched even when the version turned out to be the
+        # running one), multiplying connections exactly where
+        # the lane trickles; curl's single connection fetched
+        # fine. Fetch the 22-byte version first; sums only
+        # when a newer version actually needs its checksum.
+        info = json.loads(_fetch_update_bytes(
+            base + "panel-version.json", 64 * 1024,
+            opener).decode("utf-8"))
+        _v0 = str(info.get("version") or "").strip()
+        sums = ""
+        if re.fullmatch(r"\d+\.\d+\.\d+", _v0) and \
+                _version_tuple(_v0) > \
+                _version_tuple(PANEL_VERSION):
             try:
-                sums = _fs.result().decode("utf-8", "replace")
+                sums = _fetch_update_bytes(
+                    base + "SHA256SUMS.txt", 256 * 1024,
+                    opener).decode("utf-8", "replace")
             except Exception:
-                # Round 52: version known, sums leg died --
-                # retry sums alone from the canonical tagged
-                # URL instead of discarding both legs and
-                # starting over at the API.
                 sums = ""
         _touch_update_lock()
         version = str(info.get("version") or "").strip()
@@ -24560,27 +24628,45 @@ def panel_update_status(app, conn, force=False, opener=None,
         # The stamp used to be written after fetch, so every
         # page view on another worker started its own check +
         # prefetch download and the timer kept resetting.
-        _old_attempt = get_setting(
-            conn, "panel_update_last_attempt_at", "")
+        # Round 64: a real lease, not a CAS on the attempt
+        # stamp. The round-63 claim compared against the
+        # value each caller had just read, so every later
+        # force caller read the NEW stamp and its CAS also
+        # succeeded -- parallel metadata fetches from several
+        # workers on one filtered egress. Now the claim is a
+        # lease timestamp: a fresh lease (<180s, cleared when
+        # the fetch finishes) makes later callers join/serve
+        # cache instead of fetching in parallel.
+        _old_lease = get_setting(
+            conn, "panel_update_check_lease_at", "")
         try:
-            _cur = conn.execute(
-                "INSERT INTO settings(key,value) VALUES(?,?) "
-                "ON CONFLICT(key) DO UPDATE SET "
-                "value=excluded.value "
-                "WHERE settings.value=?",
-                ("panel_update_last_attempt_at", str(now),
-                 _old_attempt))
-            conn.commit()
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            _cur = None
-        if _cur is not None and _cur.rowcount == 0 and \
-                opener is None:
-            # Another worker claimed this check; serve cache.
+            _lease_age = now - int(_old_lease or 0)
+        except ValueError:
+            _lease_age = 10 ** 9
+        if opener is None and 0 <= _lease_age < 180:
             due = False
+            _cur = None
+        else:
+            try:
+                _cur = conn.execute(
+                    "INSERT INTO settings(key,value) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET "
+                    "value=excluded.value "
+                    "WHERE settings.value=?",
+                    ("panel_update_check_lease_at", str(now),
+                     _old_lease))
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                _cur = None
+            if _cur is not None and _cur.rowcount == 0 and \
+                    opener is None:
+                due = False
+        if not due:
+            pass
         else:
             _errors = []
             found = fetch_panel_update(opener, error_out=_errors)
@@ -24616,6 +24702,8 @@ def panel_update_status(app, conn, force=False, opener=None,
                 set_setting(conn, "panel_update_check_error",
                             check_error)
                 set_setting(conn, "panel_update_check_error_at", now)
+            set_setting(conn, "panel_update_last_attempt_at", now)
+            set_setting(conn, "panel_update_check_lease_at", 0)
             conn.commit()
     if not cached:
         cached = {"version": PANEL_VERSION,
@@ -26896,7 +26984,7 @@ def _pending_health_banner_journal(app):
     if not deadline or app.now() >= deadline:
         return None
     target = str(journal.get("version") or "")
-    if not target or _version_tuple(PANEL_VERSION) > \
+    if not target or _version_tuple(PANEL_VERSION) >= \
             _version_tuple(target):
         return None
     return journal
@@ -27444,7 +27532,11 @@ def apply_panel_update(app, conn, opener=None, install_dir=None,
         # A live holder busy-refuses here at once; a stale
         # one is taken over here, independent of network.
         with _update_lock(app):
-            _update_phase("recovery", action="update")
+            # Round 64: "recovery" only with a real journal;
+            # unconditional recovery bannered every run.
+            _update_phase(
+                "recovery" if _peek_update_journal(app)
+                else "prepare", action="update")
             recover_error = \
                 _recover_update_journal_locked(
                     app, install_dir0, conn=conn)
@@ -27477,8 +27569,10 @@ def _apply_panel_update_locked(app, conn, opener=None,
         _remember_probe_host(app, conn, probe_host)
     # Already under _update_lock: recovery must run here, not
     # busy-defer past a pending journal into a second update.
-    _update_phase("recovery", action="update",
-                  version=(status or {}).get("version"))
+    _update_phase(
+        "recovery" if _peek_update_journal(app) else "prepare",
+        action="update",
+        version=(status or {}).get("version"))
     recover_error = _recover_update_journal_locked(
         app, install_dir0, conn=conn)
     if recover_error:
@@ -28268,7 +28362,9 @@ def handle_panel_update(app, req, conn):
     # periodic/auto-update, not a running update; banner-ing
     # it made «بازیابی آپدیت قبلی از ۰ ثانیه پیش» stick
     # across refreshes and Restart.
-    if _op_info.get("source") == "run" or (
+    if (_op_info.get("source") == "run" and not (
+            _op_info.get("phase") == "recovery" and
+            not _op_info.get("journal_state"))) or (
             _op_info.get("source") == "lock" and
             _op_info.get("phase") != "recovery"):
         operation_html = alert_html("warn", _update_busy_message(
@@ -46395,6 +46491,13 @@ def _rest_required_scope(method, rest):
             return "admin"
         if rest == "webhooks" or rest.startswith("webhooks/"):
             return "webhooks:write"
+        # Round 64: bare "read" must not read wallet balances
+        # (server-panel parity).
+        _parts = rest.split("/")
+        if _parts[0] in ("wallet", "wallets") or (
+                len(_parts) >= 3 and _parts[0] == "resellers"
+                and _parts[2] == "wallet"):
+            return "wallet:write"
         # Tickets read with plain "read" (same contract as the
         # server panel and the published scope table); reply/close
         # still need tickets:write below.
@@ -47297,9 +47400,13 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 if enabled is None:
                     return _rest_fail(req, 400, "bad_request",
                                       "enabled must be a boolean")
+                if enabled and row["revoked_at"]:
+                    # Round 64: revoke is terminal; PATCH used
+                    # to resurrect the same secret.
+                    return _rest_fail(
+                        req, 409, "conflict",
+                        "api key is revoked; create a new key")
                 updates["enabled"] = 1 if enabled else 0
-                if enabled:
-                    updates["revoked_at"] = None
             if "expires_at" in data:
                 updates["expires_at"] = _rest_bounded_int(
                     data.get("expires_at"), 1,
@@ -47696,7 +47803,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             kick_webhook_delivery(app)
             return _rest_ok(req, 201, {"reseller":
                 _rest_reseller_json(conn, fresh, now,
-                                    with_wallet=True)})
+                                    with_wallet=_api_can_see(identity, "wallet:write"))})
         return _rest_fail(req, 405, "method_not_allowed",
                           "GET or POST")
     match = re.match(
@@ -47722,7 +47829,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
         if method == "GET":
             return _rest_ok(req, 200, {"reseller":
                 _rest_reseller_json(conn, reseller, now,
-                                    with_wallet=True)})
+                                    with_wallet=_api_can_see(identity, "wallet:write"))})
         if method in ("PUT", "PATCH"):
             values, error = _rest_reseller_values(
                 app, conn, data, existing=reseller, now=now)
@@ -47784,7 +47891,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             fresh = get_reseller(conn, reseller["id"])
             _obj = {"ok": True, "data": {"reseller":
                 _rest_reseller_json(conn, fresh, now,
-                                    with_wallet=True)}}
+                                    with_wallet=_api_can_see(identity, "wallet:write"))}}
             if _idem_key:
                 _idem_store(conn, identity, req, rest, data,
                             _idem_key, 200, _obj, now)
