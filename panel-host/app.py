@@ -17,6 +17,7 @@ import gzip
 import io
 import hashlib
 import hmac
+import http.client
 import html
 import html.parser
 import ipaddress
@@ -2401,7 +2402,7 @@ CURRENT_TABLES = {
     "sales_code_attempts", "sales_form_tokens",
     "sales_processed_updates", "sales_auto_renew_claims",
     "miniapp_payment_link_claims", "sales_auto_receipt_attempts",
-    "sales_broadcast_claims",
+    "sales_broadcast_claims", "sales_bulk_extend_batches",
 }
 
 # Only these explicitly retired tables are ever dropped. An
@@ -2497,6 +2498,12 @@ LIVE_TABLE_DDL = (
     "lease_until INTEGER NOT NULL DEFAULT 0,"
     "cursor_id TEXT NOT NULL DEFAULT '',"
     "partial_sent INTEGER NOT NULL DEFAULT 0)",
+    # Web bulk-extend idempotency claims (round 53); must
+    # exist on a fresh restore target like the claims above.
+    "CREATE TABLE IF NOT EXISTS sales_bulk_extend_batches("
+    "scope TEXT NOT NULL,batch_id TEXT NOT NULL,"
+    "days INTEGER NOT NULL,created_at INTEGER NOT NULL,"
+    "PRIMARY KEY(scope,batch_id))",
 )
 
 
@@ -3013,6 +3020,13 @@ def _migrate_db_inner(conn):
             # from firewall_error so a working node is not
             # shown with a hard red firewall error.
             ("firewall_warning", "TEXT NOT NULL DEFAULT ''"),
+            # Round 53: root helper's last port/rule/backend/
+            # checked-at record (JSON, admin diagnosis only):
+            # which exact ports it opened and when, so "helper
+            # never opened 8443" is distinguishable from
+            # "opened here, provider still refuses".
+            ("firewall_detail_json",
+             "TEXT NOT NULL DEFAULT ''"),
             # Round 44: structured per-listener state (parity
             # with the server panel; was dropped on the floor).
             ("transport_listeners_json",
@@ -6051,7 +6065,7 @@ BACKUP_TABLES = (
     # which a fresh restore target skipped (tables not yet
     # created lazily).
     "miniapp_payment_link_claims", "sales_auto_receipt_attempts",
-    "sales_broadcast_claims",
+    "sales_broadcast_claims", "sales_bulk_extend_batches",
 )
 BACKUP_SECRET_COLUMNS = {
     "panel_admins": ("password_hash", "totp_secret_enc",
@@ -19038,6 +19052,89 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
     ext_error = str(_gateway_raw_field(
         gateway, "external_probe_error") or "")
 
+    def _listener_diag(label):
+        # Round 44/53: structured listener state in the admin
+        # diagnosis -- wanted/serving/port/intended+actual
+        # binds/cert status beside defer/bind/extra errors,
+        # so a desired-off listener, a bind on the wrong
+        # address, and a serving listener whose probe failed
+        # are three distinguishable shapes, not one
+        # "not running".
+        try:
+            stored = json.loads(str(_gateway_raw_field(
+                gateway, "transport_listeners_json") or "[]"))
+        except Exception:
+            stored = []
+        if not isinstance(stored, list):
+            return ""
+        for item in stored:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("transport") or "")
+            if name.lower() != label.lower():
+                continue
+            bits = ["%s listener %s" % (
+                label, item.get("state") or "?")]
+            if "wanted" in item:
+                bits.append("wanted=%s" % (
+                    "yes" if item.get("wanted") else "no"))
+            if "serving" in item:
+                bits.append("serving=%s" % (
+                    "yes" if item.get("serving") else "no"))
+            if item.get("port"):
+                bits.append("port=%s" % item["port"])
+            if item.get("intended_address"):
+                bits.append("intended=" + str(
+                    item["intended_address"]))
+            binds = [str(b) for b in
+                     item.get("bind_addresses") or [] if b]
+            if not binds and item.get("bind_address"):
+                binds = [str(item["bind_address"])]
+            if binds:
+                bits.append("bind=" + ",".join(binds))
+            if item.get("cert_status"):
+                bits.append("cert=%s" % item["cert_status"])
+            if item.get("cert_hostname"):
+                bits.append("cert_hostname=" + str(
+                    item["cert_hostname"]))
+            for key in ("defer_reason", "bind_error"):
+                if item.get(key):
+                    bits.append("%s=%s" % (key, item[key]))
+            for extra in item.get("extra_bind_errors") or []:
+                bits.append("extra_bind_error=" + str(extra))
+            return " ".join(bits)
+        return ""
+
+    def _firewall_diag():
+        # Round 53: which exact ports/rules the root helper
+        # last opened, through which backends, and how long
+        # ago -- the missing half of an 853-works/8443-
+        # refused diagnosis (helper never opened 8443 vs
+        # opened here and a provider firewall still refuses).
+        try:
+            detail = json.loads(str(_gateway_raw_field(
+                gateway, "firewall_detail_json") or ""))
+        except Exception:
+            detail = None
+        if not isinstance(detail, dict) or not detail:
+            return ""
+        bits = []
+        if detail.get("rules"):
+            bits.append("rules=" + ",".join(
+                str(r) for r in detail["rules"]))
+        elif detail.get("ports"):
+            bits.append("ports=" + ",".join(
+                str(p) for p in detail["ports"]))
+        if detail.get("backends"):
+            bits.append("backends=" + ",".join(
+                str(b) for b in detail["backends"]))
+        checked = detail.get("checked_at") or 0
+        if isinstance(checked, int) and checked > 0:
+            bits.append("checked_at=%d (%ds ago)" % (
+                checked, max(0, now - checked)))
+        return ("node firewall helper " + " ".join(bits)
+                if bits else "")
+
     def _split_probe_error(label):
         # Node + external errors are stored combined with
         # DoT/DoH prefixes; each transport's status must show
@@ -19057,31 +19154,12 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
             warn = "هشدار فایروال: " + firewall_warning
             if warn not in parts:
                 parts.append(warn)
-        # Round 44: structured listener state (bind address,
-        # defer/bind/extra errors) in the admin diagnosis.
-        try:
-            stored = json.loads(str(_gateway_raw_field(
-                gateway, "transport_listeners_json") or "[]"))
-        except Exception:
-            stored = []
-        if isinstance(stored, list):
-            for item in stored:
-                if not isinstance(item, dict):
-                    continue
-                name = str(item.get("transport") or "")
-                if name.lower() != label.lower():
-                    continue
-                bits = ["%s listener %s" % (
-                    label, item.get("state") or "?")]
-                if item.get("bind_address"):
-                    bits.append("bind=" + str(
-                        item["bind_address"]))
-                for key in ("defer_reason", "bind_error"):
-                    if item.get(key):
-                        bits.append("%s=%s" % (key, item[key]))
-                for extra in item.get("extra_bind_errors") or []:
-                    bits.append("extra_bind_error=" + str(extra))
-                parts.append(" ".join(bits))
+        fw_diag = _firewall_diag()
+        if fw_diag and fw_diag not in parts:
+            parts.append(fw_diag)
+        listener_diag = _listener_diag(label)
+        if listener_diag:
+            parts.append(listener_diag)
         return "; ".join(parts)
 
     dot_probe_error = _split_probe_error("DoT")
@@ -19217,9 +19295,22 @@ def gateway_guide(gateway, conn=None, reseller_id=None,
             _text = ("%s is not running on the node yet." % label
                      if en else
                      "%s هنوز روی نود در حال اجرا نیست." % label)
-            if admin_detail and _reason:
-                _text += ((" Diagnosis: " if en else " تشخیص: ")
-                          + _reason)
+            if admin_detail:
+                # Round 53: running conflates listener +
+                # node probe, and transports_error is capped
+                # at ingestion -- append the structured
+                # listener/firewall diagnosis so bind_failed
+                # vs deferred vs serving-but-probe-failed vs
+                # helper-never-opened-the-port is visible
+                # here, not only in the probe-failure branch
+                # this shape never reaches.
+                _diag = "; ".join(
+                    part for part in (
+                        _reason, _listener_diag(label),
+                        _firewall_diag()) if part)
+                if _diag:
+                    _text += ((" Diagnosis: " if en
+                               else " تشخیص: ") + _diag)
             return _text
         # Round 29: serving is checked before the probe -- an
         # offline node must not be blamed on firewall/probe.
@@ -22821,7 +22912,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.2"
+PANEL_VERSION = "1.2.3"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22836,7 +22927,34 @@ def _version_tuple(value):
     return tuple(parts) or (0,)
 
 
-def _update_https_connection(host, port=443, timeout=10):
+class _UpdateHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection whose socket timeout grows once the
+    response headers are in (round 53).
+
+    ``timeout`` is the connect+TLS+headers budget. It used to
+    stay on the socket for the whole body read, so the zip
+    download inherited whatever was left of that budget
+    (~15s live) as its inactivity limit: GitHub's asset host
+    stalled past it before/within the body, every attempt died
+    received=0/21, and curl on the same host (no such limit)
+    fetched fine. After headers, the body gets its own
+    inactivity timeout (``read_timeout``); the overall
+    deadline + throughput floor still bound a trickle."""
+
+    read_timeout = None
+
+    def getresponse(self):
+        resp = super().getresponse()
+        if self.sock is not None and self.read_timeout:
+            try:
+                self.sock.settimeout(self.read_timeout)
+            except Exception:
+                pass
+        return resp
+
+
+def _update_https_connection(host, port=443, timeout=10,
+                             read_timeout=None):
     """HTTPS connection for update downloads (round 52).
 
     urllib's default connect tries getaddrinfo answers serially
@@ -22846,6 +22964,9 @@ def _update_https_connection(host, port=443, timeout=10):
     metadata fetch died received=0 while curl (Happy Eyeballs)
     fetched fine. Resolve bounded, IPv4 first, per-IP connect
     cap, global IPs only; TLS SNI/verify stay on the hostname.
+    Round 53: ``timeout`` bounds resolve+connect+TLS+headers
+    only; ``read_timeout`` is the separate body inactivity
+    limit applied after the headers arrive.
     """
     import http.client
     import socket
@@ -22882,9 +23003,10 @@ def _update_https_connection(host, port=443, timeout=10):
                 sock, server_hostname=host)
             sock.settimeout(max(
                 0.1, deadline - time.monotonic()))
-            conn = http.client.HTTPSConnection(
+            conn = _UpdateHTTPSConnection(
                 host, port,
                 timeout=max(0.1, deadline - time.monotonic()))
+            conn.read_timeout = read_timeout
             conn.sock = sock
             return conn
         except Exception as exc:
@@ -22909,8 +23031,18 @@ class _UpdateRedirectHandler(
             raise _UpdateDownloadError(
                 "unsafe update redirect host: %s" % newurl,
                 url=newurl)
-        return super().redirect_request(
+        new = super().redirect_request(
             req, fp, code, msg, headers, newurl)
+        if new is not None:
+            # Round 53: urllib builds a fresh Request for the
+            # redirect leg (github.com -> release-assets...),
+            # dropping custom attributes. The body inactivity
+            # timeout must survive onto the leg that actually
+            # serves the zip, or it falls back to the leftover
+            # connect budget and dies ~15s in again.
+            new._rmd_read_timeout = getattr(
+                req, "_rmd_read_timeout", None)
+        return new
 
 
 class _UpdateHTTPSHandler(urllib.request.HTTPSHandler):
@@ -22921,15 +23053,20 @@ class _UpdateHTTPSHandler(urllib.request.HTTPSHandler):
             host, _, port_s = host.rpartition(":")
             port = int(port_s or 443)
         timeout = getattr(req, "timeout", None) or 10
+        read_timeout = getattr(
+            req, "_rmd_read_timeout", None)
         return self.do_open(
             lambda h, timeout=timeout, **kw:
-            _update_https_connection(host, port, timeout),
+            _update_https_connection(
+                host, port, timeout,
+                read_timeout=read_timeout),
             req)
 
 
-def _update_urlopen(req, timeout=10):
+def _update_urlopen(req, timeout=10, read_timeout=None):
     # ProxyHandler({}): a broken ambient https_proxy on shared
     # hosting must not silently swallow update downloads.
+    req._rmd_read_timeout = read_timeout
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _UpdateRedirectHandler(), _UpdateHTTPSHandler())
@@ -22966,7 +23103,8 @@ class _UpdateDownloadError(OSError):
 
     def __init__(self, message, cause=None, received=0, total=None,
                  attempts=0, url="", sha_mismatch=False,
-                 download_deadline=False, partial=b""):
+                 download_deadline=False, partial=b"",
+                 too_slow=False):
         super().__init__(message)
         self.cause = cause
         self.received = int(received or 0)
@@ -22978,6 +23116,14 @@ class _UpdateDownloadError(OSError):
         # Retrying another candidate URL would just trickle
         # again under the same lock, so callers stop here.
         self.download_deadline = bool(download_deadline)
+        # Round 53: a throughput-floor abort is NOT the
+        # overall deadline. The connection (or candidate URL)
+        # trickled, but budget remains and the partial bytes
+        # resume, so callers retry the next attempt/candidate
+        # instead of failing the whole update on one slow
+        # lane -- live, one stall-then-flood lane killed the
+        # zip outright while curl simply waited it out.
+        self.too_slow = bool(too_slow)
         # Round 47: bytes received before the failure, so the
         # caller can persist them and the next attempt resumes
         # with HTTP Range instead of starting from zero when
@@ -23099,6 +23245,15 @@ _UPDATE_DOWNLOAD_DEADLINE_SECONDS = 300.0
 _UPDATE_FETCH_DEADLINE_SECONDS = 45.0
 _UPDATE_DOWNLOAD_MIN_BPS = 16384.0
 _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 20.0
+# Round 53: body inactivity limit for the zip, separate from
+# the 20s connect+headers budget. The asset host routinely
+# stalls longer than the leftover connect budget (~15s live,
+# received=0/21 on every attempt) before/between body chunks
+# on shared-host egress; curl waits and succeeds. 60s of true
+# silence still fails the attempt into Range-resume retry,
+# and the 300s overall deadline + throughput floor bound a
+# genuine trickle. Metadata fetches keep the short limit.
+_UPDATE_DOWNLOAD_READ_TIMEOUT_SECONDS = 60.0
 
 
 def _read_resp_chunk(resp, size):
@@ -23128,7 +23283,8 @@ def _download_update_bytes(url, max_bytes, opener=None,
                            overall_deadline_seconds=None,
                            min_throughput_bps=None,
                            throughput_window_seconds=None,
-                           deadline_at=None, initial=b""):
+                           deadline_at=None, initial=b"",
+                           read_timeout=None):
     """Download an official GitHub update asset with retries,
     validated HTTP Range resume, chunked progress leases, and
     optional SHA-256 verification.
@@ -23176,6 +23332,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
     # floor only judges sustained transfer once bytes flow.
     _epoch = [None]
     _epoch_bytes = [0]
+    _low_windows = [0]
 
     def _check_progress(attempt, received, total):
         now = time.monotonic()
@@ -23194,15 +23351,31 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 and min_throughput_bps:
             rate = (_received_call[0] - _epoch_bytes[0]) \
                 / window if window > 0 else 0
-            if rate < float(min_throughput_bps):
-                raise _UpdateDownloadError(
-                    "update download too slow: %.0f B/s over "
-                    "%.0fs (minimum %.0f B/s, received=%d)"
-                    % (rate, window,
-                       float(min_throughput_bps), received),
-                    received=received, total=total,
-                    attempts=attempt, url=url,
-                    download_deadline=True, partial=bytes(buf))
+            # Round 53: checkpoint windows, two consecutive
+            # low windows to abort. Judging the whole span
+            # since the first byte killed stall-then-flood
+            # lanes at the first post-stall chunk (21 bytes,
+            # a long pause, then the flood -- rate still
+            # averaged under the floor). One low window only
+            # re-arms the checkpoint; a sustained trickle
+            # still aborts after the second.
+            _epoch[0] = now
+            _epoch_bytes[0] = _received_call[0]
+            if rate >= float(min_throughput_bps):
+                _low_windows[0] = 0
+                return
+            _low_windows[0] += 1
+            if _low_windows[0] < 2:
+                return
+            raise _UpdateDownloadError(
+                "update download too slow: %.0f B/s over "
+                "%.0fs (minimum %.0f B/s, received=%d)"
+                % (rate, window,
+                   float(min_throughput_bps), received),
+                received=received, total=total,
+                attempts=attempt, url=url,
+                download_deadline=True, too_slow=True,
+                partial=bytes(buf))
 
     def _open_with_range(offset):
         req_headers = {
@@ -23214,9 +23387,19 @@ def _download_update_bytes(url, max_bytes, opener=None,
             req_headers["Range"] = "bytes=%d-" % offset
         if opener is None:
             req = urllib.request.Request(url, headers=req_headers)
+            # Round 53: connect+headers keep the short budget;
+            # the body inactivity limit is separate (zip: 60s)
+            # and only capped by the overall deadline, never
+            # by what is left of the connect budget.
+            _read_timeout = float(
+                read_timeout if read_timeout is not None
+                else timeout)
             return _update_urlopen(
                 req, timeout=max(1.0, min(
                     float(timeout),
+                    deadline_at - time.monotonic())),
+                read_timeout=max(1.0, min(
+                    _read_timeout,
                     deadline_at - time.monotonic())))
         try:
             return opener(url, req_headers)
@@ -23241,6 +23424,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
         # the attempt-start check enforces only the overall
         # deadline, never a rate measured over connect time.
         _epoch[0] = None
+        _low_windows[0] = 0
         _touch_update_lock()
         _check_progress(attempt, len(buf), total_size)
         offset = len(buf)
@@ -23359,8 +23543,16 @@ def _download_update_bytes(url, max_bytes, opener=None,
             return payload
         except _UpdateFenced:
             raise
-        except _UpdateDownloadError:
-            raise
+        except _UpdateDownloadError as exc:
+            # Round 53: a trickling lane retries on a fresh
+            # connection (Range-resuming from buf) while
+            # attempts and overall budget remain; only the
+            # overall deadline / hard errors are terminal.
+            if exc.too_slow and attempt < max_attempts and \
+                    time.monotonic() < deadline_at:
+                last_exc = exc
+            else:
+                raise
         except _urlerr.HTTPError as exc:
             if exc.code == 416 and offset > 0:
                 if expected_sha and hashlib.sha256(
@@ -23437,7 +23629,9 @@ def _download_update_zip(status, opener=None, initial=b""):
                 url, 50 * 1024 * 1024, opener=opener,
                 expected_sha256=(status or {}).get("sha256") or "",
                 max_attempts=4, backoff_seconds=0.5, timeout=20,
-                deadline_at=_deadline_at, initial=partial)
+                deadline_at=_deadline_at, initial=partial,
+                read_timeout=
+                _UPDATE_DOWNLOAD_READ_TIMEOUT_SECONDS)
         except _UpdateDownloadError as exc:
             last = exc
             if exc.partial:
@@ -23447,6 +23641,11 @@ def _download_update_zip(status, opener=None, initial=b""):
                 # candidate (proxy/WAF/clean cut) must not
                 # kill the canonical/mirror candidates.
                 partial = b""
+                continue
+            if exc.too_slow:
+                # Round 53: one trickling candidate must not
+                # kill the others while overall budget and
+                # resumable partial bytes remain.
                 continue
             if exc.download_deadline or \
                     "exceeds max size" in str(exc):
@@ -23522,12 +23721,91 @@ def _write_update_cache_file(path, payload):
         raise
 
 
+class _update_download_mutex:
+    """Cross-worker single-flight for the zip transfer
+    (round 53).
+
+    The run claim single-flights manual/auto applies, but the
+    background prefetch downloads WITHOUT a run record, so a
+    prefetch and a manual click (or two workers' prefetches)
+    pulled the same zip concurrently over the same slow
+    shared-host egress -- each lane under the throughput
+    floor, both killed too-slow, received stuck near zero.
+    One transfer at a time now; waiters heartbeat their run
+    record and then hit the verified cache. A killed holder
+    releases the flock with its process; a waiter that
+    outlasts the whole download budget proceeds unlocked
+    rather than failing the update."""
+
+    def __init__(self, app):
+        self.path = os.path.join(
+            _update_cache_dir(app), ".download.mutex")
+        self._fh = None
+
+    def __enter__(self):
+        try:
+            import fcntl
+        except ImportError:
+            return self
+        try:
+            os.makedirs(os.path.dirname(self.path),
+                        exist_ok=True)
+            self._fh = open(self.path, "a+")
+        except OSError:
+            self._fh = None
+            return self
+        deadline = time.monotonic() + \
+            _UPDATE_DOWNLOAD_DEADLINE_SECONDS + 30
+        while True:
+            try:
+                fcntl.flock(self._fh.fileno(),
+                            fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.monotonic() >= deadline:
+                    logger.warning(
+                        "update download mutex wait "
+                        "exceeded; proceeding unlocked")
+                    self._fh.close()
+                    self._fh = None
+                    return self
+                _touch_update_lock()
+                time.sleep(0.25)
+
+    def __exit__(self, *exc):
+        if self._fh is not None:
+            try:
+                import fcntl
+                fcntl.flock(self._fh.fileno(),
+                            fcntl.LOCK_UN)
+            except Exception:
+                pass
+            self._fh.close()
+            self._fh = None
+        return False
+
+
 def _download_update_zip_cached(app, status, opener=None):
     """Cache-first zip download with persistent resume.
 
     Raises _UpdateDownloadError exactly like
     _download_update_zip; partial bytes are persisted before
     re-raising so the next click/auto attempt resumes."""
+    cached = _read_update_cache(app, status)
+    if cached is not None:
+        return cached
+    with _update_download_mutex(app):
+        # Another worker may have filled the cache while
+        # this one waited for the single transfer slot.
+        cached = _read_update_cache(app, status)
+        if cached is not None:
+            return cached
+        return _download_update_zip_cached_locked(
+            app, status, opener=opener)
+
+
+def _download_update_zip_cached_locked(app, status,
+                                       opener=None):
     cached = _read_update_cache(app, status)
     if cached is not None:
         return cached
@@ -38565,7 +38843,12 @@ def _node_int_field(data, name, maximum=10 ** 15):
         return None
     if isinstance(value, int) and 0 <= value <= maximum:
         return value
-    if isinstance(value, str) and value.strip().isdigit() \
+    # isdecimal + length cap (round 53): "²" passes isdigit
+    # but int() rejects it, and a thousands-of-digits string
+    # raises past the interpreter digit limit -- both were
+    # a raw 500 on heartbeat instead of "invalid".
+    if isinstance(value, str) and value.strip().isdecimal() \
+            and len(value.strip()) <= 19 \
             and int(value.strip()) <= maximum:
         return int(value.strip())
     return "invalid"
@@ -39035,6 +39318,40 @@ def parse_node_fields(req):
         firewall_warning = (firewall_warning[:1024]
                             if isinstance(firewall_warning, str)
                             else "")
+        # Round 53: root-helper detail (ports/rules/backends/
+        # checked_at), capped like every heartbeat list. An
+        # older node omitting it stores {} and the stored
+        # detail clears rather than going stale.
+        def _fw_int_list(key):
+            value = transports.get(key)
+            if not isinstance(value, list):
+                return []
+            return [v for v in value[:16]
+                    if isinstance(v, int)
+                    and not isinstance(v, bool)
+                    and 1 <= v <= 65535]
+
+        def _fw_str_list(key):
+            value = transports.get(key)
+            if not isinstance(value, list):
+                return []
+            return [v.strip()[:64] for v in value[:16]
+                    if isinstance(v, str) and v.strip()]
+
+        _fw_checked = _node_int_field(
+            transports, "firewall_checked_at")
+        firewall_detail = {
+            "ports": _fw_int_list("firewall_ports"),
+            "rules": _fw_str_list("firewall_rules"),
+            "backends": _fw_str_list("firewall_backends"),
+            "checked_at": (_fw_checked
+                           if isinstance(_fw_checked, int)
+                           and _fw_checked > 0 else 0),
+        }
+        if not (firewall_detail["ports"]
+                or firewall_detail["rules"]
+                or firewall_detail["checked_at"]):
+            firewall_detail = {}
         probe_checked = _node_int_field(transports, "probe_checked_at")
         if probe_checked == "invalid":
             probe_checked = 0
@@ -39067,14 +39384,28 @@ def parse_node_fields(req):
                         return []
                     return [v.strip()[:limit] for v in value[:8]
                             if isinstance(v, str) and v.strip()]
+                # Round 53: wanted/serving/port/cert fields
+                # were dropped here while the node (and the
+                # Go panel) carry them -- the admin could not
+                # tell a desired-off listener from a serving
+                # one whose probe failed, nor which port/cert
+                # the listener really carries.
+                _port = item.get("port")
                 listeners.append({
                     "transport": _cap("transport", 16),
+                    "wanted": bool(item.get("wanted")),
+                    "serving": bool(item.get("serving")),
                     "state": _cap("state", 32),
+                    "port": (_port if isinstance(_port, int)
+                             and not isinstance(_port, bool)
+                             and 1 <= _port <= 65535 else 0),
                     "bind_address": _cap("bind_address", 64),
                     "intended_address":
                         _cap("intended_address", 64),
                     "bind_addresses":
                         _cap_list("bind_addresses", 64),
+                    "cert_hostname": _cap("cert_hostname", 253),
+                    "cert_status": _cap("cert_status", 32),
                     "defer_reason": _cap("defer_reason", 1024),
                     "bind_error": _cap("bind_error", 1024),
                     "extra_bind_errors":
@@ -39162,6 +39493,7 @@ def parse_node_fields(req):
             "firewall_error": firewall_error.strip()[:1024],
             "firewall_warning":
                 firewall_warning.strip()[:1024],
+            "firewall_detail": firewall_detail,
         }
     del fields["_agent_usage"]
     users_usage = []
@@ -39307,16 +39639,19 @@ def _external_transport_probe(host, doh_port, dot_port=853,
     verified record makes it ok AND inconclusive with an
     explicit warning (never a claimed outside dial), a
     proven-wrong record stays definite, and an unverifiable
-    record stays not-ready. Round 48 (Go parity): a definite
-    connection refused at dial stage is NEVER rescued by the
-    verified record -- the record proves where the hostname
-    points, not that a refusing port accepts (live: DoH 8443
-    refused from outside while record + internal probe read
-    ready). Only silent failures (timeout/filtering) keep
-    the rescue; a refused leg beside a healthy control or on
-    a custom port is definite not-ready, and beside a failed
-    control it stays inconclusive but not ready, with the
-    record not consulted for it. A gaierror
+    record stays not-ready. Round 48: a definite connection
+    refused at dial stage beside a healthy control -- or on
+    DoH 8443 / a custom port, where no control exists -- is
+    NEVER rescued by the verified record: the record proves
+    where the hostname points, not that a refusing port
+    accepts (live: DoH 8443 refused from outside while
+    record + internal probe read ready). Silent failures
+    (timeout/filtering) keep the rescue, and round 52 (Go
+    parity round 53) adds the refused leg whose same-port
+    control ALSO failed: this panel provably cannot verify
+    (its egress may RST the whole port), so that leg enters
+    the rescue like a timeout and ready rests on the node's
+    fresh internal probe plus the verified record. A gaierror
     on the CONTROL leg is inconclusive (round 33: the panel
     resolver failing on the control name proves the panel
     cannot verify). Each leg
@@ -42388,6 +42723,7 @@ def _record_gateway_report(conn, gateway, fields, now):
             "transports_available=0,doh_probe_ok=0,dot_probe_ok=0,"
             "probe_checked_at=0,probe_error='',firewall_ok=0,"
             "firewall_error='',firewall_warning='',"
+            "firewall_detail_json='',"
             "transport_listeners_json='[]',"
             "plain_dns_json='',"
             "cert_not_after=NULL,"
@@ -42443,7 +42779,7 @@ def _record_gateway_report(conn, gateway, fields, now):
             "doh_probe_ok=?,dot_probe_ok=?,probe_checked_at=?,"
             "probe_reported_at=?,"
             "probe_error=?,firewall_ok=?,firewall_error=?,"
-            "firewall_warning=?,"
+            "firewall_warning=?,firewall_detail_json=?,"
             "transport_listeners_json=?,plain_dns_json=?,"
             "doh_port=CASE WHEN ?>0 THEN ? ELSE doh_port END,"
             "dot_port=CASE WHEN ?>0 THEN ? ELSE dot_port END,"
@@ -42462,6 +42798,8 @@ def _record_gateway_report(conn, gateway, fields, now):
              1 if t.get("firewall_ok") else 0,
              t.get("firewall_error", ""),
              t.get("firewall_warning", ""),
+             json.dumps(t["firewall_detail"])
+             if t.get("firewall_detail") else "",
              json.dumps(t.get("listeners") or []),
              json.dumps(t["plain_dns"])
              if t.get("plain_dns") else "",
@@ -42545,10 +42883,25 @@ def _ed25519_verify(public_key, signature, message):
             scalar >>= 1
         return result
 
+    def is_small_order(point):
+        # [8]P == identity: P sits in the small-order
+        # subgroup. Round 53: only the identity itself was
+        # rejected, so an order-2 public key (0,-1) verified
+        # forged signatures -- pick S, set R=[S]B, and the
+        # equation holds whenever H(R,A,M) is even, no
+        # private key needed. A pinned small-order key made
+        # the heartbeat signature (and join proof of
+        # possession) fiction. Legit keys/R are never
+        # small-order.
+        p8 = mul(point, 8)
+        return p8[0] % q == 0 and (p8[1] - p8[2]) % q == 0
+
     point_a = decode_point(public_key)
     point_r = decode_point(signature[:32])
     scalar_s = int.from_bytes(signature[32:], "little")
-    if point_a is None or point_r is None or scalar_s >= ell:
+    if point_a is None or point_r is None or scalar_s >= ell \
+            or is_small_order(point_a) \
+            or is_small_order(point_r):
         return False
     base_y = 4 * pow(5, q - 2, q) % q
     base = decode_point(base_y.to_bytes(32, "little"))
@@ -45185,7 +45538,10 @@ def _rest_pagination(req):
         offset = int(req.query.get("offset") or 0)
     except (TypeError, ValueError):
         offset = 0
-    return min(limit, 500), max(0, offset)
+    # Cap the offset too (round 53): an offset past int64
+    # raised OverflowError at the SQLite bind -- a raw 500
+    # on every list endpoint for a crafted query string.
+    return min(limit, 500), min(max(0, offset), 10 ** 9)
 
 
 def _rest_page(req, items, total):

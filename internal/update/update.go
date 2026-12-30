@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,6 +37,19 @@ const DefaultRepository = "RMDxRambod/RMD-Panel"
 var (
 	systemctlTimeout = 5 * time.Second
 	runTimeout       = 30 * time.Second
+	// Round 53: download budget/retry (vars for tests). The
+	// metadata client's 30s http.Client.Timeout is a TOTAL
+	// budget (connect+headers+body); it used to govern the
+	// installer-script download too, so a slow-but-alive
+	// GitHub lane died mid-body with no retry/resume while
+	// curl on the same host succeeded. Downloads now get
+	// per-phase transport timeouts, a generous overall
+	// context, retries and Range resume.
+	downloadBudget      = 5 * time.Minute
+	downloadAttempts    = 4
+	downloadRetryBase   = time.Second
+	metadataTimeout     = 30 * time.Second
+	downloadDialTimeout = 15 * time.Second
 )
 
 const (
@@ -112,7 +126,12 @@ type Checker struct {
 	apiBase      string
 	downloadBase string
 	client       *http.Client
-	run          func(name string, args ...string) error
+	// downloadClient fetches release assets (sums + installer
+	// script): no total Client.Timeout, per-phase transport
+	// timeouts instead (round 53). Nil falls back to client
+	// (tests that inject one client for everything).
+	downloadClient *http.Client
+	run            func(name string, args ...string) error
 	// systemctlOut runs a read-only systemctl query (is-enabled /
 	// is-active) for helper detection; separate from run so tests
 	// can forbid systemd-run while still answering queries.
@@ -139,6 +158,25 @@ type Checker struct {
 	applyingStarted time.Time
 }
 
+// updateRedirectPolicy is the shared redirect allowlist for
+// metadata and download clients (round 52/53).
+func updateRedirectPolicy(req *http.Request, via []*http.Request) error {
+	// Host allowlist like the node updater -- this downloads
+	// a script run as root, so an https redirect anywhere is
+	// not good enough.
+	switch req.URL.Hostname() {
+	case "github.com", "api.github.com",
+		"objects.githubusercontent.com",
+		"release-assets.githubusercontent.com":
+	default:
+		return errors.New("update: refusing redirect off the GitHub allowlist")
+	}
+	if req.URL.Scheme != "https" || len(via) > 5 {
+		return errors.New("update: refusing non-HTTPS or excessive redirect")
+	}
+	return nil
+}
+
 // New returns a Checker. repo is "owner/name"; current is the running tag such
 // as "v2.2.0-beta.5".
 func New(repo, current string) (*Checker, error) {
@@ -151,24 +189,25 @@ func New(repo, current string) (*Checker, error) {
 		apiBase:      "https://api.github.com",
 		downloadBase: "https://github.com/" + repo + "/releases/download",
 		client: &http.Client{
-			Timeout: 30 * time.Second,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				// Round 52: host allowlist like the node
-				// updater -- this downloads a script run as
-				// root, so an https redirect anywhere is
-				// not good enough.
-				switch req.URL.Hostname() {
-				case "github.com", "api.github.com",
-					"objects.githubusercontent.com",
-					"release-assets.githubusercontent.com":
-				default:
-					return errors.New("update: refusing redirect off the GitHub allowlist")
-				}
-				if req.URL.Scheme != "https" || len(via) > 5 {
-					return errors.New("update: refusing non-HTTPS or excessive redirect")
-				}
-				return nil
+			Timeout:       metadataTimeout,
+			CheckRedirect: updateRedirectPolicy,
+		},
+		downloadClient: &http.Client{
+			// No Timeout: that is a total connect+body
+			// budget and killed slow downloads mid-body
+			// (round 53). Dial/TLS/header phases are
+			// bounded individually; the body is bounded
+			// by the caller's overall context in get().
+			Transport: &http.Transport{
+				Proxy: nil,
+				DialContext: (&net.Dialer{
+					Timeout: downloadDialTimeout,
+				}).DialContext,
+				TLSHandshakeTimeout:   downloadDialTimeout,
+				ResponseHeaderTimeout: metadataTimeout,
+				ExpectContinueTimeout: time.Second,
 			},
+			CheckRedirect: updateRedirectPolicy,
 		},
 		// Bounded exec (round 11): helperServiceRunning is
 		// called under the operation flock, and a hung
@@ -550,28 +589,99 @@ func (c *Checker) fetchVerified(ctx context.Context, tag, dest string) error {
 	return f.Close()
 }
 
+// get downloads a release asset (round 53): generous overall
+// budget separate from the 30s metadata timeout, retries on
+// transient failures, and HTTP Range resume from the bytes
+// already received -- one stalled/cut lane no longer fails
+// the whole apply while curl on the same host succeeds.
 func (c *Checker) get(ctx context.Context, u string, limit int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
+	client := c.downloadClient
+	if client == nil {
+		client = c.client
 	}
-	req.Header.Set("User-Agent", "WhitePrivateDns-update")
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, err
+	ctx, cancel := context.WithTimeout(ctx, downloadBudget)
+	defer cancel()
+	var buf []byte
+	var lastErr error
+	for attempt := 1; attempt <= downloadAttempts; attempt++ {
+		if attempt > 1 {
+			delay := downloadRetryBase << (attempt - 2)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "WhitePrivateDns-update")
+		if len(buf) > 0 {
+			req.Header.Set("Range",
+				fmt.Sprintf("bytes=%d-", len(buf)))
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		func() {
+			defer resp.Body.Close()
+			switch {
+			case resp.StatusCode == http.StatusOK:
+				// Range ignored (or fresh): restart.
+				buf = buf[:0]
+			case resp.StatusCode == http.StatusPartialContent &&
+				len(buf) > 0:
+				cr := resp.Header.Get("Content-Range")
+				want := fmt.Sprintf("bytes %d-", len(buf))
+				if !strings.HasPrefix(cr, want) {
+					buf = buf[:0]
+					lastErr = fmt.Errorf(
+						"update: bad Content-Range %q", cr)
+					return
+				}
+			case resp.StatusCode ==
+				http.StatusRequestedRangeNotSatisfiable &&
+				len(buf) > 0:
+				// Already have every byte; the caller's
+				// checksum decides.
+				lastErr = nil
+				return
+			default:
+				lastErr = fmt.Errorf(
+					"update: %s answered %s", u, resp.Status)
+				if resp.StatusCode != http.StatusRequestTimeout &&
+					resp.StatusCode != http.StatusTooManyRequests &&
+					resp.StatusCode < 500 {
+					// Deterministic answer: no retry.
+					attempt = downloadAttempts
+				}
+				return
+			}
+			remain := limit + 1 - int64(len(buf))
+			if remain < 0 {
+				remain = 0
+			}
+			b, rerr := io.ReadAll(io.LimitReader(resp.Body, remain))
+			buf = append(buf, b...)
+			lastErr = rerr
+		}()
+		if lastErr == nil {
+			if int64(len(buf)) > limit {
+				return nil, errors.New("update: download too large")
+			}
+			return buf, nil
+		}
+		if int64(len(buf)) > limit {
+			return nil, errors.New("update: download too large")
+		}
+		if ctx.Err() != nil {
+			return nil, lastErr
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("update: %s answered %s", u, resp.Status)
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(b)) > limit {
-		return nil, errors.New("update: download too large")
-	}
-	return b, nil
+	return nil, lastErr
 }
 
 // helperAvailable reports whether the root update helper is

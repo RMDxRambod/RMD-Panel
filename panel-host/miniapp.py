@@ -2656,9 +2656,19 @@ class MiniApp:
                              "panel_trial_max_users") or 5),
                          "traffic_cap_bytes": 0,
                          "panel_trial": True}
-                reseller, username, password = \
-                    dns_sales.provision_reseller(
-                        self.app, conn, offer, uid, user["username"])
+                try:
+                    reseller, username, password = \
+                        dns_sales.provision_reseller(
+                            self.app, conn, offer, uid,
+                            user["username"])
+                except dns_sales.ProvisionError as exc:
+                    # Round 53: a concurrent claim that
+                    # committed first lands here (existing
+                    # panel + trial offer) -- controlled
+                    # answer, not a raw 500.
+                    conn.rollback()
+                    raise MiniAppError(
+                        "تست فعلاً ممکن نیست: %s" % exc)
                 try:
                     conn.execute(
                         "INSERT INTO dns_trial_claims(scope,"
@@ -2807,8 +2817,10 @@ def _amount(value):
             "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
         text = re.sub(r"[\s,٬_]", "", text)
         # Thousands of digits raise in int() (digit limit):
-        # an invalid amount, not a 500.
-        return int(text) if text.isdigit() and \
+        # an invalid amount, not a 500. isdecimal, not
+        # isdigit: superscript/circled digits ("²", "①")
+        # pass isdigit but int() rejects them (round 53).
+        return int(text) if text.isdecimal() and \
             len(text) <= 18 else 0
     return 0
 

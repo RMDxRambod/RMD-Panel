@@ -1053,6 +1053,15 @@ func (a *Agent) transportReportForLocked(conn *panelConnection) TransportReport 
 		// working node (iptables opened the ports, ufw merely
 		// inactive) as a hard firewall error.
 		rep.FirewallWarning = fw.Warning
+		// Round 53: the helper's own port/rule/backend/time
+		// record rides along (see TransportReport). A stale
+		// status keeps its original ports/checked_at, so the
+		// panel shows how old the claim is instead of a bare
+		// not-ok.
+		rep.FirewallPorts = fw.Ports
+		rep.FirewallRules = fw.Rules
+		rep.FirewallBackends = fw.Backends
+		rep.FirewallCheckedAt = fw.CheckedAt
 		if fw.OK && fw.CheckedAt > a.firewallSeenAt {
 			a.firewallSeenAt = fw.CheckedAt
 			if a.dnsServer != nil {

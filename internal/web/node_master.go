@@ -493,6 +493,7 @@ func (ws *WebServer) viewGatewayForRoleNodes(g *database.Gateway, now int64, rol
 		v.RecentQueries = nil
 		v.RecentQueriesJSON = ""
 		v.TransportListenersJSON = ""
+		v.FirewallDetailJSON = ""
 		v.PlainDNS = nil
 		v.PlainDNSJSON = ""
 		v.PlainProbeJSON = ""
@@ -1164,6 +1165,11 @@ type nodeReport struct {
 		FirewallOK      bool   `json:"firewall_ok"`
 		FirewallError   string `json:"firewall_error"`
 		FirewallWarning string `json:"firewall_warning"`
+		// Round 53 helper detail (ports/rules/backends/time).
+		FirewallPorts     []int    `json:"firewall_ports"`
+		FirewallRules     []string `json:"firewall_rules"`
+		FirewallBackends  []string `json:"firewall_backends"`
+		FirewallCheckedAt int64    `json:"firewall_checked_at"`
 		// Round 42 structured per-listener state.
 		Listeners []nodeTransportListener `json:"listeners"`
 		// Plain UDP/TCP 53 path report (listener, plain
@@ -1222,6 +1228,22 @@ func sanitizeNodeReport(rep *nodeReport) {
 	rep.Transports.ProbeError = capNodeString(rep.Transports.ProbeError, nodeReportErrorCap)
 	rep.Transports.FirewallError = capNodeString(rep.Transports.FirewallError, nodeReportErrorCap)
 	rep.Transports.FirewallWarning = capNodeString(rep.Transports.FirewallWarning, nodeReportErrorCap)
+	// Round 53: bound the helper-detail lists like every
+	// other heartbeat list.
+	if len(rep.Transports.FirewallPorts) > 16 {
+		rep.Transports.FirewallPorts = rep.Transports.FirewallPorts[:16]
+	}
+	for _, list := range []*[]string{
+		&rep.Transports.FirewallRules,
+		&rep.Transports.FirewallBackends,
+	} {
+		if len(*list) > 16 {
+			*list = (*list)[:16]
+		}
+		for i := range *list {
+			(*list)[i] = capNodeString((*list)[i], 64)
+		}
+	}
 	// Round 42: at most the two real transports, every string
 	// capped, address/error lists bounded.
 	if len(rep.Transports.Listeners) > 4 {
@@ -1543,6 +1565,24 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	g.FirewallOK = rep.Transports.FirewallOK
 	g.FirewallError = capNodeString(rep.Transports.FirewallError, nodeReportErrorCap)
 	g.FirewallWarning = capNodeString(rep.Transports.FirewallWarning, nodeReportErrorCap)
+	// Round 53: helper port/rule/backend/time record, stored
+	// as one JSON detail. An older node omitting it clears
+	// the field rather than leaving a stale claim behind.
+	if len(rep.Transports.FirewallPorts) > 0 ||
+		len(rep.Transports.FirewallRules) > 0 ||
+		rep.Transports.FirewallCheckedAt > 0 {
+		detail := map[string]any{
+			"ports":      rep.Transports.FirewallPorts,
+			"rules":      rep.Transports.FirewallRules,
+			"backends":   rep.Transports.FirewallBackends,
+			"checked_at": rep.Transports.FirewallCheckedAt,
+		}
+		if raw, err := json.Marshal(detail); err == nil {
+			g.FirewallDetailJSON = string(raw)
+		}
+	} else {
+		g.FirewallDetailJSON = ""
+	}
 	// Round 42: structured listener state, stored verbatim
 	// (sanitized above). An older node omitting it clears the
 	// field rather than leaving a stale bind address behind.

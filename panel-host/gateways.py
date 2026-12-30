@@ -1458,7 +1458,7 @@ def _residesh_create(config, amount, order_id, callback, http):
         _fail("residesh order failed")
     card_digits = "".join(
         ch for ch in str(_dig(data, "card_number") or "")
-        if ch.isdigit())
+        if "0" <= ch <= "9")
     if len(card_digits) != 16:
         _fail("residesh order failed")
     pay_toman = _int(_dig(data, "pay_toman"))
@@ -1555,7 +1555,9 @@ def _exact_amount(value, amount):
         return value.is_integer() and int(value) == amount
     if isinstance(value, str):
         value = value.strip()
-        return value.isdigit() and int(value) == amount
+        # isdecimal, not isdigit: "²" passes isdigit but
+        # int() rejects it (round 53).
+        return value.isdecimal() and int(value) == amount
     return isinstance(value, int) and value == amount
 
 

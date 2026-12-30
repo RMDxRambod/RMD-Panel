@@ -389,6 +389,13 @@ type Gateway struct {
 	// Round 47: warning-severity backend problem (ports
 	// opened by another backend); never a hard error.
 	FirewallWarning string `json:"firewall_warning,omitempty"`
+	// FirewallDetailJSON is the root helper's last port/rule/
+	// backend/checked-at record from the node heartbeat
+	// (round 53): which exact ports it opened and when, so
+	// "helper never opened 8443" is distinguishable from
+	// "opened here, provider still refuses". Admin diagnosis
+	// only; cleared from non-admin gateway views.
+	FirewallDetailJSON string `json:"firewall_detail_json,omitempty"`
 	// TransportListenersJSON is the node's structured DoT/DoH
 	// listener state from its last heartbeat (round 42): real
 	// bind address(es), cert hostname/status, defer reason and

@@ -10,12 +10,15 @@ import (
 )
 
 // Round 48: a definite connection refused (ECONNREFUSED at
-// dial stage) is never rescued to ready by a verified public
-// record. The record proves where the hostname points, not
-// that a refusing port accepts; live, DoH 8443 refused from
-// outside while record+internal probe read ready. Timeouts
-// (silent filtering, possibly panel-to-node only) keep the
-// round-46 rescue.
+// dial stage) beside a healthy control -- or on DoH 8443,
+// where no control exists -- is never rescued to ready by a
+// verified public record. The record proves where the
+// hostname points, not that a refusing port accepts; live,
+// DoH 8443 refused from outside while record+internal probe
+// read ready. Timeouts (silent filtering, possibly
+// panel-to-node only) keep the round-46 rescue, and round
+// 52/53 adds the refused leg whose control also failed
+// (panel cannot verify) to that rescue, host-panel parity.
 
 func refusedErr() error {
 	return stageErr(probeStageDial,
@@ -68,25 +71,29 @@ func TestRound48RefusedHealthyControlNotRescued(t *testing.T) {
 }
 
 func TestRound48RefusedControlFailedInconclusiveNotReady(t *testing.T) {
+	// Round 52 host panel / round 53 Go parity: the control
+	// also failing proves this panel cannot verify (its
+	// egress may RST the whole port), so the refused leg
+	// enters the public-record rescue like a timeout: a
+	// verified record lifts it to ok+inconclusive, ready
+	// resting on the node's fresh internal probe plus the
+	// record, never on a claimed outside dial. A refused
+	// leg beside a HEALTHY control (above) and DoH 8443
+	// (no control, above) stay definite.
 	r34Lookup(t, func(string) []net.IP {
 		return []net.IP{net.ParseIP(r34NodeIP)}
 	})
-	// Control also fails: leg stays inconclusive, but ok
-	// stays false and the record is not consulted.
 	controlErr := stageErr(probeStageDial,
 		fmt.Errorf("dial tcp: %w", syscall.ETIMEDOUT))
 	r34StubLegs(t, refusedErr(), controlErr)
-	calls := stubPublicRecordBoth(t,
+	stubPublicRecordBoth(t,
 		publicRecordAnswer{ips: []string{r34NodeIP}})
 	p := ProbeTransportsExternalWithFallback(context.Background(),
 		r34Host, 853, 0, r34NodeIP)
-	if p.DoTOK || !p.DoTInconclusive {
-		t.Fatalf("refused+failed control must be inconclusive not-ready: %+v", p)
+	if !p.DoTOK || !p.DoTInconclusive {
+		t.Fatalf("refused+failed control must rescue to ok+inconclusive: %+v", p)
 	}
-	if calls.Load() != 0 {
-		t.Fatalf("public record consulted: %d calls", calls.Load())
-	}
-	if !strings.Contains(p.Error, "not rescued by a verified public record") {
+	if !strings.Contains(p.Error, "public A/AAAA record") {
 		t.Fatalf("diagnosis missing: %q", p.Error)
 	}
 }

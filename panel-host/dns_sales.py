@@ -2630,12 +2630,40 @@ def bulk_charge_wallets(conn, scope, amount, mode="smart",
     return report
 
 
-def bulk_extend_dns(conn, scope, days, now=None):
-    """Extend every DNS subscription of this bot by N days."""
+def bulk_extend_dns(conn, scope, days, now=None, batch_id=None):
+    """Extend every DNS subscription of this bot by N days.
+
+    Idempotent per batch_id (round 53): the web bulk form
+    already carried a batch token, but only bulk charge
+    honoured it -- a double-click, a refresh-resubmit or a
+    retry after a 503 extended every subscription twice.
+    The bot path claims its confirm session atomically and
+    passes no batch. Caller commits; the claim row and the
+    extensions commit together, so a rolled-back extend
+    may be retried with the same batch.
+    """
     days = int(days or 0)
-    if days <= 0:
-        raise ProvisionError("روز تمدید همگانی باید بیشتر از صفر باشد.")
+    if days <= 0 or days > 3650:
+        raise ProvisionError(
+            "روز تمدید همگانی باید بین ۱ تا ۳۶۵۰ باشد.")
     now = int(now or time.time())
+    batch = str(batch_id or "").strip()[:128]
+    if batch:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS "
+            "sales_bulk_extend_batches(scope TEXT NOT NULL,"
+            "batch_id TEXT NOT NULL,days INTEGER NOT NULL,"
+            "created_at INTEGER NOT NULL,"
+            "PRIMARY KEY(scope,batch_id))")
+        try:
+            conn.execute(
+                "INSERT INTO sales_bulk_extend_batches"
+                "(scope,batch_id,days,created_at) "
+                "VALUES(?,?,?,?)", (scope, batch, days, now))
+        except sqlite3.IntegrityError:
+            raise ProvisionError(
+                "این تمدید همگانی قبلاً انجام شده است؛ "
+                "برای تمدید دوباره صفحه را تازه کنید.")
     owner = "" if scope == MAIN else scope
     rows = conn.execute(
         "SELECT u.id,u.expires_at,n.gateway_id FROM node_users u "
@@ -4079,7 +4107,7 @@ def parse_offer_form(form, owner, kind, conn=None):
         cap_bytes = int((cap_gb * GB).to_integral_value(
             rounding=decimal.ROUND_HALF_UP))
     raw_clients = _norm(form.get("max_clients") or "1")
-    if not raw_clients.isdigit() or len(raw_clients) > 7:
+    if not raw_clients.isdecimal() or len(raw_clients) > 7:
         return None, "max_clients"
     max_clients = int(raw_clients)
     if max_clients < 1 or max_clients > 10 ** 6:
@@ -4091,7 +4119,7 @@ def parse_offer_form(form, owner, kind, conn=None):
     raw_users = _norm(form.get("max_users"))
     if form.get("max_users_unlimited"):
         max_users = 0
-    elif raw_users and (not raw_users.isdigit()
+    elif raw_users and (not raw_users.isdecimal()
                         or len(raw_users) > 7):
         return None, "max_users"
     elif not raw_users or raw_users == "0":
@@ -11876,14 +11904,42 @@ class DnsSalesBot:
                      "panel_trial_max_users") or 5),
                  "traffic_cap_bytes": 0, "node_mode": "master",
                  "panel_trial": True}
-        reseller, username, password = provision_reseller(
-            self.app, conn, offer, user_id,
-            user.get("username", ""))
-        conn.execute(
-            "INSERT INTO dns_trial_claims(scope,telegram_user_id,"
-            "user_id,created_at) VALUES(?,?,?,?)",
-            ("main-panel", user_id, reseller["id"],
-             self.app.now()))
+        try:
+            reseller, username, password = provision_reseller(
+                self.app, conn, offer, user_id,
+                user.get("username", ""))
+        except ProvisionError as exc:
+            # A concurrent claim that committed first lands
+            # here (existing panel + trial offer): controlled
+            # answer, not a raw 500.
+            conn.rollback()
+            self.present(token, chat_id, esc(
+                "تست فعلاً ممکن نیست: %s" % exc
+                if lang == "fa" else
+                "Trial is not available now: %s"
+                % buyer_error_text(exc, lang)),
+                kb([btn(tr(lang, "menu"), "ds:menu")]))
+            return
+        try:
+            conn.execute(
+                "INSERT INTO dns_trial_claims(scope,"
+                "telegram_user_id,user_id,created_at) "
+                "VALUES(?,?,?,?)",
+                ("main-panel", user_id, reseller["id"],
+                 self.app.now()))
+        except sqlite3.IntegrityError:
+            # Round 53: concurrent claim (bot + mini app or
+            # double tap) -- roll the provision back and
+            # answer controlled, never a raw 500 (mini-app
+            # parity, round 52).
+            conn.rollback()
+            self.present(token, chat_id, esc(
+                "تست رایگان پنل قبلاً استفاده شده است."
+                if lang == "fa" else
+                "Free panel trial already used."),
+                kb([btn(tr(lang, "buy"), "ds:buy")],
+                   [btn(tr(lang, "menu"), "ds:menu")]))
+            return
         text = reseller_delivery_text(
             self.app, conn, reseller, username, password, lang)
         conn.commit()
@@ -11967,10 +12023,26 @@ class DnsSalesBot:
                               % buyer_error_text(exc, lang))),
                          kb([btn(tr(lang, "menu"), "ds:menu")]))
             return
-        conn.execute(
-            "INSERT INTO dns_trial_claims(scope,telegram_user_id,"
-            "user_id,created_at) VALUES(?,?,?,?)",
-            (self.scope, user_id, sub["id"], self.app.now()))
+        try:
+            conn.execute(
+                "INSERT INTO dns_trial_claims(scope,"
+                "telegram_user_id,user_id,created_at) "
+                "VALUES(?,?,?,?)",
+                (self.scope, user_id, sub["id"],
+                 self.app.now()))
+        except sqlite3.IntegrityError:
+            # Round 53: concurrent claim (bot + mini app or
+            # double tap) -- roll the provision back and
+            # answer controlled, never a raw 500 (mini-app
+            # parity, round 52).
+            conn.rollback()
+            self.present(token, chat_id,
+                         esc("تست رایگان قبلاً استفاده شده است."
+                             if lang == "fa" else
+                             "You already used the free trial."),
+                         kb([btn(tr(lang, "buy"), "ds:buy")],
+                            [btn(tr(lang, "menu"), "ds:menu")]))
+            return
         text = dns_delivery_text(self.app, conn, sub, self.scope,
                                  lang)
         conn.commit()
@@ -17784,7 +17856,7 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             bot._save_seller(conn, "trial_plan", "gaming")
             amounts = [int(x) for x in re.split(
                 r"[,،\s]+", form.get("reminder_days") or "")
-                if x.strip().isdigit()]
+                if x.strip().isdecimal()]
             update_bot_config(conn, scope, {
                 "pending_limit": _fint(form, "pending_limit", 0,
                                        0, 100),
@@ -17814,7 +17886,7 @@ def _handle_sales_section_post(app, req, conn, scope, base,
         bot._save_seller(conn, "trial_plan", "gaming")
         amounts = [int(x) for x in re.split(
             r"[,،\s]+", form.get("reminder_days") or "")
-            if x.strip().isdigit()]
+            if x.strip().isdecimal()]
         update_bot_config(conn, scope, {
             "pending_limit": _fint(form, "pending_limit", 0, 0, 100),
             "reminder_days": amounts or [3, 1],
@@ -17875,7 +17947,7 @@ def _handle_sales_section_post(app, req, conn, scope, base,
         amounts = []
         for part in re.split(r"[,،\s]+",
                              form.get("charge_amounts") or ""):
-            if part.strip().isdigit() and int(part) > 0:
+            if part.strip().isdecimal() and int(part) > 0:
                 amounts.append(int(part))
         update_bot_config(conn, scope, {
             "pay_card": bool(form.get("pay_card")),
@@ -18551,7 +18623,9 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                     count = bulk_extend_dns(
                         conn, scope,
                         _fint(form, "bulk_days", 0, 0, 3650),
-                        now=app.now())
+                        now=app.now(),
+                        batch_id=form.get("bulk_batch")
+                        or None)
             except ProvisionError as exc:
                 conn.rollback()
                 return back("users", err=str(exc))

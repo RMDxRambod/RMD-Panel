@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.3
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.3
+
+- **آپدیت پنل هاست**: تایم‌اوت سوکت دانلود زیپ دیگر از بودجهٔ اتصال به ارث نمی‌رسد؛ بدنه ۶۰ ثانیه سکوت مجاز دارد، stall-then-flood دیگر «خیلی کند» کشته نمی‌شود و انتقال زیپ بین ورکرها تک‌اجرا شد. دانلود سرور هم بودجهٔ کلی ۳۰ثانیه‌ای ندارد و retry/resume دارد.
+- **DoH/DoT**: تشخیص ادمین کامل شد (وضعیت listener و رکورد فایروال نود در هر دو پنل) و DoT سرور با هاست هم‌سطح شد؛ ready دروغین ساخته نمی‌شود.
+- **امنیت و پول**: جعل امضای Ed25519 با کلید small-order بسته شد، تمدید همگانی وب محافظ تکرار گرفت و سقف روز دارد، کرش رقم یونیکد و race تریال و offset صفحه‌بندی اصلاح شدند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.3: host update zip download no longer inherits the connect budget as its body socket timeout (60s body silence, stall-then-flood survives, cross-worker single-flight transfer); server download drops the global 30s client timeout and gains retry/resume; DoH/DoT admin diagnostics completed in both panels and Go DoT rescue parity; Ed25519 small-order signature forgery closed; web bulk extend is replay-safe with a day cap; Unicode-digit crashes, trial races and API pagination offset fixed. The node install command is unchanged.
+
 # RMD PANEL v1.2.2
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

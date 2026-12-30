@@ -200,6 +200,18 @@ type TransportReport struct {
 	// firewall_error where panels rendered it as a hard red
 	// error (live: inactive ufw beside a working iptables).
 	FirewallWarning string `json:"firewall_warning,omitempty"`
+	// Round 53 diagnostics: WHICH ports/rules the root helper
+	// last opened, through which backends, and when. The
+	// ok/error/warning trio alone could not distinguish "the
+	// helper never opened 8443" (desired state off, foreign
+	// owner skip, stale status) from "8443 opened here, a
+	// provider firewall still refuses it" -- exactly the
+	// live 853-works/8443-refused split. Admin diagnosis
+	// only, like the listener report below.
+	FirewallPorts     []int    `json:"firewall_ports,omitempty"`
+	FirewallRules     []string `json:"firewall_rules,omitempty"`
+	FirewallBackends  []string `json:"firewall_backends,omitempty"`
+	FirewallCheckedAt int64    `json:"firewall_checked_at,omitempty"`
 	// Round 42 structured per-listener state: real bind
 	// address(es), certificate hostname/status, defer reason
 	// and bind error side by side for DoT and DoH, so an ACME
