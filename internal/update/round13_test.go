@@ -24,6 +24,12 @@ func TestRound13LatestPaginates(t *testing.T) {
 	page1.WriteString("]")
 	c := newTest(t, "v2.2.0", http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
+			// Round 52: direct asset is tried first; this
+			// test is about API pagination fallback.
+			if !strings.Contains(r.URL.Path, "/repos/") {
+				http.NotFound(w, r)
+				return
+			}
 			if r.URL.Query().Get("per_page") != "100" {
 				t.Errorf("per_page=%s", r.URL.Query().Get("per_page"))
 			}
