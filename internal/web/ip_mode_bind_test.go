@@ -39,8 +39,19 @@ func TestIPModeBindsNonLoopback(t *testing.T) {
 	extIP := secondLoopback
 	ws, port, cleanup := startIPModePanel(t, true)
 	defer cleanup()
-	if err := ws.Start(); err != nil {
-		t.Fatalf("Start in IP mode: %v", err)
+	// freePort races other parallel tests: another listener can claim the
+	// probed port before Start binds it. Retry on a fresh port instead of
+	// failing the gate for a port we never owned.
+	for attempt := 0; ; attempt++ {
+		err := ws.Start()
+		if err == nil {
+			break
+		}
+		if attempt >= 4 {
+			t.Fatalf("Start in IP mode: %v", err)
+		}
+		port = freePort(t)
+		ws.settings.WebPort = port
 	}
 	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	resp, err := client.Get(fmt.Sprintf("http://%s:%d/%s/ui/", extIP, port, ws.AdminPath()))
@@ -57,8 +68,16 @@ func TestNoDomainWithoutIPModeStaysLoopback(t *testing.T) {
 	extIP := secondLoopback
 	ws, port, cleanup := startIPModePanel(t, false)
 	defer cleanup()
-	if err := ws.Start(); err != nil {
-		t.Fatalf("Start loopback-only: %v", err)
+	for attempt := 0; ; attempt++ {
+		err := ws.Start()
+		if err == nil {
+			break
+		}
+		if attempt >= 4 {
+			t.Fatalf("Start loopback-only: %v", err)
+		}
+		port = freePort(t)
+		ws.settings.WebPort = port
 	}
 	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	if resp, err := client.Get(fmt.Sprintf("http://%s:%d/%s/ui/", extIP, port, ws.AdminPath())); err == nil {
