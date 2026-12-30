@@ -522,12 +522,39 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 			switch strings.TrimSpace(out) {
 			case "running":
 				ok := true
+				// Round 55: --add-port without --zone only
+				// touches the default zone; a public
+				// interface in another zone stayed closed
+				// while the helper reported OK. Apply to
+				// every active zone plus the default.
+				zones := []string{""}
+				if zout, zerr := e.runCmd(ctx, "firewall-cmd",
+					"--get-active-zones"); zerr == nil {
+					for _, line := range strings.Split(zout, "\n") {
+						line = strings.TrimSpace(line)
+						if line == "" || strings.Contains(line, ":") {
+							continue
+						}
+						zones = append(zones, line)
+					}
+				}
 				for _, r := range applyRules {
 					spec := r.spec()
 					// Runtime + permanent, never --reload (a reload
 					// would drop other services' runtime-only rules).
-					if _, err := e.runCmd(ctx, "firewall-cmd",
-						"--add-port="+spec); err != nil {
+					var addErr error
+					for _, zone := range zones {
+						args := []string{"--add-port=" + spec}
+						if zone != "" {
+							args = []string{"--zone=" + zone, "--add-port=" + spec}
+						}
+						if _, err := e.runCmd(ctx, "firewall-cmd",
+							args...); err != nil {
+							addErr = err
+						}
+					}
+					if addErr != nil {
+						err := addErr
 						ok = false
 						ferr := fmt.Errorf(
 							"بازکردن %s در firewalld ناموفق بود: %v؛ دستی بزنید: sudo firewall-cmd --add-port=%s && sudo firewall-cmd --permanent --add-port=%s",
@@ -536,8 +563,19 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 						noteFailure(r, ferr)
 						continue
 					}
-					if _, err := e.runCmd(ctx, "firewall-cmd",
-						"--permanent", "--add-port="+spec); err != nil {
+					var permErr error
+					for _, zone := range zones {
+						args := []string{"--permanent", "--add-port=" + spec}
+						if zone != "" {
+							args = []string{"--permanent", "--zone=" + zone, "--add-port=" + spec}
+						}
+						if _, err := e.runCmd(ctx, "firewall-cmd",
+							args...); err != nil {
+							permErr = err
+						}
+					}
+					if permErr != nil {
+						err := permErr
 						ok = false
 						ferr := fmt.Errorf(
 							"ثبت دائمی %s در firewalld ناموفق بود: %v؛ دستی بزنید: sudo firewall-cmd --permanent --add-port=%s",

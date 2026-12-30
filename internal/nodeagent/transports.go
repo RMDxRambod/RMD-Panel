@@ -350,10 +350,24 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 	if t == nil {
 		// Round 42: an empty transports directive (older panel,
 		// omitted block) must not skip the firewall helper
-		// request forever after a reboot. The request is
-		// written from the PERSISTED desired state only, so it
-		// cannot re-open a transport an admin switched off,
-		// and no want/error state is touched.
+		// request forever after a reboot.
+		// Round 55: also re-persist the union desired state.
+		// A stale persisted doh=false from an older setting
+		// could keep 8443 closed while the listener runs
+		// (nil want = on), silently. The union below is the
+		// same one the non-nil path persists.
+		if !a.transportsDisabled && a.cfg != nil && !a.cfg.TransportsDisabled {
+			dohOn, dotOn := false, false
+			for _, c := range a.connections {
+				if c.dohWant == nil || *c.dohWant {
+					dohOn = true
+				}
+				if c.dotWant == nil || *c.dotWant {
+					dotOn = true
+				}
+			}
+			a.persistTransportsDesired(dohOn, dotOn)
+		}
 		if time.Since(a.firewallReqAt) > 2*time.Minute && a.requestFirewallHelper() {
 			a.firewallReqAt = time.Now()
 		}

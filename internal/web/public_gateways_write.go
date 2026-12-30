@@ -56,7 +56,7 @@ func pubGatewayView(ws *WebServer, g *database.Gateway, now int64, nodeCount int
 		"last_heartbeat_at": g.LastHeartbeatAt,
 		"clients":           g.LastClientCount, "usage_bytes": g.UsageBytes,
 		"nodes": nodeCount, "is_internal": isInternalGateway(g),
-		"guide_primary": g.GuidePrimary, "guide_secondary": g.GuideSecondary,
+		"guide_primary": g.GuidePrimary, "guide_secondary": "", // Round 55: single DNS, never echo a stored legacy secondary
 		"guide_doh_url": g.GuideDoHURL, "guide_public_ip": g.GuidePublicIP,
 		"created_at": g.CreatedAt, "updated_at": g.UpdatedAt,
 	}

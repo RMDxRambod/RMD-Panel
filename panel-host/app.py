@@ -22914,7 +22914,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.4"
+PANEL_VERSION = "1.2.5"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22997,12 +22997,33 @@ def _update_https_connection(host, port=443, timeout=10,
             break
         sock = None
         try:
+            # Round 55: the 3s per-IP cap used to stay on
+            # the socket through the TLS handshake (the
+            # settimeout below only ran after wrap), so one
+            # lost SYN/ServerHello packet on a filtered
+            # shared-host egress killed every attempt
+            # received=0 while curl (no such cap) fetched
+            # fine. Connect gets up to 10s; the handshake
+            # gets its own 30s budget set BEFORE wrap.
             sock = socket.create_connection(
                 (value, port),
-                timeout=max(0.1, min(3.0, remaining)))
+                timeout=max(0.1, min(10.0, remaining)))
             context = ssl.create_default_context()
-            sock = context.wrap_socket(
-                sock, server_hostname=host)
+            try:
+                context.set_alpn_protocols(["http/1.1"])
+            except Exception:
+                pass
+            sock.settimeout(max(
+                0.1, min(30.0, deadline - time.monotonic()
+                         + 30.0)))
+            try:
+                sock = context.wrap_socket(
+                    sock, server_hostname=host)
+            except Exception as exc:
+                exc._rmd_phase = "tls"
+                exc._rmd_host = host
+                exc._rmd_ip = value
+                raise
             # Round 54: headers get the read timeout too.
             # The connect budget covers resolve+connect+TLS
             # only; inheriting its leftover (~15s live) as
@@ -23020,6 +23041,14 @@ def _update_https_connection(host, port=443, timeout=10,
             conn.sock = sock
             return conn
         except Exception as exc:
+            # Round 55: keep the death phase/host/IP so the
+            # admin message can name where it died instead
+            # of only the exception type (five rounds were
+            # spent guessing on exactly this blindness).
+            if not getattr(exc, "_rmd_phase", None):
+                exc._rmd_phase = "connect"
+                exc._rmd_host = host
+                exc._rmd_ip = value
             last_exc = exc
             if sock is not None:
                 try:
@@ -26871,6 +26900,14 @@ def _update_download_error_message(exc):
         return "حجم زیپ غیرعادی است؛ آپدیت متوقف شد."
     cause = (type(exc.cause).__name__ if exc.cause
              else type(exc).__name__)
+    # Round 55: name the death phase/host when known.
+    _src = exc.cause or exc
+    _phase = getattr(_src, "_rmd_phase", None)
+    _host = getattr(_src, "_rmd_host", None)
+    if _phase:
+        cause = "%s در مرحله %s%s" % (
+            cause, _phase,
+            (" (%s)" % _host) if _host else "")
     resumed = ("؛ بخش دریافت‌شده نگه داشته شد و تلاش بعدی "
                "از همان‌جا ادامه می‌دهد" if exc.partial else "")
     return (
@@ -46227,14 +46264,28 @@ def _rest_gateway_fields(data, existing=None):
                    or is_public_resolver(ip)):
             return None, "server_ip is not a valid public IP"
         out["server_ip"] = normalize_ip(ip) if ip else ""
-    for field in ("guide_primary", "guide_secondary"):
-        if field in data:
-            value = str(data.get(field) or "").strip()
-            if value and (is_public_resolver(value)
-                          or is_private_ip(value)
-                          or not _own_dns_value(value)):
-                return None, "%s must be this node's own DNS" % field
-            out[field] = _own_dns_value(value) if value else ""
+    # Round 55: mirror the panel form. The REST write used
+    # to store any own-DNS-looking secondary/primary and
+    # answer 200 while the read path hid it -- false
+    # success and a stored violation of single-DNS.
+    _proven = _gateway_proven_ips(existing) if existing else []
+    if "guide_secondary" in data:
+        value = str(data.get("guide_secondary") or "").strip()
+        if value:
+            return None, ("Single DNS only: leave "
+                          "guide_secondary empty")
+        out["guide_secondary"] = ""
+    if "guide_primary" in data:
+        value = str(data.get("guide_primary") or "").strip()
+        if value and (is_public_resolver(value)
+                      or is_private_ip(value)
+                      or not _own_dns_value(value)):
+            return None, "guide_primary must be this node's own DNS"
+        if value and _is_ip(value) \
+                and normalize_ip(value) not in _proven:
+            return None, ("guide_primary must be a proven "
+                          "address of this node")
+        out["guide_primary"] = _own_dns_value(value) if value else ""
     if "guide_doh_url" in data:
         doh = str(data.get("guide_doh_url") or "").strip()
         if doh:
@@ -46256,6 +46307,9 @@ def _rest_gateway_fields(data, existing=None):
         if ip and (not valid_ip(ip) or is_private_ip(ip)
                    or is_public_resolver(ip)):
             return None, "guide_public_ip is not a valid public IP"
+        if ip and normalize_ip(ip) not in _proven:
+            return None, ("guide_public_ip must be a proven "
+                          "address of this node")
         out["guide_public_ip"] = normalize_ip(ip) if ip else ""
     return out, ""
 

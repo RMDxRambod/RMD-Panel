@@ -29,7 +29,7 @@ func resellerPortalAPIAllowed(suffix string) bool {
 		}
 	}
 	switch suffix {
-	case "login", "me", "wallet", "clients", "nodes", "settings", "sales",
+	case "login", "logout", "me", "wallet", "clients", "nodes", "settings", "sales",
 		"password", "themes", "wallet/charge", "domain/check",
 		"sales-panel", "sales-panel/export.csv", "sales-panel/receipt":
 		return true
@@ -64,7 +64,14 @@ func (ws *WebServer) serveResellerPortal(w http.ResponseWriter, r *http.Request,
 		}
 		clone := r.Clone(r.Context())
 		u := *r.URL
-		u.Path = "/api/reseller/" + suffix
+		// Round 55: logout must invalidate the server
+		// session; the portal button only cleared
+		// localStorage and the token stayed valid 24h.
+		if suffix == "logout" {
+			u.Path = "/api/auth/logout"
+		} else {
+			u.Path = "/api/reseller/" + suffix
+		}
 		clone.URL = &u
 		inner.ServeHTTP(w, clone)
 		return true
@@ -959,7 +966,7 @@ document.addEventListener('click',function(e){var b=e.target.closest?e.target.cl
   if(act==='lang'){S.lang=S.lang==='fa'?'en':'fa';localStorage.setItem('reseller_lang',S.lang);render(true);}
   else if(act==='tab'){S.tab=b.getAttribute('data-tab');say('');render();}
   else if(act==='refresh'){say(t('loading'));loadAll();}
-  else if(act==='logout'){S.token='';localStorage.removeItem('reseller_token');S.me=null;S.created=null;S.join=null;say('');render();}
+  else if(act==='logout'){var _done=function(){S.token='';localStorage.removeItem('reseller_token');S.me=null;S.created=null;S.join=null;say('');render();};api('logout',{method:'POST',body:'{}'}).then(_done,_done);}
   else if(act==='copy'){var txt=v;var ok=function(){b.textContent=t('copied');say(t('copied'));};
     if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(txt).then(ok,function(){say(t('copyFail'),true);});
     else say(t('copyFail'),true);}

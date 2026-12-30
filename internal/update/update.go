@@ -199,7 +199,11 @@ func New(repo, current string) (*Checker, error) {
 			// bounded individually; the body is bounded
 			// by the caller's overall context in get().
 			Transport: &http.Transport{
-				Proxy: nil,
+				// Round 55: a custom DialContext silently
+				// disables HTTP/2 in Go; metadata (h2)
+				// worked while downloads (h1) stalled.
+				ForceAttemptHTTP2: true,
+				Proxy:             nil,
 				DialContext: (&net.Dialer{
 					Timeout: downloadDialTimeout,
 				}).DialContext,
