@@ -65,8 +65,8 @@ func TestPlayStationAccountPlaneStaysProxied(t *testing.T) {
 		"auth.api.sonyentertainmentnetwork.com",
 		"ca.account.sony.com", // account/profile editing
 		"account.sony.com",
-		"my.account.sony.com",        // profile-picture upload
-		"www.account.sony.com",       //
+		"my.account.sony.com",           // profile-picture upload
+		"www.account.sony.com",          //
 		"resource.cim.account.sony.com", //
 	} {
 		t.Run(d, func(t *testing.T) {

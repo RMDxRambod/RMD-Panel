@@ -1176,7 +1176,7 @@ func runExternalLeg(leg func(func(context.Context) error) error,
 		return finish(v)
 	}
 	v := externalLegVerdict{
-		msg: fmt.Sprintf("external %s %s:%d%s: %v", label, host, port, via, err),
+		msg:     fmt.Sprintf("external %s %s:%d%s: %v", label, host, port, via, err),
 		network: isNetworkProbeFailure(err),
 	}
 	// Round 46: a definite leg that may still be rescued by
