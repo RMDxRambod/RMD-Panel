@@ -597,7 +597,30 @@ func (a *API) handleClientsCreate(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+type clientIdempotentCtxKey struct{}
+
+// Round 57: PUT /clients/{id} with days_to_add and POST
+// /clients/{id}/renew are relative renewals -- a retried
+// request after a lost response extended the subscription
+// twice, because Idempotency-Key was honoured on create
+// and wallet operations but not here. Run those two
+// through the same runner (no header = plain, as before).
 func (a *API) handleClientAction(w http.ResponseWriter, r *http.Request) {
+	if r.Context().Value(clientIdempotentCtxKey{}) == nil &&
+		r.Header.Get("Idempotency-Key") != "" &&
+		(r.Method == http.MethodPut ||
+			(r.Method == http.MethodPost &&
+				strings.HasSuffix(r.URL.Path, "/renew"))) {
+		r2 := r.WithContext(context.WithValue(
+			r.Context(), clientIdempotentCtxKey{}, true))
+		service.RunPublicIdempotent(a.db, w, r2, requestCallerID(r),
+			func(w http.ResponseWriter, status int, code, message string) {
+				writeAPIError(w, r, status, code, message)
+			}, func(rw http.ResponseWriter) {
+				a.handleClientAction(rw, r2)
+			})
+		return
+	}
 	id := strings.TrimPrefix(r.URL.Path, "/api/v1/clients/")
 	id = strings.TrimSpace(strings.TrimSuffix(id, "/"))
 

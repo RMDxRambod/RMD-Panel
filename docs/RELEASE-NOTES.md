@@ -1,3 +1,17 @@
+# RMD PANEL v1.2.7
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.7
+
+- **آپدیت پنل هاست**: دانلود زندهٔ زیپ دیگر وسط سکوت هدر «مرده» حساب نمی‌شود تا دانلود موازی هر دو را زیر کف سرعت نکشد؛ اگر خروجی هاست فقط از پروکسی محیطی رد شود دانلودر بعد از شکست مستقیم از همان پروکسی می‌رود؛ محدودیت نرخ گیت‌هاب (Retry-After) رعایت می‌شود؛ partial خرابِ resume دیگر برای همیشه تکرار نمی‌شود؛ بنر شکست قدیمی بعد از نصب دستی روی نسخهٔ تازه نمی‌ماند.
+- **DoH/DoT و فایروال نود**: قانون‌های negated در iptables/nftables (`! --dport 22` / `tcp dport != 22 drop`) دیگر «باز» خوانده نمی‌شوند تا پورت بسته با وضعیت OK پنهان نماند؛ خطای ساخت پوشهٔ دادهٔ نود در heartbeat دیده می‌شود.
+- **بازی و رله**: رزولوشن مقصد رله اگر اول فقط IPv6 بگیرد کمی برای IPv4 صبر می‌کند؛ تغییر policy پلن، رلهٔ برقرار را هم قطع می‌کند.
+- **امنیت و پول**: ادمین اضافهٔ ربات فروش دیگر نمی‌تواند مدیر اصلی شود یا کارت/درگاه/کیف پول را منحرف کند (فقط ادمین اصلی)؛ ساخت/چرخش/لغو کلید API و تغییر وبهوک در پنل هاست رمز فعلی می‌خواهد و کلید لغوشده با ویرایش زنده نمی‌شود؛ تمدید دستی نماینده و days_to_add کاربر با Idempotency-Key در هر دو پنل فقط یک بار اعمال می‌شود.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.7: host update downloads are no longer declared dead mid-header-silence (no parallel-transfer throughput death), fall back to the ambient proxy when direct egress is cut, honour GitHub Retry-After, replace corrupt resume partials, and drop the stale failure banner after a manual install; negated iptables/nftables dport rules no longer read as open; relay target resolution waits briefly for IPv4 when AAAA answers first and established relays follow current plan policy; extra sales-bot admins can no longer take over the bot or redirect card/gateway/wallet (main admin only); host API-key/webhook mutations require reauth and revoked keys cannot be resurrected by edit; manual reseller renewal and client days_to_add honour Idempotency-Key in both panels. The node install command is unchanged.
+
 # RMD PANEL v1.2.3
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

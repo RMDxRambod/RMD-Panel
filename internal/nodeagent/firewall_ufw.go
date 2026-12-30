@@ -394,7 +394,14 @@ func iptablesRulePortMatch(tokens []string, port int) bool {
 func iptablesRuleMatch(tokens []string, r fwRule) bool {
 	port := r.port
 	protoOK := true // no -p = all protocols
-	dportSeen, dportMatch := false, false
+	// Round 57: a negated selector (! --dport 22) selects
+	// every port EXCEPT 22, so a DROP with it ahead of our
+	// ACCEPT blocks 8443. The old code only ever set
+	// dportMatch for a positive hit, reading that DROP as
+	// "not this port" and reporting the port open while it
+	// stayed closed (DoH refused, firewall OK). Selectors
+	// AND together: each one must admit the port.
+	dportOK := true
 	for i := 0; i < len(tokens); i++ {
 		negated := i > 0 && tokens[i-1] == "!"
 		switch tokens[i] {
@@ -405,23 +412,27 @@ func iptablesRuleMatch(tokens []string, r fwRule) bool {
 					negated && p != r.proto && p != "all"
 			}
 		case "--dport", "--destination-port":
-			dportSeen = true
-			if i+1 < len(tokens) && !negated &&
-				iptablesPortSpecContains(tokens[i+1], port) {
-				dportMatch = true
+			if i+1 < len(tokens) {
+				contains := iptablesPortSpecContains(tokens[i+1], port)
+				if contains == negated {
+					dportOK = false
+				}
 			}
 		case "--dports":
-			dportSeen = true
-			if i+1 < len(tokens) && !negated {
+			if i+1 < len(tokens) {
+				contains := false
 				for _, part := range strings.Split(tokens[i+1], ",") {
 					if iptablesPortSpecContains(part, port) {
-						dportMatch = true
+						contains = true
 					}
+				}
+				if contains == negated {
+					dportOK = false
 				}
 			}
 		}
 	}
-	return protoOK && (!dportSeen || dportMatch)
+	return protoOK && dportOK
 }
 
 func iptablesPortSpecContains(spec string, port int) bool {

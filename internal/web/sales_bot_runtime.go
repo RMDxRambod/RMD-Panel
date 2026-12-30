@@ -1479,6 +1479,55 @@ func (rt *salesBotRuntime) isMainAdmin(userID int64) bool {
 	return rt.panelAdmin || (userID != 0 && userID == rt.managerChatID())
 }
 
+// Round 57: isMainAdmin existed but nothing called it, so an
+// extra admin (operator for orders/tickets) could run every
+// owner action from the bot buttons: adm:alert:here rewrote
+// the manager chat to their own (full takeover), the card
+// number and gateway credentials could be redirected to
+// their own accounts, wallets adjusted, gift codes minted,
+// prices/commission changed, broadcast and backup run. The
+// Python panel already gates exactly this set to the
+// primary admin; mirror it here. Extra admins keep orders,
+// tickets, support replies and read-only views.
+func mainAdminOnlyCallback(data string) bool {
+	for _, prefix := range []string{
+		"adm:gw:", "adm:gwtoggle:", "adm:gwfield:",
+		"adm:coupon", "adm:panelproduct:",
+		"adm:edit:card", "adm:edit:price:", "adm:edit:contact",
+		"adm:alert:", "adm:block:", "adm:unblock:",
+	} {
+		if strings.HasPrefix(data, prefix) {
+			return true
+		}
+	}
+	switch data {
+	case "adm:reminders", "adm:broadcast", "adm:broadcast:send",
+		"adm:backup", "adm:backup:go", "adm:coupons",
+		"adm:commission", "adm:paneloffer", "adm:wallettoggle",
+		"adm:walletadj":
+		return true
+	}
+	return false
+}
+
+func mainAdminOnlyInputKind(kind string) bool {
+	switch kind {
+	case "reply", "ticket_reply":
+		return false
+	}
+	// Every other typed admin flow mutates money, prices,
+	// destinations or the catalogue (card, price, contact,
+	// broadcast, gw_field, coupon_*, commission,
+	// panel_offer_*, wallet_adj_*).
+	return kind != ""
+}
+
+func (rt *salesBotRuntime) refuseExtraAdmin(chatID int64, lang string) {
+	rt.admResult(chatID, lang, admText(lang,
+		"🔒 فقط ادمین اصلی می‌تواند این کار را انجام دهد.",
+		"🔒 Only the main admin can do this."), "adm:home")
+}
+
 func (rt *salesBotRuntime) decidedBy(adminID int64) string {
 	if rt.panelAdmin {
 		return "panel"
@@ -2174,7 +2223,7 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 		}
 		return
 	case "/backup":
-		if rt.adminOnly(chatID, lang, userID) {
+		if rt.adminOnly(chatID, lang, userID) && rt.isMainAdmin(userID) {
 			rt.admShowBackup(chatID, lang)
 		}
 		return
@@ -2184,17 +2233,17 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 		}
 		return
 	case "/broadcast":
-		if rt.adminOnly(chatID, lang, userID) {
+		if rt.adminOnly(chatID, lang, userID) && rt.isMainAdmin(userID) {
 			rt.adminBroadcast(chatID, text, lang, u)
 		}
 		return
 	case "/setprice":
-		if rt.adminOnly(chatID, lang, userID) {
+		if rt.adminOnly(chatID, lang, userID) && rt.isMainAdmin(userID) {
 			rt.adminSetPrice(chatID, text, lang)
 		}
 		return
 	case "/setcard":
-		if rt.adminOnly(chatID, lang, userID) {
+		if rt.adminOnly(chatID, lang, userID) && rt.isMainAdmin(userID) {
 			fields := strings.Fields(text)
 			if len(fields) < 2 || !sbValidCard(fields[1]) {
 				rt.adminAction(chatID, lang, userID, "adm:edit:card")
@@ -2212,7 +2261,7 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 		}
 		return
 	case "/block", "/unblock":
-		if rt.adminOnly(chatID, lang, userID) {
+		if rt.adminOnly(chatID, lang, userID) && rt.isMainAdmin(userID) {
 			fields := strings.Fields(text)
 			if len(fields) < 2 {
 				rt.admShowUsers(chatID, lang)
@@ -2227,12 +2276,12 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 		}
 		return
 	case "/connectcode":
-		if rt.adminOnly(chatID, lang, userID) {
+		if rt.adminOnly(chatID, lang, userID) && rt.isMainAdmin(userID) {
 			rt.adminAction(chatID, lang, userID, "adm:alert:code")
 		}
 		return
 	case "/setalert", "/setcontact":
-		if rt.adminOnly(chatID, lang, userID) {
+		if rt.adminOnly(chatID, lang, userID) && rt.isMainAdmin(userID) {
 			rt.adminSetAlert(chatID, msg.From, text, command, lang)
 		}
 		return
@@ -5292,6 +5341,10 @@ func (rt *salesBotRuntime) admShowSettings(chatID int64, lang, note string) {
 }
 
 func (rt *salesBotRuntime) adminAction(chatID int64, lang string, userID int64, data string) {
+	if mainAdminOnlyCallback(data) && !rt.isMainAdmin(userID) {
+		rt.refuseExtraAdmin(chatID, lang)
+		return
+	}
 	u := rt.state.Users[strconv.FormatInt(userID, 10)]
 	if rt.shopAdminAction(chatID, lang, u, data) {
 		return
@@ -5508,6 +5561,11 @@ func (rt *salesBotRuntime) admBlockAction(chatID int64, lang, data string) {
 // re-prompts with the same guide instead of dropping the flow. The
 // prompt message is edited in place into the preview/result.
 func (rt *salesBotRuntime) handleAdminInput(chatID int64, lang string, u *salesBotUser, text string) {
+	if mainAdminOnlyInputKind(u.Session.AdminKind) && !rt.isMainAdmin(u.ID) {
+		u.clearSession()
+		rt.refuseExtraAdmin(chatID, lang)
+		return
+	}
 	kind := u.Session.AdminKind
 	target := u.Session.AdminTarget
 	back := u.Session.AdminBack

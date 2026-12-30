@@ -105,3 +105,59 @@ func TestPoolLookupIPAndCNAMEChain(t *testing.T) {
 		t.Fatalf("chain for terminal name = %v", chain)
 	}
 }
+
+// Round 57: AAAA answering first and alone must not starve
+// the relay of the A leg still in flight (nodes with broken
+// IPv6 egress dialled only v6 and the game died at the
+// relay). A short grace collects the A answer.
+func TestRound57LookupIPWaitsForAWhenAAAAFirst(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("UDP loopback unavailable: %v", err)
+	}
+	handler := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetReply(r)
+		resp.RecursionAvailable = true
+		if len(r.Question) == 1 {
+			switch r.Question[0].Qtype {
+			case dns.TypeAAAA:
+				rr, _ := dns.NewRR("dual.example.net. 60 IN AAAA 2606:4700:4700::1111")
+				resp.Answer = append(resp.Answer, rr)
+			case dns.TypeA:
+				rr, _ := dns.NewRR("dual.example.net. 60 IN A 45.33.20.30")
+				resp.Answer = append(resp.Answer, rr)
+				go func() {
+					time.Sleep(100 * time.Millisecond)
+					_ = w.WriteMsg(resp)
+				}()
+				return
+			}
+		}
+		_ = w.WriteMsg(resp)
+	})
+	srv := &dns.Server{PacketConn: pc, Handler: handler}
+	go func() { _ = srv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	probe := new(dns.Msg)
+	probe.SetQuestion("dual.example.net.", dns.TypeAAAA)
+	client := &dns.Client{Net: "udp", Timeout: 300 * time.Millisecond}
+	if _, _, err := client.Exchange(probe, pc.LocalAddr().String()); err != nil {
+		t.Skipf("UDP loopback datagrams dropped in this sandbox: %v", err)
+	}
+	pool := NewUpstreamPool(
+		[]string{pc.LocalAddr().String()}, 2*time.Second, false, "")
+	addrs, err := pool.LookupIP(context.Background(), "dual.example.net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasV4 := false
+	for _, a := range addrs {
+		if a.Is4() {
+			hasV4 = true
+		}
+	}
+	if !hasV4 {
+		t.Fatalf("LookupIP = %v, want the A leg collected too", addrs)
+	}
+}

@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as panel_app  # noqa: E402
+from test_panel_host import ADMIN_PASSWORD
 from test_public_api_webhooks import ApiBase  # noqa: E402
 
 ENV = {"X-RMD-Envelope": "1"}
@@ -144,6 +145,7 @@ class UiEditTest(ApiBase):
         self.assertTrue("Edit key" in body or "ویرایش کلید" in body)
         self.assertIn('name="expires_at"', body)
         resp = self.client.post_form("/admin/advanced/api-keys", {
+            "current_password": ADMIN_PASSWORD,
             "action": "update", "key_id": info["id"],
             "name": "site-bot",
             "scopes": ["read", "orders:write"],
@@ -166,6 +168,7 @@ class UiEditTest(ApiBase):
         self.assertEqual(resp["status"], 200)
         # disable via edit, then re-enable (clears revoked too)
         resp = self.client.post_form("/admin/advanced/api-keys", {
+            "current_password": ADMIN_PASSWORD,
             "action": "update", "key_id": info["id"],
             "name": "site-bot", "scopes": ["read"],
             "rate_limit_per_minute": "30", "expires_at": ""})
@@ -174,6 +177,7 @@ class UiEditTest(ApiBase):
             "GET", "/api/v1/status",
             headers=self.auth(raw))["status"], 401)
         resp = self.client.post_form("/admin/advanced/api-keys", {
+            "current_password": ADMIN_PASSWORD,
             "action": "update", "key_id": info["id"],
             "name": "site-bot", "scopes": ["read"],
             "rate_limit_per_minute": "30", "expires_at": "",
@@ -184,11 +188,13 @@ class UiEditTest(ApiBase):
             headers=self.auth(raw))["status"], 200)
         # invalid scope / rate rejected, row untouched
         resp = self.client.post_form("/admin/advanced/api-keys", {
+            "current_password": ADMIN_PASSWORD,
             "action": "update", "key_id": info["id"],
             "name": "x", "scopes": ["nope"],
             "rate_limit_per_minute": "30", "enabled": "1"})
         self.assertEqual(resp["status"], 400)
         resp = self.client.post_form("/admin/advanced/api-keys", {
+            "current_password": ADMIN_PASSWORD,
             "action": "update", "key_id": "missing",
             "name": "x", "scopes": ["read"],
             "rate_limit_per_minute": "30", "enabled": "1"})
@@ -205,6 +211,7 @@ class UiEditTest(ApiBase):
             "Edit webhook" in body or "ویرایش وبهوک" in body)
         self.assertIn("node.online", body)
         resp = self.client.post_form("/admin/advanced/webhooks", {
+            "current_password": ADMIN_PASSWORD,
             "action": "update", "webhook_id": hook_id,
             "name": "shop", "url": "https://example.org/h2",
             "events": ["order.paid", "node.offline"],
@@ -234,6 +241,7 @@ class UiEditTest(ApiBase):
         self.assertEqual(sig, "v1=" + expected)
         # disable + empty secret keeps current; bad url/secret 400
         resp = self.client.post_form("/admin/advanced/webhooks", {
+            "current_password": ADMIN_PASSWORD,
             "action": "update", "webhook_id": hook_id,
             "name": "shop", "url": "https://example.org/h2",
             "events": ["order.paid"], "secret": ""})
@@ -243,11 +251,13 @@ class UiEditTest(ApiBase):
             headers=self.auth())["body"])["data"]["webhook"]
         self.assertFalse(data["enabled"])
         resp = self.client.post_form("/admin/advanced/webhooks", {
+            "current_password": ADMIN_PASSWORD,
             "action": "update", "webhook_id": hook_id,
             "name": "shop", "url": "http://example.org/h2",
             "events": ["order.paid"], "enabled": "1"})
         self.assertEqual(resp["status"], 400)
         resp = self.client.post_form("/admin/advanced/webhooks", {
+            "current_password": ADMIN_PASSWORD,
             "action": "update", "webhook_id": hook_id,
             "name": "shop", "url": "https://example.org/h2",
             "events": ["order.paid"], "secret": "short",
@@ -256,6 +266,7 @@ class UiEditTest(ApiBase):
 
     def test_create_with_expires_secret_enabled_ui(self):
         resp = self.client.post_form("/admin/advanced/api-keys", {
+            "current_password": ADMIN_PASSWORD,
             "action": "create", "name": "exp",
             "rate_limit_per_minute": "10", "scopes": ["read"],
             "expires_at": str(self.clock[0] + 3600)})
@@ -266,6 +277,7 @@ class UiEditTest(ApiBase):
         conn.close()
         self.assertEqual(row["expires_at"], self.clock[0] + 3600)
         resp = self.client.post_form("/admin/advanced/webhooks", {
+            "current_password": ADMIN_PASSWORD,
             "action": "create", "name": "off-hook",
             "url": "https://example.com/hook",
             "events": ["node.online"],

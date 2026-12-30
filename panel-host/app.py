@@ -10819,8 +10819,13 @@ class Request:
         # spoofing).
         trust_proxy = str(
             app.cfg.get("trust_x_forwarded_for") or "") == "1"
+        # Round 57: proxies APPEND the real client; the
+        # leftmost entry is whatever the client sent and is
+        # spoofable (lockout/rate-limit bypass by rotating
+        # XFF). The rightmost entry is the one the declared
+        # proxy itself added.
         forwarded = environ.get(
-            "HTTP_X_FORWARDED_FOR", "").split(",")[0].strip()
+            "HTTP_X_FORWARDED_FOR", "").split(",")[-1].strip()
         if trust_proxy and forwarded and valid_ip(forwarded):
             self.ip = normalize_ip(forwarded)
         self.scheme = environ.get("wsgi.url_scheme", "http")
@@ -14219,9 +14224,9 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         '<input type="text" name="totp_code" dir="ltr" '
         'inputmode="numeric" autocomplete="one-time-code">'
         '</div></div>'
-        % (("Current password (required for admin scope / "
-            "admin management)") if en else
-           "رمز فعلی (برای دسترسی admin و مدیریت مدیران لازم است)",
+        % (("Current password (required for API keys, "
+            "webhooks and admin management)") if en else
+           "رمز فعلی (برای کلید API، وبهوک و مدیریت مدیران لازم است)",
            t(lang, "totp_code")))
     gateways = conn.execute(
         "SELECT * FROM gateways ORDER BY created_at").fetchall()
@@ -14687,7 +14692,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                 '<form method="post" style="display:inline" '
                 'action="/admin/advanced/api-keys">%s'
                 '<input type="hidden" name="action" value="revoke">'
-                '<input type="hidden" name="key_id" value="%s">'
+                '<input type="hidden" name="key_id" value="%s">%s'
                 '<button class="btn danger small" type="submit">%s'
                 '</button></form></td></tr>'
                 % (esc(key["name"] or "—"), esc(key["prefix"]),
@@ -14698,7 +14703,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                        if key["last_used_at"] else "—"),
                    csrf_field(csrf), esc(key["id"]), reauth_fields,
                    "Rotate" if en else "چرخش کلید",
-                   csrf_field(csrf), esc(key["id"]),
+                   csrf_field(csrf), esc(key["id"]), reauth_fields,
                    "Revoke" if en else "لغو"))
             key_rows += ('<tr><td colspan="6">%s</td></tr>'
                          % edit_form)
@@ -14783,7 +14788,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                 '<input type="password" name="secret" dir="ltr" '
                 'autocomplete="new-password" placeholder="%s">'
                 '<label class="check"><input type="checkbox" '
-                'name="enabled" value="1"%s><span>%s</span></label>'
+                'name="enabled" value="1"%s><span>%s</span></label>%s'
                 '<div class="form-foot"><button class="btn small" '
                 'type="submit">%s</button></div></form></details>'
                 % ("Edit webhook" if en else "ویرایش وبهوک",
@@ -14797,7 +14802,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                    "empty = keep current secret" if en else
                    "خالی = secret فعلی می‌ماند",
                    " checked" if hook["enabled"] else "",
-                   "Enabled" if en else "فعال",
+                   "Enabled" if en else "فعال", reauth_fields,
                    "Save changes" if en else "ذخیرهٔ تغییرات"))
             hook_rows += (
                 '<tr><td><b>%s</b><span class="sub mono" dir="ltr">'
@@ -14813,20 +14818,20 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                 '<form method="post" style="display:inline" '
                 'action="/admin/advanced/webhooks">%s'
                 '<input type="hidden" name="action" value="toggle">'
-                '<input type="hidden" name="webhook_id" value="%s">'
+                '<input type="hidden" name="webhook_id" value="%s">%s'
                 '<button class="btn ghost small" type="submit">%s'
                 '</button></form> '
                 '<form method="post" style="display:inline" '
                 'action="/admin/advanced/webhooks">%s'
                 '<input type="hidden" name="action" '
                 'value="rotate-secret">'
-                '<input type="hidden" name="webhook_id" value="%s">'
+                '<input type="hidden" name="webhook_id" value="%s">%s'
                 '<button class="btn ghost small" type="submit">%s'
                 '</button></form> '
                 '<form method="post" style="display:inline" '
                 'action="/admin/advanced/webhooks">%s'
                 '<input type="hidden" name="action" value="delete">'
-                '<input type="hidden" name="webhook_id" value="%s">'
+                '<input type="hidden" name="webhook_id" value="%s">%s'
                 '<button class="btn danger small" type="submit">%s'
                 '</button></form></td></tr>'
                 % (esc(hook["name"] or "—"), esc(hook["url"]),
@@ -14836,13 +14841,13 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                    esc(last_text),
                    csrf_field(csrf), esc(hook["id"]),
                    "Test ping" if en else "تست ping",
-                   csrf_field(csrf), esc(hook["id"]),
+                   csrf_field(csrf), esc(hook["id"]), reauth_fields,
                    ("Disable" if hook["enabled"] else "Enable")
                    if en else
                    ("غیرفعال" if hook["enabled"] else "فعال"),
-                   csrf_field(csrf), esc(hook["id"]),
+                   csrf_field(csrf), esc(hook["id"]), reauth_fields,
                    "Rotate secret" if en else "چرخش secret",
-                   csrf_field(csrf), esc(hook["id"]),
+                   csrf_field(csrf), esc(hook["id"]), reauth_fields,
                    "Delete" if en else "حذف"))
             hook_rows += ('<tr><td colspan="5">%s</td></tr>'
                           % hook_edit_form)
@@ -14880,7 +14885,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
             'autocomplete="new-password" placeholder="%s">'
             '<label class="check"><input type="checkbox" '
             'name="enabled" value="1" checked><span>%s</span>'
-            '</label>'
+            '</label>%s'
             '<div class="form-foot"><button class="btn" '
             'type="submit">%s</button></div></form></div>'
             % ("Event webhooks" if en else "وبهوک رویدادها",
@@ -14909,7 +14914,7 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
                "Secret (optional)" if en else "secret (اختیاری)",
                "empty = generated for you" if en else
                "خالی = خودکار ساخته می‌شود",
-               "Enabled" if en else "فعال",
+               "Enabled" if en else "فعال", reauth_fields,
                "Create webhook" if en else "ساخت وبهوک"))
 
 
@@ -15443,6 +15448,25 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
             "Invalid action." if en else "عملیات نامعتبر."), 404)
     if action in ("api-keys", "webhooks"):
         sub_action = (form.get("action") or "").strip()
+        # Round 57: EVERY mutation here needs reauth, not
+        # only admin-scope keys. A stolen admin session
+        # (no password/TOTP) could mint a durable
+        # wallet/clients/resellers key, rotate/revoke keys
+        # and point order.paid webhooks at itself. The Go
+        # panel already requires reauth for all of this;
+        # the webhook test ping to the EXISTING url is the
+        # only exemption.
+        if not (action == "webhooks" and
+                sub_action == "test") and \
+                not _reauth_ok(app, req, conn):
+            conn.rollback()
+            return _advanced_error(req, (
+                "Current password (and two-factor code if "
+                "enabled) is required for API key / webhook "
+                "changes." if en else
+                "برای تغییر کلید API / وبهوک، رمز فعلی (و کد "
+                "دومرحله‌ای در صورت فعال‌بودن) لازم است."),
+                401)
 
         def secret_page(title, secret):
             body = (
@@ -15553,6 +15577,16 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                         "Expires at must be unix seconds." if en
                         else "انقضا باید ثانیهٔ یونیکس باشد."))
                 enabled = 1 if form.get("enabled") else 0
+                if enabled and key_row["revoked_at"]:
+                    # Round 57: editing used to clear
+                    # revoked_at, silently resurrecting a
+                    # leaked secret. A revoked key stays
+                    # revoked; create a fresh key instead.
+                    return _advanced_error(req, (
+                        "This key was revoked and cannot be "
+                        "re-enabled; create a new key." if en
+                        else "این کلید لغو شده و دوباره فعال "
+                        "نمی‌شود؛ کلید تازه بسازید."))
                 if enabled and expires_at is not None and \
                         expires_at <= now:
                     return _advanced_error(req, (
@@ -15562,11 +15596,10 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                 conn.execute(
                     "UPDATE api_keys SET name=?,scopes=?,"
                     "rate_limit_per_minute=?,expires_at=?,"
-                    "enabled=?,revoked_at=CASE WHEN ?=1 THEN NULL "
-                    "ELSE revoked_at END,updated_at=? WHERE id=?",
+                    "enabled=?,updated_at=? WHERE id=?",
                     ((form.get("name") or "").strip()[:80],
                      json.dumps(scopes), rate, expires_at,
-                     enabled, enabled, now, key_id))
+                     enabled, now, key_id))
                 conn.commit()
                 return redirect(req, back + "advanced_saved")
             if sub_action == "rotate":
@@ -22914,7 +22947,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.6"
+PANEL_VERSION = "1.2.7"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23140,13 +23173,42 @@ class _UpdateHTTPSHandler(urllib.request.HTTPSHandler):
 
 
 def _update_urlopen(req, timeout=10, read_timeout=None):
-    # ProxyHandler({}): a broken ambient https_proxy on shared
-    # hosting must not silently swallow update downloads.
+    # ProxyHandler({}) first: a broken ambient https_proxy on
+    # shared hosting must not silently swallow update
+    # downloads. Round 57: but some shared hosts ONLY egress
+    # through that ambient proxy -- curl (which honours it)
+    # fetched the zip while every panel attempt died at
+    # received=0. So a direct connect failure (never an HTTP
+    # answer) retries once through the ambient proxy; the
+    # redirect allowlist and the caller's SHA256 pin still
+    # guard the payload, and the proxy resolves the host.
     req._rmd_read_timeout = read_timeout
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _UpdateRedirectHandler(), _UpdateHTTPSHandler())
-    return opener.open(req, timeout=timeout)
+    try:
+        return opener.open(req, timeout=timeout)
+    except Exception as exc:
+        import urllib.error as _urlerr
+        if isinstance(exc, _urlerr.HTTPError) or not isinstance(
+                exc, (_urlerr.URLError, ConnectionError,
+                      TimeoutError, OSError)):
+            raise
+        try:
+            proxies = urllib.request.getproxies() or {}
+        except Exception:
+            proxies = {}
+        proxies = {k: v for k, v in proxies.items()
+                   if k in ("https", "http") and v}
+        if not proxies:
+            raise
+        logger.warning(
+            "direct update connect failed (%s); retrying via "
+            "ambient proxy", exc)
+        proxy_opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler(proxies),
+            _UpdateRedirectHandler())
+        return proxy_opener.open(req, timeout=timeout)
 
 
 def _update_opener(opener=None, timeout=6):
@@ -23199,7 +23261,8 @@ class _UpdateDownloadError(OSError):
     def __init__(self, message, cause=None, received=0, total=None,
                  attempts=0, url="", sha_mismatch=False,
                  download_deadline=False, partial=b"",
-                 too_slow=False):
+                 too_slow=False, restarted_from_zero=False,
+                 rate_limited=False, retry_after=0):
         super().__init__(message)
         self.cause = cause
         self.received = int(received or 0)
@@ -23225,6 +23288,15 @@ class _UpdateDownloadError(OSError):
         # GitHub is cut/slow from the host. Empty when the
         # bytes are unusable (sha mismatch / oversize).
         self.partial = bytes(partial or b"")
+        # Round 57: the resume was rejected and this partial
+        # restarted from zero, so it replaces a longer stale
+        # .part instead of being discarded as "shorter".
+        self.restarted_from_zero = bool(restarted_from_zero)
+        # Round 57: GitHub 403/429 with Retry-After -- stop,
+        # do not hammer the other candidate URLs (same host,
+        # same secondary rate limit on shared egress).
+        self.rate_limited = bool(rate_limited)
+        self.retry_after = int(retry_after or 0)
 
 
 def _is_transient_download_error(exc):
@@ -23518,6 +23590,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
     # then carries Range: bytes=<len>- and the existing
     # 206/200/416 handling validates the resume.
     buf = bytearray(initial or b"")
+    _restarted = [False]
     if len(buf) > max_bytes:
         raise _UpdateDownloadError(
             "update payload exceeds max size",
@@ -23551,6 +23624,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
                             _resp_header(resp, "Content-Range"))
                         if cr is None or cr[0] != offset:
                             buf.clear()
+                            _restarted[0] = True
                             total_size = None
                             raise _http.IncompleteRead(b"")
                         if cr[2] is not None:
@@ -23562,6 +23636,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
                             total_size = cr[2]
                     elif code == 200:
                         buf.clear()
+                        _restarted[0] = True
                         total_size = None
                         offset = 0
                     elif code == 416:
@@ -23569,6 +23644,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
                                 buf).hexdigest() == expected_sha:
                             return bytes(buf)
                         buf.clear()
+                        _restarted[0] = True
                         total_size = None
                         raise _http.IncompleteRead(b"")
                     else:
@@ -23636,6 +23712,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 if actual != expected_sha:
                     if offset > 0 and attempt < max_attempts:
                         buf.clear()
+                        _restarted[0] = True
                         total_size = None
                         last_exc = _UpdateDownloadError(
                             "sha256 mismatch after resume",
@@ -23661,11 +23738,37 @@ def _download_update_bytes(url, max_bytes, opener=None,
             else:
                 raise
         except _urlerr.HTTPError as exc:
+            if exc.code in (403, 429):
+                _ra = ""
+                try:
+                    _ra = str((exc.headers or {}).get(
+                        "Retry-After") or "").strip()
+                except Exception:
+                    _ra = ""
+                if _ra:
+                    # Round 57: honour the rate limit instead
+                    # of 12 hammering attempts extending it.
+                    last_exc = exc
+                    try:
+                        _ra_s = int(float(_ra))
+                    except ValueError:
+                        _ra_s = 0
+                    raise _UpdateDownloadError(
+                        "GitHub rate limited the download "
+                        "(HTTP %d, Retry-After %s); retry "
+                        "after the limit lifts"
+                        % (exc.code, _ra),
+                        cause=exc, received=len(buf),
+                        total=total_size, attempts=attempt,
+                        url=url, partial=bytes(buf),
+                        restarted_from_zero=_restarted[0],
+                        rate_limited=True, retry_after=_ra_s)
             if exc.code == 416 and offset > 0:
                 if expected_sha and hashlib.sha256(
                         buf).hexdigest() == expected_sha:
                     return bytes(buf)
                 buf.clear()
+                _restarted[0] = True
                 total_size = None
                 last_exc = exc
                 if attempt < max_attempts:
@@ -23693,7 +23796,8 @@ def _download_update_bytes(url, max_bytes, opener=None,
         % (err_name, err_detail, attempts, len(buf),
            total_size if total_size is not None else "?"),
         cause=last_exc, received=len(buf), total=total_size,
-        attempts=attempts, url=url, partial=bytes(buf))
+        attempts=attempts, url=url, partial=bytes(buf),
+        restarted_from_zero=_restarted[0])
 
 
 
@@ -23741,7 +23845,9 @@ def _download_update_zip(status, opener=None, initial=b""):
                 _UPDATE_DOWNLOAD_READ_TIMEOUT_SECONDS)
         except _UpdateDownloadError as exc:
             last = exc
-            if exc.partial:
+            if exc.rate_limited:
+                raise
+            if exc.partial or exc.restarted_from_zero:
                 partial = exc.partial
             if exc.sha_mismatch:
                 # Round 47: a short/HTML 200 from one
@@ -23840,9 +23946,13 @@ class _update_download_mutex:
     floor, both killed too-slow, received stuck near zero.
     One transfer at a time now; waiters heartbeat their run
     record and then hit the verified cache. A killed holder
-    releases the flock with its process; a waiter that
-    outlasts the whole download budget proceeds unlocked
-    rather than failing the update."""
+    releases the flock with its process. Round 57: a waiter
+    that outlasts the whole download budget must NOT proceed
+    unlocked -- the holder can outlive its budget in a
+    blocking header/TLS read, and the parallel transfer is
+    exactly the trickle death this mutex exists to prevent.
+    It fails retryable instead; the next click hits the
+    verified cache the holder filled."""
 
     def __init__(self, app):
         self.path = os.path.join(
@@ -23870,12 +23980,11 @@ class _update_download_mutex:
                 return self
             except OSError:
                 if time.monotonic() >= deadline:
-                    logger.warning(
-                        "update download mutex wait "
-                        "exceeded; proceeding unlocked")
                     self._fh.close()
                     self._fh = None
-                    return self
+                    raise _UpdateDownloadError(
+                        "another update download is still "
+                        "running; retry in a minute")
                 _touch_update_lock()
                 time.sleep(0.25)
 
@@ -23936,8 +24045,13 @@ def _download_update_zip_cached_locked(app, status,
                 not exc.sha_mismatch:
             # Keep the longest partial seen; a shorter one
             # from a parallel worker must not rewind progress.
+            # Round 57: unless the resume was rejected and
+            # this partial restarted from zero -- then the
+            # longer .part is the corrupt one and keeping it
+            # looped the same bad resume forever.
             try:
-                if len(exc.partial) > len(initial):
+                if len(exc.partial) > len(initial) or \
+                        exc.restarted_from_zero:
                     _write_update_cache_file(
                         part_path, exc.partial)
             except OSError:
@@ -25145,6 +25259,41 @@ def _pid_alive(pid):
     return True
 
 
+# Round 57: prepare/download can stay silent longer than
+# the 120s stale window without being wedged -- each
+# redirect leg may sit 60s in headers with no heartbeat
+# touch, and metadata workers do not inherit the run
+# ContextVar. Judging those phases by heartbeat alone
+# declared a live download dead, the next click/auto run
+# took over, and two parallel transfers on slow shared
+# egress both died under the throughput floor (zero-byte
+# downloads + returning lock banner, live). For phases
+# with a known budget, a live pid inside the phase budget
+# is live; mutation phases keep the strict heartbeat rule.
+_UPDATE_PHASE_BUDGET_SECONDS = {
+    "prepare": 420, "download": 420,
+}
+
+
+def _update_run_provably_live(phase, started_wall,
+                              progress_wall, stale, now=None):
+    now = time.time() if now is None else now
+    try:
+        progress = float(progress_wall or 0)
+    except (TypeError, ValueError):
+        progress = 0
+    if progress and abs(now - progress) <= stale:
+        return True
+    budget = _UPDATE_PHASE_BUDGET_SECONDS.get(str(phase or ""))
+    if not budget:
+        return False
+    try:
+        started = float(started_wall or 0)
+    except (TypeError, ValueError):
+        started = 0
+    return bool(started) and 0 <= now - started <= budget
+
+
 def _live_update_run_record(app):
     """Cross-worker run record when provably live, else None.
 
@@ -25158,11 +25307,9 @@ def _live_update_run_record(app):
         return None
     stale = _update_cfg_seconds(
         app, "update_lock_stale_seconds", 120, 5, 3600)
-    try:
-        progress = float(record.get("progress_wall") or 0)
-    except (TypeError, ValueError):
-        progress = 0
-    if not progress or abs(time.time() - progress) > stale:
+    if not _update_run_provably_live(
+            record.get("phase"), record.get("started_wall"),
+            record.get("progress_wall"), stale):
         return None
     if not _pid_alive(record.get("pid")):
         return None
@@ -27035,32 +27182,18 @@ def _prepare_panel_update(app, conn, opener=None,
             # trickling metadata lane must not eat minutes
             # before the zip starts (received=21 live). The
             # SHA-pinned cache is the fallback.
-            _box = {}
-            def _advisory():
-                _c = None
-                try:
-                    _c = app.db()
-                    _box["fresh"] = panel_update_status(
-                        app, _c, force=True, opener=opener)
-                except Exception:
-                    pass
-                finally:
-                    if _c is not None:
-                        try:
-                            _c.close()
-                        except Exception:
-                            pass
-            _t = threading.Thread(target=_advisory,
-                                  daemon=True)
-            _t.start()
-            _t.join(12)
-            _fresh = _box.get("fresh") or {}
-            if _fresh.get("available") and _fresh.get("sha256"):
-                status = _fresh
-            else:
-                status = dict(_db_cached)
-                status["available"] = True
-                status["blacklisted"] = False
+            # Round 57: the old code spawned a fresh advisory
+            # thread per click and abandoned it after 12s --
+            # it kept fetching for minutes beside the zip
+            # download on the same slow egress, starving it
+            # under the throughput floor. Use the existing
+            # single-flight background check (its prefetch is
+            # already suppressed while a run is live) and
+            # proceed with the SHA-pinned cache at once.
+            _kick_update_check(app)
+            status = dict(_db_cached)
+            status["available"] = True
+            status["blacklisted"] = False
     if status is None:
         status = panel_update_status(app, conn, force=True,
                                      opener=opener)
@@ -27506,9 +27639,12 @@ def _claim_update_run(app, action):
             run = getattr(app, "_panel_update_run", None)
             wedged = False
             if isinstance(run, dict) and run:
-                progress = run.get("progress_mono") or 0
-                wedged = bool(progress) and \
-                    time.monotonic() - progress > stale
+                # Round 57: same phase-budget rule as the
+                # cross-worker record -- a silent-but-live
+                # prepare/download is not wedged.
+                wedged = not _update_run_provably_live(
+                    run.get("phase"), run.get("started_wall"),
+                    run.get("progress_wall"), stale)
             else:
                 # Legacy flag shape (no run record): the old
                 # lock-lease evidence is all there is.
@@ -27725,6 +27861,21 @@ def _kick_panel_rollback(app):
                   "در همین صفحه نمایش داده می‌شود.")
 
 
+def _update_last_result_visible(result, stored_version):
+    """Round 57: a FAILED result recorded under another
+    panel version is history, not current state -- after a
+    manual cPanel install the page kept showing the old
+    zero-byte failure banner on the new version. A success
+    recorded by the previous version is the update that
+    brought this version, so it still shows."""
+    if not result:
+        return False
+    if result.startswith("failed:") and \
+            str(stored_version or "") != PANEL_VERSION:
+        return False
+    return True
+
+
 def _store_update_result(app, conn, ok, message):
     try:
         set_setting(conn, "panel_update_last_result",
@@ -27732,6 +27883,8 @@ def _store_update_result(app, conn, ok, message):
                     + str(message)[:500])
         set_setting(conn, "panel_update_last_result_at",
                     app.now())
+        set_setting(conn, "panel_update_last_result_version",
+                    PANEL_VERSION)
         conn.commit()
     except Exception:
         try:
@@ -27929,7 +28082,12 @@ def handle_panel_update(app, req, conn):
     last_result_html = ""
     _last_result = get_setting(
         conn, "panel_update_last_result", "")
-    if _last_result and not message:
+    if _last_result and not message and \
+            _update_last_result_visible(
+                _last_result,
+                get_setting(
+                    conn, "panel_update_last_result_version",
+                    "")):
         _ok = _last_result.startswith("ok: ")
         _text = _last_result[4:] if _ok else \
             _last_result[len("failed: "):] \
@@ -47387,6 +47545,20 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                     _rest_bool(data.get("enabled")) is None:
                 return _rest_fail(req, 400, "bad_request",
                                   "enabled must be a boolean")
+            # Round 57: a manual renewal (manual_duration_days
+            # > 0) is a money operation; retrying the PATCH
+            # after a lost response extended the term and
+            # reset the volume baseline again. Honour
+            # Idempotency-Key like the wallet operations (and
+            # like the Go panel already does for this route).
+            _idem_key = ""
+            if int(values.get("manual_duration_days") or 0) > 0:
+                _idem_begin(conn)
+                _replay, _idem_key = _idem_replay(
+                    conn, identity, req, rest, data)
+                if _replay is not None:
+                    conn.rollback()
+                    return _replay
             try:
                 _save_reseller(app, conn, values, existing=reseller)
             except sqlite3.IntegrityError:
@@ -47410,11 +47582,15 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                     "WHERE id=?",
                     (1 if enabled else 0, now, reseller["id"]))
                 _bump_all_gateway_configs(conn, now)
-            conn.commit()
             fresh = get_reseller(conn, reseller["id"])
-            return _rest_ok(req, 200, {"reseller":
+            _obj = {"ok": True, "data": {"reseller":
                 _rest_reseller_json(conn, fresh, now,
-                                    with_wallet=True)})
+                                    with_wallet=True)}}
+            if _idem_key:
+                _idem_store(conn, identity, req, rest, data,
+                            _idem_key, 200, _obj, now)
+            conn.commit()
+            return json_respond(req, 200, _obj)
         return _rest_fail(req, 405, "method_not_allowed",
                           "GET or PUT/PATCH")
 
@@ -48489,6 +48665,7 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
                 "deleted": True, "id": user["id"]})
         # PUT/PATCH: partial update, only sent fields change.
         data = _rest_body(req)
+        _idem_key = ""
         updates = {}
         if "username" in data or "name" in data \
                 or "display_name" in data:
@@ -48667,6 +48844,17 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
                 return _rest_error(
                     req, 409, "conflict",
                     _ip_conflict_message("en", conflict))
+        # Round 57: days_to_add is a relative renewal; a
+        # retried PUT/PATCH with the same Idempotency-Key
+        # must replay, not extend twice. Checked after
+        # validation, under the write lock, before mutation.
+        if identity is not None and data.get("days_to_add"):
+            _idem_begin(conn)
+            _replay, _idem_key = _idem_replay(
+                conn, identity, req, rest, data)
+            if _replay is not None:
+                conn.rollback()
+                return _replay
         settle_reseller_billing(conn, user["reseller_id"], now)
         assignments = ",".join("%s=?" % key for key in updates)
         try:
@@ -48690,12 +48878,16 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
                 "client": _rest_client_json(
                     conn, get_node_user(conn, user["id"]), now)},
                 now=now)
-        conn.commit()
-        kick_webhook_delivery(app)
         client = _rest_client_json(
             conn, get_node_user(conn, user["id"]), now,
             app, identity)
-        return json_respond(req, 200, dict(client, client=client))
+        _obj = dict(client, client=client)
+        if _idem_key:
+            _idem_store(conn, identity, req, rest, data,
+                        _idem_key, 200, _obj, now)
+        conn.commit()
+        kick_webhook_delivery(app)
+        return json_respond(req, 200, _obj)
     if rest in ("status", "version", "policies", "clients",
                 "docs", "openapi.json", "stats", "cache/flush") \
             or match or action_match:

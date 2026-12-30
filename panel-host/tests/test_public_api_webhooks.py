@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as panel_app  # noqa: E402
-from test_panel_host import Client, login, make_client  # noqa: E402
+from test_panel_host import ADMIN_PASSWORD, Client, login, make_client  # noqa: E402
 
 
 class ApiBase(unittest.TestCase):
@@ -203,6 +203,7 @@ class ScopedKeysTest(ApiBase):
         self.assertIn("/admin/advanced/api-keys", body)
         self.assertIn("/admin/advanced/webhooks", body)
         resp = self.client.post_form("/admin/advanced/api-keys", {
+            "current_password": ADMIN_PASSWORD,
             "action": "create", "name": "site",
             "rate_limit_per_minute": "60", "scopes": ["read"]})
         self.assertEqual(resp["status"], 200, resp["body"][:300])

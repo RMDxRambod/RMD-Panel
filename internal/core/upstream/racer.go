@@ -853,11 +853,10 @@ func (p *UpstreamPool) LookupIP(ctx context.Context, host string) ([]netip.Addr,
 	var out []netip.Addr
 	var lastErr error
 	seen := map[netip.Addr]bool{}
-	for range 2 {
-		r := <-results
+	collect := func(r result) {
 		if r.err != nil {
 			lastErr = r.err
-			continue
+			return
 		}
 		for _, a := range r.addrs {
 			if !seen[a] {
@@ -865,9 +864,39 @@ func (p *UpstreamPool) LookupIP(ctx context.Context, host string) ([]netip.Addr,
 				out = append(out, a)
 			}
 		}
-		if len(out) > 0 {
+	}
+	for remaining := 2; remaining > 0; remaining-- {
+		r := <-results
+		collect(r)
+		if len(out) == 0 {
+			continue
+		}
+		hasV4 := false
+		for _, a := range out {
+			if a.Is4() || a.Is4In6() {
+				hasV4 = true
+			}
+		}
+		if hasV4 {
 			return out, nil
 		}
+		// Round 57: AAAA answered first and alone. Returning
+		// immediately (round 50) handed the dialer only IPv6
+		// on nodes whose IPv6 egress is broken, while the A
+		// leg that would have worked was still in flight --
+		// DNS steered the game to the node and the relay
+		// dial died there. Give the A leg a short grace;
+		// a v4-first answer still returns at once, and a
+		// genuinely v6-only name pays at most the grace.
+		if remaining > 1 {
+			select {
+			case r2 := <-results:
+				collect(r2)
+			case <-time.After(300 * time.Millisecond):
+			case <-ctx.Done():
+			}
+		}
+		return out, nil
 	}
 	if len(out) == 0 {
 		if lastErr != nil {

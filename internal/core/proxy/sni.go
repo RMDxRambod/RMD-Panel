@@ -291,6 +291,15 @@ func (e *relayEntry) sever() {
 // stillAllowed re-runs the admission decision for an established
 // relay against current state.
 func (s *Server) stillAllowed(e *relayEntry) bool {
+	// Round 57: the fresh route's policy closures decide,
+	// not the ones captured when the relay was admitted.
+	// The entry closures close over the OLD matcher
+	// snapshot, so removing a game from the plan (or adding
+	// a custom-direct rule) never severed an established
+	// relay -- it kept the old policy until idle timeout,
+	// exactly what this sweep exists to prevent.
+	clientDomainAllowed := e.clientDomainAllowed
+	publicDomainAllowed := e.publicDomainAllowed
 	if s.router != nil {
 		routeFn := s.router.Route
 		if rv, ok := s.router.(RevalidatingRouter); ok {
@@ -299,6 +308,12 @@ func (s *Server) stillAllowed(e *relayEntry) bool {
 		route, ok := routeFn(e.clientIP, e.hostname, e.isTLS, e.listenPort)
 		if !ok || route == nil || route.TenantID != e.tenantKey {
 			return false
+		}
+		if route.ClientDomainAllowed != nil {
+			clientDomainAllowed = route.ClientDomainAllowed
+		}
+		if route.PublicDomainAllowed != nil {
+			publicDomainAllowed = route.PublicDomainAllowed
 		}
 	}
 	if e.access == nil {
@@ -318,13 +333,13 @@ func (s *Server) stillAllowed(e *relayEntry) bool {
 		if e.meter != nil && e.meter.QuotaExceeded(client) {
 			return false
 		}
-		if e.clientDomainAllowed != nil && !e.clientDomainAllowed(client, e.hostname) {
+		if clientDomainAllowed != nil && !clientDomainAllowed(client, e.hostname) {
 			return false
 		}
 		return true
 	}
 	// Anonymous allow-all relay: only while the name stays public.
-	return e.publicDomainAllowed != nil && e.publicDomainAllowed(e.hostname)
+	return publicDomainAllowed != nil && publicDomainAllowed(e.hostname)
 }
 
 func (s *Server) severLoop(ctx context.Context) {

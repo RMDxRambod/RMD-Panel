@@ -977,17 +977,29 @@ func nftRuleBlocksProtoPort(rule, proto string, port int, policyDrop bool) bool 
 
 // nftRuleMatchesProtoPort: the rule selects proto dport ==
 // port (single, set member, or range containing it).
+// Round 57: a negated selector (tcp dport != 22 drop)
+// selects every port except 22; the regex used to miss
+// "!=" entirely and the generic-blocker fallback skipped
+// any rule containing "dport", so that drop ahead of our
+// accept read as no blocker and 8443 stayed closed with
+// firewall OK. A negated accept still never counts as
+// present: nftAcceptUnrestrictedProto requires the exact
+// positive form.
 func nftRuleMatchesProtoPort(rule, proto string, port int) bool {
-	m := nftDportRe(proto).FindStringSubmatch(rule)
-	if m == nil {
-		return false
+	if m := nftDportRe(proto).FindStringSubmatch(rule); m != nil {
+		return nftPortSpecContains(m[1], port)
 	}
-	return nftPortSpecContains(m[1], port)
+	if m := nftNegDportRe(proto).FindStringSubmatch(rule); m != nil {
+		return !nftPortSpecContains(m[1], port)
+	}
+	return false
 }
 
 var (
-	nftTCPDportRe = regexp.MustCompile(`\btcp dport (\{[^}]*\}|\d+(?:-\d+)?)(?:\s|$)`)
-	nftUDPDportRe = regexp.MustCompile(`\budp dport (\{[^}]*\}|\d+(?:-\d+)?)(?:\s|$)`)
+	nftTCPDportRe    = regexp.MustCompile(`\btcp dport (\{[^}]*\}|\d+(?:-\d+)?)(?:\s|$)`)
+	nftUDPDportRe    = regexp.MustCompile(`\budp dport (\{[^}]*\}|\d+(?:-\d+)?)(?:\s|$)`)
+	nftTCPnegDportRe = regexp.MustCompile(`\btcp dport != (\{[^}]*\}|\d+(?:-\d+)?)(?:\s|$)`)
+	nftUDPnegDportRe = regexp.MustCompile(`\budp dport != (\{[^}]*\}|\d+(?:-\d+)?)(?:\s|$)`)
 )
 
 func nftDportRe(proto string) *regexp.Regexp {
@@ -995,6 +1007,13 @@ func nftDportRe(proto string) *regexp.Regexp {
 		return nftUDPDportRe
 	}
 	return nftTCPDportRe
+}
+
+func nftNegDportRe(proto string) *regexp.Regexp {
+	if proto == "udp" {
+		return nftUDPnegDportRe
+	}
+	return nftTCPnegDportRe
 }
 
 func nftPortSpecContains(spec string, port int) bool {
@@ -1156,6 +1175,9 @@ func (a *Agent) requestFirewallHelper() bool {
 	// state itself and a corrupt desired file changes
 	// nothing at all.
 	if err := os.MkdirAll(a.cfg.DataDir, 0o700); err != nil {
+		// Round 57: name the cause instead of a bare false
+		// retried silently on every heartbeat.
+		a.transportsErr = "ساخت پوشهٔ دادهٔ نود برای درخواست helper فایروال ناموفق بود: " + err.Error()
 		return false
 	}
 	req, _ := json.Marshal(map[string]int64{
@@ -1173,6 +1195,15 @@ func (a *Agent) persistTransportsDesired(dohOn, dotOn bool) {
 		return
 	}
 	if err := os.MkdirAll(a.cfg.DataDir, 0o700); err != nil {
+		// Round 57: same silent-swallow as the write error
+		// below, one step earlier -- a DataDir that cannot
+		// be created (deleted, a file in the way, no
+		// permission) meant the desired state never landed,
+		// the helper was never asked to open 8443, and no
+		// error reached the heartbeat. Surface it and do
+		// not mark the state known, so the next heartbeat
+		// retries.
+		a.transportsErr = "ساخت پوشهٔ دادهٔ نود برای ثبت وضعیت DoH/DoT ناموفق بود: " + err.Error()
 		return
 	}
 	if err := writeFileAtomic(a.cfg.transportsDesiredPath(), raw, 0o644); err != nil {

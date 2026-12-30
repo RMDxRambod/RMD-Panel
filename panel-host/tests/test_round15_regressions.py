@@ -31,7 +31,7 @@ from test_dns_sales import DnsSalesTest as _DnsSalesTest  # noqa: E402
 _DNS_BASE = [_DnsSalesTest]
 del _DnsSalesTest
 from test_miniapp import init_data  # noqa: E402
-from test_panel_host import Client, login, make_client  # noqa: E402
+from test_panel_host import ADMIN_PASSWORD, Client, login, make_client  # noqa: E402
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NOW = 1_800_000_000
@@ -496,6 +496,7 @@ class ApiKeyWebhookTest(HostBase):
 
     def test_revoke_missing_key_404(self):
         resp = self.client.post_form("/admin/advanced/api-keys", {
+            "current_password": ADMIN_PASSWORD,
             "action": "revoke", "key_id": "no-such-key"})
         self.assertEqual(resp["status"], 404, resp["body"][:200])
 
