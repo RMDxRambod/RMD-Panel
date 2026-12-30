@@ -1054,8 +1054,8 @@ func (s *ClientService) ProvisionClient(req CreateClientRequest) (*database.Clie
 	if req.TrafficLimitGB < 0 {
 		return nil, fmt.Errorf("traffic limit cannot be negative (0 means unlimited)")
 	}
-	if req.MaxClients < 0 || req.MaxClients > 100 {
-		return nil, fmt.Errorf("client_limit must be between 0 and 100")
+	if req.MaxClients < 0 || req.MaxClients > 16 {
+		return nil, fmt.Errorf("client_limit must be between 0 and 16")
 	}
 	cycle, ok := NormalizeTrafficCycle(req.TrafficResetCycle)
 	if !ok {
@@ -1226,8 +1226,8 @@ func (s *ClientService) UpdateClient(id string, req UpdateClientRequest) (*datab
 	if maxClients == nil {
 		maxClients = req.ClientLimit
 	}
-	if maxClients != nil && (*maxClients < 1 || *maxClients > 100) {
-		return nil, fmt.Errorf("max_clients must be between 1 and 100")
+	if maxClients != nil && (*maxClients < 1 || *maxClients > 16) {
+		return nil, fmt.Errorf("max_clients must be between 1 and 16")
 	}
 	client, err := s.db.GetClient(id)
 	if err != nil {

@@ -2901,7 +2901,13 @@ def handle_miniapp(app, req, conn, scope, action=None):
 
 
 def page_html(scope):
-    scope_json = json.dumps(scope or MAIN)
+    # Round 56 defense in depth: json.dumps does not escape
+    # </script>; encode for inline-script context.
+    scope_json = (json.dumps(scope or MAIN)
+                  .replace("<", "\\u003c").replace(">", "\\u003e")
+                  .replace("&", "\\u0026")
+                  .replace("\u2028", "\\u2028")
+                  .replace("\u2029", "\\u2029"))
     # Main scope shows the host logo until a panel logo is set in
     # appearance; a reseller scope keeps its neutral placeholder
     # until the reseller's own logo arrives from the API.

@@ -576,6 +576,19 @@ func (a *Agent) prepare() error {
 	// fatal (another instance may own that address).
 	a.dnsServer.SetExtraTLSBindHosts(extraTLSBindHosts(a.cfg)...)
 	a.dnsServer.SetTransportHostname(a.knownTransportDomain())
+	// Round 56: apply the persisted desired state before
+	// Start, so a switched-off transport does not bind again
+	// after restart/update until the first heartbeat.
+	if desired, present, derr := a.cfg.loadTransportsDesired(); derr != nil {
+		if a.transportsErr == "" {
+			a.transportsErr = derr.Error()
+		}
+	} else if present && !transportsDisabled {
+		_ = a.dnsServer.SetDoHEnabled(desired.DoH)
+		_ = a.dnsServer.SetDoTEnabled(desired.DoT)
+		a.transportsKnown = true
+		a.transportsDoH, a.transportsDoT = desired.DoH, desired.DoT
+	}
 	// Round 42: ask the root firewall helper at boot, before
 	// any panel heartbeat directive arrives (the panel may be
 	// unreachable after a reboot that reset runtime firewall

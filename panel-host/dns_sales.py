@@ -16757,6 +16757,15 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
     params.update(req.form or {})
     if isinstance(req.json_body, dict):
         params.update(req.json_body)
+    # Round 56: Plisio/NOWPayments sign only the POST body.
+    # Our own callback URL carries ?json=true, and merging the
+    # query into params put json="true" inside the signed body,
+    # so every real Plisio IPN failed verify_hash and paid
+    # orders were never delivered. Keep body-only params for
+    # signature verification (Go parity).
+    body_params = dict(req.form or {})
+    if isinstance(req.json_body, dict):
+        body_params.update(req.json_body)
     params["_headers"] = {
         key[5:].replace("_", "-").lower(): value
         for key, value in (getattr(req, "environ", {}) or {}).items()
@@ -16943,9 +16952,14 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
         # Verify only the external share: a split order's wallet
         # share was already deducted at creation and never went
         # through the gateway.
+        verify_params = params
+        if gateway_id in ("plisio", "nowpayments"):
+            verify_params = dict(body_params)
+            for key in ("_headers", "_raw_body", "_client_ip"):
+                verify_params[key] = params.get(key)
         ok, txn = gw.verify_payment(
             gateway_id, config, order_external_amount(order),
-            dict(order), params, http=app.gateway_http())
+            dict(order), verify_params, http=app.gateway_http())
     except Exception:
         ok, txn = False, ""
     # Verify is a network call: the order may have been approved

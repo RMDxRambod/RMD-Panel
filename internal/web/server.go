@@ -2383,8 +2383,8 @@ func (ws *WebServer) handleClients(w http.ResponseWriter, r *http.Request) {
 			maxClients = *req.ClientLimit
 		}
 		if (req.MaxClients != nil || req.ClientLimit != nil) &&
-			(maxClients < 1 || maxClients > 100) {
-			httpx.WriteJSONError(w, http.StatusBadRequest, "max_clients must be between 1 and 100")
+			(maxClients < 1 || maxClients > 16) {
+			httpx.WriteJSONError(w, http.StatusBadRequest, "max_clients must be between 1 and 16")
 			return
 		}
 		nodeID := req.NodeID

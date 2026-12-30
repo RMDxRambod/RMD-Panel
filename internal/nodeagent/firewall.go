@@ -178,6 +178,32 @@ func (c *InstanceConfig) transportsDesiredPath() string {
 	return filepath.Join(c.DataDir, "transports-desired.json")
 }
 
+// loadTransportsDesired reads the persisted union desired
+// state. Round 56: prepare() never applied it to the
+// listeners, so a transport the admin switched off bound
+// again after every restart/update until the first heartbeat
+// (and its firewall rule was never removed). Missing file =
+// fresh-install default both on; corrupt = error, caller
+// changes nothing and reports it.
+func (c *InstanceConfig) loadTransportsDesired() (transportsDesired, bool, error) {
+	desired := transportsDesired{DoH: true, DoT: true}
+	raw, err := readStateFileBounded(c.transportsDesiredPath(), 4096)
+	switch {
+	case err == nil:
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		var stored transportsDesired
+		if err := dec.Decode(&stored); err != nil || dec.More() {
+			return desired, false, fmt.Errorf("فایل وضعیت مطلوب DoH/DoT خراب است (%s)", c.transportsDesiredPath())
+		}
+		return stored, true, nil
+	case os.IsNotExist(err):
+		return desired, false, nil
+	default:
+		return desired, false, fmt.Errorf("خواندن فایل وضعیت مطلوب DoH/DoT ناموفق بود (%s): %v", c.transportsDesiredPath(), err)
+	}
+}
+
 func (c *InstanceConfig) firewallRequestPath() string {
 	return filepath.Join(c.DataDir, "firewall-request.json")
 }
@@ -528,8 +554,19 @@ func (e *firewallEnsurer) ensure(ctx context.Context, cfg *InstanceConfig) error
 				// while the helper reported OK. Apply to
 				// every active zone plus the default.
 				zones := []string{""}
-				if zout, zerr := e.runCmd(ctx, "firewall-cmd",
-					"--get-active-zones"); zerr == nil {
+				// Round 56: a failed --get-active-zones used to
+				// fall through with only the default zone and
+				// still report OK while the public interface's
+				// zone stayed closed.
+				zout, zerr := e.runCmd(ctx, "firewall-cmd",
+					"--get-active-zones")
+				if zerr != nil {
+					ok = false
+					ferr := fmt.Errorf("خواندن زون‌های فعال firewalld ناموفق بود: %v؛ OK اعلام نمی‌شود", zerr)
+					errs = append(errs, ferr)
+					noteGlobalFailure(ferr)
+				}
+				if zerr == nil {
 					for _, line := range strings.Split(zout, "\n") {
 						line = strings.TrimSpace(line)
 						if line == "" || strings.Contains(line, ":") {
@@ -1138,7 +1175,16 @@ func (a *Agent) persistTransportsDesired(dohOn, dotOn bool) {
 	if err := os.MkdirAll(a.cfg.DataDir, 0o700); err != nil {
 		return
 	}
-	_ = writeFileAtomic(a.cfg.transportsDesiredPath(), raw, 0o644)
+	if err := writeFileAtomic(a.cfg.transportsDesiredPath(), raw, 0o644); err != nil {
+		// Round 56: a swallowed write error left the root
+		// helper reading a stale desired file (e.g. doh=false
+		// keeping 8443 closed) while loadFirewallStatus judged
+		// OK against that same stale file. Surface it and do
+		// not mark the state known, so the next heartbeat
+		// retries the write instead of trusting it.
+		a.transportsErr = "ثبت وضعیت مطلوب DoH/DoT ناموفق بود: " + err.Error()
+		return
+	}
 	// Request at most every 10 minutes, and immediately on an
 	// enable transition: applyTransports runs on every
 	// heartbeat and must not spin the root helper.

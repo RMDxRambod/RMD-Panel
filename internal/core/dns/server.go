@@ -1430,8 +1430,13 @@ func (s *Server) Stop() {
 	s.tlsMu.Lock()
 	dotServer, dohServer := s.dotServer, s.dohServer
 	s.dotServer, s.dohServer = nil, nil
-	s.dotBindErr, s.dohBindErr = "", ""
-	s.dotDeferErr, s.dohDeferErr = "", ""
+	// Round 56: bind/defer errors survive Stop. StartStrict
+	// calls Stop on a DoT/DoH bind failure, and clearing here
+	// erased the exact cause ("8443 already in use") from the
+	// heartbeat, leaving only "listener stopped" while plain
+	// DNS was collateral. A later successful start/ensure
+	// overwrites these.
+	_ = s.dotBindErr
 	s.dotServingGen.Store(0)
 	s.dohServingGen.Store(0)
 	if s.dotLn != nil {

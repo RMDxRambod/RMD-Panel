@@ -8500,8 +8500,8 @@ def restore_portable_payload(app, conn, payload):
             "traffic_cap_bytes": int(round(
                 float(client.get("traffic_limit_gb") or 0)
                 * (1 << 30))),
-            "max_clients": _portable_int(
-                client.get("max_clients"), "max_clients", 0, 1000000),
+            "max_clients": min(16, _portable_int(
+                client.get("max_clients"), "max_clients", 0, 1000000)),
             "expires_at": _parse_rfc3339(
                 client.get("expires_at")) or None,
             "enabled": 1 if client.get("enabled") else 0,
@@ -20240,7 +20240,7 @@ def gateway_config(conn, gateway, now=None, app=None,
                 # Every registered IP syncs (multi-IP accounts);
                 # max_clients caps the count, 0 means uncapped up
                 # to the node's 16-IP ceiling.
-                _cap = cap if cap > 0 else 16
+                _cap = min(16, cap) if cap > 0 else 16
                 allowed_ips = allowed_ips[-_cap:]
                 # Per-user download routing: open adds the
                 # enable_downloads client policy (the node lifts
@@ -22914,7 +22914,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.5"
+PANEL_VERSION = "1.2.6"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22946,7 +22946,19 @@ class _UpdateHTTPSConnection(http.client.HTTPSConnection):
     read_timeout = None
 
     def getresponse(self):
+        # Round 56: heartbeat at the header phase too; a
+        # silent connect/TLS/header stretch longer than the
+        # 120s stale window made the lock banner churn and a
+        # second run take over a live download.
+        try:
+            _touch_update_lock()
+        except Exception:
+            pass
         resp = super().getresponse()
+        try:
+            _touch_update_lock()
+        except Exception:
+            pass
         if self.sock is not None and self.read_timeout:
             try:
                 self.sock.settimeout(self.read_timeout)
@@ -22991,10 +23003,28 @@ def _update_https_connection(host, port=443, timeout=10,
         raise OSError(
             "update host %s resolves to no public address" % host)
     last_exc = None
-    for value in addrs[:6]:
+    _candidates = addrs[:6]
+    for _idx, value in enumerate(_candidates):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
+        # Round 56: IP fallback was dead. One stalled first IP
+        # consumed the whole leg (connect 10s + handshake
+        # extending 30s past the deadline), so IP#2/IPv6 were
+        # never tried and every retry repeated IP#1 -- the
+        # received=0 chain on filtered shared egress, while
+        # curl's Happy Eyeballs moved on. Each candidate now
+        # gets a slice of the remaining budget; a stall on one
+        # IP leaves budget for the next. A lone IP keeps the
+        # generous round-55 budgets.
+        _left = len(_candidates) - _idx
+        _slice = remaining if _left == 1 else max(
+            2.0, remaining / min(3, _left))
+        _slice_end = time.monotonic() + _slice
+        try:
+            _touch_update_lock()
+        except Exception:
+            pass
         sock = None
         try:
             # Round 55: the 3s per-IP cap used to stay on
@@ -23007,15 +23037,22 @@ def _update_https_connection(host, port=443, timeout=10,
             # gets its own 30s budget set BEFORE wrap.
             sock = socket.create_connection(
                 (value, port),
-                timeout=max(0.1, min(10.0, remaining)))
+                timeout=max(0.1, min(
+                    10.0 if _left == 1 else 5.0,
+                    _slice_end - time.monotonic())))
             context = ssl.create_default_context()
             try:
                 context.set_alpn_protocols(["http/1.1"])
             except Exception:
                 pass
-            sock.settimeout(max(
-                0.1, min(30.0, deadline - time.monotonic()
-                         + 30.0)))
+            # Handshake budget stays inside this IP's slice
+            # when other candidates remain (round 56); the
+            # lone-IP case keeps the round-55 30s allowance.
+            sock.settimeout(max(0.1, min(
+                30.0,
+                (_slice_end - time.monotonic())
+                if _left > 1 else
+                (deadline - time.monotonic() + 30.0))))
             try:
                 sock = context.wrap_socket(
                     sock, server_hostname=host)
@@ -23194,7 +23231,8 @@ def _is_transient_download_error(exc):
     import http.client as _http
     import urllib.error as _urlerr
     if isinstance(exc, _urlerr.HTTPError):
-        return exc.code in (408, 425, 429, 500, 502, 503, 504)
+        # 403: GitHub secondary rate limit on shared egress.
+        return exc.code in (403, 408, 425, 429, 500, 502, 503, 504)
     if isinstance(exc, (
             _http.IncompleteRead, _http.RemoteDisconnected,
             _http.BadStatusLine, ConnectionError, TimeoutError,
@@ -23206,6 +23244,9 @@ def _is_transient_download_error(exc):
             return _is_transient_download_error(reason)
         return True
     if isinstance(exc, OSError):
+        import socket as _socket
+        if isinstance(exc, _socket.gaierror):
+            return True
         text = str(exc).lower()
         return any(tok in text for tok in (
             "eof", "reset", "timed out", "timeout", "broken pipe",
@@ -23217,7 +23258,15 @@ def _is_transient_download_error(exc):
             # token, so one refused connect failed the whole
             # download at attempts=1, received=0.
             "refused", "unreachable", "temporary failure",
-            "name resolution", "nodename nor servname"))
+            "name resolution", "nodename nor servname",
+            # Round 56: our own connect/resolve failures and
+            # glibc gaierror wording matched no token, so the
+            # download died at attempts=1, received=0.
+            "resolves to no public address",
+            "update connect failed",
+            "name or service not known",
+            "no address associated with hostname",
+            "network is unreachable"))
     return False
 
 
@@ -26904,10 +26953,12 @@ def _update_download_error_message(exc):
     _src = exc.cause or exc
     _phase = getattr(_src, "_rmd_phase", None)
     _host = getattr(_src, "_rmd_host", None)
+    _ip = getattr(_src, "_rmd_ip", None)
     if _phase:
         cause = "%s در مرحله %s%s" % (
             cause, _phase,
-            (" (%s)" % _host) if _host else "")
+            (" (%s%s)" % (_host, (" / " + _ip) if _ip else ""))
+            if _host else "")
     resumed = ("؛ بخش دریافت‌شده نگه داشته شد و تلاش بعدی "
                "از همان‌جا ادامه می‌دهد" if exc.partial else "")
     return (
@@ -29007,8 +29058,10 @@ def parse_node_user_form(req, existing_registered_ip="",
     except (TypeError, ValueError):
         return None, ("Cap and max clients must be numbers." if en else
                       "سقف حجم و تعداد IP قابل ثبت باید عدد باشند.")
+    # Round 56: node ceiling is 16 IPs/client; a larger cap
+    # registered IPs the node silently truncated.
     if cap_gb < 0 or cap_gb > 10 ** 6 or max_clients < 1 \
-            or max_clients > 1000000:
+            or max_clients > 16:
         return None, ("Cap values are out of range." if en else
                       "مقادیر سقف خارج از محدوده‌اند.")
     if "registered_ip" in form and \
@@ -37239,7 +37292,7 @@ def regenerate_user_reg_password(app, conn, user):
 
 def registered_ip_summary(user, lang):
     ips = parse_registered_ips(user["registered_ip"])
-    cap = max(1, int(user["max_clients"] or 1))
+    cap = max(1, min(16, int(user["max_clients"] or 1)))
     label = ("%d of %d IPs registered" % (len(ips), cap)
              if lang == "en" else
              "%d از %d IP ثبت شده" % (len(ips), cap))
@@ -37438,7 +37491,7 @@ def register_ip_form_html(req, token, current_ip, message="",
                      "است؛ رمز را از فروشنده بگیرید. نیازی به ساخت "
                      "دوبارهٔ اشتراک نیست.")))
     ips = parse_registered_ips(user["registered_ip"]) if user else []
-    cap = max(1, int(user["max_clients"] or 1)) if user else 1
+    cap = max(1, min(16, int(user["max_clients"] or 1))) if user else 1
     count_text = ("%d of %d IPs registered" % (len(ips), cap)
                   if en else "%d از %d IP ثبت شده" % (len(ips), cap))
     full = len(ips) >= cap and current_ip not in ips
@@ -37894,7 +37947,7 @@ def apply_registered_ip_change(conn, user_id, current_ip,
     # from any caller can never register beside the dotted one.
     current_ip = normalize_ip(str(current_ip or ""))
     ips = parse_registered_ips(user["registered_ip"])
-    cap = max(1, int(user["max_clients"] or 1))
+    cap = max(1, min(16, int(user["max_clients"] or 1)))
     action = (action or "register").strip()
     if action.startswith("delete:"):
         # Old clients / crafted posts: never delete for a buyer.
@@ -44133,6 +44186,14 @@ def _miniapp_route(app, req, conn):
     else:
         action = None
         scope = path[len("/miniapp"):].strip("/") or "main"
+    # Round 56: scope is reflected into an inline <script> on
+    # the page. PATH_INFO is percent-decoded, so an unvalidated
+    # scope like </script><script>... was reflected XSS on the
+    # shared reseller domain (same origin as the reseller panel
+    # session). Scopes are "main" or a reseller id; nothing else
+    # is ever legitimate.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scope or ""):
+        return json_respond(req, 404, {"status": "not_found"})
     if not _miniapp_scope_host_ok(app, req, conn, scope):
         # Neutral, brand-free refusal like the other host splits.
         return json_respond(req, 404, {"status": "not_found"})
@@ -48223,7 +48284,7 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
         _limit = data.get("client_limit")
         if _limit is None:
             _limit = data.get("max_clients")
-        max_clients = _rest_bounded_int(_limit, 0, 1000000) \
+        max_clients = _rest_bounded_int(_limit, 0, 16) \
             if _limit is not None else 1
         expires_at = None
         _days = data.get("days")
