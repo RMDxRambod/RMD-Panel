@@ -475,10 +475,12 @@ func (a *reinstallApplier) downloadInstaller(ctx context.Context) (string, error
 			if len(via) >= 5 {
 				return fmt.Errorf("too many installer redirects")
 			}
-			switch req.URL.Host {
-			case "github.com", "release-assets.githubusercontent.com",
-				"objects.githubusercontent.com":
-				return nil
+			if req.URL.Scheme == "https" {
+				switch req.URL.Host {
+				case "github.com", "release-assets.githubusercontent.com",
+					"objects.githubusercontent.com":
+					return nil
+				}
 			}
 			// Test servers (reinstallInstallerURL overridden) are
 			// same-host by construction.

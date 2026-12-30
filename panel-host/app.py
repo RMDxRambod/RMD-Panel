@@ -11605,17 +11605,30 @@ def _webhook_is_loopback_host(host):
 
 
 _WEBHOOK_RESOLVE_SLOTS = threading.BoundedSemaphore(8)
+# Round 58: update downloads must NOT share the webhook pool.
+# Eight hung webhook getaddrinfo calls (attacker-controlled
+# hosts) held every slot, so the panel update resolve failed
+# "busy" received=0 forever even though GitHub was reachable
+# -- the live zero-byte update failure class. Dedicated pool.
+_UPDATE_RESOLVE_SLOTS = threading.BoundedSemaphore(4)
+# Domain TLS check is reseller-triggered with an arbitrary
+# domain; its own pool so it cannot starve webhooks/updates.
+_DOMAIN_RESOLVE_SLOTS = threading.BoundedSemaphore(4)
 
 
-def _webhook_resolve(host, port, timeout=None):
-    """All IPs a webhook host resolves to (tests monkeypatch).
+def _webhook_resolve(host, port, timeout=None, slots=None,
+                     label="webhook"):
+    """All IPs a host resolves to (tests monkeypatch).
 
     getaddrinfo has no timeout of its own: a hung resolver
     used to block the delivery past its lease, so another
     worker re-claimed and sent the same event again while
     the first send was still in flight (duplicate delivery).
     Resolve on a daemon thread bounded by ``timeout``; the
-    semaphore caps how many hung resolvers can pile up."""
+    semaphore caps how many hung resolvers can pile up.
+    ``slots`` selects the caller's own pool (round 58)."""
+    if slots is None:
+        slots = _WEBHOOK_RESOLVE_SLOTS
     import socket
 
     def _lookup():
@@ -11630,8 +11643,8 @@ def _webhook_resolve(host, port, timeout=None):
 
     if not timeout or timeout <= 0:
         return _lookup()
-    if not _WEBHOOK_RESOLVE_SLOTS.acquire(blocking=False):
-        raise TimeoutError("webhook DNS resolution busy")
+    if not slots.acquire(blocking=False):
+        raise TimeoutError("%s DNS resolution busy" % label)
     result = {}
 
     def _run():
@@ -11640,13 +11653,14 @@ def _webhook_resolve(host, port, timeout=None):
         except BaseException as exc:  # noqa: BLE001 - re-raised
             result["error"] = exc
         finally:
-            _WEBHOOK_RESOLVE_SLOTS.release()
+            slots.release()
 
     worker = threading.Thread(target=_run, daemon=True)
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
-        raise TimeoutError("webhook DNS resolution timed out")
+        raise TimeoutError(
+            "%s DNS resolution timed out" % label)
     if "error" in result:
         raise result["error"]
     return result.get("ips") or []
@@ -12490,8 +12504,17 @@ def ldap_authenticate(app, conn, username, password):
     if stored:
         bind_password = decrypt_secret(app, stored) or ""
     try:
-        sock = socket.create_connection((parsed.hostname, port),
-                                        timeout=8)
+        # Round 58: create_connection(hostname) resolves with
+        # no timeout; a hung directory DNS pinned the login
+        # worker. Bounded resolve (own pool), pinned IP
+        # connect, TLS SNI/verify still on the hostname.
+        _ldap_ips = _webhook_resolve(
+            parsed.hostname, port, timeout=8,
+            slots=_DOMAIN_RESOLVE_SLOTS, label="ldap")
+        if not _ldap_ips:
+            return False
+        sock = socket.create_connection(
+            (_ldap_ips[0], port), timeout=8)
         try:
             sock.settimeout(8)
             if parsed.scheme == "ldaps":
@@ -22947,7 +22970,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.7"
+PANEL_VERSION = "1.2.8"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23021,7 +23044,8 @@ def _update_https_connection(host, port=443, timeout=10,
     deadline = time.monotonic() + max(1.0, float(timeout or 10))
     ips = _webhook_resolve(
         host, port,
-        timeout=max(0.1, deadline - time.monotonic()))
+        timeout=max(0.1, deadline - time.monotonic()),
+        slots=_UPDATE_RESOLVE_SLOTS, label="update")
     addrs = []
     for value in ips:
         try:
@@ -38460,21 +38484,37 @@ def check_domain_tls(app, domain):
         return False
     import socket
     import ssl
-    infos = socket.getaddrinfo(domain, 443, proto=socket.IPPROTO_TCP)
+    # Round 58: unbounded getaddrinfo here let a reseller
+    # checking a domain with a hung authoritative server pin
+    # a panel worker indefinitely (503 class). Bounded,
+    # own pool, global IPs only, pinned connect as before.
+    try:
+        ips = _webhook_resolve(
+            domain, 443, timeout=5,
+            slots=_DOMAIN_RESOLVE_SLOTS, label="domain")
+    except Exception:
+        return False
     targets = []
-    for info in infos:
-        ip = info[4][0]
-        if ipaddress.ip_address(ip).is_global:
-            targets.append(info)
+    for ip in ips:
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if addr.is_global and ip not in targets:
+            targets.append(ip)
     if not targets:
         return False
     context = ssl.create_default_context()
-    family, socktype, proto, _, sockaddr = targets[0]
-    with socket.socket(family, socktype, proto) as sock:
-        sock.settimeout(5)
-        sock.connect(sockaddr)
-        with context.wrap_socket(sock, server_hostname=domain):
-            return True
+    for ip in targets[:4]:
+        try:
+            with socket.create_connection(
+                    (ip, 443), timeout=5) as sock:
+                with context.wrap_socket(
+                        sock, server_hostname=domain):
+                    return True
+        except Exception:  # noqa: BLE001 - probe
+            continue
+    return False
 
 
 def _sample_user(conn, reseller):
@@ -50020,7 +50060,13 @@ def dispatch(app, req):
         re.fullmatch(r"/sub/[^/]+/(register-ip|dns-test)",
                      req.path or "")
         or req.path == "/miniapp/api/sub/register-ip")
-    attempts = 5 if req.method in ("GET", "HEAD") else \
+    # Round 58: gateway returns are GET /pay/callback/... --
+    # replaying them burned the per-order callback budget
+    # and re-verified externally; payments are not replayed
+    # at this layer whatever the verb.
+    _pay_callback = (req.path or "").startswith("/pay/callback/")
+    attempts = 1 if _pay_callback else \
+        5 if req.method in ("GET", "HEAD") else \
         8 if req.path in ("/api/node/heartbeat",
                           "/api/node/join") else \
         4 if _register_ip_post else 1

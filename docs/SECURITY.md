@@ -26,14 +26,11 @@ and how to report a problem.
 
 | Version | Status | Security fixes |
 | :--- | :--- | :--- |
-| `v2.2.0-beta.8` (WhitePrivateDns) | Current beta | ✅ Yes |
-| `v2.2.0-beta.1`–`beta.7` | Superseded | ❌ Upgrade first |
-| `v2.0.x`–`v2.1.x` beta | Superseded | ❌ Upgrade first |
-| `v1.x` | End of life | ❌ No |
+| Latest `v1.2.x` release | Current | ✅ Yes |
+| Older releases | Superseded | ❌ Upgrade first |
 
-Only the current beta line receives fixes. The project does not backport to
-earlier betas — the release cadence is fast enough that upgrading is the
-supported path.
+Only the latest release receives fixes. The project does not backport —
+the release cadence is fast enough that upgrading is the supported path.
 
 ---
 

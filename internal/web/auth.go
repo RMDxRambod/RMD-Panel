@@ -336,7 +336,19 @@ func (ws *WebServer) authGateWith(authorized func(string) bool, next http.Handle
 		// clients/policies only. The master-key recovery route carries no
 		// session identity and keeps its historical full access.
 		if ws.sessions != nil {
-			if id, isSession := ws.sessions.Identity(token); isSession {
+			id, isSession := ws.sessions.Identity(token)
+			// Round 58: a presented session token whose
+			// identity no longer resolves (revoked between
+			// Validate and Identity) must not proceed --
+			// sessionIdentity would fall back to primary
+			// admin. Only non-session credentials (master
+			// key recovery route) may skip identity.
+			if !isSession && strings.HasPrefix(token, service.SessionTokenPrefix) {
+				w.Header().Set("Content-Type", "application/json")
+				httpx.WriteJSONError(w, http.StatusUnauthorized, "Unauthorized: session expired, please login again")
+				return
+			}
+			if isSession {
 				if !roleAllowed(id.Role, r.Method, cleanRequestPath(r.URL.Path)) {
 					w.Header().Set("Content-Type", "application/json")
 					httpx.WriteJSONError(w, http.StatusForbidden,

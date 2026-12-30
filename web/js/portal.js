@@ -94,16 +94,51 @@
       });
     }
     // IPv6: hex groups with at most one :: compression.
+    // Round 58: ":", ":::", ":1" and 9-group forms passed.
     if (v.indexOf(':') === -1) return false;
     if ((v.match(/::/g) || []).length > 1) return false;
-    return v.split(':').every(function (p) {
+    var parts = v.split(':');
+    if (!parts.every(function (p) {
       return p === '' || /^[0-9a-fA-F]{1,4}$/.test(p);
-    });
+    })) return false;
+    if (v.indexOf('::') !== -1) {
+      // Compression must stand for >=1 group; total <= 8.
+      var filled = parts.filter(function (p) {
+        return p !== '';
+      }).length;
+      return filled <= 7;
+    }
+    return parts.length === 8 &&
+      parts.every(function (p) { return p !== ''; });
+  }
+
+  function canonIP(v) {
+    var s = String(v || '').trim().toLowerCase();
+    // v4-mapped v6 == the v4 form the server binds.
+    var m = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(s);
+    if (m) return m[1];
+    if (s.indexOf(':') === -1) return s;
+    var halves = s.split('::');
+    var groups;
+    if (halves.length === 2) {
+      var left = halves[0] ? halves[0].split(':') : [];
+      var right = halves[1] ? halves[1].split(':') : [];
+      var missing = 8 - left.length - right.length;
+      if (missing < 0) return s;
+      groups = left.concat(
+        Array(missing).fill('0'), right);
+    } else {
+      groups = s.split(':');
+    }
+    if (groups.length !== 8) return s;
+    return groups.map(function (g) {
+      return parseInt(g || '0', 16).toString(16);
+    }).join(':');
   }
 
   function sameIP(a, b) {
     if (!a || !b) return false;
-    return String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+    return canonIP(a) === canonIP(b);
   }
 
   function showToast(text, tone, ms) {

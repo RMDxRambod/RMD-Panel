@@ -58,7 +58,9 @@ export default function Guide() {
   // Only the ready contract hostname is advertised: valid
   // certificate + running DoT listener (backend private_dns.go).
   const dot = cfg.private_dns_ready ? (cfg.private_dns_hostname ?? '') : ''
-  const doh = cfg.doh_url ?? ''
+  // Round 58: DoH gated exactly like DoT -- a stored doh_url
+  // with 8443 refused was handed out as a working value.
+  const doh = cfg.doh_ready ? (cfg.doh_url ?? '') : ''
   // Single-DNS delivery: the second field is always empty,
   // whatever a stored/reported second address says — never a
   // repeat of the Primary (routers reject the duplicate).

@@ -196,11 +196,18 @@ func (s *SessionManager) Validate(token string) bool {
 	if now.Sub(sess.lastSeen) >= touchAfter {
 		s.mu.Lock()
 		// Re-read: the session may have been revoked while the lock was released.
-		if cur, still := s.sessions[token]; still {
+		cur, still := s.sessions[token]
+		if still {
 			cur.lastSeen = now
 			s.sessions[token] = cur
 		}
 		s.mu.Unlock()
+		// Round 58: a session deleted during the touch is
+		// revoked, not valid -- returning true let the
+		// request race into the primary-admin fallback.
+		if !still {
+			return false
+		}
 	}
 	return true
 }

@@ -1,3 +1,17 @@
+# RMD PANEL v1.2.8
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.8
+
+- **آپدیت پنل هاست**: resolve آپدیت دیگر با وب‌هوک‌ها سمافور مشترک ندارد؛ هشت resolve هنگ‌کردهٔ وب‌هوک دیگر دانلود آپدیت را «busy / صفر بایت» نمی‌کند. چک TLS دامنه، درگاه پرداخت و LDAP هم resolve محدود با استخر جدا گرفتند.
+- **امنیت نشست و نود**: نشست لغوشده دیگر در race به هویت ادمین اصلی نمی‌رسد؛ اثر انگشت کلید نود را خود پنل از کلید امضاشده می‌سازد (گزارش جعلی/اثر قدیمی قبول نیست)؛ SRV چت XMPP فقط پورت‌های 5222/5223 و دامنهٔ هم‌خانواده/مجاز را رله می‌کند؛ ریدایرکت دانلود نود فقط HTTPS است؛ رنج‌های NAT64 محلی/Teredo/ORCHID/SRv6 در رله بسته شدند؛ قانون `-m tcp` بدون `-p` دیگر UDP را باز حساب نمی‌کند.
+- **ربات و مینی‌اپ و پول**: ادمین اضافه دیگر کانال جوین اجباری اضافه نمی‌کند؛ کال‌بک GET درگاه روی قفل دیتابیس replay نمی‌شود تا بودجهٔ کال‌بک نسوزد؛ مبلغ NaN/inf درگاه رد می‌شود؛ تخفیف محصول پنل در مینی‌اپ مثل خرید DNS quote می‌شود تا خریدار اضافه پرداخت نکند؛ سقف دستگاه مینی‌اپ 16 درست نمایش داده می‌شود؛ لینک اعتماد/بنر/لوگوی مینی‌اپ فقط https/t.me و عکس معتبر است.
+- **راهنما و مستندات**: راهنمای اتصال DoH را فقط وقتی واقعاً آماده است نشان می‌دهد؛ اعتبارسنجی IP صفحهٔ اشتراک سخت‌گیر شد؛ اسناد نصب/آپدیت از نسخهٔ بتای قدیمی به نصاب‌های فعلی RMD رسیدند؛ نسخهٔ نصاب‌ها در ریلیز stamp می‌شود.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.8: update resolve gets its own semaphore pool (hung webhooks no longer poison panel updates with busy/zero-byte), domain-TLS/gateway/LDAP resolves are bounded; revoked sessions cannot race into primary-admin identity; node key fingerprint is derived server-side from the signed key; XMPP SRV relay is restricted to 5222/5223 and same-registrable/policy domains; node download redirects are HTTPS-only; local NAT64/Teredo/ORCHID/SRv6 ranges are blocked in the relay; `-m tcp` without `-p` no longer opens UDP; extra bot admins cannot add forced-join channels; GET gateway callbacks are not replayed on DB lock; NaN/inf gateway amounts fail closed; mini-app panel-product discount quotes like DNS buy, device cap shows 16, trust/banner/logo URLs are allowlisted; connect guide gates DoH on real readiness; subscription IP validation is strict; install/update docs point at the current RMD installers and installer versions are stamped at release. The node install command is unchanged.
+
 # RMD PANEL v1.2.7
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

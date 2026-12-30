@@ -405,6 +405,17 @@ func iptablesRuleMatch(tokens []string, r fwRule) bool {
 	for i := 0; i < len(tokens); i++ {
 		negated := i > 0 && tokens[i-1] == "!"
 		switch tokens[i] {
+		case "-m":
+			// Round 58: "-m tcp --dport 53" without -p is a
+			// TCP selector, not all protocols; it must not
+			// count as opening UDP 53 (or vice versa).
+			if i+1 < len(tokens) {
+				p := strings.ToLower(tokens[i+1])
+				if p == "tcp" || p == "udp" {
+					protoOK = (p == r.proto) && !negated ||
+						negated && p != r.proto
+				}
+			}
 		case "-p":
 			if i+1 < len(tokens) {
 				p := strings.ToLower(tokens[i+1])

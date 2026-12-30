@@ -9876,7 +9876,11 @@ class DnsSalesBot:
                 "report_group", "donate_url", "payg_display",
                 "payg_fixed", "payg_user", "payg_min",
                 "panel_min_balance", "panel_cap", "trial_days",
-                "panel_trial_days", "panel_trial_max_users"}
+                "panel_trial_days", "panel_trial_max_users",
+                # Round 58: adding a forced-join channel is
+                # destination-changing (buyer funnel), like
+                # join delete/test already primary-only.
+                "join_add", "dept_add", "edu_add"}
             blocked = sub in primary_only or (
                 sub == "set" and len(parts) > 3 and
                 (parts[3] in sensitive_set or
@@ -10929,7 +10933,8 @@ class DnsSalesBot:
                     "discount_max", "gift_amount", "gift_max",
                     "offer_price", "offer_stock",
                     "user_extend_days", "report_group",
-                    "donate_url"}
+                    "donate_url", "join_add", "dept_add",
+                    "edu_add"}
                 or field.startswith("panel_")):
             self.clear_session(conn, user_id)
             conn.commit()

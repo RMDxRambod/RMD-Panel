@@ -53,13 +53,43 @@ def _scrub(text):
     return dns_sales.scrub_buyer_text(text)
 
 
+def _safe_img(value):
+    """Banner/logo for buyer <img src>: uploaded data URL or
+    https only (round 58: bootstrap passed stored values raw,
+    so a legacy/imported javascript:/http: value reached the
+    mini-app origin; save-path already enforced this)."""
+    value = str(value or "").strip()
+    if value.startswith("https://") and len(value) <= 500:
+        return value
+    if re.fullmatch(
+            r"data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+",
+            value) and len(value) <= 900000:
+        return value
+    return ""
+
+
 def _scrub_trust(trust):
     if not isinstance(trust, dict) or not trust:
         return trust
     trust = dict(trust)
     if isinstance(trust.get("title"), str):
         trust["title"] = _scrub(trust["title"])
+    # Round 58: link goes into href; esc() does not stop a
+    # javascript: scheme. Trust links are t.me only.
+    link = str(trust.get("link") or "").strip()
+    trust["link"] = link if link.startswith(
+        "https://t.me/") else ""
     return trust
+
+
+def _scrub_appearance(appearance):
+    if not isinstance(appearance, dict):
+        return {}
+    appearance = dict(appearance)
+    for key in ("logo_url", "panel_logo_url"):
+        if key in appearance:
+            appearance[key] = _safe_img(appearance.get(key))
+    return appearance
 
 
 def _scrub_education(items):
@@ -1073,7 +1103,7 @@ class MiniApp:
                 int(user["usage_bytes"] or 0)),
             "cap_text": master.human_bytes(cap) if cap else (
                 "Unlimited" if lang == "en" else "نامحدود"),
-            "max_clients": max(1, min(5, int(
+            "max_clients": max(1, min(16, int(
                 user["max_clients"] or 1))),
             "registered_ips": ips,
             "subscription_url": url,
@@ -1254,7 +1284,7 @@ class MiniApp:
                 "referral": {"percent": 0, "invited": 0,
                              "earned": 0, "link": ""},
                 "tickets": [],
-                "appearance": cfg0.get("appearance") or {},
+                "appearance": _scrub_appearance(cfg0.get("appearance")),
                 "section_banners": {}, "start_banner": "",
                 "texts": {}, "profile_layout": {},
                 "menu_layout": {}, "trust_channel": {},
@@ -1293,7 +1323,7 @@ class MiniApp:
                         offer["duration_days"], lang),
                     "cap_text": dns_sales.format_traffic_cap(
                         offer["traffic_cap_bytes"], lang),
-                    "max_clients": max(1, min(5, int(
+                    "max_clients": max(1, min(16, int(
                         offer["max_clients"] or 1))),
                     "category": _scrub(
                         dns_sales.offer_category(offer, lang)
@@ -1479,13 +1509,14 @@ class MiniApp:
                     settings, "referral") else "",
             },
             "tickets": tickets,
-            "appearance": cfg.get("appearance") or {},
+            "appearance": _scrub_appearance(cfg.get("appearance")),
             "section_banners": {
-                key: value for key, value in
+                key: _safe_img(value) for key, value in
                 (cfg.get("section_banners") or {}).items()
-                if key in ("start", "buy", "wallet", "trust")},
-            "start_banner": dns_sales.section_banner(
-                settings, "start"),
+                if key in ("start", "buy", "wallet", "trust")
+                and _safe_img(value)},
+            "start_banner": _safe_img(
+                dns_sales.section_banner(settings, "start")),
             "texts": {key: _scrub(dns_sales.custom_text(
                           settings, key, lang,
                           no_password=master
@@ -1961,8 +1992,17 @@ class MiniApp:
             # server will actually charge, never the list price.
             offer = dns_sales.get_offer(
                 conn, body.get("offer_id", ""))
-            if offer is None or offer["kind"] != "dns" or \
-                    not dns_sales.offer_sellable(
+            # Round 58: panel products quote too. The sheet
+            # showed the discount box for panel/buy but quote
+            # only ran for DNS buy, so the card instructions
+            # told the buyer the full amount while panel/buy
+            # charged the discounted total (overpay/mismatch).
+            _kind = offer["kind"] if offer is not None else ""
+            if offer is None or _kind not in ("dns", "reseller") \
+                    or (_kind == "reseller" and (
+                        self.scope != MAIN
+                        or offer["owner"] != MAIN)) \
+                    or not dns_sales.offer_sellable(
                         conn, self.scope, offer,
                         now=self.app.now()):
                 raise MiniAppError("این پلن فعال نیست.", 404)
@@ -3199,7 +3239,7 @@ continuePay:"Continue payment",resendReceipt:"Send a new receipt",
 noOrders:"You have no orders.",lastTx:"Latest transactions",
 detailsPrices:"Details and prices",
 panelProducts:"Panel products (Pay as you go / Manual)",buyPanelProduct:"Buy this panel product",renewPanelProduct:"Renew with this product",panelTypeColon:"Panel type: ",panelTermColon:"Panel term until: ",unlimited:"unlimited",
-panelDetails:"🎮 Gaming · User DNS {dns}<br>🌐 Unlimited traffic · 👤 {cap} · 📱 1 to 5 devices per user<br>⏳ Panel validity: unlimited while balance remains<br>⏱ Fixed panel cost: {fixed} per hour<br>💵 Per active user: {user} per hour ({monthly} per month)<br>🔋 Only active minutes are deducted from the panel balance; no prepayment.",
+panelDetails:"🎮 Gaming · User DNS {dns}<br>🌐 Unlimited traffic · 👤 {cap} · 📱 1 to 16 devices per user<br>⏳ Panel validity: unlimited while balance remains<br>⏱ Fixed panel cost: {fixed} per hour<br>💵 Per active user: {user} per hour ({monthly} per month)<br>🔋 Only active minutes are deducted from the panel balance; no prepayment.",
 panelReady:"👑 Your panel is ready",
 panelLoginInfo:"Your reseller panel sign-in details",
 panelName:"Panel name: ",loginAddress:"Sign-in address: ",
@@ -3859,7 +3899,7 @@ function paySheet(title,amount,methods,extra,allowSplit){
   receiptName:prev.receiptName||"",off:0,
   discount:"",quotedCode:null,quoteStale:false};
  renderPaySheet();
- if(payCtx.path==="buy")quoteDiscount(false);}
+ if(payCtx.path==="buy"||payCtx.path==="panel/buy")quoteDiscount(false);}
 function renderPaySheet(){
  const amount=payCtx.amount,balance=payCtx.balance;
  const cardBlocked=!!data.card_blocked_after_first;
@@ -3915,7 +3955,7 @@ function renderPaySheet(){
  const d=$("discount");
  if(d){d.value=discountVal;
   d.addEventListener("input",()=>{
-   if(!payCtx||payCtx.path!=="buy"||payCtx.quoteStale)return;
+   if(!payCtx||(payCtx.path!=="buy"&&payCtx.path!=="panel/buy")||payCtx.quoteStale)return;
    if(d.value.trim()===payCtx.quotedCode)return;
    /* The displayed amount belongs to the previously quoted
       code: editing the input voids it (back to the base price,
@@ -3945,14 +3985,15 @@ function renderPaySheet(){
   document.querySelector(".method");
  if(sel)pickMethod(sel);}
 async function quoteDiscount(manual){
- if(!payCtx||payCtx.path!=="buy"){if(manual)toast(t("noDiscount"));return;}
+ if(!payCtx||(payCtx.path!=="buy"&&payCtx.path!=="panel/buy")){if(manual)toast(t("noDiscount"));return;}
+ const qpath=payCtx.path;
  const code=(($("discount")||{}).value||"").trim();
  payCtx.discount=code;
  if(!manual&&code)return;
  try{const q=await api("buy/quote?scope="+
    encodeURIComponent(SCOPE),
    {offer_id:payCtx.body.offer_id,discount_code:code});
-  if(!payCtx||payCtx.path!=="buy")return;
+  if(!payCtx||payCtx.path!==qpath)return;
   payCtx.quotedCode=code;payCtx.quoteStale=false;
   payCtx.amount=q.amount;payCtx.off=q.off;
   payCtx.balance=q.balance;
@@ -3964,7 +4005,7 @@ async function quoteDiscount(manual){
  }catch(e){if(manual){
    /* A failed re-quote also voids the displayed amount: it may
       belong to a code that no longer applies. */
-   if(payCtx&&payCtx.path==="buy"&&!payCtx.quoteStale){
+   if(payCtx&&payCtx.path===qpath&&!payCtx.quoteStale){
     payCtx.quoteStale=true;payCtx.off=0;
     payCtx.amount=payCtx.baseAmount;renderPaySheet();}
    toast(e.message,1);}}}

@@ -96,6 +96,7 @@ import math
 import secrets
 import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -360,10 +361,39 @@ def _public_https_syntax(value, allow_query=False,
     return normalized, host_ascii, is_ip
 
 
+_GATEWAY_RESOLVE_SLOTS = threading.BoundedSemaphore(8)
+
+
 def _default_resolver(hostname):
-    return [sockaddr[0] for _family, _type, _proto, _canon,
-            sockaddr in socket.getaddrinfo(
-                hostname, 443, type=socket.SOCK_STREAM)]
+    """Bounded resolve (round 58): getaddrinfo has no timeout,
+    so a seller-configured gateway host with a hung
+    authoritative server pinned the payment worker (and its
+    order lease) indefinitely. Own pool, 5s budget; a hung
+    lookup keeps its slot until it finally returns."""
+    if not _GATEWAY_RESOLVE_SLOTS.acquire(blocking=False):
+        raise TimeoutError("gateway DNS resolution busy")
+    result = {}
+
+    def _run():
+        try:
+            result["ips"] = [
+                sockaddr[0]
+                for _family, _type, _proto, _canon, sockaddr
+                in socket.getaddrinfo(
+                    hostname, 443, type=socket.SOCK_STREAM)]
+        except BaseException as exc:  # noqa: BLE001
+            result["error"] = exc
+        finally:
+            _GATEWAY_RESOLVE_SLOTS.release()
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(5)
+    if worker.is_alive():
+        raise TimeoutError("gateway DNS resolution timed out")
+    if "error" in result:
+        raise result["error"]
+    return result.get("ips") or []
 
 
 def _config_resolver(config):
@@ -687,10 +717,17 @@ def _cfg(config, field):
 
 
 def _num(value, default=None):
+    # Round 58: NaN/inf/bool amounts passed every
+    # "paid < amount" cover check (NaN comparisons are
+    # False), so a signed payload with a non-numeric amount
+    # approved instead of failing closed.
+    if isinstance(value, bool):
+        return default
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def _int(value, default=None):

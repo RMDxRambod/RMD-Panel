@@ -945,9 +945,29 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 			srvCtx, "xmpp-client", "tcp", hostname)
 		srvCancel()
 		if srvErr == nil && len(srvs) > 0 && srvs[0].Target != "." {
-			dialHost = strings.TrimSuffix(srvs[0].Target, ".")
-			if srvs[0].Port > 0 {
-				dialPort = int(srvs[0].Port)
+			target := strings.TrimSuffix(srvs[0].Target, ".")
+			port := int(srvs[0].Port)
+			// Round 58: SRV target/port escaped relay
+			// policy -- a controlled SRV record could
+			// relay arbitrary TCP to any public host:port
+			// (SSH/DB/admin). Only XMPP ports, and the
+			// target must pass the same domain policy or
+			// share the to= registrable domain (Epic's
+			// xmpp-service-prod.*.epicgames.com shape).
+			portOK := port == 5222 || port == 5223 || port == listenPort
+			targetOK := sameRegistrableDomain(target, hostname) ||
+				(client != nil && clientDomainAllowed != nil &&
+					clientDomainAllowed(client, target)) ||
+				(publicDomainAllowed != nil && publicDomainAllowed(target))
+			if portOK && targetOK {
+				dialHost = target
+				if port > 0 {
+					dialPort = port
+				}
+			} else {
+				s.refused.Add(1)
+				s.refusedLog.Printf("[SNI Proxy] Refused XMPP SRV %s:%d for %s", target, port, hostname)
+				return
 			}
 		}
 	}
@@ -1437,4 +1457,18 @@ func (s *Server) GetStats() (int64, uint64, uint64, uint64) {
 // Both are lifetime totals since start.
 func (s *Server) GuardStats() (refused, unreadable uint64) {
 	return s.refused.Load(), s.unreadable.Load()
+}
+
+// sameRegistrableDomain reports whether two hostnames share
+// their last two labels (example.com shape). Deliberately
+// simple: it only gates XMPP SRV targets, where the real
+// service host lives under the same registrable domain.
+func sameRegistrableDomain(a, b string) bool {
+	pa := strings.Split(strings.ToLower(strings.TrimSuffix(a, ".")), ".")
+	pb := strings.Split(strings.ToLower(strings.TrimSuffix(b, ".")), ".")
+	if len(pa) < 2 || len(pb) < 2 {
+		return false
+	}
+	return pa[len(pa)-1] == pb[len(pb)-1] &&
+		pa[len(pa)-2] == pb[len(pb)-2]
 }

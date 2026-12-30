@@ -59,6 +59,12 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("fe80::/10"),       // link-local
 	netip.MustParsePrefix("fec0::/10"),       // deprecated site-local
 	netip.MustParsePrefix("ff00::/8"),        // multicast
+	// Round 58: translation/tunnelling/special ranges other
+	// guards already block.
+	netip.MustParsePrefix("2001::/32"),   // Teredo
+	netip.MustParsePrefix("2001:2::/48"), // benchmarking
+	netip.MustParsePrefix("2001:20::/28"), // ORCHIDv2
+	netip.MustParsePrefix("5f00::/16"),   // SRv6 SIDs
 }
 
 // embeddedV4Prefixes wrap an IPv4 address inside an IPv6 one, so the inner
@@ -71,6 +77,7 @@ var embeddedV4Prefixes = []struct {
 }{
 	{netip.MustParsePrefix("2002::/16"), 2},     // RFC 3056 6to4
 	{netip.MustParsePrefix("64:ff9b::/96"), 12}, // RFC 6052 well-known NAT64
+	{netip.MustParsePrefix("64:ff9b:1::/48"), 6}, // RFC 6052 local-use NAT64
 }
 
 // embeddedV4 extracts the IPv4 address tunnelled inside an IPv6 address, if any.

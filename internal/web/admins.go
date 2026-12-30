@@ -192,7 +192,13 @@ func (ws *WebServer) sessionIdentity(r *http.Request) service.SessionIdentity {
 			return id
 		}
 	}
-	// Harnesses without a session manager: the historical single admin.
+	// Round 58: a presented-but-invalid session token is
+	// never the primary admin (revocation race). Only a
+	// harness without a session manager / no token keeps
+	// the historical single-admin fallback.
+	if ws.sessions != nil && strings.HasPrefix(token, service.SessionTokenPrefix) {
+		return service.SessionIdentity{Role: roleViewer}
+	}
 	return service.SessionIdentity{Username: ws.primaryUsername(), Role: roleAdmin, Primary: true}
 }
 

@@ -95,6 +95,20 @@ func verifyNodeSignature(r *http.Request, body []byte, expectedKeyHex string) (s
 	return keyHex, true
 }
 
+// deriveKeyFingerprint is the panel-side fingerprint of a
+// node identity key: hex(sha256(ed25519 public key)). Round
+// 58: the reported fingerprint was attacker-supplied (or the
+// old key's, retained on rejoin), so approval could rely on
+// a continuity-looking fingerprint for a different key.
+func deriveKeyFingerprint(keyHex string) string {
+	pub, err := hex.DecodeString(strings.ToLower(strings.TrimSpace(keyHex)))
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return ""
+	}
+	sum := sha256.Sum256(pub)
+	return hex.EncodeToString(sum[:])
+}
+
 func readNodeBody(w http.ResponseWriter, r *http.Request, max int64) ([]byte, bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max))
 	if err != nil {
@@ -1501,13 +1515,15 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	} else {
 		g.LastReportedSecondaryIP = ""
 	}
-	if rep.KeyFingerprint != "" {
-		g.KeyFingerprint = rep.KeyFingerprint
-	}
 	if rep.PublicKey != "" && g.PublicKey == "" {
 		// Pin once (at join); a heartbeat must never re-pin the
 		// identity key to a different one.
 		g.PublicKey = rep.PublicKey
+	}
+	// Fingerprint is always derived from the pinned key,
+	// never trusted from the report (round 58).
+	if fp := deriveKeyFingerprint(g.PublicKey); fp != "" {
+		g.KeyFingerprint = fp
 	}
 	g.LastHeartbeatAt = now
 	g.LastReportedStatus = rep.State
@@ -1869,9 +1885,7 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 	gateway.PrevCredentialHash = ""
 	gateway.PrevExpiresAt = 0
 	gateway.PublicKey = signedKey
-	if rep.KeyFingerprint != "" {
-		gateway.KeyFingerprint = rep.KeyFingerprint
-	}
+	gateway.KeyFingerprint = deriveKeyFingerprint(signedKey)
 	gateway.ApprovalStatus = database.GatewayPendingApproval
 	gateway.JoinRequestedAt = now
 	gateway.ApprovedAt, gateway.RejectedAt = 0, 0

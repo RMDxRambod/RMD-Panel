@@ -118,6 +118,9 @@ jobs:
           sed -i "s/^RELEASE_SHA256_AMD64=.*/RELEASE_SHA256_AMD64=\"$AMD64_SHA\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
           sed -i "s/^RELEASE_SHA256_ARM64=.*/RELEASE_SHA256_ARM64=\"$ARM64_SHA\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
           sed -i "s/^RELEASE_TAG=.*/RELEASE_TAG=\"$GITHUB_REF_NAME\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
+          # Round 58: INSTALLER_VERSION was never stamped and
+          # sat at 1.2.1 in a 1.2.7 tree.
+          sed -i "s/^INSTALLER_VERSION=.*/INSTALLER_VERSION=\"$PANEL_VERSION\"/" dist/install-rmd-panel.sh dist/install-rmd-node.sh
           # Round 29: sed exits 0 even when the pattern matched
           # nothing (renamed variable, reformatted line), which
           # would ship installers with a stale/empty checksum pin.
@@ -126,6 +129,7 @@ jobs:
             grep -q "^RELEASE_SHA256_AMD64=\"$AMD64_SHA\"" "$f" || { echo "$f: RELEASE_SHA256_AMD64 pin missing after sed"; exit 1; }
             grep -q "^RELEASE_SHA256_ARM64=\"$ARM64_SHA\"" "$f" || { echo "$f: RELEASE_SHA256_ARM64 pin missing after sed"; exit 1; }
             grep -q "^RELEASE_TAG=\"$GITHUB_REF_NAME\"" "$f" || { echo "$f: RELEASE_TAG pin missing after sed"; exit 1; }
+            grep -q "^INSTALLER_VERSION=\"$PANEL_VERSION\"" "$f" || { echo "$f: INSTALLER_VERSION pin missing after sed"; exit 1; }
           done
           # cPanel host package: runtime files only, no tests/screenshots.
           # Round 34: fresh mtime on the WSGI startup files so a

@@ -518,10 +518,14 @@ func (a *Agent) stageUpdate(ctx context.Context,
 			}
 			// GitHub release downloads redirect to its asset CDN;
 			// nowhere else may a redirect lead.
-			switch req.URL.Host {
-			case "github.com", "release-assets.githubusercontent.com",
-				"objects.githubusercontent.com":
-				return nil
+			// Round 58: host allowlist alone allowed an
+			// https->http downgrade redirect.
+			if req.URL.Scheme == "https" {
+				switch req.URL.Host {
+				case "github.com", "release-assets.githubusercontent.com",
+					"objects.githubusercontent.com":
+					return nil
+				}
 			}
 			// Test servers (officialUpdatePrefix overridden) are
 			// same-host by construction.
