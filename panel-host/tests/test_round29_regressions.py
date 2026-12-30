@@ -134,11 +134,13 @@ class ProbeUnitTest(unittest.TestCase):
         out, _calls = self._probe(
             {"8.8.8.8": refused, "8.8.4.4": deadline,
              "1.1.1.1": deadline})
-        # DoT 853 refused + inconclusive control: inconclusive
-        # but never rescued. DoH 8443 refused: definite.
+        # Round 52: DoT 853 refused + inconclusive control is
+        # rescue-eligible (panel cannot verify), but without a
+        # proven IP the rescue cannot mint ready. DoH 8443
+        # refused: definite.
         self.assertTrue(out["dot_inconclusive"], out)
         self.assertFalse(out["doh_inconclusive"], out)
-        self.assertIn("not rescued", out["dot_error"])
+        self.assertIn("public A/AAAA record", out["dot_error"])
         self.assertFalse(out["dot_ok"], out)
         self.assertFalse(out["doh_ok"], out)
 

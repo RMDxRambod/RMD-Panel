@@ -139,6 +139,12 @@ class UpdateCheckFallbackTest(unittest.TestCase):
         def opener2(url):
             if "api.github.com" in url:
                 raise OSError("403 rate limited")
+            if url.endswith("SHA256SUMS.txt"):
+                # Round 52: a newer version without its
+                # checksum is a failed check, so the direct
+                # leg must serve sums too.
+                return CM(("%s  %s\n" % (
+                    "a" * 64, panel.PANEL_ZIP_ASSET)).encode())
             return CM(b'{"version": "9.9.9"}')
 
         found = panel.fetch_panel_update(opener=opener2)

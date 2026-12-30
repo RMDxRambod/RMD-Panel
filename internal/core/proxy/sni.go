@@ -185,6 +185,14 @@ type Router interface {
 	Route(clientIP, hostname string, isTLS bool, listenPort int) (*Route, bool)
 }
 
+// RevalidatingRouter is implemented by routers whose admission
+// path is rate-limited: revalidating an ESTABLISHED relay must
+// not consume the new-connection budget, or a DNS flood that
+// drains that budget severs healthy game relays (round 52).
+type RevalidatingRouter interface {
+	RevalidateRoute(clientIP, hostname string, isTLS bool, listenPort int) (*Route, bool)
+}
+
 type Server struct {
 	settings database.SNIProxySettings
 	bindHost string
@@ -284,7 +292,11 @@ func (e *relayEntry) sever() {
 // relay against current state.
 func (s *Server) stillAllowed(e *relayEntry) bool {
 	if s.router != nil {
-		route, ok := s.router.Route(e.clientIP, e.hostname, e.isTLS, e.listenPort)
+		routeFn := s.router.Route
+		if rv, ok := s.router.(RevalidatingRouter); ok {
+			routeFn = rv.RevalidateRoute
+		}
+		route, ok := routeFn(e.clientIP, e.hostname, e.isTLS, e.listenPort)
 		if !ok || route == nil || route.TenantID != e.tenantKey {
 			return false
 		}

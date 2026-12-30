@@ -1,3 +1,18 @@
+# RMD PANEL v1.2.2
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.2
+
+- **آپدیت پنل هاست**: گرفتن اطلاعات نسخه دیگر گیت اجباری قبل از دانلود زیپ نیست؛ وضعیت کش‌شدهٔ کامل مستقیم سراغ زیپ می‌رود، موفقیت بدون چک‌سام دیگر کش سالم را خراب نمی‌کند و اتصال دانلود IPv4-first با سقف هر IP و ریدایرکت فقط روی هاست‌های گیت‌هاب است.
+- **DoT**: وقتی کنترل هم‌پورت هم از هاست پنل جواب نمی‌دهد، پنل ثابت کرده نمی‌تواند راستی‌آزمایی کند و رکورد عمومی با quorum بررسی می‌شود؛ refused کنار کنترل سالم همچنان قطعی است و ready دروغین ساخته نمی‌شود.
+- **بازی‌ها**: سیل DNS دیگر بودجهٔ پذیرش را از رله‌های برقرار نمی‌گیرد و اتصال سالم بازی را قطع نمی‌کند.
+- **نماینده**: تمدید همگانی از سقف مدت پنل رد نمی‌شود و کاربر دستی غیرفعال‌شده را زنده نمی‌کند.
+- **مینی‌اپ**: گرفتن هم‌زمان تست رایگان پاسخ کنترل‌شده می‌دهد، نه خطای خام.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.2: host update metadata is no longer a hard gate before the zip download, checksum-less discovery is a failure, update transport is IPv4-first with per-IP caps and a redirect allowlist; DoT refused beside a failed same-port control enters the public-record rescue (healthy control stays definite); DNS floods no longer sever established game relays; reseller bulk renewal respects the panel term cap and manual disable; mini-app trial races answer controlled. The node install command is unchanged.
+
 # RMD PANEL v1.0.94
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

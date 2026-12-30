@@ -551,7 +551,19 @@ func (h *dohHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Route implements proxy.Router for the shared SNI/HTTP entry point.
 func (a *Agent) Route(clientIP, hostname string, isTLS bool, listenPort int) (*proxy.Route, bool) {
-	if !a.allowPreRoute() {
+	return a.route(clientIP, hostname, isTLS, listenPort, true)
+}
+
+// RevalidateRoute re-runs admission for an established relay
+// without consuming the pre-route budget: a flood draining that
+// budget must refuse NEW work, never sever healthy relays
+// (round 52).
+func (a *Agent) RevalidateRoute(clientIP, hostname string, isTLS bool, listenPort int) (*proxy.Route, bool) {
+	return a.route(clientIP, hostname, isTLS, listenPort, false)
+}
+
+func (a *Agent) route(clientIP, hostname string, isTLS bool, listenPort int, consumePreRoute bool) (*proxy.Route, bool) {
+	if consumePreRoute && !a.allowPreRoute() {
 		return nil, false
 	}
 	hostname = strings.ToLower(strings.TrimSuffix(hostname, "."))

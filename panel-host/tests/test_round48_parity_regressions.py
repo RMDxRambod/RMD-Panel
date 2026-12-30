@@ -208,6 +208,12 @@ class RefusedProbeTest(unittest.TestCase):
         self.assertIn("does not rescue", out["dot_error"])
 
     def test_dot_refused_failed_control_inconclusive_not_ready(self):
+        # Round 52: control also failing proves this panel
+        # cannot verify (shared-host egress RSTs the port), so
+        # the leg enters the public-record rescue like a
+        # timeout: ok + inconclusive with the warning. A
+        # refused leg beside a HEALTHY control (above) stays
+        # definite.
         refused = ConnectionRefusedError(
             errno.ECONNREFUSED, "connection refused")
         timeout = TimeoutError(errno.ETIMEDOUT, "timed out")
@@ -215,9 +221,9 @@ class RefusedProbeTest(unittest.TestCase):
             (NODE_IP, 853): refused,
             ("8.8.4.4", 853): timeout})
         out = harness.run()
-        self.assertFalse(out["dot_ok"], out)
+        self.assertTrue(out["dot_ok"], out)
         self.assertTrue(out["dot_inconclusive"], out)
-        self.assertIn("not rescued", out["dot_error"])
+        self.assertIn("public A/AAAA record", out["dot_error"])
 
     def test_silent_timeout_still_rescued(self):
         timeout = TimeoutError(errno.ETIMEDOUT, "timed out")

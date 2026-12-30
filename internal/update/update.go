@@ -153,6 +153,17 @@ func New(repo, current string) (*Checker, error) {
 		client: &http.Client{
 			Timeout: 30 * time.Second,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				// Round 52: host allowlist like the node
+				// updater -- this downloads a script run as
+				// root, so an https redirect anywhere is
+				// not good enough.
+				switch req.URL.Hostname() {
+				case "github.com", "api.github.com",
+					"objects.githubusercontent.com",
+					"release-assets.githubusercontent.com":
+				default:
+					return errors.New("update: refusing redirect off the GitHub allowlist")
+				}
 				if req.URL.Scheme != "https" || len(via) > 5 {
 					return errors.New("update: refusing non-HTTPS or excessive redirect")
 				}
@@ -252,6 +263,16 @@ func (c *Checker) latest(ctx context.Context) (release, error) {
 	// stopped being offered. Up to 10 pages of 100.
 	_, curPre := parse(c.current)
 	allowPre := len(curPre) > 0
+	// Round 52: direct latest/download asset FIRST for stable
+	// installs (host-panel parity since round 50). The API is
+	// rate-limited per shared IP and paginated serially; it is
+	// only the fallback now. Prerelease installs still need
+	// the API to see prereleases.
+	if !allowPre {
+		if fb, ferr := c.latestViaVersionAsset(ctx); ferr == nil {
+			return fb, nil
+		}
+	}
 	var best release
 	for page := 1; page <= 10; page++ {
 		rels, err := c.releasesPage(ctx, page)

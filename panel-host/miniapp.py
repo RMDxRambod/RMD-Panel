@@ -32,6 +32,7 @@ import ipaddress
 import json
 import re
 import secrets
+import sqlite3
 import threading
 import time
 import uuid
@@ -2101,10 +2102,20 @@ class MiniApp:
             except dns_sales.ProvisionError as exc:
                 conn.rollback()
                 raise MiniAppError("تست فعلاً ممکن نیست: %s" % exc)
-            conn.execute(
-                "INSERT INTO dns_trial_claims(scope,telegram_user_id,"
-                "user_id,created_at) VALUES(?,?,?,?)",
-                (self.scope, str(uid), sub["id"], self.app.now()))
+            try:
+                conn.execute(
+                    "INSERT INTO dns_trial_claims(scope,"
+                    "telegram_user_id,user_id,created_at) "
+                    "VALUES(?,?,?,?)",
+                    (self.scope, str(uid), sub["id"],
+                     self.app.now()))
+            except sqlite3.IntegrityError:
+                # Round 52: concurrent claim (bot + miniapp or
+                # two keys) -- rollback the provision and answer
+                # controlled, never a raw 500.
+                conn.rollback()
+                raise MiniAppError(
+                    "تست رایگان قبلاً استفاده شده است.")
             delivery = dns_sales.dns_delivery_text(
                 self.app, conn, sub, self.scope,
                 getattr(self, "lang", "fa"))
@@ -2648,12 +2659,17 @@ class MiniApp:
                 reseller, username, password = \
                     dns_sales.provision_reseller(
                         self.app, conn, offer, uid, user["username"])
-                conn.execute(
-                    "INSERT INTO dns_trial_claims(scope,"
-                    "telegram_user_id,user_id,created_at) "
-                    "VALUES(?,?,?,?)",
-                    ("main-panel", str(uid), reseller["id"],
-                     self.app.now()))
+                try:
+                    conn.execute(
+                        "INSERT INTO dns_trial_claims(scope,"
+                        "telegram_user_id,user_id,created_at) "
+                        "VALUES(?,?,?,?)",
+                        ("main-panel", str(uid), reseller["id"],
+                         self.app.now()))
+                except sqlite3.IntegrityError:
+                    conn.rollback()
+                    raise MiniAppError(
+                        "تست رایگان پنل قبلاً استفاده شده است.")
                 delivery = dns_sales.reseller_delivery_text(
                     self.app, conn, reseller, username, password,
                     getattr(self, "lang", "fa"))

@@ -22821,7 +22821,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.1"
+PANEL_VERSION = "1.2.2"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22836,8 +22836,108 @@ def _version_tuple(value):
     return tuple(parts) or (0,)
 
 
+def _update_https_connection(host, port=443, timeout=10):
+    """HTTPS connection for update downloads (round 52).
+
+    urllib's default connect tries getaddrinfo answers serially
+    with the FULL timeout each and has no Happy Eyeballs: on a
+    shared host whose IPv6 path blackholes, every attempt burned
+    its whole budget on AAAA before IPv4 was tried and the
+    metadata fetch died received=0 while curl (Happy Eyeballs)
+    fetched fine. Resolve bounded, IPv4 first, per-IP connect
+    cap, global IPs only; TLS SNI/verify stay on the hostname.
+    """
+    import http.client
+    import socket
+    import ssl
+    deadline = time.monotonic() + max(1.0, float(timeout or 10))
+    ips = _webhook_resolve(
+        host, port,
+        timeout=max(0.1, deadline - time.monotonic()))
+    addrs = []
+    for value in ips:
+        try:
+            addr = ipaddress.ip_address(value)
+        except ValueError:
+            continue
+        if addr.is_global and value not in addrs:
+            addrs.append(value)
+    # IPv4 first (stable), then IPv6.
+    addrs.sort(key=lambda v: ":" in v)
+    if not addrs:
+        raise OSError(
+            "update host %s resolves to no public address" % host)
+    last_exc = None
+    for value in addrs[:6]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sock = None
+        try:
+            sock = socket.create_connection(
+                (value, port),
+                timeout=max(0.1, min(3.0, remaining)))
+            context = ssl.create_default_context()
+            sock = context.wrap_socket(
+                sock, server_hostname=host)
+            sock.settimeout(max(
+                0.1, deadline - time.monotonic()))
+            conn = http.client.HTTPSConnection(
+                host, port,
+                timeout=max(0.1, deadline - time.monotonic()))
+            conn.sock = sock
+            return conn
+        except Exception as exc:
+            last_exc = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    raise last_exc or OSError("update connect failed")
+
+
+class _UpdateRedirectHandler(
+        urllib.request.HTTPRedirectHandler):
+    """Reject a redirect off the allowlist BEFORE following it
+    (round 52: the final URL used to be checked only after the
+    GET to the unsafe host had already gone out)."""
+
+    def redirect_request(self, req, fp, code, msg, headers,
+                         newurl):
+        if not _safe_update_url(newurl):
+            raise _UpdateDownloadError(
+                "unsafe update redirect host: %s" % newurl,
+                url=newurl)
+        return super().redirect_request(
+            req, fp, code, msg, headers, newurl)
+
+
+class _UpdateHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        host = req.host
+        port = 443
+        if ":" in host and not host.startswith("["):
+            host, _, port_s = host.rpartition(":")
+            port = int(port_s or 443)
+        timeout = getattr(req, "timeout", None) or 10
+        return self.do_open(
+            lambda h, timeout=timeout, **kw:
+            _update_https_connection(host, port, timeout),
+            req)
+
+
+def _update_urlopen(req, timeout=10):
+    # ProxyHandler({}): a broken ambient https_proxy on shared
+    # hosting must not silently swallow update downloads.
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _UpdateRedirectHandler(), _UpdateHTTPSHandler())
+    return opener.open(req, timeout=timeout)
+
+
 def _update_opener(opener=None, timeout=6):
-    return opener or (lambda url: urllib.request.urlopen(
+    return opener or (lambda url: _update_urlopen(
         urllib.request.Request(url, headers={
             "User-Agent": "RMD-PANEL",
             "Accept": "application/vnd.github+json"}),
@@ -22996,7 +23096,7 @@ _UPDATE_DOWNLOAD_DEADLINE_SECONDS = 300.0
 # 1.1.5: api.github.com trickled 3 bytes and ate the whole
 # 60s fetch budget before the direct-asset fallback even
 # started, so the update looked locked for minutes.
-_UPDATE_FETCH_DEADLINE_SECONDS = 15.0
+_UPDATE_FETCH_DEADLINE_SECONDS = 45.0
 _UPDATE_DOWNLOAD_MIN_BPS = 16384.0
 _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 20.0
 
@@ -23114,7 +23214,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
             req_headers["Range"] = "bytes=%d-" % offset
         if opener is None:
             req = urllib.request.Request(url, headers=req_headers)
-            return urllib.request.urlopen(
+            return _update_urlopen(
                 req, timeout=max(1.0, min(
                     float(timeout),
                     deadline_at - time.monotonic())))
@@ -23308,7 +23408,7 @@ def _fetch_update_bytes(url, limit, opener=None, attempts=2):
     per candidate."""
     return _download_update_bytes(
         url, limit, opener=opener, max_attempts=attempts,
-        backoff_seconds=0.3, timeout=8,
+        backoff_seconds=0.3, timeout=20,
         overall_deadline_seconds=
         _UPDATE_FETCH_DEADLINE_SECONDS,
         min_throughput_bps=1024.0,
@@ -23589,6 +23689,16 @@ def fetch_panel_update(opener=None, error_out=None):
     pinned to the official checksum either way."""
     base = ("https://github.com/%s/releases/latest/download/"
             % UPDATE_REPO)
+
+    def _sha_from_sums(text):
+        for line in str(text or "").splitlines():
+            bits = line.split()
+            if len(bits) >= 2 and \
+                    bits[-1].lstrip("*") == PANEL_ZIP_ASSET and \
+                    re.fullmatch(r"[0-9a-fA-F]{64}", bits[0]):
+                return bits[0].lower()
+        return ""
+
     try:
         import concurrent.futures as _cf
         with _cf.ThreadPoolExecutor(max_workers=2) as _ex:
@@ -23599,17 +23709,36 @@ def fetch_panel_update(opener=None, error_out=None):
                              base + "SHA256SUMS.txt",
                              256 * 1024, opener)
             info = json.loads(_fv.result().decode("utf-8"))
-            sums = _fs.result().decode("utf-8", "replace")
+            try:
+                sums = _fs.result().decode("utf-8", "replace")
+            except Exception:
+                # Round 52: version known, sums leg died --
+                # retry sums alone from the canonical tagged
+                # URL instead of discarding both legs and
+                # starting over at the API.
+                sums = ""
         _touch_update_lock()
         version = str(info.get("version") or "").strip()
-        sha = ""
-        for line in sums.splitlines():
-            bits = line.split()
-            if len(bits) >= 2 and \
-                    bits[-1].lstrip("*") == PANEL_ZIP_ASSET and \
-                    re.fullmatch(r"[0-9a-fA-F]{64}", bits[0]):
-                sha = bits[0].lower()
-        if re.fullmatch(r"\d+\.\d+\.\d+", version):
+        sha = _sha_from_sums(sums)
+        if re.fullmatch(r"\d+\.\d+\.\d+", version) \
+                and not sha and _version_tuple(version) > \
+                _version_tuple(PANEL_VERSION):
+            try:
+                sums = _fetch_update_bytes(
+                    "https://github.com/%s/releases/download/"
+                    "v%s/SHA256SUMS.txt" % (UPDATE_REPO, version),
+                    256 * 1024, opener=opener).decode(
+                        "utf-8", "replace")
+                sha = _sha_from_sums(sums)
+            except Exception:
+                sha = ""
+        # Round 52: a newer version WITHOUT its checksum is a
+        # FAILED check, never a success -- it used to overwrite
+        # a healthy DB cache with sha256="" and every update
+        # click then died on "checksum not found" forever.
+        if re.fullmatch(r"\d+\.\d+\.\d+", version) and (
+                sha or _version_tuple(version) <=
+                _version_tuple(PANEL_VERSION)):
             return {"version": version,
                     "current": PANEL_VERSION,
                     "available": _version_tuple(version) >
@@ -23662,6 +23791,13 @@ def fetch_panel_update(opener=None, error_out=None):
                         re.fullmatch(r"[0-9a-fA-F]{64}", bits[0]):
                     sha = bits[0].lower()
         if not version or not _safe_update_url(zip_url):
+            return None
+        if not sha and _version_tuple(version) > \
+                _version_tuple(PANEL_VERSION):
+            # Same round-52 rule as the direct path.
+            if error_out is not None:
+                error_out.append(
+                    "api release answer had no checksum")
             return None
         return {"version": version, "current": PANEL_VERSION,
                 "available": _version_tuple(version) >
@@ -26449,8 +26585,47 @@ def _prepare_panel_update(app, conn, opener=None,
         payload = _read_update_cache(app, cached)
         if payload is not None:
             return cached, payload, ""
-    status = panel_update_status(app, conn, force=True,
-                                 opener=opener)
+    # Round 52: a complete DB-cached status (newer version +
+    # official sha + safe zip URL, not blacklisted) is enough
+    # to download the zip -- the SHA pin proves the payload.
+    # Prepare used to force a fresh metadata fetch as a gate
+    # before the zip, and on shared-host egress that fetch
+    # died on its 15s budget (received=0/21 live) so the zip
+    # never even started, while curl on the same host worked.
+    # Fresh cache: no network metadata at all. Stale cache:
+    # fetch is advisory only; on failure fall back to cache.
+    status = None
+    try:
+        _db_cached = json.loads(get_setting(
+            conn, "panel_update_latest", "") or "{}")
+        _db_checked = int(get_setting(
+            conn, "panel_update_checked_at", "0") or 0)
+    except Exception:
+        _db_cached, _db_checked = {}, 0
+    if isinstance(_db_cached, dict) and \
+            _version_tuple(_db_cached.get("version")) > \
+            _version_tuple(PANEL_VERSION) and \
+            re.fullmatch(r"[0-9a-f]{64}",
+                         str(_db_cached.get("sha256") or "")) and \
+            _safe_update_url(_db_cached.get("zip_url") or "") and \
+            str(_db_cached.get("version")) not in \
+            _blacklisted_versions(conn):
+        if app.now() - _db_checked < 6 * 3600:
+            status = dict(_db_cached)
+            status["available"] = True
+            status["blacklisted"] = False
+        else:
+            _fresh = panel_update_status(
+                app, conn, force=True, opener=opener)
+            if _fresh.get("available") and _fresh.get("sha256"):
+                status = _fresh
+            else:
+                status = dict(_db_cached)
+                status["available"] = True
+                status["blacklisted"] = False
+    if status is None:
+        status = panel_update_status(app, conn, force=True,
+                                     opener=opener)
     if status.get("blacklisted"):
         return None, None, (
             "نسخه %s قبلاً خراب نصب شد و در لیست سیاه "
@@ -39977,23 +40152,25 @@ def _external_transport_probe(host, doh_port, dot_port=853,
                    if refused else ""))
         elif _control_inconclusive(control_exc):
             out[prefix + "_inconclusive"] = True
-            # Round 48: the control could not verify either,
-            # so a refused leg stays inconclusive -- but ok
-            # stays False and the public record is not even
-            # consulted for it: a refusing port must never
-            # read ready on the record plus internal probe.
-            if not refused:
-                _inconclusive_legs.append(prefix)
+            # Round 52: when the same-port control ALSO fails
+            # (shared-host egress RSTs the whole port), this
+            # panel has proven it cannot verify either way --
+            # exactly like the timeout case. The leg therefore
+            # enters the public-record rescue: ready then rests
+            # on the node's fresh internal probe plus a
+            # quorum-verified record, with the explicit
+            # inconclusive warning, never a claimed outside
+            # dial. A refused leg beside a HEALTHY control
+            # stays definite above.
+            _inconclusive_legs.append(prefix)
             out[prefix + "_error"] += (
                 " (control %s probe also failed: %s, panel "
                 "outbound TCP %d appears blocked, external "
                 "%s verification inconclusive "
-                "/ از این پنل قابل راستی‌آزمایی نیست%s)"
-                % (label, control_exc, port, label,
-                   ", and connection refused is not rescued "
-                   "by a verified public record, so this "
-                   "transport stays not ready"
-                   if refused else ""))
+                "/ از این پنل قابل راستی‌آزمایی نیست, so the "
+                "public A/AAAA record is checked over DoH/443 "
+                "before a final verdict)"
+                % (label, control_exc, port, label))
         else:
             # Control answered with a definite error (or hit
             # only our deadline): panel egress TCP is proven

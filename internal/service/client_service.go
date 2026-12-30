@@ -1550,6 +1550,19 @@ func (s *ClientService) RenewClient(id string, days int) error {
 // could not be renewed (missing/invalid); they are not retried
 // by the caller's journal, matching the old per-sub behaviour.
 func (s *ClientService) RenewClientsBulkOnce(ids []string, days int, bulkKey string) (renewed []*database.Client, failed map[string]bool) {
+	return s.renewClientsBulkOnce(ids, days, bulkKey, 0)
+}
+
+// RenewClientsBulkOnceCapped is the reseller-scope bulk renewal
+// (round 52): expiry never passes capAt (the panel term the
+// buyer paid for) and Enabled is left untouched, so a manually
+// disabled user is not resurrected -- host-panel parity. The
+// uncapped master path keeps applyRenewal semantics.
+func (s *ClientService) RenewClientsBulkOnceCapped(ids []string, days int, bulkKey string, capAt int64) (renewed []*database.Client, failed map[string]bool) {
+	return s.renewClientsBulkOnce(ids, days, bulkKey, capAt)
+}
+
+func (s *ClientService) renewClientsBulkOnce(ids []string, days int, bulkKey string, capAt int64) (renewed []*database.Client, failed map[string]bool) {
 	failed = map[string]bool{}
 	if err := checkValidityDays(days); err != nil {
 		for _, id := range ids {
@@ -1570,7 +1583,17 @@ func (s *ClientService) RenewClientsBulkOnce(ids []string, days int, bulkKey str
 			renewed = append(renewed, client)
 			continue
 		}
-		if err := applyRenewal(client, days); err != nil {
+		if capAt > 0 {
+			wasEnabled := client.Enabled
+			if err := applyRenewal(client, days); err != nil {
+				failed[id] = true
+				continue
+			}
+			client.Enabled = wasEnabled
+			if !client.ExpiresAt.IsZero() && client.ExpiresAt.Unix() > capAt {
+				client.ExpiresAt = time.Unix(capAt, 0)
+			}
+		} else if err := applyRenewal(client, days); err != nil {
 			failed[id] = true
 			continue
 		}

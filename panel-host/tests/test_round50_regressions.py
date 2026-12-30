@@ -60,8 +60,12 @@ class DirectFetchFirstTest(unittest.TestCase):
             "api.github.com" not in u for u in seen))
 
     def test_budgets_fail_trickle_fast(self):
+        # Round 52: prepare runs outside the lock, so the
+        # metadata budget is realistic for shared-host egress
+        # (15s killed live updates before the zip started);
+        # it must still be bounded.
         self.assertLessEqual(
-            panel._UPDATE_FETCH_DEADLINE_SECONDS, 15)
+            panel._UPDATE_FETCH_DEADLINE_SECONDS, 60)
         self.assertGreaterEqual(
             panel._UPDATE_DOWNLOAD_MIN_BPS, 16384)
 
