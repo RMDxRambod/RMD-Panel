@@ -595,17 +595,13 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			}
 			delete(rt.state.MiniAppSessions, oldestKey)
 		}
-		for len(rt.state.MiniAppInitSeen) >= 8192 {
-			oldestKey, oldestExp := "", int64(0)
-			for k, exp := range rt.state.MiniAppInitSeen {
-				if oldestKey == "" || exp < oldestExp {
-					oldestKey, oldestExp = k, exp
-				}
-			}
-			if oldestKey == "" {
-				break
-			}
-			delete(rt.state.MiniAppInitSeen, oldestKey)
+		if len(rt.state.MiniAppInitSeen) >= 8192 {
+			// Round 61: never evict an unexpired tombstone --
+			// that reopened replay of a leaked initData still
+			// inside its validity window. Expired entries were
+			// pruned above; a full live set fails closed.
+			authFail("init_data_replayed")
+			return
 		}
 		rt.state.MiniAppInitSeen[initKey] = now.Unix() +
 			int64((miniAppInitDataMaxAge+miniAppInitDataFutureSkew)/time.Second)

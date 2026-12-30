@@ -1520,6 +1520,11 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 		// identity key to a different one.
 		g.PublicKey = rep.PublicKey
 	}
+	if g.InstanceID == "" && rep.InstanceID != "" {
+		// Round 61: pin the instance too; an unpinned gateway
+		// accepted any instance from a copied credential.
+		g.InstanceID = rep.InstanceID
+	}
 	// Fingerprint is always derived from the pinned key,
 	// never trusted from the report (round 58).
 	if fp := deriveKeyFingerprint(g.PublicKey); fp != "" {
@@ -1987,12 +1992,8 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	// Signature pinned to the key registered at join. Gateways
 	// joined before pinning (no stored key) must present a valid
 	// signature with the key they report, which then pins.
-	if gateway.PublicKey != "" {
-		if _, sigOK := verifyNodeSignature(r, rawBody, gateway.PublicKey); !sigOK {
-			nodeAPIError(w, http.StatusForbidden, "invalid_node_signature")
-			return
-		}
-	} else if _, sigOK := verifyNodeSignature(r, rawBody, ""); !sigOK {
+	signedKey, sigOK := verifyNodeSignature(r, rawBody, gateway.PublicKey)
+	if !sigOK {
 		nodeAPIError(w, http.StatusForbidden, "invalid_node_signature")
 		return
 	}
@@ -2000,6 +2001,16 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	if err := json.Unmarshal(rawBody, &rep); err != nil {
 		nodeAPIError(w, http.StatusBadRequest, "bad_request")
 		return
+	}
+	// Round 61: the body-reported key must be the signing key.
+	// Pinning rep.PublicKey unchecked let a bearer-only caller
+	// pin a wrong/empty key and lock the real node out.
+	if rep.PublicKey != "" && !strings.EqualFold(rep.PublicKey, signedKey) {
+		nodeAPIError(w, http.StatusForbidden, "invalid_node_signature")
+		return
+	}
+	if gateway.PublicKey == "" {
+		rep.PublicKey = signedKey
 	}
 	reportedID := rep.GatewayID
 	if reportedID == "" {
@@ -2576,12 +2587,8 @@ func (ws *WebServer) handleNodeRotateCredential(w http.ResponseWriter, r *http.R
 		nodeAPIError(w, http.StatusUnauthorized, "invalid_gateway_credential")
 		return
 	}
-	if gateway.PublicKey != "" {
-		if _, sigOK := verifyNodeSignature(r, rawBody, gateway.PublicKey); !sigOK {
-			nodeAPIError(w, http.StatusForbidden, "invalid_node_signature")
-			return
-		}
-	} else if _, sigOK := verifyNodeSignature(r, rawBody, ""); !sigOK {
+	signedKey, sigOK := verifyNodeSignature(r, rawBody, gateway.PublicKey)
+	if !sigOK {
 		nodeAPIError(w, http.StatusForbidden, "invalid_node_signature")
 		return
 	}
@@ -2589,6 +2596,16 @@ func (ws *WebServer) handleNodeRotateCredential(w http.ResponseWriter, r *http.R
 	if err := json.Unmarshal(rawBody, &rep); err != nil {
 		nodeAPIError(w, http.StatusBadRequest, "bad_request")
 		return
+	}
+	// Round 61: the body-reported key must be the signing key.
+	// Pinning rep.PublicKey unchecked let a bearer-only caller
+	// pin a wrong/empty key and lock the real node out.
+	if rep.PublicKey != "" && !strings.EqualFold(rep.PublicKey, signedKey) {
+		nodeAPIError(w, http.StatusForbidden, "invalid_node_signature")
+		return
+	}
+	if gateway.PublicKey == "" {
+		rep.PublicKey = signedKey
 	}
 	reportedID := rep.GatewayID
 	if reportedID == "" {

@@ -91,7 +91,7 @@ RELEASE_TAG=""
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
 RELEASE_SHA256_AMD64="d821254b622d7a2894d4cd87f697f0e677164b092de1b5740b07e86148b0eb40"
 RELEASE_SHA256_ARM64="f14f9bb0e29fc892058249f5e8fb02b00cd1a433262240175bd86244f23ff43a"
-INSTALLER_VERSION="1.2.10"
+INSTALLER_VERSION="1.2.11"
 
 # ریشهٔ فایل‌سیستم: در حالت عادی خالی است. فقط برای تست با fake root مقدار
 # می‌گیرد تا همهٔ مسیرها زیر یک پوشهٔ موقت بروند و هیچ مسیر واقعی لمس نشود.
@@ -2659,6 +2659,7 @@ preserved_config_values() { # preserved_config_values <path>
                 || key == "game_chat_tls_port" || key == "game_chat_xmpp_port" \
                 || key == "riot_rtm_port" || key == "riot_patcher_port" \
                 || key == "allow_nonstandard_ports" \
+                || key == "transports_disabled" \
                 || key == "heartbeat_interval_sec" || key == "cache_size" \
                 || key == "secondary_bind_ip" \
                 || key == "secondary_public_ip" \
@@ -2744,7 +2745,7 @@ write_node_config() { # write_node_config <path>
     local cfg_log_file="${INST_DIR_REAL}/logs/node.log" cfg_credential=""
     local dns_port=53 http_port=80 https_port=443 heartbeat=30
     local game_tls=5223 game_xmpp=5222 riot_rtm=2099 riot_patch=8393
-    local allow_nonstandard="" cache_size="" rate_limit=""
+    local allow_nonstandard="" cache_size="" rate_limit="" transports_disabled=""
     local secondary_bind_ip="" secondary_public_ip=""
     local tls_cert="" tls_key="" tls_dot=853 tls_doh=8443
     local -a upstreams=()
@@ -2791,6 +2792,8 @@ write_node_config() { # write_node_config <path>
                 case "${v}" in ''|*[!0-9-]*|-|*--*) : ;; *) rate_limit="${v}" ;; esac ;;
             allow_nonstandard_ports)
                 case "${v}" in true|false) allow_nonstandard="${v}" ;; esac ;;
+            transports_disabled)
+                case "${v}" in true|false) transports_disabled="${v}" ;; esac ;;
             secondary_bind_ip) secondary_bind_ip="${v}" ;;
             secondary_public_ip) secondary_public_ip="${v}" ;;
             upstream)
@@ -2845,8 +2848,13 @@ EOF_PRESERVED
   \"credential_file\": \"$(json_escape "${cfg_credential}")\""
     [ -n "${allow_nonstandard}" ] && extra_block="${extra_block},
   \"allow_nonstandard_ports\": ${allow_nonstandard}"
-    [ "${DISABLE_EXTRA}" = "1" ] && extra_block="${extra_block},
+    # Round 61: an operator-set transports_disabled in the
+    # existing config survives rewrites (it was dropped when
+    # game ports stayed enabled, silently re-enabling DoT/DoH).
+    if [ "${DISABLE_EXTRA}" = "1" ] || [ "${transports_disabled}" = "true" ]; then
+        extra_block="${extra_block},
   \"transports_disabled\": true"
+    fi
     if [ "${#upstreams[@]}" -gt 0 ]; then
         extra_block="${extra_block},
   \"upstreams\": ["

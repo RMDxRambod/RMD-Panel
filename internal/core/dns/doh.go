@@ -68,7 +68,10 @@ func (h *DoHHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// that need them, and an open wildcard let any third-party website use this
 	// resolver through its visitors' browsers. The endpoint is a service for
 	// this server's subscribers, not a public cross-origin resource.
-	if r.Method == http.MethodOptions {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		// Round 61: reject before the device-link bind below;
+		// a PUT/DELETE with a valid credential used to move
+		// the client's registered IP and only then get 405.
 		w.Header().Set("Allow", "GET, POST")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -125,9 +128,13 @@ func (h *DoHHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case http.MethodPost:
-		body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4097))
 		if err != nil {
 			http.Error(w, "Failed to read request body", http.StatusBadRequest)
+			return
+		}
+		if len(body) > 4096 {
+			http.Error(w, "DNS message too large", http.StatusRequestEntityTooLarge)
 			return
 		}
 		reqMsg = new(dns.Msg)

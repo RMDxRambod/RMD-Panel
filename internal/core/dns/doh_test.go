@@ -203,14 +203,9 @@ func TestDoHRejectsUnusablePayloadsWithoutAnswering(t *testing.T) {
 		{"an empty POST body", func() *http.Request {
 			return httptest.NewRequest(http.MethodPost, "/dns-query", strings.NewReader(""))
 		}},
-		// The body reader is capped at 4 KB. A message that genuinely needs more than
-		// that is cut mid-record and fails to unpack, which is the behaviour that stops
-		// this endpoint from being a way to make the daemon allocate megabytes per
-		// request. Trailing junk after a complete message is not a useful test here:
-		// miekg/dns ignores bytes past the last record by design.
-		{"a message larger than the body cap", func() *http.Request {
-			return httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(oversizedWireQuery(t, 8<<10)))
-		}},
+		// Round 61: a message larger than the 4 KB body cap is
+		// refused explicitly with 413 (see round61_doh_test.go),
+		// not silently truncated into a 400 unpack failure.
 	}
 
 	for _, tc := range cases {

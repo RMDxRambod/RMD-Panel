@@ -46,6 +46,12 @@ func (rt *salesBotRuntime) transferWalletBalance(from *salesBotUser, toID, amoun
 		return "amount_invalid"
 	}
 	if err := rt.saveState(); err != nil {
+		// Round 61: roll both legs back in memory. Leaving the
+		// mutation behind let the idempotency defer persist it
+		// on its own save while the buyer saw an error, and a
+		// retry with the same key moved the money twice.
+		rt.walletMove(toID, -amount, "transfer_in", transferID+":rollback")
+		rt.walletMove(from.ID, amount, "transfer_out", transferID+":rollback")
 		return "state_unavailable"
 	}
 	return ""

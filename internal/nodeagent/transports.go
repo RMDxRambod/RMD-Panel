@@ -368,6 +368,33 @@ func (a *Agent) applyTransportsForLocked(conn *panelConnection, t *RemoteTranspo
 			}
 			a.persistTransportsDesired(dohOn, dotOn)
 		}
+		// Round 61: persist/firewall alone left a listener that
+		// prepare() had closed (stale desired off) closed
+		// forever -- 8443 refused from outside while desired
+		// said on. Apply the union to the listener too.
+		if a.dnsServer != nil {
+			dohOn, dotOn := false, false
+			for _, c := range a.connections {
+				if c.dohWant == nil || *c.dohWant {
+					dohOn = true
+				}
+				if c.dotWant == nil || *c.dotWant {
+					dotOn = true
+				}
+			}
+			if a.transportsDisabled || (a.cfg != nil && a.cfg.TransportsDisabled) {
+				dohOn, dotOn = false, false
+			}
+			var errs []string
+			if err := a.dnsServer.SetDoHEnabled(dohOn); err != nil {
+				errs = append(errs, fmt.Sprintf("DoH: %v", err))
+			}
+			if err := a.dnsServer.SetDoTEnabled(dotOn); err != nil {
+				errs = append(errs, fmt.Sprintf("DoT: %v", err))
+			}
+			conn.transportsErr = strings.Join(errs, "; ")
+			a.transportsErr = conn.transportsErr
+		}
 		if time.Since(a.firewallReqAt) > 2*time.Minute && a.requestFirewallHelper() {
 			a.firewallReqAt = time.Now()
 		}

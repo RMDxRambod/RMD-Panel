@@ -22976,7 +22976,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.10"
+PANEL_VERSION = "1.2.11"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23202,7 +23202,8 @@ class _UpdateHTTPSHandler(urllib.request.HTTPSHandler):
             req)
 
 
-def _update_urlopen(req, timeout=10, read_timeout=None):
+def _update_urlopen(req, timeout=10, read_timeout=None,
+                    force_proxy=False):
     # ProxyHandler({}) first: a broken ambient https_proxy on
     # shared hosting must not silently swallow update
     # downloads. Round 57: but some shared hosts ONLY egress
@@ -23213,6 +23214,24 @@ def _update_urlopen(req, timeout=10, read_timeout=None):
     # redirect allowlist and the caller's SHA256 pin still
     # guard the payload, and the proxy resolves the host.
     req._rmd_read_timeout = read_timeout
+    if force_proxy:
+        # Round 61: the direct lane delivered headers but a
+        # zero-byte/stalled body; go straight to the ambient
+        # proxy (curl's lane) instead of repeating direct.
+        try:
+            proxies = urllib.request.getproxies() or {}
+        except Exception:
+            proxies = {}
+        proxies = {k: v for k, v in proxies.items()
+                   if k in ("https", "http") and v}
+        if proxies:
+            proxy_opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler(proxies),
+                _UpdateRedirectHandler())
+            return proxy_opener.open(
+                req, timeout=max(
+                    float(timeout),
+                    float(read_timeout or 0)))
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _UpdateRedirectHandler(), _UpdateHTTPSHandler())
@@ -23548,6 +23567,9 @@ def _download_update_bytes(url, max_bytes, opener=None,
     _epoch = [None]
     _epoch_bytes = [0]
     _low_windows = [0]
+    # Round 61: one zero-byte body failure switches the NEXT
+    # attempt to the ambient proxy lane (see _update_urlopen).
+    _proxy_next = [False]
 
     def _check_progress(attempt, received, total):
         now = time.monotonic()
@@ -23609,13 +23631,16 @@ def _download_update_bytes(url, max_bytes, opener=None,
             _read_timeout = float(
                 read_timeout if read_timeout is not None
                 else timeout)
+            _force = _proxy_next[0]
+            _proxy_next[0] = False
             return _update_urlopen(
                 req, timeout=max(1.0, min(
                     float(timeout),
                     deadline_at - time.monotonic())),
                 read_timeout=max(1.0, min(
                     _read_timeout,
-                    deadline_at - time.monotonic())))
+                    deadline_at - time.monotonic())),
+                force_proxy=_force)
         try:
             return opener(url, req_headers)
         except TypeError:
@@ -23770,6 +23795,8 @@ def _download_update_bytes(url, max_bytes, opener=None,
             # overall deadline / hard errors are terminal.
             if exc.too_slow and attempt < max_attempts and \
                     time.monotonic() < deadline_at:
+                if opener is None and not buf:
+                    _proxy_next[0] = True
                 last_exc = exc
             else:
                 raise
@@ -23815,6 +23842,9 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 break
         except Exception as exc:
             last_exc = exc
+            if opener is None and not buf and \
+                    attempt < max_attempts:
+                _proxy_next[0] = True
             if not _is_transient_download_error(exc) or \
                     attempt >= max_attempts:
                 break
@@ -26021,7 +26051,16 @@ def _update_operation_info(app):
             "source": "lock",
         })
     run = getattr(app, "_panel_update_run", None)
-    if isinstance(run, dict) and run:
+    # Round 61: a wedged in-memory run (taken over and finished
+    # by another worker) must not resurrect the lock banner on
+    # whichever worker the page happens to land on.
+    if isinstance(run, dict) and run and \
+            _update_run_provably_live(
+                run.get("phase"), run.get("started_wall"),
+                run.get("progress_wall"),
+                _update_cfg_seconds(
+                    app, "update_lock_stale_seconds",
+                    120, 5, 3600)):
         info.update({
             "action": str(run.get("action") or
                           info.get("action") or "update"),
@@ -46504,16 +46543,6 @@ _REST_GATEWAY_ACTIONS = {
     "cache-flush", "doh-enable", "doh-disable", "dot-enable",
     "dot-disable", "acme-set",
 }
-
-
-def _rest_bool(value, default=None):
-    if isinstance(value, bool):
-        return value
-    if value in (1, "1", "true"):
-        return True
-    if value in (0, "0", "false"):
-        return False
-    return default
 
 
 def _rest_gateway_fields(data, existing=None):

@@ -2391,7 +2391,13 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			return
 		}
 		capAt := ws.resellerClientExpiryCap(reseller, now)
-		if in.Days > 0 && capAt > 0 && capAt <= now {
+		// Round 61: every extension shape hits the term guard,
+		// not only days (months/expires_at used to clamp into
+		// the past and still report success).
+		extending := in.Days > 0 || in.Months > 0 ||
+			(in.ExpiresAt != nil && !in.ExpiresAt.IsZero()) ||
+			(in.ExpiresAtUnix != nil && *in.ExpiresAtUnix > 0)
+		if extending && capAt > 0 && capAt <= now {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "مدت پنل شما تمام شده است؛ برای تمدید کاربر اول پنل را تمدید کنید")
 			return
 		}
@@ -2465,6 +2471,14 @@ func (ws *WebServer) handleResellerClientItem(w http.ResponseWriter, r *http.Req
 			}
 			if in.ExpiresAt != nil && !in.ExpiresAt.IsZero() {
 				expiry := in.ExpiresAt.Unix()
+				if capAt > 0 && expiry > capAt {
+					expiry = capAt
+				}
+				c.ExpiresAt = time.Unix(expiry, 0)
+			} else if in.ExpiresAtUnix != nil && *in.ExpiresAtUnix > 0 {
+				// Round 61: edit honours expires_at_unix like
+				// create does (it was silently ignored).
+				expiry := *in.ExpiresAtUnix
 				if capAt > 0 && expiry > capAt {
 					expiry = capAt
 				}

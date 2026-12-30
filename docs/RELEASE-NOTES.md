@@ -1,3 +1,18 @@
+# RMD PANEL v1.2.11
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.11
+
+- **آپدیت پنل هاست**: اگر اتصال مستقیم هدر بگیرد ولی بدنهٔ زیپ صفر بایت بماند، تلاش بعدی از پروکسی محیطی (مسیر curl) می‌رود، نه تکرار مستقیم؛ بنر قفل آپدیتِ run مرده/واگذارشده دیگر روی worker دیگر زنده نمی‌شود.
+- **DoH/DoT نود**: دستور heartbeat بدون بلوک transports دیگر فقط desired را ذخیره و فایروال را باز نمی‌کند؛ شنوندهٔ 853/8443 هم واقعاً اعمال می‌شود تا 8443 بسته نماند. درخواست DoH با متد غیر GET/POST قبل از bind لینک شخصی رد می‌شود و بدنهٔ بزرگ‌تر از سقف DNS صریحاً 413 می‌گیرد.
+- **امنیت نود**: کلید pinشدهٔ gateway همان کلید امضاکننده است؛ کلید داخل بدنهٔ heartbeat اگر با امضاکننده یکی نباشد رد می‌شود و instance هم pin می‌شود تا credential کپی‌شده روی ماشین دوم heartbeat نزند.
+- **پول و نماینده**: انتقال کیف پول مینی‌اپ هنگام خطای ذخیره هر دو طرف را برمی‌گرداند تا retry پول را دوبار جابه‌جا نکند؛ شارژ کیف پول پنل از وب رسید را هش و استفادهٔ مجدد همان عکس را رد می‌کند؛ ویرایش کاربر نماینده `expires_at_unix` را اعمال می‌کند و تمدید بعد از پایان مدت پنل در همهٔ شکل‌ها رد می‌شود، نه موفقیت دروغین.
+- **مینی‌اپ و API**: tombstone منقضی‌نشدهٔ initData دیگر برای جا بازکردن حذف نمی‌شود (fail-closed)؛ تعریف دوم `_rest_bool` که yes/on/TRUE را نمی‌شناخت و toggle را برعکس می‌کرد حذف شد؛ `transports_disabled` موجود در کانفیگ نود هنگام rewrite نصاب حفظ می‌شود.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.11: host update downloads switch to the ambient proxy lane after a zero-byte body (not only connect failures) and a wedged/taken-over run no longer resurrects the lock banner; a heartbeat without a transports block now applies the union to the 853/8443 listeners, not only desired-state/firewall; non-GET/POST DoH is refused before device-link bind and oversized DoH bodies get an explicit 413; gateway pinning uses the signing key (body key mismatch refused, instance pinned); mini-app wallet transfer rolls back on save failure; web panel-wallet card charges hash the receipt and refuse reuse; reseller client edit honours expires_at_unix and every extension shape hits the panel-term guard; unexpired initData tombstones are never evicted (fail closed); the shadowing second _rest_bool is gone; installer rewrites preserve transports_disabled. The node install command is unchanged.
+
 # RMD PANEL v1.2.10
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

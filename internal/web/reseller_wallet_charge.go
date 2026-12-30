@@ -2,6 +2,8 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -157,6 +159,21 @@ func (ws *WebServer) handleResellerWalletCharge(w http.ResponseWriter, r *http.R
 				return
 			}
 		}
+		// Round 61: hash the receipt image and refuse reuse,
+		// like every bot/mini-app card path. Without this the
+		// same screenshot could charge the panel wallet again
+		// and again (auto-approved when review mode is none).
+		receiptHash := ""
+		if receiptData != "" {
+			sum := sha256.Sum256([]byte("web|" + receiptData))
+			receiptHash = hex.EncodeToString(sum[:])
+			for _, o := range rt.state.Orders {
+				if o != nil && o.ReceiptHash == receiptHash && o.Status != "rejected" {
+					chargeErr = fmt.Errorf("این رسید قبلاً استفاده شده است؛ رسید تازه بفرستید")
+					return
+				}
+			}
+		}
 		telegramID := int64(0)
 		if id, err := strconv.ParseInt(reseller.TelegramUserID, 10, 64); err == nil {
 			telegramID = id
@@ -167,7 +184,7 @@ func (ws *WebServer) handleResellerWalletCharge(w http.ResponseWriter, r *http.R
 			PlanID: reseller.ID, WebResellerID: reseller.ID,
 			Price: in.Amount, ListPrice: in.Amount,
 			ReceiptText: sbTruncateRunes(strings.TrimSpace(in.ReceiptText), 500),
-			ReceiptData: receiptData, DedupeKey: dedupe,
+			ReceiptData: receiptData, ReceiptHash: receiptHash, DedupeKey: dedupe,
 			CreatedAt: now, UpdatedAt: now,
 		}
 		switch in.Method {
