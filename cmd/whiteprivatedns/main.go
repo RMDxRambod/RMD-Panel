@@ -595,6 +595,7 @@ func main() {
 	// its original SNI here). Same contract as the node
 	// gateway (internal/nodeagent Route).
 	sniServer.SetLookupIP(u.LookupIP)
+	sniServer.SetLookupSRV(u.LookupSRV)
 	proxiedViaChain := func(match func(string) bool, host string) bool {
 		if match(host) {
 			return true

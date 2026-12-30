@@ -217,17 +217,30 @@ func (ws *WebServer) handleResellerWalletCharge(w http.ResponseWriter, r *http.R
 			order.Status = "awaiting_payment"
 			order.PaymentExpiresAt = now + awaitingPaymentTTLSeconds
 			rt.state.Orders[order.ID] = order
-			rt.saveState()
+			// Round 63: never mint a gateway link for an order
+			// that is not persisted; the callback would have
+			// nowhere to land the paid money.
+			if err := rt.saveState(); err != nil {
+				delete(rt.state.Orders, order.ID)
+				chargeErr = fmt.Errorf("ذخیرهٔ درخواست شارژ انجام نشد؛ دوباره تلاش کنید")
+				order = nil
+				return
+			}
 			url, _, err := rt.startOnlinePayment(order, in.GatewayID)
 			if err != nil {
 				rt.discardOrderAfterFailedStart(order)
-				rt.saveState()
+				_ = rt.saveState()
 				chargeErr = err
 				order = nil
 				return
 			}
 			payURL = url
-			rt.saveState()
+			if err := rt.saveState(); err != nil {
+				chargeErr = fmt.Errorf("لینک پرداخت ساخته شد ولی ثبت آن کامل نشد؛ دوباره تلاش نکنید و با پشتیبانی تماس بگیرید")
+				order = nil
+				payURL = ""
+				return
+			}
 		}
 	})
 	if chargeErr != nil {

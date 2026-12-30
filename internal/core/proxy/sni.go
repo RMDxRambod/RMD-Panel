@@ -168,7 +168,8 @@ type Route struct {
 	// LookupIP resolves the relay target for this tenant
 	// (its upstream pool). Nil falls back to the server's
 	// lookup, then the system resolver.
-	LookupIP LookupIPFunc
+	LookupIP  LookupIPFunc
+	LookupSRV LookupSRVFunc
 	// LocalHTTP, when set on a plain-HTTP connection, serves the request
 	// locally instead of relaying it. The gateway uses it for the
 	// subscription portal on the tenant/gateway domain (Host match):
@@ -211,7 +212,8 @@ type Server struct {
 	// lookupIP is the single-tenant target resolver (the
 	// daemon's upstream pool); gateway mode overrides it per
 	// connection through Route.LookupIP.
-	lookupIP LookupIPFunc
+	lookupIP  LookupIPFunc
+	lookupSRV LookupSRVFunc
 	// dialFunc is the vetted-address dialer; a field so tests
 	// can relay to a loopback target the SSRF guard rightly
 	// refuses to resolve to. Nil = dialVetted.
@@ -451,6 +453,10 @@ func (s *Server) SetClientDomainPolicy(allowed func(*database.Client, string) bo
 // Wire before Start.
 func (s *Server) SetLookupIP(f LookupIPFunc) {
 	s.lookupIP = f
+}
+
+func (s *Server) SetLookupSRV(f LookupSRVFunc) {
+	s.lookupSRV = f
 }
 
 // SetRouter installs the multi-tenant gateway router. Wire before Start;
@@ -772,6 +778,7 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	var onRelayStart, onRelayEnd func()
 	var localHTTP http.Handler
 	lookupIP := s.lookupIP
+	lookupSRV := s.lookupSRV
 	tenantKey := "internal"
 	var client *database.Client
 	resolveClient := func() bool {
@@ -875,6 +882,9 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 		if route.LookupIP != nil {
 			lookupIP = route.LookupIP
 		}
+		if route.LookupSRV != nil {
+			lookupSRV = route.LookupSRV
+		}
 		// A local portal request is how an unregistered subscriber
 		// registers their address, so it must not pass the access gate
 		// first; the portal handler does its own token+secret check.
@@ -938,56 +948,78 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	// a host with an A record (Epic: prod.ol.epicgames.com ->
 	// SRV xmpp-service-prod...). Follow _xmpp-client SRV to the
 	// real host/port; policy above already judged the to= name.
-	dialHost, dialPort := hostname, listenPort
+	// Round 63: SRV through the tenant pool, every record
+	// judged on its own, dial fallback across records. The
+	// system resolver + first-record-only killed chat when
+	// resolv.conf was filtered or the first target was dead.
+	type dialCandidate struct {
+		host string
+		port int
+	}
+	candidates := []dialCandidate{{hostname, listenPort}}
 	if isXMPP {
 		srvCtx, srvCancel := context.WithTimeout(ctx, handshakeTimeout)
-		_, srvs, srvErr := net.DefaultResolver.LookupSRV(
-			srvCtx, "xmpp-client", "tcp", hostname)
+		var srvs []*net.SRV
+		var srvErr error
+		if lookupSRV != nil {
+			srvs, srvErr = lookupSRV(srvCtx, "xmpp-client", "tcp", hostname)
+		} else {
+			_, srvs, srvErr = net.DefaultResolver.LookupSRV(srvCtx, "xmpp-client", "tcp", hostname)
+		}
 		srvCancel()
-		if srvErr == nil && len(srvs) > 0 && srvs[0].Target != "." {
-			target := strings.TrimSuffix(srvs[0].Target, ".")
-			port := int(srvs[0].Port)
-			// Round 58: SRV target/port escaped relay
-			// policy -- a controlled SRV record could
-			// relay arbitrary TCP to any public host:port
-			// (SSH/DB/admin). Only XMPP ports, and the
-			// target must pass the same domain policy or
-			// share the to= registrable domain (Epic's
-			// xmpp-service-prod.*.epicgames.com shape).
-			portOK := port == 5222 || port == 5223 || port == listenPort
-			targetOK := sameRegistrableDomain(target, hostname) ||
-				(client != nil && clientDomainAllowed != nil &&
-					clientDomainAllowed(client, target)) ||
-				(publicDomainAllowed != nil && publicDomainAllowed(target))
-			if portOK && targetOK {
-				dialHost = target
-				if port > 0 {
-					dialPort = port
+		if srvErr == nil && len(srvs) > 0 {
+			var valid []dialCandidate
+			for _, srv := range srvs {
+				if srv.Target == "." || srv.Target == "" {
+					continue
 				}
-			} else {
+				target := strings.TrimSuffix(srv.Target, ".")
+				port := int(srv.Port)
+				portOK := port == 5222 || port == 5223 || port == listenPort
+				targetOK := sameRegistrableDomain(target, hostname) ||
+					(client != nil && clientDomainAllowed != nil &&
+						clientDomainAllowed(client, target)) ||
+					(publicDomainAllowed != nil && publicDomainAllowed(target))
+				if portOK && targetOK {
+					if port <= 0 {
+						port = listenPort
+					}
+					valid = append(valid, dialCandidate{target, port})
+				} else {
+					s.refusedLog.Printf("[SNI Proxy] Refused XMPP SRV %s:%d for %s", target, port, hostname)
+				}
+			}
+			if len(valid) == 0 {
 				s.refused.Add(1)
-				s.refusedLog.Printf("[SNI Proxy] Refused XMPP SRV %s:%d for %s", target, port, hostname)
 				return
 			}
+			candidates = valid
 		}
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-	_, addrs, err := s.guard.resolveWith(dialCtx, dialHost, lookupIP)
-	cancel()
-	if err != nil {
-		s.refused.Add(1)
-		if !errors.Is(err, ErrTargetMalformed) {
-			s.refusedLog.Printf("[SNI Proxy] Refused relay from %s: %v", clientIP, err)
-		}
-		return
-	}
-
 	dial := s.dialFunc
 	if dial == nil {
 		dial = s.dialVetted
 	}
-	targetConn, err := dial(ctx, addrs, dialPort)
-	if err != nil {
+	var targetConn net.Conn
+	for _, cand := range candidates {
+		dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+		_, addrs, rerr := s.guard.resolveWith(dialCtx, cand.host, lookupIP)
+		cancel()
+		if rerr != nil {
+			if !errors.Is(rerr, ErrTargetMalformed) {
+				s.refusedLog.Printf("[SNI Proxy] Refused relay from %s: %v", clientIP, rerr)
+			}
+			continue
+		}
+		conn, derr := dial(ctx, addrs, cand.port)
+		if derr != nil {
+			continue
+		}
+		targetConn = conn
+		break
+	}
+	if targetConn == nil {
+		s.refused.Add(1)
 		return
 	}
 	defer targetConn.Close()

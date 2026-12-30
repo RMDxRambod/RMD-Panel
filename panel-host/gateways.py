@@ -1499,7 +1499,9 @@ def _residesh_create(config, amount, order_id, callback, http):
     if len(card_digits) != 16:
         _fail("residesh order failed")
     pay_toman = _int(_dig(data, "pay_toman"))
-    if not pay_toman or pay_toman <= 0:
+    if not pay_toman or pay_toman < amount:
+        # Round 63: server parity; exact-pay below the order
+        # amount settles cheap or strands a paid buyer.
         _fail("residesh order failed")
     # The note is appended to an HTML-parse-mode bot message:
     # gateway-supplied holder/bank text is escaped here (the

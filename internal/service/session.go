@@ -124,6 +124,42 @@ func (s *SessionManager) CreateFor(id SessionIdentity) string {
 
 	now := time.Now()
 	s.mu.Lock()
+	// Round 63: cap sessions per account (oldest evicted)
+	// and globally, so a leaked account cannot grow the
+	// session table (and every ValidHash scan) without bound.
+	const maxPerUser = 8192
+	const maxGlobal = 8192
+	for len(s.sessions) >= maxGlobal {
+		var oldestTok string
+		var oldest time.Time
+		for tok, sess := range s.sessions {
+			if oldestTok == "" || sess.lastSeen.Before(oldest) {
+				oldestTok, oldest = tok, sess.lastSeen
+			}
+		}
+		delete(s.sessions, oldestTok)
+	}
+	mine := 0
+	for _, sess := range s.sessions {
+		if sess.identity.Username == id.Username && sess.identity.Role == id.Role {
+			mine++
+		}
+	}
+	for mine >= maxPerUser {
+		var oldestTok string
+		var oldest time.Time
+		for tok, sess := range s.sessions {
+			if sess.identity.Username == id.Username && sess.identity.Role == id.Role &&
+				(oldestTok == "" || sess.lastSeen.Before(oldest)) {
+				oldestTok, oldest = tok, sess.lastSeen
+			}
+		}
+		if oldestTok == "" {
+			break
+		}
+		delete(s.sessions, oldestTok)
+		mine--
+	}
 	s.sessions[token] = session{identity: id, expires: now.Add(s.ttl), lastSeen: now}
 	s.mu.Unlock()
 	return token

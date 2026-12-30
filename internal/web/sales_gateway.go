@@ -479,11 +479,30 @@ func gwAmountOK(v any, amount int64) bool {
 }
 
 func gwHTTPSURL(v any) string {
+	// Round 63: host parity. A bare https:// prefix let a
+	// hostile/broken gateway answer carry userinfo
+	// (trusted.example@evil.example), controls or a bad
+	// port into the buyer redirect.
 	s := gwString(v)
-	if strings.HasPrefix(s, "https://") {
-		return s
+	if s == "" || len(s) > 2048 || strings.ContainsAny(s, " \t\r\n\\") {
+		return ""
 	}
-	return ""
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return ""
+		}
+	}
+	return s
 }
 
 // zarinpalCodeOK is the host's code rule: data.code, when the
@@ -501,7 +520,7 @@ func zarinpalCodeOK(data map[string]any) bool {
 
 func gwCleanRef(v any) string {
 	ref := gwString(v)
-	if ref == "" || len(ref) > 128 || strings.ContainsAny(ref, " \t\r\n") {
+	if ref == "" || len(ref) > 128 || strings.ContainsAny(ref, " \t\r\n/?#\\") {
 		return ""
 	}
 	return ref

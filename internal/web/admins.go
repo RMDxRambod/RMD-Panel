@@ -257,8 +257,8 @@ func roleAllowed(role, method, path string) bool {
 		// mutates (settings, admins, backup, update, TLS, API
 		// keys, credentials) is admin-only.
 		for _, prefix := range []string{
-			"/api/clients", "/api/policies", "/api/cache/flush", "/api/server/restart",
-			"/api/auth/logout", "/api/auth/sse-ticket", "/api/access/mode",
+			"/api/clients", "/api/policies", "/api/cache/flush",
+			"/api/auth/logout", "/api/auth/sse-ticket",
 		} {
 			if path == prefix || strings.HasPrefix(path, prefix+"/") {
 				return true
@@ -326,7 +326,7 @@ func (ws *WebServer) handlePanelAdmins(w http.ResponseWriter, r *http.Request) {
 		panelAdminsMu.Lock()
 		admins := ws.loadPanelAdmins()
 		for _, a := range admins {
-			if a.Username == username {
+			if strings.EqualFold(a.Username, username) {
 				panelAdminsMu.Unlock()
 				httpx.WriteJSONError(w, http.StatusConflict, "an account with that username already exists")
 				return

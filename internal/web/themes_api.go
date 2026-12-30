@@ -581,10 +581,6 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 				}
 				out = append(out, t)
 			}
-			if !found {
-				httpx.WriteJSONError(w, http.StatusNotFound, "theme not found")
-				return
-			}
 			wasActive := st.ActiveID == req.ID
 			var assigned []database.Reseller
 			if ws.db != nil {
@@ -605,6 +601,15 @@ func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
+			}
+			// Round 63: a partial failure after the record
+			// was saved left CSS/assignments behind and the
+			// retry 404'd. Delete is idempotent cleanup:
+			// unknown id with nothing referencing it is 404,
+			// otherwise finish the cleanup.
+			if !found && !wasActive && len(assigned) == 0 {
+				httpx.WriteJSONError(w, http.StatusNotFound, "theme not found")
+				return
 			}
 			st.Imported = out
 			if wasActive {

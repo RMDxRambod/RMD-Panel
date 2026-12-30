@@ -96,7 +96,8 @@ func RequiredScope(method, path string) string {
 	}
 	read := method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
 	resource := ""
-	if parts := strings.Split(strings.Trim(rest, "/"), "/"); len(parts) > 0 {
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) > 0 {
 		resource = parts[0]
 	}
 	// Reseller wallet charges are wallet operations, not reseller
@@ -147,6 +148,11 @@ func RequiredScope(method, path string) string {
 		}
 		if resource == "tickets" {
 			return ScopeTicketsRead
+		}
+		// Round 63: blanket read must not read wallets.
+		if resource == "wallet" || resource == "wallets" ||
+			(len(parts) >= 3 && parts[0] == "resellers" && parts[2] == "wallet") {
+			return ScopeWalletWrite
 		}
 		return ScopeRead
 	}

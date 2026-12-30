@@ -637,6 +637,13 @@ func (a *Agent) route(clientIP, hostname string, isTLS bool, listenPort int, con
 			}
 			return routePool.LookupIP(ctx, host)
 		},
+		LookupSRV: func(ctx context.Context, service, proto, host string) ([]*net.SRV, error) {
+			if routePool == nil {
+				_, srvs, err := net.DefaultResolver.LookupSRV(ctx, service, proto, host)
+				return srvs, err
+			}
+			return routePool.LookupSRV(ctx, service, proto, host)
+		},
 		OnTraffic:    func(delta uint64) { tenant.addTraffic(delta) },
 		OnRelayStart: func() { tenant.activeRelays.Add(1); tenant.totalRelays.Add(1) },
 		OnRelayEnd:   func() { tenant.activeRelays.Add(-1) },

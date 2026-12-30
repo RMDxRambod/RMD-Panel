@@ -842,7 +842,7 @@ func (p *UpstreamPool) attachECS(msg *dns.Msg, clientIP net.IP) {
 
 	opt := msg.IsEdns0()
 	if opt == nil {
-		msg.SetEdns0(4096, false)
+		msg.SetEdns0(1232, false) // round 63: ECS must not reopen fragmentation
 		opt = msg.IsEdns0()
 		if opt == nil {
 			return
@@ -1069,6 +1069,38 @@ func (p *UpstreamPool) lookupAddrs(ctx context.Context, host string, qtype uint1
 		}
 	}
 	return nil, 0, fmt.Errorf("upstream: CNAME chain too long for %s", host)
+}
+
+// LookupSRV resolves _service._proto.host through this pool
+// (round 63): XMPP chat discovery used the system resolver
+// and only the first record, so a filtered resolv.conf or a
+// dead first target killed chat while DNS/HTTPS worked.
+func (p *UpstreamPool) LookupSRV(ctx context.Context, service, proto, host string) ([]*net.SRV, error) {
+	name := "_" + service + "._" + proto + "." + strings.TrimSuffix(strings.TrimSpace(host), ".")
+	msg := new(dns.Msg)
+	msg.SetQuestion(dns.Fqdn(name), dns.TypeSRV)
+	msg.RecursionDesired = true
+	msg.SetEdns0(1232, false)
+	resp, _, _, err := p.Exchange(msg)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil || resp.Rcode != dns.RcodeSuccess {
+		return nil, fmt.Errorf("upstream: SRV %s failed", name)
+	}
+	var out []*net.SRV
+	for _, rr := range resp.Answer {
+		if srv, ok := rr.(*dns.SRV); ok {
+			out = append(out, &net.SRV{Target: srv.Target, Port: srv.Port, Priority: srv.Priority, Weight: srv.Weight})
+		}
+	}
+	slices.SortStableFunc(out, func(a, b *net.SRV) int {
+		if a.Priority != b.Priority {
+			return int(a.Priority) - int(b.Priority)
+		}
+		return int(b.Weight) - int(a.Weight)
+	})
+	return out, ctx.Err()
 }
 
 // LookupCNAMEChain returns the CNAME targets host chains

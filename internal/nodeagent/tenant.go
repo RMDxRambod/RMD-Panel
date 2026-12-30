@@ -155,15 +155,20 @@ func buildClientsByIP(all []database.Client) map[string]*database.Client {
 		c.AllowedIPs = slices.Clone(all[i].AllowedIPs)
 		c.CustomPolicies = slices.Clone(all[i].CustomPolicies)
 		live := c.Enabled && (c.ExpiresAt.IsZero() || !now.After(c.ExpiresAt))
+		// Round 63: a dead account must not poison a live
+		// account's address. CGNAT addresses recycle; the
+		// expired/disabled holder made the new live holder
+		// ambiguous, so registration said success while DNS
+		// refused. Only live-vs-live is ambiguous.
+		if !live {
+			continue
+		}
 		for _, ip := range c.AllowedIPs {
 			if ip == "" {
 				continue
 			}
 			if prev, seen := byIP[ip]; seen && prev.ID != c.ID {
-				if live || (prev.Enabled &&
-					(prev.ExpiresAt.IsZero() || !now.After(prev.ExpiresAt))) {
-					ambiguous[ip] = true
-				}
+				ambiguous[ip] = true
 				continue
 			}
 			cp := c
@@ -960,13 +965,23 @@ func (t *tenantRuntime) noteRegisteredIP(client *database.Client) {
 		cp := *client
 		cp.AllowedIPs = slices.Clone(client.AllowedIPs)
 		cp.CustomPolicies = slices.Clone(client.CustomPolicies)
+		now := time.Now()
+		live := cp.Enabled && (cp.ExpiresAt.IsZero() || !now.After(cp.ExpiresAt))
 		for _, ip := range cp.AllowedIPs {
 			if ip == "" {
 				continue
 			}
 			if prev, seen := next[ip]; seen && prev.ID != cp.ID {
-				delete(next, ip) // ambiguous: refuse, never guess
-				continue
+				prevLive := prev.Enabled && (prev.ExpiresAt.IsZero() || !now.After(prev.ExpiresAt))
+				if live && !prevLive {
+					// Round 63: recycled CGNAT address; the
+					// dead holder yields to the live one.
+				} else if live && prevLive {
+					delete(next, ip) // ambiguous: refuse, never guess
+					continue
+				} else {
+					continue // dead newcomer never evicts anyone
+				}
 			}
 			c := cp
 			next[ip] = &c

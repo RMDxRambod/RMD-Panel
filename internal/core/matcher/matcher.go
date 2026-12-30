@@ -713,12 +713,14 @@ func (m *Matcher) matchProfile(domain, profilePlan string, policies []string) (A
 	// into Custom Block asked for it to stop resolving, which is a stronger
 	// statement than "do not proxy this"; the real-time set only has to beat the
 	// presets, and it does.
-	if name, ok := m.direct.lookup(d, f); ok {
-		return ActionDirect, name
-	}
-	if name, ok := m.blocked.lookup(d, f); ok {
+	directName, directOK := m.direct.lookup(d, f)
+	if name, ok := m.blocked.lookup(d, f); ok && !directOK {
 		return ActionBlock, name
 	}
+	// Round 63: Custom Direct must not hide the forced-direct
+	// label. An operator who whitelisted a STUN/qdmux name got
+	// A direct but real AAAA/HTTPS too, sending the console
+	// down the broken IPv6/QUIC leg the sink exists to avoid.
 	if name, ok := m.realtime.lookup(d, f); ok {
 		return ActionDirect, name
 	}
@@ -730,6 +732,14 @@ func (m *Matcher) matchProfile(domain, profilePlan string, policies []string) (A
 	// operator's explicit block above.
 	if isNATTraversalName(d) {
 		return ActionDirect, RuleRealtimeDirect
+	}
+	if directOK {
+		if _, exempt := m.downloadExempt.lookup(d, acceptAll); !exempt {
+			if name, ok := m.downloads.lookup(d, acceptAll); ok {
+				return ActionDirect, name
+			}
+		}
+		return ActionDirect, directName
 	}
 	// The download veto (downloads.go). Read with acceptAll, because the question is
 	// whether this name is bulk payload — a fact about the name, not a setting — and

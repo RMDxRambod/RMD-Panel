@@ -286,6 +286,9 @@ func localAddrSet() map[netip.Addr]struct{} {
 // the DNS handler answered with, never /etc/resolv.conf.
 type LookupIPFunc func(ctx context.Context, host string) ([]netip.Addr, error)
 
+// LookupSRVFunc resolves SRV through the tenant upstream pool.
+type LookupSRVFunc func(ctx context.Context, service, proto, host string) ([]*net.SRV, error)
+
 // resolve canonicalises host, resolves it and returns the addresses that are
 // safe to dial. Vetting happens on the resolved addresses, not on the hostname
 // alone: "rebind.example.com" is an ordinary name that can answer with

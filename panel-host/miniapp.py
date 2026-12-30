@@ -591,6 +591,26 @@ class MiniApp:
                 (_sha(token), self.scope, user["id"],
                  user["username"], _sha(csrf), user["hash"], now,
                  now + SESSION_TTL, _sha(settings["token"])))
+            # Round 63: cap active sessions (host parity with
+            # server miniapp). Expire, never delete: the row
+            # is the initData tombstone.
+            conn.execute(
+                "UPDATE miniapp_sessions SET expires_at=? "
+                "WHERE scope=? AND telegram_user_id=? "
+                "AND expires_at>? AND token_hash NOT IN ("
+                "SELECT token_hash FROM miniapp_sessions "
+                "WHERE scope=? AND telegram_user_id=? "
+                "AND expires_at>? ORDER BY created_at DESC, "
+                "rowid DESC LIMIT 4)",
+                (now, self.scope, user["id"], now,
+                 self.scope, user["id"], now))
+            conn.execute(
+                "UPDATE miniapp_sessions SET expires_at=? "
+                "WHERE expires_at>? AND token_hash NOT IN ("
+                "SELECT token_hash FROM miniapp_sessions "
+                "WHERE expires_at>? ORDER BY created_at DESC, "
+                "rowid DESC LIMIT 4096)",
+                (now, now, now))
             self.bot.get_user(conn, user["id"], user["username"])
             # Buyer language: a stored English choice wins, and an
             # English Telegram client seeds it (like the server

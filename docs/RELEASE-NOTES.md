@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.14
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.14
+
+- **بازی و سرویس با DNS ساده**: آدرس بازیافتی CGNAT که حساب منقضی/غیرفعال نگهش داشته بود دیگر مشتری زنده را مبهم و DNS را REFUSED نمی‌کند؛ چت XMPP از upstream همان tenant و با fallback بین رکوردهای SRV وصل می‌شود، نه resolver سیستم و فقط رکورد اول؛ Custom Direct روی نام STUN/دانلود دیگر AAAA/HTTPS واقعی نشت نمی‌دهد؛ ECS دیگر سقف UDP 1232 را به 4096 برنمی‌گرداند.
+- **آپدیت و فرمان نود**: چک آپدیت قبل از fetch به‌صورت اتمیک claim می‌شود تا هر بازدید صفحه روی worker دیگر تلاش و دانلود تازه نسازد؛ دانلود با بدنهٔ ناقص هم لاین پروکسی را امتحان می‌کند؛ دستور نصب مجدد زیر قفل دیتابیس دیگر بی‌صدا نگه داشته نمی‌شود و heartbeat هنگام فرمان/کانفیگ معلق سریع‌تر می‌شود.
+- **امنیت و پول**: operator دیگر DNS را برای همه باز یا سرور را restart نمی‌کند؛ مبلغ دقیق Residesh کمتر از سفارش رد می‌شود؛ شارژ آنلاین کیف پول نماینده خطای ذخیره را موفقیت دروغین نمی‌دهد؛ URL/ref درگاه سخت‌گیر شد؛ کلید read کیف پول نمی‌خواند؛ سقف نشست مینی‌اپ هاست و داشبورد سرور آمد؛ حذف تم قابل retry شد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.14: recycled CGNAT addresses held by dead accounts no longer poison live tenants; XMPP SRV resolves through the tenant upstream pool with per-record policy and dial fallback; Custom Direct keeps forced-direct/downloads sink labels; ECS keeps the 1232 UDP cap. Update check is claimed atomically before fetch, partial-body downloads try the proxy lane, reinstall directives are delivered despite a locked stamp, and heartbeat polls fast while a command/config is pending. Operator can no longer open DNS to everyone or restart the server; Residesh under-amount exact-pay is refused; reseller wallet charge save errors are surfaced; gateway URL/ref validation hardened; read-scope keys cannot read wallets; session caps and idempotent theme delete. The node install command is unchanged.
+
 # RMD PANEL v1.2.13
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

@@ -20878,17 +20878,27 @@ def _reinstall_directive_for_heartbeat(conn, gateway, now):
             conn.rollback()
         except Exception:
             pass
-        return None
+        # Round 63: withholding silently stranded the command
+        # for 12+ minutes under database-locked heartbeats.
+        # The node dedupes by id; deliver now, stamp next time.
+        logger.warning(
+            "reinstall delivery stamp failed for gateway %s; "
+            "delivering anyway", gateway["id"])
+        directive["expires_at"] = now + NODE_REINSTALL_TTL_SECONDS
+        return directive
     if cur.rowcount == 0:
         # Lost a race (concurrent heartbeat stamped first, or
         # the request changed): answer from the fresh row, and
         # withhold if it is somehow still undelivered.
         fresh = get_gateway(conn, gateway["id"])
-        if fresh is None or (
-                (_row_value(fresh, "reinstall_state") or
-                 "pending") == "pending" and not _row_value(
-                     fresh, "reinstall_status_updated_at")):
+        if fresh is None:
             return None
+        if (_row_value(fresh, "reinstall_state") or
+                "pending") == "pending" and not _row_value(
+                    fresh, "reinstall_status_updated_at"):
+            directive["expires_at"] = \
+                now + NODE_REINSTALL_TTL_SECONDS
+            return directive
         return _reinstall_directive(fresh, now)
     directive["expires_at"] = now + NODE_REINSTALL_TTL_SECONDS
     return directive
@@ -22976,7 +22986,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.13"
+PANEL_VERSION = "1.2.14"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23816,7 +23826,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
             # overall deadline / hard errors are terminal.
             if exc.too_slow and attempt < max_attempts and \
                     time.monotonic() < deadline_at:
-                if opener is None and not buf:
+                if opener is None:
                     _proxy_next[0] = True
                 last_exc = exc
             else:
@@ -23858,8 +23868,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 if attempt < max_attempts:
                     continue
             last_exc = exc
-            if opener is None and not buf and \
-                    attempt < max_attempts and \
+            if opener is None and attempt < max_attempts and \
                     _is_transient_download_error(exc):
                 # Round 62: a transient HTTP answer (403
                 # secondary rate limit / 5xx on the shared
@@ -23871,8 +23880,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 break
         except Exception as exc:
             last_exc = exc
-            if opener is None and not buf and \
-                    attempt < max_attempts:
+            if opener is None and attempt < max_attempts:
                 _proxy_next[0] = True
             if not _is_transient_download_error(exc) or \
                     attempt >= max_attempts:
@@ -24548,42 +24556,67 @@ def panel_update_status(app, conn, force=False, opener=None,
         _kick_update_check(app)
         due = False
     if due:
-        _errors = []
-        found = fetch_panel_update(opener, error_out=_errors)
-        attempt = now
-        set_setting(conn, "panel_update_last_attempt_at", now)
-        if found:
-            # Round 39: a discovery-only answer for the same
-            # version must not erase a previously cached
-            # apply-usable zip URL/checksum.
-            if cached.get("version") == found.get("version"):
-                for _key in ("zip_url", "sha256"):
-                    if not found.get(_key) and cached.get(_key):
-                        found[_key] = cached[_key]
-            cached = found
-            checked = now
-            check_failed = False
-            set_setting(conn, "panel_update_checked_at", now)
-            set_setting(conn, "panel_update_latest",
-                        json.dumps(found))
-            set_setting(conn, "panel_update_check_failed", "0")
-            check_error = ""
-            check_error_at = 0
-            set_setting(conn, "panel_update_check_error", "")
-            set_setting(conn, "panel_update_check_error_at", 0)
+        # Round 63: claim BEFORE the network fetch, atomically.
+        # The stamp used to be written after fetch, so every
+        # page view on another worker started its own check +
+        # prefetch download and the timer kept resetting.
+        _old_attempt = get_setting(
+            conn, "panel_update_last_attempt_at", "")
+        try:
+            _cur = conn.execute(
+                "INSERT INTO settings(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET "
+                "value=excluded.value "
+                "WHERE settings.value=?",
+                ("panel_update_last_attempt_at", str(now),
+                 _old_attempt))
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            _cur = None
+        if _cur is not None and _cur.rowcount == 0 and \
+                opener is None:
+            # Another worker claimed this check; serve cache.
+            due = False
         else:
-            check_failed = True
-            set_setting(conn, "panel_update_check_failed", "1")
-            # Round 34: keep the last error for the dashboard
-            # banner; a bare flag told the admin nothing.
-            check_error = "؛ ".join(
-                " ".join(str(e).split()) for e in _errors
-            )[:300] or "دریافت نسخه از GitHub ناموفق بود"
-            check_error_at = now
-            set_setting(conn, "panel_update_check_error",
-                        check_error)
-            set_setting(conn, "panel_update_check_error_at", now)
-        conn.commit()
+            _errors = []
+            found = fetch_panel_update(opener, error_out=_errors)
+            attempt = now
+            if found:
+                # Round 39: a discovery-only answer for the same
+                # version must not erase a previously cached
+                # apply-usable zip URL/checksum.
+                if cached.get("version") == found.get("version"):
+                    for _key in ("zip_url", "sha256"):
+                        if not found.get(_key) and cached.get(_key):
+                            found[_key] = cached[_key]
+                cached = found
+                checked = now
+                check_failed = False
+                set_setting(conn, "panel_update_checked_at", now)
+                set_setting(conn, "panel_update_latest",
+                            json.dumps(found))
+                set_setting(conn, "panel_update_check_failed", "0")
+                check_error = ""
+                check_error_at = 0
+                set_setting(conn, "panel_update_check_error", "")
+                set_setting(conn, "panel_update_check_error_at", 0)
+            else:
+                check_failed = True
+                set_setting(conn, "panel_update_check_failed", "1")
+                # Round 34: keep the last error for the dashboard
+                # banner; a bare flag told the admin nothing.
+                check_error = "؛ ".join(
+                    " ".join(str(e).split()) for e in _errors
+                )[:300] or "دریافت نسخه از GitHub ناموفق بود"
+                check_error_at = now
+                set_setting(conn, "panel_update_check_error",
+                            check_error)
+                set_setting(conn, "panel_update_check_error_at", now)
+            conn.commit()
     if not cached:
         cached = {"version": PANEL_VERSION,
                   "current": PANEL_VERSION, "available": False,
@@ -43636,8 +43669,8 @@ def handle_api_node_join(app, req, conn):
         "credential_state": "provisional",
         "public_ip": gateway["server_ip"] or "",
         "domain": gateway["domain"] or "",
-        "heartbeat_interval_seconds": NODE_HEARTBEAT_INTERVAL_SECONDS,
-        "heartbeat_interval_sec": NODE_HEARTBEAT_INTERVAL_SECONDS,
+        "heartbeat_interval_seconds": _hb_interval,
+        "heartbeat_interval_sec": _hb_interval,
         "config_version": config["config_version"],
         "config": config,
         "server_time": now,
@@ -44030,6 +44063,14 @@ def handle_api_node_heartbeat(app, req, conn):
         (fields.get("config_hash") or ""),
         applied_version=fields.get("applied_config_version"))
     enabled = bool(gateway["enabled"])
+    reinstall = _reinstall_directive_for_heartbeat(
+        conn, gateway, now)
+    # Round 63: a pending command or unapplied config must
+    # not wait out the 30s cadence (plus node backoff);
+    # poll fast until acked/applied.
+    _hb_interval = NODE_HEARTBEAT_INTERVAL_SECONDS
+    if reinstall is not None or not config.get("config_unchanged"):
+        _hb_interval = 5
     body = {
         "status": "ok" if enabled else "disabled",
         "code": "ok" if enabled else "disabled",
@@ -44065,8 +44106,6 @@ def handle_api_node_heartbeat(app, req, conn):
                 gateway["update_issued_at"] or 0)
             if "update_issued_at" in gateway.keys() else 0,
         }
-    reinstall = _reinstall_directive_for_heartbeat(
-        conn, gateway, now)
     if reinstall is not None:
         body["reinstall"] = reinstall
     benchmark = _benchmark_directive(gateway, now)
@@ -49267,9 +49306,11 @@ def _dispatch_inner(app, req):
             # raises it: a smaller DB_BUSY_TIMEOUT_MS must still
             # bound this path, or a stuck writer outlasts the
             # budget and the honest 503 never surfaces.
+            # Round 63: heartbeat is the config/command path;
+            # it must not lose to background writers (2s).
             conn.execute(
                 "PRAGMA busy_timeout=%d"
-                % min(1000, DB_BUSY_TIMEOUT_MS))
+                % min(3000, max(1000, DB_BUSY_TIMEOUT_MS)))
         elif req.method in ("GET", "HEAD"):
             # Round 46: a read page must not queue 10s behind
             # a writer for its incidental writes (session
