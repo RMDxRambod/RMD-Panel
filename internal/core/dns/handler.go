@@ -912,7 +912,12 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 		// here, use the A record" rather than an error. Every other
 		// qtype — A, SRV (_stun._udp), TXT — still goes upstream
 		// untouched below.
-		if matcher.IsForcedDirectRule(ruleName) &&
+		// Round 61: veto-direct bulk names sink AAAA/HTTPS/SVCB
+		// too -- a real AAAA or SVCB ipv6hint/h3 sent the console
+		// down a broken IPv6/QUIC leg on the leg that was
+		// supposed to be the fast direct one.
+		if (matcher.IsForcedDirectRule(ruleName) ||
+			ruleName == matcher.RuleDownloads) &&
 			(q.Qtype == dns.TypeAAAA || q.Qtype == dns.TypeHTTPS || q.Qtype == dns.TypeSVCB) {
 			m := new(dns.Msg)
 			m.SetReply(r)
@@ -1067,7 +1072,8 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 	}
 	norm := func(s string) string { return strings.ToLower(dns.Fqdn(s)) }
 	_, qRule := h.matchForClient(strings.TrimSuffix(norm(req.Question[0].Name), "."), activeClient)
-	qForcedDirect := matcher.IsForcedDirectRule(qRule)
+	qForcedDirect := matcher.IsForcedDirectRule(qRule) ||
+		qRule == matcher.RuleDownloads
 	// addressAllowed reports whether an address-bearing record may
 	// reach this client. Non-address records are not its business.
 	// Verdicts are memoised per owner: a CDN answer carries many
@@ -1093,7 +1099,8 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 		if act == matcher.ActionProxy || act == matcher.ActionBlock {
 			return false
 		}
-		if (qForcedDirect || matcher.IsForcedDirectRule(rule)) &&
+		if (qForcedDirect || matcher.IsForcedDirectRule(rule) ||
+			rule == matcher.RuleDownloads) &&
 			rr.Header().Rrtype != dns.TypeA {
 			return false
 		}

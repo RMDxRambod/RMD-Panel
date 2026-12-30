@@ -140,9 +140,13 @@ var PresetDownloads = []string{
 	"cdn.ubi.com",
 	"*.cdn.ubi.com",
 
-	// PlayStation bulk packages + console speed test (round 55).
+	// PlayStation bulk packages + console speed test (round 55),
+	// and firmware/game updates (round 61: dus01.ps5.update.*
+	// was outside the veto and always relayed).
 	"dl.playstation.net",
 	"*.dl.playstation.net",
+	"update.playstation.net",
+	"*.update.playstation.net",
 
 	// Rockstar Games Launcher patches. Social Club, the entitlement service and
 	// prod.ros.rockstargames.com all stay proxied.
@@ -174,4 +178,20 @@ var downloadVetoExempt = []string{
 	"psn-rsc.prod.dl.playstation.net",
 	"upload.dl.playstation.net",
 	"*.upload.dl.playstation.net",
+}
+
+// isPlayStationBulkName reports the PlayStation package/update
+// trees whose veto enable_downloads must not lift (round 61).
+// The profile/upload exemption is checked before this in the
+// matcher, so account-plane names inside dl.* stay proxied.
+func isPlayStationBulkName(d string) bool {
+	for _, tree := range []string{
+		"dl.playstation.net", "update.playstation.net",
+	} {
+		if d == tree || len(d) > len(tree)+1 &&
+			d[len(d)-len(tree)-1:] == "."+tree {
+			return true
+		}
+	}
+	return false
 }

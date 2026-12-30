@@ -759,7 +759,15 @@ func (m *Matcher) matchProfile(domain, profilePlan string, policies []string) (A
 			// (round 9), the explicit selection otherwise — already
 			// proxies the name. With the game category off/unselected
 			// that lookup finds nothing and the name stays direct.
-			if policyAllows(policies, RuleDownloads) {
+			// Round 61: PlayStation bulk/update trees are NOT
+			// liftable by enable_downloads. Every client-creation
+			// path defaults that switch ON, so the round-55 veto
+			// never fired for a default client and the console
+			// speed test measured the relay at 23 kbps against
+			// 4.6 Mbps direct. Profile/upload hosts are exempt
+			// above and stay proxied.
+			if policyAllows(policies, RuleDownloads) &&
+				!isPlayStationBulkName(d) {
 				if _, proxied := m.proxied.lookup(d, f); proxied {
 					// Fall through to the proxy verdict below.
 					goto proxiedVerdict

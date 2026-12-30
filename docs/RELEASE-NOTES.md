@@ -1,3 +1,15 @@
+# RMD PANEL v1.2.12
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.12
+
+- **سرعت PlayStation و دانلود حجیم**: درخت‌های `dl.playstation.net` و `update.playstation.net` دیگر با گزینهٔ «دانلود بازی: باز» هم از رله نمی‌روند و مستقیم‌اند؛ همین پیش‌فرض باز بود که وتوی دور ۵۵ را برای مشتری معمولی خنثی می‌کرد و تست سرعت کنسول را روی رله 23kbps نشان می‌داد. پروفایل/آواتار و آپلود داخل همان درخت همچنان رله می‌شوند. نام‌های دانلود مستقیم هم دیگر AAAA/HTTPS/SVCB واقعی نمی‌گیرند تا کنسول روی مسیر IPv6/QUIC خراب نرود.
+- بقیهٔ اصلاح‌های دور ۶۱ در v1.2.11 آمدند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.12: PlayStation bulk/update trees (dl.playstation.net, update.playstation.net) are no longer liftable by the per-client enable_downloads switch — every creation path defaults it on, which silently re-relayed the console speed test at 23 kbps; profile/upload hosts inside the tree stay proxied, and veto-direct names no longer leak real AAAA/HTTPS/SVCB. The node install command is unchanged.
+
 # RMD PANEL v1.2.11
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
