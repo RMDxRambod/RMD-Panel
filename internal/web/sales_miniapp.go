@@ -40,6 +40,16 @@ import (
 const miniAppInitDataMaxAge = time.Hour
 const miniAppSessionTTL = time.Hour
 
+// miniAppInitDataFutureSkew is how far ahead of this server's
+// clock an auth_date may sit and still verify (Telegram/host
+// clock drift). The one-time-use tombstone must outlive
+// auth_date+maxAge, so its expiry carries this skew too:
+// expiring it at exchange+maxAge let a payload signed 300s in
+// the future replay for a second session once any other login
+// pruned the tombstone (round 51; the host panel already keeps
+// its tombstone for maxAge+300).
+const miniAppInitDataFutureSkew = 300 * time.Second
+
 type miniAppSession struct {
 	UserID    int64 `json:"user_id"`
 	ExpiresAt int64 `json:"expires_at"`
@@ -283,7 +293,7 @@ func verifyInitData(initData, botToken string, now time.Time) (*miniAppUser, err
 	authDate, err := strconv.ParseInt(values.Get("auth_date"), 10, 64)
 	if err != nil || authDate <= 0 ||
 		now.Unix()-authDate > int64(miniAppInitDataMaxAge/time.Second) ||
-		authDate-now.Unix() > 300 {
+		authDate-now.Unix() > int64(miniAppInitDataFutureSkew/time.Second) {
 		return nil, fmt.Errorf("stale init data")
 	}
 	var user miniAppUser
@@ -556,7 +566,8 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 				delete(rt.state.MiniAppSessions, k)
 			}
 		}
-		rt.state.MiniAppInitSeen[initKey] = now.Unix() + int64(miniAppInitDataMaxAge/time.Second)
+		rt.state.MiniAppInitSeen[initKey] = now.Unix() +
+			int64((miniAppInitDataMaxAge+miniAppInitDataFutureSkew)/time.Second)
 		issuedSession = sbRandomHex(24)
 		rt.state.MiniAppSessions[miniAppHash(issuedSession)] = miniAppSession{
 			UserID: user.ID, ExpiresAt: now.Unix() + int64(miniAppSessionTTL/time.Second),

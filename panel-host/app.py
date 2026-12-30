@@ -8736,7 +8736,22 @@ def process_auto_update(app, conn, opener=None):
     # A cached available update still applies even when the
     # latest check failed; that is a real apply attempt and
     # takes the full slot (busy excepted, below).
-    ok, message = apply_panel_update(app, conn, opener=opener)
+    # Round 51: auto-update goes through the same
+    # cross-worker single-flight claim as a manual click.
+    # It used to call apply directly, so a periodic run in
+    # one worker duplicated a manual run in another (two
+    # downloads, phases/timers flipping on the page).
+    run, _busy = _claim_update_run(app, "update")
+    if run is None or run.get("joined"):
+        _short_backoff()
+        return False
+    ctx_token = _UPDATE_RUN_CTX.set(run)
+    try:
+        ok, message = apply_panel_update(
+            app, conn, opener=opener)
+    finally:
+        _UPDATE_RUN_CTX.reset(ctx_token)
+        _finish_update_run(app, run)
     if not ok and ("دانلود" in str(message)
                    or "download" in str(message).lower()):
         # Round 47: GitHub cut mid-download (partial bytes are
@@ -22806,7 +22821,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.0"
+PANEL_VERSION = "1.2.1"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -22892,7 +22907,13 @@ def _is_transient_download_error(exc):
             "eof", "reset", "timed out", "timeout", "broken pipe",
             "connection aborted", "remote end closed",
             "remotedisconnected", "incompleteread",
-            "temporarily unavailable"))
+            "temporarily unavailable",
+            # Round 51: refused/unreachable/DNS-blip are
+            # transient network failures, but matched no
+            # token, so one refused connect failed the whole
+            # download at attempts=1, received=0.
+            "refused", "unreachable", "temporary failure",
+            "name resolution", "nodename nor servname"))
     return False
 
 
@@ -23041,7 +23062,20 @@ def _download_update_bytes(url, max_bytes, opener=None,
         throughput_window_seconds = \
             _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS
     _received_call = [0]
-    _checkpoints = [(_started, 0)]
+    # Round 51: the throughput epoch is the first byte of the
+    # CURRENT connection, not the start of the call. Live
+    # 1.2.0: one slow/blackholed connect (socket timeout,
+    # received=0) consumed the whole 20s window, so the
+    # attempt-start check aborted as "too slow" BEFORE the
+    # retry ever opened -- attempts=2 with one real try,
+    # download_deadline=True, candidate URLs never tried,
+    # while curl on the same host fetched the zip fine. A
+    # slow connect followed by a fast transfer likewise died
+    # on its first small chunk. Connect time is bounded by
+    # the socket timeout + overall deadline; the throughput
+    # floor only judges sustained transfer once bytes flow.
+    _epoch = [None]
+    _epoch_bytes = [0]
 
     def _check_progress(attempt, received, total):
         now = time.monotonic()
@@ -23053,17 +23087,12 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 received=received, total=total,
                 attempts=attempt, url=url,
                 download_deadline=True, partial=bytes(buf))
-        if now - _checkpoints[-1][0] >= 1.0:
-            _checkpoints.append((now, _received_call[0]))
-        # Keep one checkpoint at/before the window start.
-        while len(_checkpoints) > 2 and \
-                _checkpoints[1][0] <= \
-                now - float(throughput_window_seconds):
-            _checkpoints.pop(0)
-        window = now - _checkpoints[0][0]
+        if _epoch[0] is None:
+            return
+        window = now - _epoch[0]
         if window >= float(throughput_window_seconds) \
                 and min_throughput_bps:
-            rate = (_received_call[0] - _checkpoints[0][1]) \
+            rate = (_received_call[0] - _epoch_bytes[0]) \
                 / window if window > 0 else 0
             if rate < float(min_throughput_bps):
                 raise _UpdateDownloadError(
@@ -23108,6 +23137,10 @@ def _download_update_bytes(url, max_bytes, opener=None,
     attempts = 0
     for attempt in range(1, max(1, int(max_attempts)) + 1):
         attempts = attempt
+        # New connection, new throughput epoch (see above):
+        # the attempt-start check enforces only the overall
+        # deadline, never a rate measured over connect time.
+        _epoch[0] = None
         _touch_update_lock()
         _check_progress(attempt, len(buf), total_size)
         offset = len(buf)
@@ -23188,6 +23221,9 @@ def _download_update_bytes(url, max_bytes, opener=None,
                     if not chunk:
                         break
                     buf.extend(chunk)
+                    if _epoch[0] is None:
+                        _epoch[0] = time.monotonic()
+                        _epoch_bytes[0] = _received_call[0]
                     _received_call[0] += len(chunk)
                     if len(buf) > max_bytes:
                         raise _UpdateDownloadError(
@@ -23689,7 +23725,11 @@ def _kick_update_check(app):
             # with no network and no cPanel upload.
             if status.get("available") and \
                     status.get("sha256") and \
-                    not status.get("blacklisted"):
+                    not status.get("blacklisted") and \
+                    not _live_update_run_record(app):
+                # Round 51: a live update run (any worker)
+                # is already downloading; a parallel prefetch
+                # only duplicates the transfer.
                 try:
                     _download_update_zip_cached(app, status)
                 except Exception:
@@ -24503,10 +24543,148 @@ def _update_run_touch(phase=None, version=None):
         return
     run["progress_mono"] = time.monotonic()
     run["progress_wall"] = int(time.time())
+    changed = bool(
+        (phase and run.get("phase") != phase) or
+        (version and run.get("version") != str(version)))
     if phase:
         run["phase"] = phase
     if version:
         run["version"] = str(version)
+    # Round 51: persist (throttled) so other workers see the
+    # same run -- phase and start time -- instead of each
+    # starting/showing its own.
+    if changed or run["progress_mono"] - \
+            float(run.get("_file_touch_mono") or 0) >= 2:
+        run["_file_touch_mono"] = run["progress_mono"]
+        _write_update_run_record(run)
+
+
+# Round 51: the single-flight run record used to live only in
+# one worker's memory. On a multi-worker host every worker
+# could claim its own update run at once (manual click here,
+# auto-update periodic there, prefetch elsewhere), the update
+# page flipped between recovery/prepare/download with the
+# elapsed timer resetting per worker, and a Restart appeared
+# not to clear the lock because fresh workers immediately
+# started fresh runs. The run is now a lease file beside the
+# update lock: claim is serialized cross-worker, progress
+# heartbeats it, a dead pid / stale progress (killed holder,
+# Restart) never banners or blocks, and the page reads the
+# same record from any worker.
+def _update_run_path(app):
+    return os.path.join(_update_data_dir(app),
+                        ".rmd-update-run.json")
+
+
+def _read_update_run_record(app):
+    try:
+        with open(_update_run_path(app),
+                  encoding="utf-8") as fh:
+            record = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid or 0)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _live_update_run_record(app):
+    """Cross-worker run record when provably live, else None.
+
+    Live = progress heartbeat inside the stale window AND
+    holder pid alive. A record left by a killed/Restarted
+    holder is dead evidence, never a banner or a block; a
+    leftover record of THIS app object with no in-memory run
+    is likewise finished, not running."""
+    record = _read_update_run_record(app)
+    if not record or not record.get("token"):
+        return None
+    stale = _update_cfg_seconds(
+        app, "update_lock_stale_seconds", 120, 5, 3600)
+    try:
+        progress = float(record.get("progress_wall") or 0)
+    except (TypeError, ValueError):
+        progress = 0
+    if not progress or abs(time.time() - progress) > stale:
+        return None
+    if not _pid_alive(record.get("pid")):
+        return None
+    if int(record.get("pid") or 0) == os.getpid() and \
+            record.get("app_id") == id(app):
+        run = getattr(app, "_panel_update_run", None)
+        if not (isinstance(run, dict) and
+                run.get("token") == record.get("token")):
+            return None
+    return record
+
+
+def _write_update_run_record_locked(run, force=False):
+    """Write the run lease; caller holds the takeover mutex
+    for the run path. A fenced (taken-over) holder must not
+    clobber the new owner's record."""
+    path = run.get("_path") or ""
+    if not path:
+        return
+    if not force:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                existing = json.load(fh)
+        except (OSError, ValueError):
+            existing = None
+        if isinstance(existing, dict) and \
+                existing.get("token") not in (None, run["token"]):
+            return
+    payload = {
+        "token": run["token"], "action": run.get("action"),
+        "phase": run.get("phase"),
+        "version": run.get("version") or "",
+        "started_wall": run.get("started_wall"),
+        "progress_wall": run.get("progress_wall"),
+        "pid": os.getpid(), "app_id": run.get("_app_id"),
+    }
+    tmp = "%s.tmp-%s-%d" % (path, run["token"],
+                            threading.get_ident())
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _atomic_replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _write_update_run_record(run):
+    path = run.get("_path") or ""
+    if not path:
+        return
+    try:
+        with _update_takeover_mutex(path, timeout=0.2):
+            _write_update_run_record_locked(run)
+    except Exception:
+        pass
 
 
 def _update_phase(phase, action=None, version=None):
@@ -25134,6 +25312,29 @@ def _update_operation_info(app):
                                  or 0),
             "source": "run",
         })
+    if info.get("source") != "run":
+        # Round 51: another worker's run, from its lease
+        # file. This outranks the lock sidecar, whose
+        # started_at resets at every short recovery/apply
+        # lock pass and made the page timer restart while
+        # the phase flipped between workers.
+        record = _live_update_run_record(app)
+        if record:
+            info.update({
+                "action": str(record.get("action") or
+                              info.get("action") or "update"),
+                "phase": str(record.get("phase") or
+                             info.get("phase") or ""),
+                "version": str(record.get("version") or
+                               info.get("version") or ""),
+                "started_wall": int(
+                    record.get("started_wall")
+                    or info.get("started_wall") or 0),
+                "progress_wall": int(
+                    record.get("progress_wall")
+                    or info.get("progress_wall") or 0),
+                "source": "run",
+            })
     return info
 
 
@@ -26718,18 +26919,39 @@ def _claim_update_run(app, action):
             logger.warning(
                 "background panel %s wedged (no progress); "
                 "starting a takeover run", action)
-        now_mono = time.monotonic()
-        run = {
-            "token": secrets.token_hex(8),
-            "action": action,
-            "phase": "prepare" if action == "update"
-                     else "rollback",
-            "version": "",
-            "started_mono": now_mono,
-            "started_wall": int(time.time()),
-            "progress_mono": now_mono,
-            "progress_wall": int(time.time()),
-        }
+        # Round 51: cross-worker claim. The in-memory flag
+        # above only single-flights THIS worker; the lease
+        # file decides against every other worker's run
+        # (manual, auto-update, rollback) under its mutex.
+        run_path = _update_run_path(app)
+        try:
+            with _update_takeover_mutex(run_path, timeout=2):
+                existing = _live_update_run_record(app)
+                if existing:
+                    if existing.get("action") == action:
+                        joined = dict(existing)
+                        joined["joined"] = True
+                        return joined, ""
+                    return None, _update_busy_message(app)
+                now_mono = time.monotonic()
+                run = {
+                    "token": secrets.token_hex(8),
+                    "action": action,
+                    "phase": "prepare" if action == "update"
+                             else "rollback",
+                    "version": "",
+                    "started_mono": now_mono,
+                    "started_wall": int(time.time()),
+                    "progress_mono": now_mono,
+                    "progress_wall": int(time.time()),
+                    "_path": run_path,
+                    "_app_id": id(app),
+                    "_file_touch_mono": now_mono,
+                }
+                _write_update_run_record_locked(
+                    run, force=True)
+        except _UpdateBusy:
+            return None, _update_busy_message(app)
         app._panel_update_running = True
         app._panel_update_run_token = run["token"]
         app._panel_update_started_at = now_mono
@@ -26746,6 +26968,19 @@ def _finish_update_run(app, run):
                    None) == run["token"]:
             app._panel_update_running = False
             app._panel_update_run = None
+    # Round 51: drop the cross-worker lease, but only while
+    # it is still ours -- a takeover owner's record stays.
+    path = run.get("_path") or _update_run_path(app)
+    try:
+        with _update_takeover_mutex(path, timeout=0.2):
+            record = _read_update_run_record(app)
+            if record and record.get("token") == run["token"]:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+    except Exception:
+        pass
 
 
 def _run_update_thread(app, run, work, fail_message):

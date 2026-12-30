@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 
@@ -99,6 +100,130 @@ class BackupSkipsArchivesTest(unittest.TestCase):
         self.assertNotIn("old.zip", names)
         self.assertFalse(any(
             n.startswith("screenshots/") for n in names))
+
+
+class SlowConnectDownloadTest(unittest.TestCase):
+    """Round 51 live 1.2.0: a slow/blackholed connect ate
+    the throughput window, so the retry was aborted as
+    "too slow, received=0" before it ever opened and the
+    candidate URLs were never tried (curl worked)."""
+
+    URL = ("https://github.com/RMDxRambod/RMD-Panel/"
+           "releases/download/v9.9.9/RMD-PANEL-Host-cPanel.zip")
+
+    def test_retry_after_slow_connect_timeout(self):
+        calls = []
+
+        def opener(url, headers=None):
+            calls.append(url)
+            if len(calls) == 1:
+                time.sleep(0.3)
+                raise TimeoutError("timed out")
+            return _Resp(b"x" * 100000)
+
+        out = panel._download_update_bytes(
+            self.URL, 10 ** 7, opener=opener, max_attempts=4,
+            backoff_seconds=0.01, overall_deadline_seconds=30,
+            min_throughput_bps=16384,
+            throughput_window_seconds=0.2)
+        self.assertEqual(len(out), 100000)
+        self.assertEqual(len(calls), 2)
+
+    def test_fast_transfer_after_slow_connect(self):
+        class Resp(io.BytesIO):
+            def read1(self, n=-1):
+                if self.tell() == 0:
+                    return self.read(100)
+                return self.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def geturl(self):
+                return ""
+
+        def opener(url, headers=None):
+            time.sleep(0.3)
+            return Resp(b"x" * 100000)
+
+        out = panel._download_update_bytes(
+            self.URL, 10 ** 7, opener=opener,
+            backoff_seconds=0.01, overall_deadline_seconds=30,
+            min_throughput_bps=16384,
+            throughput_window_seconds=0.2)
+        self.assertEqual(len(out), 100000)
+
+
+    def test_refused_and_dns_blip_are_transient(self):
+        import urllib.error
+        for reason in (
+                ConnectionRefusedError(
+                    111, "Connection refused"),
+                OSError("Temporary failure in name resolution")):
+            self.assertTrue(panel._is_transient_download_error(
+                urllib.error.URLError(reason)), reason)
+
+
+class CrossWorkerRunClaimTest(unittest.TestCase):
+    """Round 51: two app objects over one data dir stand in
+    for two Passenger workers. The second must join the
+    first's run, not start its own; a dead holder's record
+    (Restart) must neither banner nor block."""
+
+    def _app(self, tmp):
+        class _App:
+            cfg = {"db_path": os.path.join(
+                tmp, "panel-data", "panel.db")}
+
+            def now(self):
+                return int(time.time())
+
+        return _App()
+
+    def test_second_worker_joins_and_dead_record_clears(self):
+        tmp = tempfile.mkdtemp(prefix="rmd-r51-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(
+            tmp, ignore_errors=True))
+        os.makedirs(os.path.join(tmp, "panel-data"))
+        worker_a = self._app(tmp)
+        worker_b = self._app(tmp)
+        run, busy = panel._claim_update_run(worker_a, "update")
+        self.assertIsNotNone(run, busy)
+        try:
+            joined, busy2 = panel._claim_update_run(
+                worker_b, "update")
+            self.assertEqual(busy2, "")
+            self.assertTrue(joined.get("joined"))
+            self.assertEqual(joined["token"], run["token"])
+            other, busy3 = panel._claim_update_run(
+                worker_b, "rollback")
+            self.assertIsNone(other)
+            self.assertTrue(busy3)
+            info = panel._update_operation_info(worker_b)
+            self.assertEqual(info["source"], "run")
+            self.assertEqual(info["started_wall"],
+                             run["started_wall"])
+        finally:
+            panel._finish_update_run(worker_a, run)
+        # Dead holder (Restart): fresh heartbeat, dead pid.
+        path = panel._update_run_path(worker_b)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "token": "dead", "action": "update",
+                "phase": "download", "version": "9.9.9",
+                "started_wall": int(time.time()),
+                "progress_wall": int(time.time()),
+                "pid": 2 ** 30, "app_id": 0}, fh)
+        self.assertIsNone(
+            panel._live_update_run_record(worker_b))
+        run2, busy4 = panel._claim_update_run(
+            worker_b, "update")
+        self.assertIsNotNone(run2, busy4)
+        self.assertFalse(run2.get("joined"))
+        panel._finish_update_run(worker_b, run2)
 
 
 if __name__ == "__main__":
