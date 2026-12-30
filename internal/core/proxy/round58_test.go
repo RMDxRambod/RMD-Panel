@@ -9,7 +9,7 @@ import (
 // target domain relationship check.
 func TestRound58BlockedSpecialRanges(t *testing.T) {
 	for _, s := range []string{
-		"64:ff9b:1:7f00:1::", // local NAT64 embedding 127.0.0.1-ish
+		"64:ff9b:1:7f00:1::",                   // local NAT64 embedding 127.0.0.1-ish
 		"2001:0:4136:e378:8000:63bf:3fff:fdd2", // Teredo
 		"2001:2::1",                            // benchmarking
 		"2001:20::1",                           // ORCHIDv2
