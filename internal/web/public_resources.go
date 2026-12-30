@@ -153,6 +153,9 @@ func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident 
 					views[i].BotCardNumber, views[i].BotCardHolder = "", ""
 					views[i].TelegramUserID, views[i].BotAdminTelegramID = "", ""
 					views[i].BotWebhookURL, views[i].BotWebhookError = "", ""
+					// Round 54: list redact missed the domain
+					// ownership token the single view hides.
+					views[i].SubDomainToken = ""
 				}
 			}
 			limit, offset := pubPagination(r)

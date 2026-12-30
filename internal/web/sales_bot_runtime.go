@@ -3988,6 +3988,7 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		if raw.OwnerResellerID != rt.ws.salesScope {
 			return nil, fmt.Errorf("subscription ownership changed")
 		}
+		var renewalCapAt int64
 		if rt.ws.salesScope != "" && rt.ws.db != nil {
 			unlock := lockResellerCaps(rt.ws.salesScope)
 			defer unlock()
@@ -4005,6 +4006,7 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 			if err := rt.ws.checkResellerClientCaps(reseller, in, raw, rt.now); err != nil {
 				return nil, err
 			}
+			renewalCapAt = rt.ws.resellerClientExpiryCap(reseller, rt.now)
 		}
 		var currentExpiry int64
 		if !before.ExpiresAt.IsZero() {
@@ -4036,6 +4038,11 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 				base = time.Unix(rt.now, 0)
 			}
 			expiry := service.AddCalendarDuration(base, order.Months, order.Days)
+			// Round 54: renewal must not outlive the panel
+			// duration (create/trial/host already clamp).
+			if renewalCapAt > 0 && expiry.Unix() > renewalCapAt {
+				expiry = time.Unix(renewalCapAt, 0)
+			}
 			req.ExpiresAt = &expiry
 		}
 		// Round 12: settle PAYG before the expiry moves, or the

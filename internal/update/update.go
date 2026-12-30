@@ -351,7 +351,9 @@ func (c *Checker) latest(ctx context.Context) (release, error) {
 		best.Notes = best.Notes[:maxNotes]
 	}
 	// The link is shown to the operator; only trust the expected host.
-	if u, err := url.Parse(best.URL); err != nil || u.Scheme != "https" || u.Host != "github.com" {
+	// Round 54: host-only check let a foreign repo link
+	// (rmd-net) through; require the official repo path.
+	if u, err := url.Parse(best.URL); err != nil || u.Scheme != "https" || u.Host != "github.com" || !strings.HasPrefix(u.Path, "/"+c.repo+"/releases/") {
 		best.URL = "https://github.com/" + c.repo + "/releases/tag/" + best.Tag
 	}
 	return best, nil

@@ -88,7 +88,7 @@ func (ws *WebServer) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	}
 	// Detached from the request: the updater outlives this handler, and the
 	// download must not be cut short if the browser disconnects.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 12*time.Minute) // round 54: >= download budget (2 files x 5m)
 	defer cancel()
 	if err := ws.updater.Apply(ctx, req.Version); err != nil {
 		log.Printf("[Update] Could not start update to %q: %v", req.Version, err)
@@ -254,7 +254,7 @@ func (ws *WebServer) runAutoUpdate(ctx context.Context) {
 			log.Printf("[Update] Automatic update to %s skipped: that version previously failed and was rolled back", status.Latest)
 			return
 		}
-		actx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		actx, cancel := context.WithTimeout(ctx, 12*time.Minute) // round 54: >= download budget
 		defer cancel()
 		if err := ws.updater.Apply(actx, status.Latest); err != nil {
 			log.Printf("[Update] Automatic update to %s could not start: %v", status.Latest, err)

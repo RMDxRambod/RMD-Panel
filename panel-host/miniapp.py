@@ -2211,6 +2211,10 @@ class MiniApp:
                 ticket_id = int(body.get("ticket_id") or 0)
             except (TypeError, ValueError):
                 ticket_id = 0
+            if not 0 < ticket_id < 2 ** 63:
+                # Round 54: huge JSON int overflowed SQLite
+                # binding -> raw 500.
+                raise MiniAppError("تیکت پیدا نشد.", 404)
             row = conn.execute(
                 "SELECT * FROM sales_tickets WHERE id=? AND "
                 "scope=? AND telegram_user_id=?",

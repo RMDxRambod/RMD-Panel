@@ -21943,7 +21943,9 @@ def _page_params(req, default_per_page=20, max_per_page=100):
         per_page = int(query.get("per_page") or default_per_page)
     except (TypeError, ValueError):
         per_page = default_per_page
-    page = max(1, page)
+    # Round 54: cap page so OFFSET cannot overflow int64
+    # in SQLite binding (500 on ?page=10^20).
+    page = max(1, min(page, 10 ** 9))
     per_page = max(1, min(per_page, max_per_page))
     return page, per_page, (page - 1) * per_page
 
@@ -22912,7 +22914,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.3"
+PANEL_VERSION = "1.2.4"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23001,11 +23003,19 @@ def _update_https_connection(host, port=443, timeout=10,
             context = ssl.create_default_context()
             sock = context.wrap_socket(
                 sock, server_hostname=host)
-            sock.settimeout(max(
-                0.1, deadline - time.monotonic()))
+            # Round 54: headers get the read timeout too.
+            # The connect budget covers resolve+connect+TLS
+            # only; inheriting its leftover (~15s live) as
+            # the header wait killed attempts received=0
+            # when release-assets stalled before headers,
+            # while curl (no such cap) fetched fine.
+            _hdr_timeout = float(read_timeout) \
+                if read_timeout else max(
+                    0.1, deadline - time.monotonic())
+            sock.settimeout(max(0.1, _hdr_timeout))
             conn = _UpdateHTTPSConnection(
                 host, port,
-                timeout=max(0.1, deadline - time.monotonic()))
+                timeout=max(0.1, _hdr_timeout))
             conn.read_timeout = read_timeout
             conn.sock = sock
             return conn
@@ -23079,6 +23089,25 @@ def _update_opener(opener=None, timeout=6):
             "User-Agent": "RMD-PANEL",
             "Accept": "application/vnd.github+json"}),
         timeout=timeout))
+
+
+def _canonical_release_url():
+    return ("https://github.com/%s/releases/latest"
+            % UPDATE_REPO)
+
+
+def _official_release_path(url):
+    """True only for URLs inside the official repo's
+    releases (round 54: a stale/foreign cached zip_url like
+    github.com/rmd-net/... passed the host-only check, was
+    shown as the official link and even tried first)."""
+    try:
+        parsed = urllib.parse.urlparse(url or "")
+    except Exception:
+        return False
+    return parsed.hostname == "github.com" and \
+        parsed.path.startswith(
+            "/%s/releases/" % UPDATE_REPO)
 
 
 def _safe_update_url(url):
@@ -24081,10 +24110,7 @@ def fetch_panel_update(opener=None, error_out=None):
                 "available": _version_tuple(version) >
                 _version_tuple(PANEL_VERSION),
                 "zip_url": zip_url, "sha256": sha,
-                "release_url": str(
-                    release.get("html_url") or
-                    "https://github.com/%s/releases/latest"
-                    % UPDATE_REPO),
+                "release_url": _canonical_release_url(),
                 "published_at": str(
                     release.get("published_at") or "")}
     except Exception as exc:
@@ -24278,6 +24304,18 @@ def panel_update_status(app, conn, force=False, opener=None,
                   "release_url": "https://github.com/%s/"
                   "releases/latest" % UPDATE_REPO,
                   "published_at": ""}
+    # Round 54: never trust cached/API release links; a
+    # foreign cached URL (rmd-net 404 live) stayed forever
+    # because failed checks keep the old cache.
+    cached["release_url"] = _canonical_release_url()
+    if cached.get("zip_url") and not _official_release_path(
+            cached["zip_url"]):
+        _v = str(cached.get("version") or "").lstrip("v")
+        cached["zip_url"] = (
+            "https://github.com/%s/releases/download/v%s/%s"
+            % (UPDATE_REPO, _v, PANEL_ZIP_ASSET)
+            if re.fullmatch(r"[0-9A-Za-z._-]+", _v or "")
+            else "")
     cached["current"] = PANEL_VERSION
     cached["blacklisted"] = str(cached.get("version") or "") in \
         _blacklisted_versions(conn)
@@ -24711,6 +24749,15 @@ def _recover_update_journal_locked(app, install_dir, conn=None,
     if not journal:
         return ""
     if not _journal_matches_install(journal, install_dir):
+        # Round 54: a journal for another install_dir used to
+        # return silently forever (banner + hot-reload wedge
+        # after manual Extract/Restart). When the running
+        # version already reached the target, settle it.
+        _t = str(journal.get("version") or "")
+        if _t and _version_tuple(PANEL_VERSION) >= \
+                _version_tuple(_t):
+            return _supersede_pending_health_locked(
+                app, conn, journal, _t)
         return ""
     state = str(journal.get("state") or "syncing")
     if state == "pending_health":
@@ -25701,8 +25748,11 @@ def _update_operation_info(app):
                          info.get("phase") or ""),
             "version": str(owner.get("version") or
                            info.get("version") or ""),
-            "started_wall": int(owner.get("started_at")
-                                or info.get("started_wall")
+            # Round 54: journal/run start wins; the lock
+            # sidecar resets at every short recovery pass
+            # and made the banner timer restart per refresh.
+            "started_wall": int(info.get("started_wall")
+                                or owner.get("started_at")
                                 or 0),
             "progress_wall": int(owner.get("progress_at")
                                  or info.get("progress_wall")
@@ -26893,8 +26943,30 @@ def _prepare_panel_update(app, conn, opener=None,
             status["available"] = True
             status["blacklisted"] = False
         else:
-            _fresh = panel_update_status(
-                app, conn, force=True, opener=opener)
+            # Round 54: advisory fetch is time-boxed; a
+            # trickling metadata lane must not eat minutes
+            # before the zip starts (received=21 live). The
+            # SHA-pinned cache is the fallback.
+            _box = {}
+            def _advisory():
+                _c = None
+                try:
+                    _c = app.db()
+                    _box["fresh"] = panel_update_status(
+                        app, _c, force=True, opener=opener)
+                except Exception:
+                    pass
+                finally:
+                    if _c is not None:
+                        try:
+                            _c.close()
+                        except Exception:
+                            pass
+            _t = threading.Thread(target=_advisory,
+                                  daemon=True)
+            _t.start()
+            _t.join(12)
+            _fresh = _box.get("fresh") or {}
             if _fresh.get("available") and _fresh.get("sha256"):
                 status = _fresh
             else:
@@ -27785,7 +27857,14 @@ def handle_panel_update(app, req, conn):
     # health already has its banner above.
     operation_html = ""
     _op_info = _update_operation_info(app)
-    if _op_info.get("source") in ("run", "lock"):
+    # Round 54: a lock-only recovery pass (no journal, no
+    # live run) is a transient reconcile triggered by
+    # periodic/auto-update, not a running update; banner-ing
+    # it made «بازیابی آپدیت قبلی از ۰ ثانیه پیش» stick
+    # across refreshes and Restart.
+    if _op_info.get("source") == "run" or (
+            _op_info.get("source") == "lock" and
+            _op_info.get("phase") != "recovery"):
         operation_html = alert_html("warn", _update_busy_message(
             app, _op_info) if not en else (
             "⏳ %s%s in progress (phase: %s); no manual cPanel "
