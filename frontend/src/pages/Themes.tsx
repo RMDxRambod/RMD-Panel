@@ -6,6 +6,7 @@ import { useSearchParams } from 'react-router'
 import { downloadBlob, post, request } from '../api/client'
 import { LoadError, PageHeader } from '../components/ui'
 import { copyText, errText } from '../lib/panel'
+import { cssVarValue, styleFromImportedCSS } from '../lib/themePreview'
 import { contrastRatio, onAccentText } from '../theme'
 import type { CSSProperties } from 'react'
 
@@ -87,24 +88,10 @@ function Preview({ style, fa }: { style: ThemeStyle; fa: boolean }) {
 // Parse the CSS variables the portal will actually consume and
 // render a sample portal at phone and desktop widths, with
 // contrast and overflow warnings computed from those variables.
-function cssVar(css: string, names: string[]): string {
-  for (const n of names) {
-    const m = css.match(new RegExp(`${n}\\s*:\\s*([^;}\\n]+)`))
-    if (m) return m[1].trim()
-  }
-  return ''
-}
-function styleFromImportedCSS(css: string): ThemeStyle {
-  return {
-    bg: cssVar(css, ['--bg']) || '#02040a',
-    fg: cssVar(css, ['--ink']) || '#f8fafc',
-    card: cssVar(css, ['--panel', '--card']) || 'rgba(13,20,38,0.85)',
-    muted: cssVar(css, ['--ink-dim', '--muted']) || '#94a3b8',
-    accent: cssVar(css, ['--cyan', '--accent']) || '#38bdf8',
-    radius: cssVar(css, ['--radius']) || '18px',
-    family: 'imported',
-  }
-}
+// The pre-import preview renders unsanitized pasted/file CSS, so
+// styleFromImportedCSS (lib/themePreview) allowlist-validates every
+// value first: no external resource can load before the server
+// sanitize on import (round 58).
 const isHex = (c: string) => /^#[0-9a-fA-F]{6}$/.test(c.trim())
 
 function ImportedPreview({ css, name, fa }: { css: string; name: string; fa: boolean }) {
@@ -117,7 +104,7 @@ function ImportedPreview({ css, name, fa }: { css: string; name: string; fa: boo
     warnings.push(fa ? 'کنتراست متن کم‌رنگ روی پس‌زمینه خیلی کم است' : 'Muted text contrast on the background is very low')
   if (isHex(style.accent) && contrastRatio(onAccentText(style.accent), style.accent) < 4.5)
     warnings.push(fa ? 'متن روی دکمهٔ اصلی خوانایی کافی ندارد' : 'Text on the primary button is not readable enough')
-  if (!cssVar(css, ['--bg']) || !cssVar(css, ['--ink']))
+  if (!cssVarValue(css, ['--bg']) || !cssVarValue(css, ['--ink']))
     warnings.push(fa ? 'این CSS متغیر --bg یا --ink ندارد؛ بخشی از پورتال با رنگ پیش‌فرض می‌ماند' : 'This CSS has no --bg or --ink; part of the portal keeps default colours')
   if (name.split(/\s+/).some((w) => w.length > 24))
     warnings.push(fa ? 'نام تم واژهٔ خیلی بلند بدون فاصله دارد و در موبایل ممکن است سرریز شود' : 'The theme name has a very long unbroken word and may overflow on mobile')

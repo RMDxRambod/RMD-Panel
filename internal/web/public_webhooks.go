@@ -159,6 +159,13 @@ func identIsAdmin(ident *pubIdentity) bool {
 		publicapi.HasScope(ident.Scopes, publicapi.ScopeAdmin))
 }
 
+// webhookLoopbackForbidden reports whether this identity may not
+// touch the stored webhook because it targets loopback and the
+// caller is not an admin identity (round 59).
+func webhookLoopbackForbidden(ident *pubIdentity, wh database.PublicWebhook) bool {
+	return webhookLoopbackURL(wh.URL) && !identIsAdmin(ident)
+}
+
 func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *pubIdentity, parts []string) {
 	// Exact arity: webhooks, webhooks/deliveries, webhooks/<id>,
 	// webhooks/<id>/rotate-secret|test|deliveries. Anything else is
@@ -286,6 +293,9 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 		err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
 			for i := range st.Webhooks {
 				if st.Webhooks[i].ID == id {
+					if webhookLoopbackForbidden(ident, st.Webhooks[i]) {
+						return errWebhookLoopbackForbidden
+					}
 					st.Webhooks[i].Secret = secret
 					st.Webhooks[i].UpdatedAt = now
 					cp := st.Webhooks[i]
@@ -294,6 +304,10 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 			}
 			return nil
 		})
+		if err == errWebhookLoopbackForbidden {
+			pubErr(w, http.StatusForbidden, "insufficient_scope", err.Error())
+			return
+		}
 		if err != nil {
 			// The new secret was not stored; it is not shown.
 			pubErr(w, http.StatusInternalServerError, "internal", err.Error())
@@ -317,6 +331,11 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 		st := ws.db.LoadPublicAPIState()
 		for _, wh := range st.Webhooks {
 			if wh.ID == id {
+				if webhookLoopbackForbidden(ident, wh) {
+					pubErr(w, http.StatusForbidden, "insufficient_scope",
+						errWebhookLoopbackForbidden.Error())
+					return
+				}
 				if !wh.Enabled {
 					pubErr(w, http.StatusBadRequest, "invalid_request",
 						"webhook is disabled; enable it before testing")
@@ -417,6 +436,13 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 				if st.Webhooks[i].ID != id {
 					continue
 				}
+				// Round 59: any edit of a loopback webhook
+				// (enable, events, secret, even moving it off
+				// loopback) is admin-only, with or without a
+				// URL field in the patch.
+				if webhookLoopbackForbidden(ident, st.Webhooks[i]) {
+					return errWebhookLoopbackForbidden
+				}
 				if in.Name != nil {
 					st.Webhooks[i].Name = strings.TrimSpace(*in.Name)
 				}
@@ -438,6 +464,10 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 			}
 			return nil
 		})
+		if err == errWebhookLoopbackForbidden {
+			pubErr(w, http.StatusForbidden, "insufficient_scope", err.Error())
+			return
+		}
 		if err != nil {
 			pubErr(w, http.StatusInternalServerError, "internal", err.Error())
 			return
@@ -454,6 +484,11 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 		}
 		var found bool
 		err := ws.db.MutatePublicAPIState(func(st *database.PublicAPIState) error {
+			for _, wh := range st.Webhooks {
+				if wh.ID == id && webhookLoopbackForbidden(ident, wh) {
+					return errWebhookLoopbackForbidden
+				}
+			}
 			out := st.Webhooks[:0]
 			for _, wh := range st.Webhooks {
 				if wh.ID == id {
@@ -465,6 +500,10 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 			st.Webhooks = out
 			return nil
 		})
+		if err == errWebhookLoopbackForbidden {
+			pubErr(w, http.StatusForbidden, "insufficient_scope", err.Error())
+			return
+		}
 		if err != nil {
 			pubErr(w, http.StatusInternalServerError, "internal", err.Error())
 			return
@@ -996,3 +1035,10 @@ func (ws *WebServer) startNodeOfflineWatcher() {
 }
 
 var errWebhookLimit = &pubError{"webhook limit reached"}
+
+// errWebhookLoopbackForbidden: round 59 — a scoped
+// webhooks:write key must not operate on an admin's loopback
+// webhook at all (test, enable/edit, rotate-secret, delete);
+// creating one was already admin-only, but those paths let the
+// scoped key enable/test/re-key the admin's localhost receiver.
+var errWebhookLoopbackForbidden = &pubError{"loopback webhooks require an admin identity"}

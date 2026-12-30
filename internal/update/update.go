@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,11 +46,25 @@ var (
 	// curl on the same host succeeded. Downloads now get
 	// per-phase transport timeouts, a generous overall
 	// context, retries and Range resume.
-	downloadBudget      = 5 * time.Minute
-	downloadAttempts    = 4
-	downloadRetryBase   = time.Second
-	metadataTimeout     = 30 * time.Second
-	downloadDialTimeout = 15 * time.Second
+	downloadBudget    = 5 * time.Minute
+	downloadAttempts  = 4
+	downloadRetryBase = time.Second
+	// Round 58: a hung body (headers arrived, then no byte
+	// ever again) used to burn the whole downloadBudget in
+	// one ReadAll under the overall context; when the budget
+	// finally expired ctx.Err() suppressed every retry. The
+	// stall watchdog aborts an attempt that delivers no fresh
+	// byte for this long, so the retry/Range-resume path gets
+	// its chance while budget remains. Slow-but-alive lanes
+	// only need one chunk per window.
+	downloadStallTimeout = 20 * time.Second
+	// Round 58: Retry-After on 429/503 is honoured (seconds
+	// or HTTP-date) but capped: a hostile/broken mirror must
+	// not park the updater past a sane wait, and the overall
+	// budget still bounds the total.
+	downloadRetryAfterCap = 60 * time.Second
+	metadataTimeout       = 30 * time.Second
+	downloadDialTimeout   = 15 * time.Second
 )
 
 const (
@@ -595,11 +610,89 @@ func (c *Checker) fetchVerified(ctx context.Context, tag, dest string) error {
 	return f.Close()
 }
 
+// parseDownloadRetryAfter reads a Retry-After header value
+// (round 58): delta-seconds or an HTTP-date, capped at
+// downloadRetryAfterCap. Unparseable/past values yield 0 so
+// the normal backoff applies.
+func parseDownloadRetryAfter(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	var d time.Duration
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d = time.Duration(secs) * time.Second
+	} else if when, err := http.ParseTime(raw); err == nil {
+		d = when.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+	} else {
+		return 0
+	}
+	if d > downloadRetryAfterCap {
+		d = downloadRetryAfterCap
+	}
+	return d
+}
+
+// errDownloadStalled marks an attempt aborted by the stall
+// watchdog (round 58), distinct from the overall budget
+// expiring: a stall is retryable, budget expiry is not.
+var errDownloadStalled = errors.New("update: download stalled (no bytes received)")
+
+// readDownloadBody reads up to remain bytes from body,
+// aborting via cancel when no fresh byte arrives for
+// downloadStallTimeout (round 58). The watchdog is armed per
+// chunk, so a slow-but-alive lane is never cut; only a hung
+// body is. Bytes read before a stall/error are returned for
+// Range resume.
+func readDownloadBody(body io.Reader, remain int64, cancel context.CancelFunc) ([]byte, error) {
+	if remain < 0 {
+		remain = 0
+	}
+	var stalled atomic.Bool
+	watchdog := time.AfterFunc(downloadStallTimeout, func() {
+		stalled.Store(true)
+		cancel()
+	})
+	defer watchdog.Stop()
+	var buf []byte
+	chunk := make([]byte, 32<<10)
+	for int64(len(buf)) < remain {
+		want := chunk
+		if left := remain - int64(len(buf)); left < int64(len(want)) {
+			want = want[:left]
+		}
+		n, err := body.Read(want)
+		if n > 0 {
+			buf = append(buf, want[:n]...)
+			watchdog.Reset(downloadStallTimeout)
+		}
+		if err != nil {
+			if err == io.EOF {
+				return buf, nil
+			}
+			if stalled.Load() {
+				return buf, errDownloadStalled
+			}
+			return buf, err
+		}
+	}
+	return buf, nil
+}
+
 // get downloads a release asset (round 53): generous overall
 // budget separate from the 30s metadata timeout, retries on
 // transient failures, and HTTP Range resume from the bytes
 // already received -- one stalled/cut lane no longer fails
 // the whole apply while curl on the same host succeeds.
+// Round 58: a hung body aborts early on the stall watchdog
+// instead of burning the whole budget, and Retry-After on
+// 429/503 is honoured (capped) before the next attempt.
 func (c *Checker) get(ctx context.Context, u string, limit int64) ([]byte, error) {
 	client := c.downloadClient
 	if client == nil {
@@ -609,17 +702,26 @@ func (c *Checker) get(ctx context.Context, u string, limit int64) ([]byte, error
 	defer cancel()
 	var buf []byte
 	var lastErr error
+	var retryAfter time.Duration
 	for attempt := 1; attempt <= downloadAttempts; attempt++ {
 		if attempt > 1 {
 			delay := downloadRetryBase << (attempt - 2)
+			if retryAfter > delay {
+				delay = retryAfter
+			}
+			retryAfter = 0
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-time.After(delay):
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		// Per-attempt context: the stall watchdog cancels
+		// only this attempt, never the overall budget.
+		attemptCtx, attemptCancel := context.WithCancel(ctx)
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, u, nil)
 		if err != nil {
+			attemptCancel()
 			return nil, err
 		}
 		req.Header.Set("User-Agent", "WhitePrivateDns-update")
@@ -629,6 +731,7 @@ func (c *Checker) get(ctx context.Context, u string, limit int64) ([]byte, error
 		}
 		resp, err := client.Do(req)
 		if err != nil {
+			attemptCancel()
 			lastErr = err
 			continue
 		}
@@ -658,6 +761,12 @@ func (c *Checker) get(ctx context.Context, u string, limit int64) ([]byte, error
 			default:
 				lastErr = fmt.Errorf(
 					"update: %s answered %s", u, resp.Status)
+				if resp.StatusCode == http.StatusTooManyRequests ||
+					resp.StatusCode == http.StatusServiceUnavailable {
+					retryAfter = parseDownloadRetryAfter(
+						resp.Header.Get("Retry-After"),
+						time.Now())
+				}
 				if resp.StatusCode != http.StatusRequestTimeout &&
 					resp.StatusCode != http.StatusTooManyRequests &&
 					resp.StatusCode < 500 {
@@ -667,13 +776,11 @@ func (c *Checker) get(ctx context.Context, u string, limit int64) ([]byte, error
 				return
 			}
 			remain := limit + 1 - int64(len(buf))
-			if remain < 0 {
-				remain = 0
-			}
-			b, rerr := io.ReadAll(io.LimitReader(resp.Body, remain))
+			b, rerr := readDownloadBody(resp.Body, remain, attemptCancel)
 			buf = append(buf, b...)
 			lastErr = rerr
 		}()
+		attemptCancel()
 		if lastErr == nil {
 			if int64(len(buf)) > limit {
 				return nil, errors.New("update: download too large")

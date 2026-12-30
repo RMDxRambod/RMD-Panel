@@ -11970,6 +11970,13 @@ class DnsSalesBot:
             "WHERE id=?",
             (master.hash_password(password), self.app.now(),
              reseller_id))
+        # Round 59: a bot password reset revokes every active
+        # reseller session, like the other password-change
+        # paths in app.py -- there is no current web session
+        # to preserve here.
+        conn.execute(
+            "DELETE FROM reseller_sessions WHERE reseller_id=?",
+            (reseller_id,))
         conn.commit()
         text = ("🔑 رمز پنل شما بازنشانی شد.\n"
                 "نام کاربری: <code>%s</code>\n"

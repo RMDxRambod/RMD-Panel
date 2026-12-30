@@ -154,7 +154,7 @@ curl -s http://127.0.0.1:8080/<admin-path>/api/v1/version
   "version": "2.2.0",
   "channel": "beta.8",
   "codename": "WhitePrivateDns",
-  "display": "v1.2.8",
+  "display": "v1.2.9",
   "hash": "<fingerprint>",
   "go": "go1.26"
 }
@@ -188,7 +188,7 @@ same payload the dashboard polls. Every field below is present on every response
     "version": "2.2.0",
     "channel": "beta.8",
     "codename": "WhitePrivateDns",
-    "display": "v1.2.8",
+    "display": "v1.2.9",
     "hash": "<fingerprint>",
     "go": "go1.26"
   },

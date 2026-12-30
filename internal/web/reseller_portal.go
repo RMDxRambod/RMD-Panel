@@ -772,7 +772,7 @@ function ticketsHtml(){var tickets=(S.panel&&S.panel.tickets)||[];
 function broadcastHtml(){var shop=(S.panel&&S.panel.shop)||{};var sum=(S.panel&&S.panel.summary)||{};
   var h='<div class="card"><h2>'+t('broadcast')+'</h2><div class="muted">'+num(sum.broadcast_recipients||0)+' '+t('recipients')+'</div>'+
   '<form data-form="broadcast"><label for="bc-text">'+t('broadcastText')+'</label><textarea id="bc-text" required></textarea>'+
-  '<label for="bc-delay">'+t('broadcastDelay')+'</label><input id="bc-delay" type="number" min="0" placeholder="">'+
+  '<label for="bc-delay">'+t('broadcastDelay')+'</label><input id="bc-delay" type="number" min="0" max="1440" placeholder="">'+
   '<button type="submit">'+t('broadcastSend')+'</button></form>';
   var sched=(shop.scheduled||[]).filter(function(x){return !x.sent_at;});
   if(sched.length)h+='<h3>'+t('scheduled')+'</h3>'+sched.map(function(x){

@@ -66,8 +66,9 @@ var salesBotText = map[string]map[string]string{
 		"menu_wallet": "👛 Wallet", "menu_referral": "👥 Invite friends", "menu_miniapp": "📱 Open shop app", "menu_tickets": "🎫 Tickets",
 		"back": "⬅️ Back", "cancel": "✖️ Cancel", "main_menu": "🏠 Main menu", "confirm_order": "✅ Confirm & pay", "edit": "✏️ Edit", "private_only": "Please use this bot in a private chat.", "blocked": "⛔ Access is blocked.", "duplicate_order": "⏳ A similar order is already awaiting review.", "receipt_reused": "⚠️ This receipt was already used; send the new payment receipt.", "link_owned": "This subscription is already linked to another account.", "support_media": "📎 Attachment received.",
 		"skip": "Skip", "copy_card": "📋 Copy card number", "send_receipt": "🧾 Send receipt",
-		"receipt_prompt": "🧾 <b>Send your payment receipt</b>\nSend it here as a photo or text.",
-		"card_missing":   "The payment card is not set up yet; please contact support.", "copy_link": "📋 Copy subscription link",
+		"receipt_prompt":     "🧾 <b>Send your payment receipt</b>\nSend it here as a photo or text.",
+		"receipt_image_only": "⚠️ The receipt must be a photo (PNG/JPG/WebP image) or text. That file was not accepted; please send the receipt as a photo.",
+		"card_missing":       "The payment card is not set up yet; please contact support.", "copy_link": "📋 Copy subscription link",
 		"guide":              "📖 Guide & register IP",
 		"welcome":            "Hello! Welcome 👋\nPick an option below to get started.",
 		"no_plans":           "No plan is on sale right now; please check back soon.",
@@ -145,8 +146,9 @@ var salesBotText = map[string]map[string]string{
 		"menu_wallet": "👛 کیف پول", "menu_referral": "👥 زیرمجموعه‌گیری", "menu_miniapp": "📱 فروشگاه (مینی‌اپ)", "menu_tickets": "🎫 تیکت‌ها",
 		"back": "⬅️ برگشت", "cancel": "✖️ لغو", "main_menu": "🏠 منوی اصلی", "confirm_order": "✅ تأیید و پرداخت", "edit": "✏️ ویرایش", "private_only": "لطفاً از ربات در چت خصوصی استفاده کنید.", "blocked": "⛔ دسترسی شما مسدود است.", "duplicate_order": "⏳ سفارش مشابهی در انتظار بررسی است.", "receipt_reused": "⚠️ این رسید قبلاً استفاده شده؛ رسید پرداخت جدید را بفرستید.", "link_owned": "این اشتراک قبلاً به حساب دیگری وصل شده است.", "support_media": "📎 فایل پیوست دریافت شد.",
 		"skip": "رد کردن", "copy_card": "📋 کپی شماره کارت", "send_receipt": "🧾 ارسال رسید",
-		"receipt_prompt": "🧾 <b>رسید پرداخت را بفرستید</b>\nرسید را همین‌جا به‌صورت عکس یا متن ارسال کنید.",
-		"card_missing":   "شماره کارت هنوز تنظیم نشده است؛ با پشتیبانی در تماس باشید.", "copy_link": "📋 کپی لینک اشتراک",
+		"receipt_prompt":     "🧾 <b>رسید پرداخت را بفرستید</b>\nرسید را همین‌جا به‌صورت عکس یا متن ارسال کنید.",
+		"receipt_image_only": "⚠️ رسید باید عکس (تصویر PNG/JPG/WebP) یا متن باشد. این فایل پذیرفته نشد؛ لطفاً رسید را به‌صورت عکس بفرستید.",
+		"card_missing":       "شماره کارت هنوز تنظیم نشده است؛ با پشتیبانی در تماس باشید.", "copy_link": "📋 کپی لینک اشتراک",
 		"guide":              "📖 آموزش و ثبت IP",
 		"welcome":            "سلام! خوش آمدید 👋\nبرای شروع، یکی از گزینه‌های زیر را انتخاب کنید.",
 		"no_plans":           "در حال حاضر پلنی برای فروش فعال نیست؛ کمی بعد دوباره سر بزنید.",
@@ -1086,7 +1088,8 @@ type tgPhoto struct {
 }
 
 type tgDocument struct {
-	FileID string `json:"file_id"`
+	FileID   string `json:"file_id"`
+	MimeType string `json:"mime_type"`
 }
 
 type tgMessage struct {
@@ -1110,6 +1113,31 @@ type salesBotUpdate struct {
 	UpdateID      int64       `json:"update_id"`
 	Message       *tgMessage  `json:"message"`
 	CallbackQuery *tgCallback `json:"callback_query"`
+}
+
+// receiptFileFromMessage extracts a receipt attachment from a
+// buyer message (round 59): a photo, or a document whose declared
+// MIME type is a PNG/JPEG/WebP image. A non-image document (HTML,
+// SVG, PDF, ...) is reported as rejected so the caller re-prompts
+// instead of storing it as a receipt — the panel serves receipts
+// from its own origin, so a scripted document must never become
+// one. The MIME check is only the intake gate; serveSalesReceipt
+// re-validates the actual bytes before serving inline.
+func receiptFileFromMessage(msg *tgMessage) (fileID, fileKind string, rejected bool) {
+	if msg == nil {
+		return "", "", false
+	}
+	if len(msg.Photo) > 0 && msg.Photo[len(msg.Photo)-1].FileID != "" {
+		return msg.Photo[len(msg.Photo)-1].FileID, "photo", false
+	}
+	if msg.Document != nil && msg.Document.FileID != "" {
+		switch strings.ToLower(strings.TrimSpace(msg.Document.MimeType)) {
+		case "image/png", "image/jpeg", "image/webp":
+			return msg.Document.FileID, "document", false
+		}
+		return "", "", true
+	}
+	return "", "", false
 }
 
 // --- runtime context --------------------------------------------------------------
@@ -2309,11 +2337,13 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 		if receipt == "" {
 			receipt = strings.TrimSpace(msg.Caption)
 		}
-		fileID, fileKind := "", ""
-		if len(msg.Photo) > 0 {
-			fileID, fileKind = msg.Photo[len(msg.Photo)-1].FileID, "photo"
-		} else if msg.Document != nil && msg.Document.FileID != "" {
-			fileID, fileKind = msg.Document.FileID, "document"
+		fileID, fileKind, rejectedDoc := receiptFileFromMessage(msg)
+		if rejectedDoc {
+			// Round 59: a non-image document is not a receipt;
+			// keep waiting for a photo/text instead of storing it.
+			rt.presentHTML(chatID, sbTr(lang, "receipt_image_only"),
+				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+			return
 		}
 		if receipt == "" && fileID == "" {
 			rt.presentHTML(chatID, sbTr(lang, "resend_prompt"),
@@ -2334,14 +2364,17 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 		if receipt == "" {
 			receipt = strings.TrimSpace(msg.Caption)
 		}
-		u.Session.ReceiptText = sbTruncateRunes(receipt, 500)
-		if len(msg.Photo) > 0 {
-			u.Session.ReceiptFileID = msg.Photo[len(msg.Photo)-1].FileID
-			u.Session.ReceiptKind = "photo"
-		} else if msg.Document != nil && msg.Document.FileID != "" {
-			u.Session.ReceiptFileID = msg.Document.FileID
-			u.Session.ReceiptKind = "document"
+		fileID, fileKind, rejectedDoc := receiptFileFromMessage(msg)
+		if rejectedDoc {
+			// Round 59: non-image document refused as a receipt;
+			// the session keeps waiting for a photo/text.
+			rt.presentHTML(chatID, sbTr(lang, "receipt_image_only"),
+				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+			return
 		}
+		u.Session.ReceiptText = sbTruncateRunes(receipt, 500)
+		u.Session.ReceiptFileID = fileID
+		u.Session.ReceiptKind = fileKind
 		if u.Session.ReceiptText == "" && u.Session.ReceiptFileID == "" {
 			// Nothing receipt-like arrived; keep waiting, re-prompt.
 			rt.presentHTML(chatID, sbTr(lang, "receipt_prompt"),

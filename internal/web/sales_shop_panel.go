@@ -2375,11 +2375,11 @@ func (rt *salesBotRuntime) panelSessionMessage(chatID int64, lang string, u *sal
 		if receipt == "" {
 			receipt = strings.TrimSpace(msg.Caption)
 		}
-		fileID, fileKind := "", ""
-		if len(msg.Photo) > 0 {
-			fileID, fileKind = msg.Photo[len(msg.Photo)-1].FileID, "photo"
-		} else if msg.Document != nil && msg.Document.FileID != "" {
-			fileID, fileKind = msg.Document.FileID, "document"
+		fileID, fileKind, rejectedDoc := receiptFileFromMessage(msg)
+		if rejectedDoc {
+			rt.presentHTML(chatID, sbTr(lang, "receipt_image_only"),
+				inlineKeyboard([]map[string]any{kbButton(sbTr(lang, "cancel"), "cancel")}))
+			return true
 		}
 		if receipt == "" && fileID == "" {
 			rt.presentHTML(chatID, sbTr(lang, "receipt_prompt"),

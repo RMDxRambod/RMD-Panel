@@ -1230,18 +1230,33 @@ func resideshCreate(ctx context.Context, cfg *salesGatewayConfig,
 	if gatewayOrder == "" {
 		return "", "", "", fmt.Errorf("residesh order failed")
 	}
-	if ref := gwString(data["ref"]); ref != "" && ref != orderID {
+	// Round 59 (host-panel parity): the gateway must echo this
+	// order's ref exactly — a missing ref used to pass — the
+	// card must be exactly 16 digits, and the exact amount the
+	// buyer is told to transfer must be positive and never
+	// below the order amount. Anything else fails the create
+	// instead of showing the buyer a wrong card/amount.
+	if gwString(data["ref"]) != orderID {
 		return "", "", "", fmt.Errorf("residesh order failed")
 	}
-	payToman, _ := gwInt(data["pay_toman"])
-	if payToman == 0 {
-		payToman = amount
+	cardDigits := ""
+	for _, r := range gwString(data["card_number"]) {
+		if r >= '0' && r <= '9' {
+			cardDigits += string(r)
+		}
+	}
+	if len(cardDigits) != 16 {
+		return "", "", "", fmt.Errorf("residesh order failed")
+	}
+	payToman, ok := gwInt(data["pay_toman"])
+	if !ok || payToman <= 0 || payToman < amount {
+		return "", "", "", fmt.Errorf("residesh order failed")
 	}
 	note := fmt.Sprintf("💳 مبلغ دقیق %s تومان را به این کارت واریز کنید:\n"+
 		"<code>%s</code>\n%s · %s\n"+
 		"بعد از واریز، تحویل خودکار انجام می‌شود.",
 		gwComma(payToman),
-		sbEsc(gwNoteField(data["card_number"])),
+		cardDigits,
 		sbEsc(gwNoteField(data["card_holder"])),
 		sbEsc(gwNoteField(data["bank"])))
 	return "", gatewayOrder, note, nil

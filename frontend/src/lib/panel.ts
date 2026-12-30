@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useEffect, useRef } from 'react'
 import { request } from '../api/client'
 import type { Me, PanelBrand, PanelConfig, SalesBotStatus } from '../api/types'
+import { fetchWithTimeout, ME_REQUEST_TIMEOUT_MS, roleGateState } from './roleGate'
 
 // One shared read of /api/config; every settings section edits against it and
 // invalidates ['config'] after a save.
@@ -51,8 +52,19 @@ export const errText = (e: unknown, fallback: string) => (e instanceof Error && 
 
 export const usePanelBrand = () =>
   useQuery({ queryKey: ['panel-brand'], queryFn: () => request<PanelBrand>('/api/settings/panel'), staleTime: 5_000 })
+// Role/session probe. Hard timeout and no automatic retry (round
+// 58): a hung or failing /api/auth/me must settle into the definite
+// error state AdminRoute renders (retry / sign in again), never
+// leave role-gated pages on an eternal loading card. A manual retry
+// goes through refetch (useRole.refetchRole).
 export const useMe = () =>
-  useQuery({ queryKey: ['me'], queryFn: () => request<Me>('/api/auth/me'), staleTime: 30_000 })
+  useQuery({
+    queryKey: ['me'],
+    queryFn: () =>
+      fetchWithTimeout((signal) => request<Me>('/api/auth/me', { signal }), ME_REQUEST_TIMEOUT_MS),
+    staleTime: 30_000,
+    retry: false,
+  })
 // Shared read of the sales-bot settings/status (dashboard card, bot tab,
 // advanced API guide). Admin-only endpoint: pass enabled=false for other roles.
 export const useSalesBot = (enabled = true) =>
@@ -105,14 +117,19 @@ export const roleCanMutatePage = (role: string | undefined, page: PanelPage): bo
 }
 
 export const useRole = () => {
-  const { data: me, isLoading, error } = useMe()
+  const { data: me, isLoading, isFetching, error, refetch } = useMe()
   const role = me?.role
   return {
     me,
     role,
     roleLoaded: !!me,
     roleLoading: isLoading,
+    roleFetching: isFetching,
     roleError: error,
+    // 'loading' only while the first /api/auth/me attempt is in
+    // flight; 'error' is the definite retry/sign-in state.
+    roleGate: roleGateState({ loaded: !!me, error }),
+    refetchRole: refetch,
     isAdmin: role === 'admin',
     isViewer: role === 'viewer',
     isOperator: role === 'operator',

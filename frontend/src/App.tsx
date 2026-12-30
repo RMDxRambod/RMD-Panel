@@ -1,11 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { Alert, App as AntApp, Card, ConfigProvider } from 'antd'
+import { Alert, App as AntApp, Button, Card, ConfigProvider, Space } from 'antd'
 import enUS from 'antd/locale/en_US'
 import faIR from 'antd/locale/fa_IR'
 import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { BrowserRouter, Navigate, Outlet, Route, Routes } from 'react-router'
-import { ADMIN_BASE, ApiError } from './api/client'
+import { ADMIN_BASE, ApiError, signOut } from './api/client'
 import { isRtl } from './i18n'
 import AppLayout from './layout/AppLayout'
 import ApiGateway from './pages/ApiGateway'
@@ -19,7 +19,7 @@ import Settings from './pages/Settings'
 import Themes from './pages/Themes'
 import { Resellers, Servers } from './pages/Unified'
 import { themeFor, ThemeModeProvider, useMode } from './theme'
-import { roleCanMutatePage, roleCanView, useRole, type PanelPage } from './lib/panel'
+import { errText, roleCanMutatePage, roleCanView, useRole, type PanelPage } from './lib/panel'
 
 // A 401/403 will not heal by retrying; retrying only spams the dead
 // session in the background while the operator reads the warning.
@@ -40,8 +40,34 @@ const queryClient = new QueryClient({
 // logs for operator. ReadOnlyPage still disables forms on pages a
 // role may read but not mutate.
 function AdminRoute({ page }: { page: PanelPage }) {
-  const { role, roleLoaded } = useRole()
-  if (!roleLoaded) return <Card loading />
+  const { role, roleGate, roleError, roleFetching, refetchRole } = useRole()
+  const { i18n } = useTranslation()
+  // Round 58: a failed/timed-out /api/auth/me settles here as a
+  // definite error with retry and sign-in actions — the loading
+  // card is only for the first attempt actually in flight, never
+  // eternal. (A 401 also raises the session-expired guard.)
+  if (roleGate === 'error') {
+    const fa = i18n.language === 'fa'
+    return (
+      <Alert
+        type="error"
+        showIcon
+        title={fa ? 'نقش حساب شما خوانده نشد' : 'Your account role could not be loaded'}
+        description={errText(roleError, fa ? 'ارتباط با سرور برقرار نشد؛ دوباره تلاش کنید یا دوباره وارد شوید.' : 'The server could not be reached; retry or sign in again.')}
+        action={
+          <Space wrap>
+            <Button size="small" loading={roleFetching} disabled={roleFetching} onClick={() => void refetchRole()}>
+              {fa ? 'تلاش دوباره' : 'Retry'}
+            </Button>
+            <Button size="small" type="primary" onClick={() => void signOut()}>
+              {fa ? 'ورود دوباره' : 'Sign in again'}
+            </Button>
+          </Space>
+        }
+      />
+    )
+  }
+  if (roleGate === 'loading') return <Card loading />
   return roleCanView(role, page) ? <Outlet /> : <Navigate to="/overview" replace />
 }
 

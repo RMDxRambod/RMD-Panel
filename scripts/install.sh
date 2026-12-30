@@ -893,12 +893,34 @@ EOF
         fi
         chmod 600 "${RESOLV_MARKER}" 2>/dev/null || true
     fi
-    # Atomic (round 13): mktemp in /etc + rename, mode
-    # pinned 0644 -- never a window with no resolv.conf.
-    _resolv_tmp=$(mktemp /etc/.resolv.conf.XXXXXX)
-    printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' > "${_resolv_tmp}"
-    chmod 644 "${_resolv_tmp}"
-    mv -f "${_resolv_tmp}" /etc/resolv.conf
+    # Round 58: only a resolv.conf that is really broken once
+    # the stub is off (stub-only, dangling, missing, no
+    # nameserver) is touched. A healthy symlink (upstream,
+    # NetworkManager, resolvconf) or operator file stays
+    # byte-for-byte; a broken one is repointed at resolved's
+    # upstream file first, and a public resolver is written
+    # only when no usable upstream exists. Atomic via a temp
+    # name in /etc + rename -- never a window with no
+    # resolv.conf; file mode pinned 0644.
+    _resolv_usable() {
+        [ -f "$1" ] || return 1
+        grep -E '^[[:space:]]*nameserver[[:space:]]+' "$1" 2>/dev/null \
+            | grep -qvE 'nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)'
+    }
+    if _resolv_usable /etc/resolv.conf; then
+        echo -e "  ${GREEN}✓ Existing /etc/resolv.conf is healthy; left untouched.${NC}"
+    elif _resolv_usable /run/systemd/resolve/resolv.conf; then
+        _resolv_tmp=$(mktemp -u /etc/.resolv.conf.XXXXXX)
+        ln -s /run/systemd/resolve/resolv.conf "${_resolv_tmp}"
+        mv -f "${_resolv_tmp}" /etc/resolv.conf
+        echo -e "  ${GREEN}✓ /etc/resolv.conf repointed to systemd-resolved upstream (no public resolver written).${NC}"
+    else
+        _resolv_tmp=$(mktemp /etc/.resolv.conf.XXXXXX)
+        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' > "${_resolv_tmp}"
+        chmod 644 "${_resolv_tmp}"
+        mv -f "${_resolv_tmp}" /etc/resolv.conf
+        echo -e "  ${YELLOW}! No usable upstream resolver; /etc/resolv.conf written with public nameservers.${NC}"
+    fi
     echo -e "  ${GREEN}✓ Port 53 released successfully!${NC}"
     echo -e "  ${CYAN}  Previous resolver configuration recorded for uninstall.${NC}"
 else

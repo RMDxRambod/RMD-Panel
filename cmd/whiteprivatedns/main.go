@@ -674,6 +674,11 @@ func main() {
 		_, _, err := clientService.RegisterIP(token, secret, ip)
 		return err
 	})
+	// Round 58: account-state changes (secret regeneration,
+	// suspension, deletion, IP displacement, full reload)
+	// drop the cached personal-link bind immediately instead
+	// of letting it ride out the cache TTL.
+	clientService.SetDeviceLinkInvalidator(dohHandler.InvalidateDeviceLink)
 
 	// DoH bearer tokens (v2.1.0 B-07 remediation): config.json's access block
 	// used to parse doh_tokens and drop them on the floor, while the dashboard's

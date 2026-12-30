@@ -570,7 +570,7 @@ func TestGatewayResidesh(t *testing.T) {
 		t.Fatalf("residesh create = %q %q", payURL, ref)
 	}
 	if !strings.Contains(note, "150,123") ||
-		!strings.Contains(note, "<code>6037-0000-0000-0000</code>") ||
+		!strings.Contains(note, "<code>6037000000000000</code>") ||
 		strings.Contains(note, "<b>Holder</b>") ||
 		!strings.Contains(note, "&lt;b&gt;Holder&lt;/b&gt;") {
 		t.Errorf("residesh note = %q", note)

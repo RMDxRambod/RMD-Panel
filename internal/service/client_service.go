@@ -232,6 +232,12 @@ type ClientService struct {
 	// so resetting/deleting first gifted the whole delta since
 	// the last sync. A settle error aborts the reset/delete.
 	trafficSettle func(client *database.Client) error
+	// deviceLinkInvalidate, when wired by the daemon, drops the
+	// personal-DoH-link bind cache entry for a token (empty =
+	// all) the moment account state changes (round 58). Without
+	// it a regenerated secret / suspended / displaced bind kept
+	// its cached trust for the cache TTL.
+	deviceLinkInvalidate func(token string)
 	// lastEligibilitySweep is the previous sweep instant, for
 	// detecting reseller term/trial boundaries crossed since
 	// (round 16 internal-index expiry).
@@ -251,6 +257,25 @@ func (s *ClientService) SetNodeBumpHook(fn func(nodeID string) error) {
 func (s *ClientService) SetTrafficSettleHook(fn func(client *database.Client) error) {
 	if s != nil {
 		s.trafficSettle = fn
+	}
+}
+
+// SetDeviceLinkInvalidator wires the personal-DoH-link bind
+// cache invalidator (round 58). Nil (node-local service,
+// tests) is a no-op; the short cache TTL remains the backstop.
+func (s *ClientService) SetDeviceLinkInvalidator(fn func(token string)) {
+	if s != nil {
+		s.deviceLinkInvalidate = fn
+	}
+}
+
+// invalidateDeviceLink drops cached personal-link trust for
+// token (empty = every token). Callers must not hold s.mu:
+// the invalidator takes the DoH handler's own lock, and the
+// bind path never holds that lock while taking s.mu.
+func (s *ClientService) invalidateDeviceLink(token string) {
+	if s != nil && s.deviceLinkInvalidate != nil {
+		s.deviceLinkInvalidate(token)
 	}
 }
 
@@ -361,6 +386,11 @@ func (s *ClientService) EnsureRegisterSecret(id string) (string, error) {
 			cur.RegisterSecret = client.RegisterSecret
 		}
 		s.mu.Unlock()
+		// Round 58: a just-issued secret must work on the
+		// next personal-link query, not after a cache TTL.
+		if client.Token != "" {
+			s.invalidateDeviceLink(client.Token)
+		}
 	}
 	return client.RegisterSecret, nil
 }
@@ -516,6 +546,11 @@ func (s *ClientService) reloadCache() {
 	s.mu.Lock()
 	s.idMap, s.ipMap, s.tokenMap, s.uuidMap = idMap, ipMap, tokenMap, uuidMap
 	s.mu.Unlock()
+	// Round 58: a full reload means account state may have
+	// changed under any cached personal-link bind (edit,
+	// delete, disable, IP change); drop them all so the next
+	// query re-verifies instead of trusting the cache.
+	s.invalidateDeviceLink("")
 }
 
 // indexLocked files one account into every lookup table. Callers hold s.mu.
@@ -608,9 +643,19 @@ func (s *ClientService) refreshClientIndex(c *database.Client) {
 	now := time.Now()
 	elig := s.loadEligibility(now)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.deindexLocked(s.idMap[stored.ID])
 	s.indexLockedElig(&stored, now, elig, nil)
+	s.mu.Unlock()
+	// Round 58: this account's state just changed (bind,
+	// toggle, expiry sweep, traffic reset); a cached
+	// personal-link bind for it must re-verify next query.
+	// When the change IS the bind itself the cache entry is
+	// stored after the binder returns, so this cannot evict
+	// the entry being created. (Empty token must not reach
+	// the invalidator: there it means "clear everything".)
+	if stored.Token != "" {
+		s.invalidateDeviceLink(stored.Token)
+	}
 }
 
 // RefreshClients re-files changed accounts and drops deleted ones
@@ -625,15 +670,23 @@ func (s *ClientService) RefreshClients(changed []database.Client, deletedIDs []s
 	}
 	now := time.Now()
 	elig := s.loadEligibility(now)
+	// Round 58: tokens whose cached personal-link bind this
+	// sync invalidates (changed + deleted accounts).
+	var invalidate []string
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, id := range deletedIDs {
+		if old := s.idMap[id]; old != nil && old.Token != "" {
+			invalidate = append(invalidate, old.Token)
+		}
 		s.deindexLocked(s.idMap[id])
 	}
 	for i := range changed {
 		stored := changed[i]
 		stored.AllowedIPs = slices.Clone(changed[i].AllowedIPs)
 		stored.CustomPolicies = slices.Clone(changed[i].CustomPolicies)
+		if stored.Token != "" {
+			invalidate = append(invalidate, stored.Token)
+		}
 		s.deindexLocked(s.idMap[stored.ID])
 		indexInto(s.idMap, s.ipMap, s.tokenMap, s.uuidMap, &stored, now, elig, nil)
 	}
@@ -656,6 +709,10 @@ func (s *ClientService) RefreshClients(changed []database.Client, deletedIDs []s
 				owner[ip] = c.ID
 			}
 		}
+	}
+	s.mu.Unlock()
+	for _, token := range invalidate {
+		s.invalidateDeviceLink(token)
 	}
 }
 
@@ -1769,6 +1826,13 @@ func (s *ClientService) RegenerateRegisterSecret(id string) (string, error) {
 		cur.RegisterSecret = client.RegisterSecret
 	}
 	s.mu.Unlock()
+	// Round 58: the old secret stops working NOW, including
+	// on a personal DoH link whose bind is still cached --
+	// drop that cache entry so the next query re-verifies
+	// and the revoked secret is refused immediately.
+	if client.Token != "" {
+		s.invalidateDeviceLink(client.Token)
+	}
 	return client.RegisterSecret, nil
 }
 

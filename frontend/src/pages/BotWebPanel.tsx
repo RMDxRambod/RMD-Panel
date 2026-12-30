@@ -978,7 +978,7 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
               </Button>
             </Popconfirm>
             <Field label={L('Delay (hours)', 'تأخیر (ساعت)')}>
-              <InputNumber {...localeNumberParserProps} value={delay} min={0} step={1} precision={0} onChange={(v) => setDelay(v ?? 0)} />
+              <InputNumber {...localeNumberParserProps} value={delay} min={0} max={1440} step={1} precision={0} onChange={(v) => setDelay(v ?? 0)} />
             </Field>
             <Popconfirm
               title={delay <= 0

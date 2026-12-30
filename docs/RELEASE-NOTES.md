@@ -1,3 +1,18 @@
+# RMD PANEL v1.2.9
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.9
+
+- **امنیت رسید و نشست**: سند رسید تلگرام دیگر نمی‌تواند HTML/اسکریپت را در origin پنل اجرا کند (فقط تصویر واقعی PNG/JPEG/WebP inline سرو می‌شود و بقیه attachment با CSP sandbox است؛ ربات هم سند غیرتصویری را رسید قبول نمی‌کند)؛ ریست رمز پنل نماینده از ربات همهٔ نشست‌های فعال نماینده را باطل می‌کند.
+- **وبهوک**: کلید محدود `webhooks:write` دیگر نمی‌تواند وبهوک loopback ادمین را تست/فعال/ویرایش/حذف یا secret آن را بچرخاند — در هر دو پنل سرور و هاست فقط ادمین.
+- **آپدیت و نصاب**: دانلود آپدیت پنل Go روی body هنگ‌کرده کل بودجه را نمی‌سوزاند (watchdog سکون و retry با resume) و `Retry-After` را رعایت می‌کند؛ نصاب دیگر symlink سالم `/etc/resolv.conf` را با ریزالور عمومی جایگزین نمی‌کند و وقتی نود داخلی خاموش است بخش resolver را رد می‌کند.
+- **DoH و فرانت‌اند**: لینک شخصی DoH با چرخش سکرت/تغییر bind فوری باطل/تازه می‌شود (کش ۱۵ ثانیه‌ای + ابطال روی تغییر)؛ پیش‌نمایش تم ایمپورتی دیگر URL خارجی را قبل از sanitize لود نمی‌کند؛ خطای `/api/auth/me` دیگر لودینگ ابدی نمی‌سازد و خطا با تلاش دوباره نشان داده می‌شود.
+- **ربات و پول**: سقف broadcast زمان‌بندی‌شده (۱۴۴۰ ساعت، متن ۳۰۰۰ نویسه، حداکثر ۱۰۰ pending) جلوی سرریز زمان و ارسال فوری ناخواسته را می‌گیرد؛ اعتبارسنجی درگاه Residesh در پنل سرور هم‌سطح هاست شد (کارت ۱۶رقمی، ref دقیق، مبلغ مثبت و نه کمتر از سفارش).
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.9: Telegram receipt documents can no longer run HTML/script in the panel origin (only real PNG/JPEG/WebP images are served inline, everything else is an attachment under a CSP sandbox, and the bot rejects non-image receipt documents); resetting a reseller panel password from the bot now revokes all active reseller sessions; limited `webhooks:write` keys can no longer test/enable/edit/delete or rotate the secret of admin loopback webhooks in either panel; the Go panel update download aborts stalled bodies and retries with resume instead of burning the whole budget and honours `Retry-After`; the installer no longer replaces a healthy `/etc/resolv.conf` symlink with public resolvers and skips resolver takeover when the internal node is off; personal DoH links invalidate immediately on secret rotation/bind changes (15s cache backstop); imported-theme preview no longer loads external URLs before sanitization; `/api/auth/me` errors no longer hang role loading; scheduled broadcasts are capped (1440h, 3000 chars, 100 pending) so time overflow cannot send immediately; Residesh gateway validation in the server panel now matches the host panel (16-digit card, exact ref, positive amount not below the order). The node install command is unchanged.
+
 # RMD PANEL v1.2.8
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

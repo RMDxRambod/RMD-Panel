@@ -22970,7 +22970,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.8"
+PANEL_VERSION = "1.2.9"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -47927,6 +47927,22 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             return _rest_fail(req, 404, "not_found",
                               "webhook not found")
         action = match.group(2)
+        # Round 59: an existing loopback webhook is admin-only
+        # for every mutating/triggering operation, not just
+        # create/test. A scoped webhooks:write key must not
+        # enable, edit (even without a url field), rotate the
+        # secret of, test or delete the admin's loopback hook
+        # (SSRF into localhost / secret disclosure). Reads keep
+        # their existing webhooks:write contract.
+        if method not in ("GET", "HEAD"):
+            _hook_host = (urllib.parse.urlparse(
+                hook["url"] or "").hostname or "")
+            if _webhook_is_loopback_host(_hook_host) and not (
+                    identity.get("master")
+                    or "admin" in (identity.get("scopes") or [])):
+                return _rest_fail(
+                    req, 403, "forbidden",
+                    "loopback webhook urls are admin-only")
         if method == "GET" and not action:
             return _rest_ok(req, 200,
                             {"webhook": webhook_json(conn, hook)})
@@ -47944,14 +47960,6 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                     req, 409, "conflict",
                     "webhook is disabled; enable it before "
                     "testing")
-            _hook_host = (urllib.parse.urlparse(
-                hook["url"] or "").hostname or "")
-            if _webhook_is_loopback_host(_hook_host) and not (
-                    identity.get("master")
-                    or "admin" in (identity.get("scopes") or [])):
-                return _rest_fail(
-                    req, 403, "forbidden",
-                    "loopback webhook urls are admin-only")
             payload = {"id": str(uuid.uuid4()), "event": "ping",
                        "created_at": now,
                        "data": {"message": "ping from RMD PANEL",

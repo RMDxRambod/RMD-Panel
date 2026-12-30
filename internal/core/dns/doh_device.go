@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"strings"
 	"sync"
@@ -13,9 +14,18 @@ import (
 type DeviceBinder func(token, secret, ip string) error
 
 // deviceBindTTL is how long a verified (credentials, address) pair is trusted
-// before the binder is asked again. It bounds work per query without letting a
-// revoked link keep working for long.
-const deviceBindTTL = 5 * time.Minute
+// before the binder is asked again. Round 58: it was 5 minutes, so a
+// regenerated (revoked) secret kept working from the same address for up to
+// 5 minutes -- defeating the immediacy RegenerateRegisterSecret promises --
+// and a bind displaced by another registration (portal visit, admin IP
+// change) was not re-asserted for up to 5 minutes, refusing a valid link.
+// State changes now invalidate the entry immediately (InvalidateDeviceLink,
+// wired from ClientService), and this TTL is only the backstop for changes
+// that bypass those hooks (quota crossing on traffic accrual, direct DB
+// edits). 15s still absorbs query bursts: the binder's repeat same-address
+// path is a no-write transaction, so one call per device per window is
+// negligible. A var so tests can shrink it.
+var deviceBindTTL = 15 * time.Second
 
 // maxDeviceCache caps remembered links so unauthenticated probing cannot grow it.
 const maxDeviceCache = 4096
@@ -45,6 +55,22 @@ func (h *DoHHandler) SetDeviceBinder(b DeviceBinder) {
 	h.devices.mu.Unlock()
 }
 
+// InvalidateDeviceLink drops the cached bind for token (round 58) so the
+// next personal-link query re-verifies against the binder immediately
+// instead of trusting the cache: secret regeneration, suspension, expiry,
+// deletion, IP displacement and every other account-state change funnel
+// here via ClientService's invalidator hook. An empty token clears every
+// entry (full index reload). Unknown tokens are a no-op.
+func (h *DoHHandler) InvalidateDeviceLink(token string) {
+	h.devices.mu.Lock()
+	defer h.devices.mu.Unlock()
+	if token == "" {
+		h.devices.seen = make(map[string]deviceEntry)
+		return
+	}
+	delete(h.devices.seen, token)
+}
+
 // splitDevicePath extracts token and secret from /dns-query/<token>/<secret>.
 func splitDevicePath(path string) (token, secret string, ok bool) {
 	rest := strings.TrimPrefix(path, "/dns-query/")
@@ -67,13 +93,21 @@ func (d *deviceLinks) bind(token, secret, ip string) int {
 		d.mu.Unlock()
 		return http.StatusNotFound
 	}
-	if e, ok := d.seen[token]; ok && e.secret == secret && e.ip == ip && time.Since(e.at) < deviceBindTTL {
+	if e, ok := d.seen[token]; ok && e.ip == ip &&
+		subtle.ConstantTimeCompare([]byte(e.secret), []byte(secret)) == 1 &&
+		time.Since(e.at) < deviceBindTTL {
 		d.mu.Unlock()
 		return 0
 	}
 	d.mu.Unlock()
 
 	if err := binder(token, secret, ip); err != nil {
+		// No negative caching (round 58): a failure is never
+		// remembered, so a fresh/changed link (new secret just
+		// handed over, account just renewed) works on the very
+		// next query instead of waiting out a negative TTL.
+		// Probing stays bounded by the per-source rate limiter
+		// in ServeHTTP.
 		d.mu.Lock()
 		delete(d.seen, token)
 		d.mu.Unlock()

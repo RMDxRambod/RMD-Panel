@@ -43,7 +43,7 @@ umask 077
 # the resolve+download consistently on mismatch.
 RELEASE_TAG=""
 # Stamped by the release workflow (round 58).
-INSTALLER_VERSION="1.2.8"
+INSTALLER_VERSION="1.2.9"
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
 RELEASE_SHA256_AMD64="d821254b622d7a2894d4cd87f697f0e677164b092de1b5740b07e86148b0eb40"
 RELEASE_SHA256_ARM64="f14f9bb0e29fc892058249f5e8fb02b00cd1a433262240175bd86244f23ff43a"
@@ -1469,6 +1469,62 @@ print("%d %d %d %d %d %d %d %d %d" % (
 PYEOF
     fi
     printf '53 853 8443 80 443 5223 5222 2099 8393'
+}
+
+# resolv_conf_usable <path>: 0 when path (following symlinks)
+# is a readable file carrying at least one nameserver that is
+# not the systemd-resolved stub 127.0.0.53 -- the stub this
+# installer disables to free port 53, so a resolv.conf naming
+# only it resolves nothing once the drop-in lands.
+resolv_conf_usable() {
+    [ -f "$1" ] || return 1
+    grep -E '^[[:space:]]*nameserver[[:space:]]+' "$1" 2>/dev/null \
+        | grep -qvE 'nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)'
+}
+
+# panel_resolver_repair <resolv_conf> <upstream_resolv_conf>:
+# round 58. Every symlink used to be replaced with a public-
+# resolver file, clobbering NetworkManager/resolvconf/operator
+# setups that were perfectly healthy. Now:
+#   - a usable resolv.conf (symlink to upstream/NM/operator
+#     file, or a valid regular file) is left byte-for-byte
+#     untouched;
+#   - an unusable one (stub-only symlink/file, dangling,
+#     missing, no nameserver) is repointed at systemd-
+#     resolved's upstream file, which resolved keeps current
+#     with DHCP -- no public resolver is written;
+#   - only when no usable upstream exists either is a public
+#     resolver file written, because the host would otherwise
+#     be left with no resolver at all.
+# Sets PANEL_RESOLVER_ACTION to kept|upstream|public.
+# Non-zero only when the repair itself failed.
+panel_resolver_repair() {
+    local resolv="$1" upstream="$2" dir tmp
+    PANEL_RESOLVER_ACTION=kept
+    if resolv_conf_usable "${resolv}"; then
+        return 0
+    fi
+    dir="$(dirname "${resolv}")"
+    if [ "${resolv}" != "${upstream}" ] \
+        && resolv_conf_usable "${upstream}"; then
+        tmp="$(mktemp -u "${dir}/.resolv.conf.XXXXXX")" || return 1
+        ln -s "${upstream}" "${tmp}" || { rm -f "${tmp}"; return 1; }
+        atomic_replace "${tmp}" "${resolv}" \
+            || { rm -f "${tmp}"; return 1; }
+        PANEL_RESOLVER_ACTION=upstream
+        return 0
+    fi
+    tmp="$(mktemp "${dir}/.resolv.conf.XXXXXX")" || return 1
+    if ! printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' \
+            > "${tmp}"; then
+        rm -f "${tmp}"
+        return 1
+    fi
+    chmod 0644 "${tmp}"
+    atomic_replace "${tmp}" "${resolv}" \
+        || { rm -f "${tmp}"; return 1; }
+    PANEL_RESOLVER_ACTION=public
+    return 0
 }
 
 # panel_node_listeners: TSV "proto addr port pid proc" from ss.
@@ -3996,7 +4052,24 @@ chmod 0600 "${ENV_FILE}.new"
 atomic_replace "${ENV_FILE}.new" "${ENV_FILE}"
 
 # ۸) پورت ۵۳: آزادکردن از systemd-resolved (فقط اگر stub فعال است) ------------
-if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+# Round 58: freeing port 53 is only necessary when the built-in
+# node will bind it. With the default node off (separate node
+# owns the ports) and no drop-in of ours already in place, the
+# host resolver is none of this installer's business: a healthy
+# stub symlink stays exactly as it is, no drop-in is written
+# and no public resolver replaces anything. (A drop-in already
+# present means an earlier takeover disabled the stub, so the
+# self-healing below still runs; unknown state keeps the safe
+# free-the-port behaviour.)
+_resolver_takeover=1
+if systemctl is-active --quiet systemd-resolved 2>/dev/null \
+    && [ "$(panel_default_node_state)" = "off" ] \
+    && [ ! -f /etc/systemd/resolved.conf.d/rmd-panel.conf ]; then
+    _resolver_takeover=0
+    info "نود پیش‌فرض داخلی خاموش است؛ resolver سیستم (systemd-resolved) دست نخورد."
+fi
+if [ "${_resolver_takeover}" = "1" ] \
+    && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
     # Root-owned resolver marker (round 11): uninstall must
     # never restore a service-forged resolv.conf from the
     # service-writable install dir.
@@ -4033,9 +4106,10 @@ if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
     rm -f "${INSTALL_DIR}/.resolv-backup"
     # Self-healing resolver (round 13): idempotent on every
     # run, not only first takeover. A drop-in left behind
-    # with a broken resolv.conf (stub symlink, missing,
-    # empty, only the dead 127.0.0.53 stub) is repaired
-    # atomically; a valid operator resolv.conf is kept.
+    # with a broken resolv.conf (stub-only, dangling,
+    # missing, empty) is repaired atomically; a valid
+    # operator resolv.conf -- file or symlink -- is kept
+    # exactly as it is (round 58).
     _dropin_changed=0
     install -d -m 0755 /etc/systemd/resolved.conf.d
     if [ ! -f /etc/systemd/resolved.conf.d/rmd-panel.conf ] \
@@ -4050,26 +4124,22 @@ if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
             || die "فایل drop-in مربوط به systemd-resolved ثبت نشد؛ نصب متوقف شد."
         _dropin_changed=1
     fi
-    _resolv_broken=0
-    if [ -L /etc/resolv.conf ] || [ ! -f /etc/resolv.conf ]; then
-        _resolv_broken=1
-    elif ! grep -Eq '^[[:space:]]*nameserver[[:space:]]+[^[:space:]]+' \
-            /etc/resolv.conf 2>/dev/null; then
-        _resolv_broken=1
-    elif ! grep -E '^[[:space:]]*nameserver[[:space:]]+' /etc/resolv.conf \
-            | grep -qvE 'nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)'; then
-        _resolv_broken=1
-    fi
-    if [ "${_resolv_broken}" = "1" ]; then
-        _resolv_tmp="$(mktemp /etc/.resolv.conf.XXXXXX)" \
-            || die "فایل موقت resolv.conf ساخته نشد؛ نصب متوقف شد."
-        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' \
-            > "${_resolv_tmp}"
-        chmod 0644 "${_resolv_tmp}"
-        atomic_replace "${_resolv_tmp}" /etc/resolv.conf \
-            || die "resolv.conf ثبت نشد؛ نصب متوقف شد."
-        info "resolv.conf خراب بود و با nameserverهای سالم به‌صورت اتمیک اصلاح شد."
-    fi
+    # Round 58: repair only a resolv.conf that will really be
+    # broken once the stub is off (stub-only/dangling/missing);
+    # a healthy symlink or operator file is left untouched and
+    # no public resolver is written without necessity -- the
+    # repair repoints at resolved's upstream file first.
+    panel_resolver_repair /etc/resolv.conf \
+        /run/systemd/resolve/resolv.conf \
+        || die "resolv.conf اصلاح نشد؛ نصب متوقف شد."
+    case "${PANEL_RESOLVER_ACTION}" in
+        upstream)
+            info "resolv.conf به فایل upstream مربوط به systemd-resolved وصل شد (بدون ریزالور عمومی)."
+            ;;
+        public)
+            info "resolv.conf خراب بود و upstream سالمی هم نبود؛ با nameserverهای عمومی به‌صورت اتمیک اصلاح شد."
+            ;;
+    esac
     if [ "${_dropin_changed}" = "1" ]; then
         info "آزادکردن پورت ۵۳ از systemd-resolved…"
         # Round 29: «پورت ۵۳ آزاد شد» only when the restart

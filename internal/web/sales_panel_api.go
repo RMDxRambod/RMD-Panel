@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/httpx"
@@ -443,9 +444,7 @@ func (ws *WebServer) serveSalesReceipt(w http.ResponseWriter, r *http.Request, o
 		if validated, err := validateImageDataURL(order.ReceiptData, maxReceiptBytes); err == nil {
 			kind, b64, _ := strings.Cut(strings.TrimPrefix(validated, "data:image/"), ";base64,")
 			if data, err := base64.StdEncoding.DecodeString(b64); err == nil {
-				w.Header().Set("Content-Type", "image/"+kind)
-				w.Header().Set("Cache-Control", "no-store")
-				_, _ = w.Write(data)
+				writeReceiptResponse(w, data, "image/"+kind)
 				return
 			}
 		}
@@ -495,15 +494,46 @@ func (ws *WebServer) serveSalesReceipt(w http.ResponseWriter, r *http.Request, o
 		return
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (20<<20)+1))
 	if err != nil || len(raw) == 0 {
 		httpx.WriteJSONError(w, http.StatusBadGateway, "عکس رسید قابل خواندن نیست.")
 		return
 	}
-	w.Header().Set("Content-Type", http.DetectContentType(raw))
+	if len(raw) > 20<<20 {
+		httpx.WriteJSONError(w, http.StatusBadGateway,
+			"فایل رسید بیش از حد بزرگ است؛ رسید را از داخل ربات ببینید.")
+		return
+	}
+	// Round 59 (stored XSS): the receipt bytes are buyer-supplied
+	// and this response lives in the panel origin, where the
+	// admin token sits in localStorage. Only a verified
+	// PNG/JPEG/WebP image is served inline; anything else (an
+	// HTML/SVG document a buyer sent as a "receipt", a PDF, ...)
+	// goes out as an opaque attachment so it can never execute
+	// as a panel page. The declared Telegram MIME type is not
+	// trusted here — the bytes decide.
+	if contentType, err := validateReceiptImageBytes(raw); err == nil {
+		writeReceiptResponse(w, raw, contentType)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="receipt.bin"`)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	_, _ = w.Write(raw)
+}
+
+// writeReceiptResponse serves a verified receipt image inline.
+// nosniff plus a sandbox CSP keep even a polyglot image file
+// from being reinterpreted as a document in the panel origin;
+// neither header affects <img> rendering in the panel.
+func writeReceiptResponse(w http.ResponseWriter, data []byte, contentType string) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	_, _ = w.Write(data)
 }
 
 // csvSafe neutralises spreadsheet formula injection.
@@ -660,6 +690,18 @@ func validateJoinChannelsForSave(rt *salesBotRuntime, existing []salesJoinChanne
 	}
 	return nil
 }
+
+// Scheduled-broadcast caps (round 59, host-panel parity): the
+// delay is at most 60 days and the text at most 3000 characters,
+// and the number of still-pending scheduled broadcasts is
+// bounded so the shop record cannot grow without limit. Without
+// the delay cap a huge delay_hours overflowed SendAt int64 into
+// the past and the "scheduled" message went out immediately.
+const (
+	maxBroadcastDelayHours = 24 * 60
+	maxBroadcastTextRunes  = 3000
+	maxPendingScheduled    = 100
+)
 
 // salesPanelDo runs one panel action. Caller holds salesBotMu.
 func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (any, error) {
@@ -1353,9 +1395,27 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if strings.TrimSpace(in.Text) == "" || in.DelayHours < 0 {
 			return nil, fmt.Errorf("text and delay are required")
 		}
+		if in.DelayHours > maxBroadcastDelayHours {
+			return nil, panelErr(http.StatusBadRequest,
+				"زمان‌بندی حداکثر ۱۴۴۰ ساعت (۶۰ روز) بعد ممکن است")
+		}
+		if utf8.RuneCountInString(strings.TrimSpace(in.Text)) > maxBroadcastTextRunes {
+			return nil, panelErr(http.StatusBadRequest,
+				"متن پیام همگانی حداکثر ۳۰۰۰ نویسه است")
+		}
 		if ws.salesScope != "" && in.Audience == "resellers" {
 			return nil, panelErr(http.StatusForbidden,
 				"نماینده نمی‌تواند به نماینده‌های دیگر پیام همگانی بفرستد")
+		}
+		pending := 0
+		for _, existing := range shop.Scheduled {
+			if existing.SentAt == 0 {
+				pending++
+			}
+		}
+		if pending >= maxPendingScheduled {
+			return nil, panelErr(http.StatusBadRequest,
+				"سقف پیام‌های همگانی زمان‌بندی‌شده پر شده است؛ اول یکی را لغو کنید")
 		}
 		item := salesScheduledBroadcast{
 			ID: sbRandomHex(6), Audience: in.Audience,

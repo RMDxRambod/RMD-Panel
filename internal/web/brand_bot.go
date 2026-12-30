@@ -176,6 +176,22 @@ func validateLogoImage(data []byte) (string, error) {
 // (round 34: a wallet-charge receipt may be 600 KB, a reseller
 // logo 200 KB; the master logo keeps its 512 KiB).
 func validateLogoImageMax(data []byte, maxBytes int) (string, error) {
+	return validateImageBytesMax(data, maxBytes, 4096)
+}
+
+// validateReceiptImageBytes is the round-59 receipt gate: a
+// Telegram receipt file is only ever served inline from the panel
+// origin when its actual bytes are a PNG/JPEG/WebP image (magic
+// bytes plus a real header decode for PNG/JPEG). The size cap
+// matches the Telegram getFile download bound and the dimension
+// cap is generous so a tall bank-receipt screenshot still shows;
+// anything else must go out as an attachment, never as a
+// sniffable document in the panel origin.
+func validateReceiptImageBytes(data []byte) (string, error) {
+	return validateImageBytesMax(data, 20<<20, 16384)
+}
+
+func validateImageBytesMax(data []byte, maxBytes, maxDim int) (string, error) {
 	if len(data) == 0 {
 		return "", fmt.Errorf("لوگو خالی است / Logo file is empty")
 	}
@@ -193,7 +209,7 @@ func validateLogoImageMax(data []byte, maxBytes int) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("فایل لوگو تصویر معتبر نیست / Logo is not a valid image")
 		}
-		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 {
+		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxDim || cfg.Height > maxDim {
 			return "", fmt.Errorf("ابعاد لوگو معتبر نیست / Logo dimensions are not acceptable")
 		}
 		return detected, nil
