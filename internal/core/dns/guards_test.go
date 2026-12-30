@@ -150,7 +150,7 @@ func TestUDPSizeIsWhatTheClientSaidItCanReceive(t *testing.T) {
 	}{
 		{"no EDNS0 at all", 0, dns.MinMsgSize},
 		{"the advertisement a modern stub sends", 1232, 1232},
-		{"a 4096-byte advertisement", 4096, 4096},
+		{"a 4096-byte advertisement", 4096, 1232},
 
 		// Under the RFC 1035 floor: a resolver that believed this would clip every
 		// answer it sends to a client whose EDNS0 implementation is simply wrong.
@@ -158,7 +158,7 @@ func TestUDPSizeIsWhatTheClientSaidItCanReceive(t *testing.T) {
 
 		// A 64 KB advertisement over UDP is either a broken client or a request for
 		// fragmented traffic on demand, which is a reflection amplifier.
-		{"an absurd advertisement", 65535, 4096},
+		{"an absurd advertisement", 65535, 1232},
 	}
 
 	for _, tc := range cases {
@@ -247,10 +247,11 @@ func TestServeLeavesALargeAnswerWholeWhenTheClientCanTakeIt(t *testing.T) {
 
 	const name = "roomy.internal.test."
 	q := dns.Question{Name: name, Qtype: dns.TypeA, Qclass: dns.ClassINET}
-	c.Put(q, bulkAnswer(t, name, 120))
+	c.Put(q, bulkAnswer(t, name, 60))
 
-	// The same records, to a client that advertised a 4096-byte buffer. Clipping this
-	// one would cost a round trip on every large answer for no reason.
+	// The same records, to a client that advertised a 4096-byte buffer. The
+	// answer fits the 1232-byte ceiling (round 62), so clipping it would
+	// cost a round trip on every large answer for no reason.
 	req := new(dns.Msg)
 	req.SetQuestion(name, dns.TypeA)
 	req.SetEdns0(4096, false)
@@ -264,8 +265,8 @@ func TestServeLeavesALargeAnswerWholeWhenTheClientCanTakeIt(t *testing.T) {
 	if w.msg.Truncated {
 		t.Error("clipped an answer the client said it could receive")
 	}
-	if len(w.msg.Answer) != 120 {
-		t.Errorf("answer carries %d records, want all 120", len(w.msg.Answer))
+	if len(w.msg.Answer) != 60 {
+		t.Errorf("answer carries %d records, want all 60", len(w.msg.Answer))
 	}
 }
 

@@ -898,6 +898,17 @@ func (ws *WebServer) finishOutboxEntry(entry database.PublicWebhookOutbox, deliv
 // retryable up to the attempt budget (host parity, 4xx included);
 // only a disabled/deleted webhook or unreadable secret stops.
 func (ws *WebServer) webhookAttempt(wh database.PublicWebhook, event, deliveryID string, body []byte) (int, string, bool) {
+	// Round 62: re-validate the STORED url at delivery.
+	// Create/update validate, but a legacy/restored record
+	// could hold http://192.168.x.x (or an obfuscated
+	// loopback like http://2130706433) and the http lane
+	// below dials unpinned -- a stored-record SSRF into
+	// LAN/localhost services, triggerable by a scoped
+	// webhooks:write key via test/enable. Non-retryable:
+	// the record must be fixed, not retried.
+	if err := webhookURLAllowed(wh.URL); err != nil {
+		return 0, err.Error(), false
+	}
 	ts := time.Now().Unix()
 	req, err := http.NewRequest(http.MethodPost, wh.URL, bytes.NewReader(body))
 	if err != nil {

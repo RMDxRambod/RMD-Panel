@@ -700,7 +700,10 @@ func (a *Agent) downloadUpdateOnce(ctx context.Context,
 		return false, true, fmt.Errorf(
 			"download: partial update discarded (range not satisfiable)")
 	case resp.StatusCode == http.StatusTooManyRequests ||
+		resp.StatusCode == http.StatusForbidden ||
 		resp.StatusCode >= 500:
+		// Round 62: 403 is GitHub's secondary rate limit on
+		// shared egress, not a deterministic refusal.
 		return false, true, fmt.Errorf("download HTTP %d", resp.StatusCode)
 	default:
 		return false, false, fmt.Errorf("download HTTP %d", resp.StatusCode)
@@ -772,6 +775,25 @@ func (a *Agent) downloadUpdateOnce(ctx context.Context,
 			return false, false, err
 		}
 		return false, true, err
+	}
+	if written == 0 {
+		// Zero-byte lane: keep a resumable partial, drop an
+		// empty one, and retry either way.
+		if have == 0 {
+			_ = os.Remove(partial)
+		}
+		return false, true, fmt.Errorf(
+			"download: zero-byte body (have %d)", have)
+	}
+	if resp.ContentLength < 0 && have+written < 1<<20 {
+		// Round 62: a zero/short body with no
+		// Content-Length (chunked/clean-cut lane) reached
+		// the checksum check and died non-retryable after
+		// one attempt. The node binary is ~20MB; anything
+		// this small is a cut lane, so retry it.
+		_ = os.Remove(partial)
+		return false, true, fmt.Errorf(
+			"download: short body (%d bytes)", have+written)
 	}
 	return a.finishStagedDownload(partial, want)
 }

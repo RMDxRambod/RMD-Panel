@@ -4032,6 +4032,31 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 	notify(text)
 }
 
+// clampRenewalExpiry bounds a renewal's resulting expiry by the
+// reseller panel's purchased duration (capAt; 0 = no cap, e.g.
+// master scope or a lifetime panel). exp is the expiry the
+// renewal would set (nil = leave unchanged, zero = lifetime);
+// currentExpiry is the client's stored expiry (0 = lifetime).
+// Round 62: a lifetime-plan renewal set zero unclamped, and a
+// legacy lifetime/over-cap client renewing a timed plan kept
+// its expiry via the nil path -- both outlived the panel.
+func clampRenewalExpiry(exp *time.Time, currentExpiry, capAt int64) *time.Time {
+	if capAt <= 0 {
+		return exp
+	}
+	capTime := time.Unix(capAt, 0)
+	if exp != nil {
+		if exp.IsZero() || exp.After(capTime) {
+			return &capTime
+		}
+		return exp
+	}
+	if currentExpiry == 0 || currentExpiry > capAt {
+		return &capTime
+	}
+	return nil
+}
+
 // provisionOrder creates or renews the panel subscription for an approved
 // order. Retry-safe: a new order first searches for its note marker, a
 // renewal checks whether the expiry already moved past the recorded
@@ -4120,13 +4145,15 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 				base = time.Unix(rt.now, 0)
 			}
 			expiry := service.AddCalendarDuration(base, order.Months, order.Days)
-			// Round 54: renewal must not outlive the panel
-			// duration (create/trial/host already clamp).
-			if renewalCapAt > 0 && expiry.Unix() > renewalCapAt {
-				expiry = time.Unix(renewalCapAt, 0)
-			}
 			req.ExpiresAt = &expiry
 		}
+		// Round 54 clamped timed renewals to the panel
+		// duration; round 62: the lifetime branch above (and
+		// a legacy lifetime/over-cap client renewing a timed
+		// plan, where ExpiresAt stays nil) bypassed the same
+		// cap, so a reseller buyer outlived the panel
+		// forever. Every renewal outcome clamps here.
+		req.ExpiresAt = clampRenewalExpiry(req.ExpiresAt, currentExpiry, renewalCapAt)
 		// Round 12: settle PAYG before the expiry moves, or the
 		// expired/disabled gap before this renewal gets back-billed
 		// under the new expiry. A failed settle blocks the renewal

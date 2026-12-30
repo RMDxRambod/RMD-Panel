@@ -531,10 +531,16 @@ func keepaliveUnits(d time.Duration) uint16 {
 	return uint16(min(units, math.MaxUint16))
 }
 
-// udpSize is the largest UDP payload this client will accept: its EDNS0
-// advertised buffer, or the RFC 1035 512-byte floor when the query carries no
-// OPT record. Clamped to 4096 so an absurd advertisement cannot be used to
-// generate fragmented traffic.
+// udpSize is the largest UDP payload this server will send: the client's
+// EDNS0 advertised buffer, or the RFC 1035 512-byte floor when the query
+// carries no OPT record, capped at 1232 either way (round 62). The old
+// 4096 cap honoured a Windows/console stub's advertisement literally and
+// emitted datagrams that fragment on the mobile-hotspot/CGNAT path the
+// subscriber actually sits on; dropped fragments look like a dead DNS
+// server, and the stub retries the same oversized answer. 1232 is the
+// DNS Flag Day ceiling every public resolver converged on: larger
+// answers truncate with TC=1 and the stub retries over TCP 53, which
+// this node serves.
 func udpSize(r *dns.Msg) int {
 	size := dns.MinMsgSize
 	if opt := r.IsEdns0(); opt != nil {
@@ -542,7 +548,7 @@ func udpSize(r *dns.Msg) int {
 			size = adv
 		}
 	}
-	return min(size, 4096)
+	return min(size, 1232)
 }
 
 // questionName is the queried name for logging, without its trailing dot. A
@@ -1046,6 +1052,18 @@ func (h *Handler) matchForClient(domain string, activeClient *database.Client) (
 	return h.matcher.Match(domain)
 }
 
+// svcTarget is the TargetName of an HTTPS/SVCB record, the
+// name its hints and ECH config actually describe.
+func svcTarget(rr dns.RR) (string, bool) {
+	switch t := rr.(type) {
+	case *dns.HTTPS:
+		return t.Target, true
+	case *dns.SVCB:
+		return t.Target, true
+	}
+	return "", false
+}
+
 // filterBailiwick strips records an upstream answer has no
 // business carrying for this question (round 4): answer records
 // outside the qname/CNAME chain, authority records that are not a
@@ -1083,6 +1101,14 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 		rule string
 	}
 	verdicts := map[string]verdict{}
+	verdictFor := func(name string) verdict {
+		v, ok := verdicts[name]
+		if !ok {
+			v.act, v.rule = h.matchForClient(name, activeClient)
+			verdicts[name] = v
+		}
+		return v
+	}
 	addressAllowed := func(rr dns.RR) bool {
 		switch rr.Header().Rrtype {
 		case dns.TypeA, dns.TypeAAAA, dns.TypeHTTPS, dns.TypeSVCB:
@@ -1090,11 +1116,7 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 			return true
 		}
 		owner := strings.TrimSuffix(norm(rr.Header().Name), ".")
-		v, ok := verdicts[owner]
-		if !ok {
-			v.act, v.rule = h.matchForClient(owner, activeClient)
-			verdicts[owner] = v
-		}
+		v := verdictFor(owner)
 		act, rule := v.act, v.rule
 		if act == matcher.ActionProxy || act == matcher.ActionBlock {
 			return false
@@ -1103,6 +1125,28 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 			rule == matcher.RuleDownloads) &&
 			rr.Header().Rrtype != dns.TypeA {
 			return false
+		}
+		// Round 62: an HTTPS/SVCB record is judged by its
+		// TARGET as well as its owner. A direct qname whose
+		// ServiceMode/AliasMode target is proxied for this
+		// client carried the target's real ipv4hint/ipv6hint
+		// (and ECH config) straight past the relay: the A
+		// path truncated at the CNAME and steered here, the
+		// HTTPS path connected direct and region-blocked.
+		// Dropping the record makes the stub fall back to
+		// the A query, which is the steered path. A "."
+		// target is the owner itself, already judged above.
+		if target, ok := svcTarget(rr); ok && target != "." && target != "" {
+			tv := verdictFor(strings.TrimSuffix(norm(target), "."))
+			if tv.act == matcher.ActionProxy ||
+				tv.act == matcher.ActionBlock {
+				return false
+			}
+			if (matcher.IsForcedDirectRule(tv.rule) ||
+				tv.rule == matcher.RuleDownloads) &&
+				rr.Header().Rrtype != dns.TypeA {
+				return false
+			}
 		}
 		return true
 	}

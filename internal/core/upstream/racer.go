@@ -43,6 +43,31 @@ type UpstreamPool struct {
 	// a refusal. 60s TTL, size-capped, empty results cached.
 	cnameMu    sync.Mutex
 	cnameCache map[string]cnameCacheEntry
+	// ipCache memoises LookupIP for relay targets (round
+	// 62): every relay connection used to re-resolve its
+	// target uncached and uncoalesced, so a store/asset
+	// burst multiplied into twice as many upstream
+	// exchanges and drained the shared attempt budget the
+	// subscriber DNS path needs. TTL-clamped, size-capped,
+	// errors never cached; ipInflight coalesces concurrent
+	// lookups of one host into a single upstream exchange.
+	ipMu       sync.Mutex
+	ipCache    map[string]ipCacheEntry
+	ipInflight map[string]*ipCall
+	// lookupIPFunc is the uncached lookup, replaceable in
+	// tests. Nil means lookupIPUncached.
+	lookupIPFunc func(ctx context.Context, host string) ([]netip.Addr, time.Duration, error)
+}
+
+type ipCacheEntry struct {
+	addrs   []netip.Addr
+	expires time.Time
+}
+
+type ipCall struct {
+	done  chan struct{}
+	addrs []netip.Addr
+	err   error
 }
 
 type cnameCacheEntry struct {
@@ -688,6 +713,15 @@ func (p *UpstreamPool) SetUpstreams(list []string) {
 			delete(p.stats, addr)
 		}
 	}
+	// Answers fetched through the old resolver list must not
+	// outlive it (round 62): a target cached from a removed
+	// upstream would keep steering the relay there.
+	p.cnameMu.Lock()
+	p.cnameCache = nil
+	p.cnameMu.Unlock()
+	p.ipMu.Lock()
+	p.ipCache = nil
+	p.ipMu.Unlock()
 }
 
 // GetUpstreams returns a copy of the active upstream list.
@@ -709,11 +743,23 @@ func (p *UpstreamPool) GetUpstreams() []string {
 // still sends the caller's message as-is — and the caller's message is never
 // mutated either way.
 func (p *UpstreamPool) prepareQuery(req *dns.Msg, ecs net.IP) *dns.Msg {
-	if ecs == nil && !hasECS(req) {
+	// Round 62: never ask an upstream for a datagram above
+	// 1232 bytes, whatever the client advertised. The reply
+	// is truncated to 1232 for the client anyway; a 4096-byte
+	// upstream answer only risks fragmentation on the node
+	// leg and the loss/retry that follows it.
+	oversized := false
+	if opt := req.IsEdns0(); opt != nil && opt.UDPSize() > 1232 {
+		oversized = true
+	}
+	if ecs == nil && !hasECS(req) && !oversized {
 		return req
 	}
 	queryMsg := req.Copy()
 	stripECS(queryMsg)
+	if opt := queryMsg.IsEdns0(); opt != nil && opt.UDPSize() > 1232 {
+		opt.SetUDPSize(1232)
+	}
 	if ecs != nil {
 		p.attachECS(queryMsg, ecs)
 	}
@@ -835,15 +881,70 @@ func (p *UpstreamPool) LookupIP(ctx context.Context, host string) ([]netip.Addr,
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return []netip.Addr{ip.Unmap()}, nil
 	}
+	// Round 62: cache + coalesce. A console store screen or
+	// a Roblox asset burst opens hundreds of relay
+	// connections to a handful of hosts; uncached, each one
+	// fired A+AAAA through the racing pool and the shared
+	// attempt budget ran dry, refusing connections DNS had
+	// already steered to the node.
+	key := strings.ToLower(host)
+	p.ipMu.Lock()
+	if e, ok := p.ipCache[key]; ok && time.Now().Before(e.expires) {
+		addrs := e.addrs
+		p.ipMu.Unlock()
+		return addrs, nil
+	}
+	if p.ipInflight == nil {
+		p.ipInflight = map[string]*ipCall{}
+	}
+	if call, ok := p.ipInflight[key]; ok {
+		p.ipMu.Unlock()
+		select {
+		case <-call.done:
+			return call.addrs, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &ipCall{done: make(chan struct{})}
+	p.ipInflight[key] = call
+	p.ipMu.Unlock()
+
+	lookup := p.lookupIPFunc
+	if lookup == nil {
+		lookup = p.lookupIPUncached
+	}
+	addrs, ttl, err := lookup(ctx, host)
+
+	p.ipMu.Lock()
+	delete(p.ipInflight, key)
+	if err == nil && len(addrs) > 0 {
+		if ttl <= 0 {
+			ttl = 30 * time.Second
+		}
+		ttl = min(max(ttl, 5*time.Second), 120*time.Second)
+		if p.ipCache == nil || len(p.ipCache) >= 4096 {
+			p.ipCache = map[string]ipCacheEntry{}
+		}
+		p.ipCache[key] = ipCacheEntry{addrs: addrs, expires: time.Now().Add(ttl)}
+	}
+	call.addrs, call.err = addrs, err
+	close(call.done)
+	p.ipMu.Unlock()
+	return addrs, err
+}
+
+func (p *UpstreamPool) lookupIPUncached(ctx context.Context, host string) ([]netip.Addr, time.Duration, error) {
 	type result struct {
 		addrs []netip.Addr
+		ttl   time.Duration
 		err   error
 	}
 	results := make(chan result, 2)
 	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
 		go func(qtype uint16) {
-			addrs, err := p.lookupAddrs(ctx, host, qtype)
-			results <- result{addrs, err}
+			addrs, ttl, err := p.lookupAddrs(ctx, host, qtype)
+			results <- result{addrs, ttl, err}
 		}(qtype)
 	}
 	// Round 50: return on the FIRST family that answers.
@@ -851,12 +952,16 @@ func (p *UpstreamPool) LookupIP(ctx context.Context, host string) ([]netip.Addr,
 	// every relay connection by the full pool timeout
 	// even though A had already answered.
 	var out []netip.Addr
+	var outTTL time.Duration
 	var lastErr error
 	seen := map[netip.Addr]bool{}
 	collect := func(r result) {
 		if r.err != nil {
 			lastErr = r.err
 			return
+		}
+		if len(r.addrs) > 0 && r.ttl > 0 && (outTTL == 0 || r.ttl < outTTL) {
+			outTTL = r.ttl
 		}
 		for _, a := range r.addrs {
 			if !seen[a] {
@@ -878,7 +983,7 @@ func (p *UpstreamPool) LookupIP(ctx context.Context, host string) ([]netip.Addr,
 			}
 		}
 		if hasV4 {
-			return out, nil
+			return out, outTTL, nil
 		}
 		// Round 57: AAAA answered first and alone. Returning
 		// immediately (round 50) handed the dialer only IPv6
@@ -896,23 +1001,24 @@ func (p *UpstreamPool) LookupIP(ctx context.Context, host string) ([]netip.Addr,
 			case <-ctx.Done():
 			}
 		}
-		return out, nil
+		return out, outTTL, nil
 	}
 	if len(out) == 0 {
 		if lastErr != nil {
-			return nil, fmt.Errorf("upstream: resolving %s: %w", host, lastErr)
+			return nil, 0, fmt.Errorf("upstream: resolving %s: %w", host, lastErr)
 		}
-		return nil, fmt.Errorf("upstream: %s has no A/AAAA records", host)
+		return nil, 0, fmt.Errorf("upstream: %s has no A/AAAA records", host)
 	}
-	return out, nil
+	return out, outTTL, nil
 }
 
 // lookupAddrs is one A or AAAA question through the pool,
 // following a CNAME-only answer to its target (bounded) the
 // way a stub resolver would: a CDN name that answers
 // CNAME-only to the first question must still resolve.
-func (p *UpstreamPool) lookupAddrs(ctx context.Context, host string, qtype uint16) ([]netip.Addr, error) {
+func (p *UpstreamPool) lookupAddrs(ctx context.Context, host string, qtype uint16) ([]netip.Addr, time.Duration, error) {
 	name := host
+	var minTTL time.Duration
 	for hop := 0; hop < 8; hop++ {
 		msg := new(dns.Msg)
 		msg.SetQuestion(dns.Fqdn(name), qtype)
@@ -920,18 +1026,22 @@ func (p *UpstreamPool) lookupAddrs(ctx context.Context, host string, qtype uint1
 		msg.SetEdns0(1232, false)
 		resp, _, _, err := p.Exchange(msg)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if resp == nil || resp.Rcode != dns.RcodeSuccess {
 			rcode := "no response"
 			if resp != nil {
 				rcode = dns.RcodeToString[resp.Rcode]
 			}
-			return nil, fmt.Errorf("%s %s: %s", name, dns.Type(qtype), rcode)
+			return nil, 0, fmt.Errorf("%s %s: %s", name, dns.Type(qtype), rcode)
 		}
 		var addrs []netip.Addr
 		next := ""
 		for _, rr := range resp.Answer {
+			if ttl := time.Duration(rr.Header().Ttl) * time.Second; ttl > 0 &&
+				(minTTL == 0 || ttl < minTTL) {
+				minTTL = ttl
+			}
 			switch t := rr.(type) {
 			case *dns.A:
 				if a, ok := netip.AddrFromSlice(t.A); ok {
@@ -948,17 +1058,17 @@ func (p *UpstreamPool) lookupAddrs(ctx context.Context, host string, qtype uint1
 			}
 		}
 		if len(addrs) > 0 {
-			return addrs, nil
+			return addrs, minTTL, nil
 		}
 		if next == "" || strings.EqualFold(next, name) {
-			return nil, nil // NODATA for this family
+			return nil, 0, nil // NODATA for this family
 		}
 		name = next
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
-	return nil, fmt.Errorf("upstream: CNAME chain too long for %s", host)
+	return nil, 0, fmt.Errorf("upstream: CNAME chain too long for %s", host)
 }
 
 // LookupCNAMEChain returns the CNAME targets host chains

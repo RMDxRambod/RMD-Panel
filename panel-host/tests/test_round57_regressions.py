@@ -65,8 +65,10 @@ class UpdateLivenessTest(unittest.TestCase):
         now = time.time()
         self.assertFalse(panel._update_run_provably_live(
             "sync", now - 200, now - 150, 120, now=now))
+        # Round 62: download budget is 720s from phase start
+        # (mutex wait + download deadline), not 420s.
         self.assertFalse(panel._update_run_provably_live(
-            "download", now - 500, now - 150, 120, now=now))
+            "download", now - 800, now - 150, 120, now=now))
         self.assertTrue(panel._update_run_provably_live(
             "sync", now - 200, now - 10, 120, now=now))
 

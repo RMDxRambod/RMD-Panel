@@ -261,7 +261,11 @@ class Round47AuditFixes(unittest.TestCase):
             got = panel._download_update_zip(
                 status, opener=opener)
         self.assertEqual(got, payload)
-        self.assertEqual(len(calls), 2)
+        # Round 62: the short HTML lane is retried on the
+        # same candidate first (zero/short-body retry), then
+        # the next candidate succeeds.
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertIn("objects.githubusercontent.com", calls[-1])
 
     def test_theme_var_image_set_stripped(self):
         css = (':root{--x:"https://evil.example/x.png"} '

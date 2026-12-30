@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.13
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.13
+
+- **بازی و سرویس با DNS ساده**: پاسخ‌های UDP بزرگ‌تر از 1232 بایت دیگر روی مسیر هات‌اسپات/CGNAT fragment نمی‌شوند و stub روی TCP 53 ادامه می‌دهد؛ رکورد HTTPS/SVCB با Target پروکسی‌شده و hint واقعی دیگر رله را دور نمی‌زند؛ resolve مقصد رله کش و coalescing گرفت تا burst اتصال‌های استور/بازی بودجهٔ بالادست را خالی نکند.
+- **آپدیت داخل پنل**: بدنهٔ صفر-بایت/کوتاه بدون Content-Length و 403 محدودیت GitHub دیگر با یک تلاش نمی‌میرند و روی لاین پروکسی retry می‌شوند؛ بودجهٔ زنده‌بودن فاز آپدیت از شروع هر فاز حساب می‌شود تا اجرای زنده takeover نشود و بنر قفل برنگردد. همین اصلاح در دانلودر سرور و نود هم آمد.
+- **نماینده و امنیت**: تمدید lifetime دیگر سقف مدت پنل نماینده را دور نمی‌زند؛ URL ذخیره‌شدهٔ وبهوک هنگام تحویل دوباره اعتبارسنجی می‌شود (SSRF بسته شد)؛ ادمین اضافهٔ ربات دیگر ضداسپم را خاموش نمی‌کند؛ `behavior` در استایل inline تم حذف می‌شود.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.13: UDP DNS answers capped at 1232 (no hotspot/CGNAT fragmentation, TC retry over TCP 53); HTTPS/SVCB records judged by Target so real hints cannot bypass the relay; relay destination resolution cached and coalesced. Zero/short chunked update bodies and GitHub 403s retry on the proxy lane in host, server and node downloaders; update phase liveness budgets run from phase start so a live run is not taken over. Lifetime renewals clamp to the reseller panel term; stored webhook URLs are revalidated at delivery; extra bot admins cannot disable antispam; theme inline style drops behavior. The node install command is unchanged.
+
 # RMD PANEL v1.2.12
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

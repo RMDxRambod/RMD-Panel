@@ -22976,7 +22976,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.12"
+PANEL_VERSION = "1.2.13"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23768,13 +23768,34 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 raise _http.IncompleteRead(
                     bytes(), total_size - len(buf))
             payload = bytes(buf)
+            if not payload:
+                # Round 62: a zero-byte 200 with no
+                # Content-Length (chunked/clean-cut lane)
+                # used to return b"" as success for metadata
+                # and die as a terminal sha mismatch for the
+                # zip -- one attempt per candidate, proxy lane
+                # never tried (the live zero-byte failure).
+                # No official update asset is empty: retry it
+                # like any other cut body, proxy lane next.
+                raise _http.IncompleteRead(b"")
             if expected_sha:
                 actual = hashlib.sha256(payload).hexdigest()
                 if actual != expected_sha:
-                    if offset > 0 and attempt < max_attempts:
+                    if attempt < max_attempts and (
+                            offset > 0 or len(payload) < 65536):
+                        # Round 62: a short body with no
+                        # Content-Length (live: 21 bytes) is a
+                        # cut/WAF lane, not proof the release
+                        # is wrong; the real zip is far larger.
+                        # Retry on a fresh connection (proxy
+                        # lane next) instead of failing every
+                        # candidate after a single attempt. A
+                        # full-size mismatch stays terminal.
                         buf.clear()
                         _restarted[0] = True
                         total_size = None
+                        if opener is None:
+                            _proxy_next[0] = True
                         last_exc = _UpdateDownloadError(
                             "sha256 mismatch after resume",
                             received=len(payload), total=total_size,
@@ -23837,6 +23858,14 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 if attempt < max_attempts:
                     continue
             last_exc = exc
+            if opener is None and not buf and \
+                    attempt < max_attempts and \
+                    _is_transient_download_error(exc):
+                # Round 62: a transient HTTP answer (403
+                # secondary rate limit / 5xx on the shared
+                # egress IP) never switched to the ambient
+                # proxy lane; only connect/body failures did.
+                _proxy_next[0] = True
             if not _is_transient_download_error(exc) or \
                     attempt >= max_attempts:
                 break
@@ -25266,6 +25295,10 @@ def _update_run_touch(phase=None, version=None):
         (phase and run.get("phase") != phase) or
         (version and run.get("version") != str(version)))
     if phase:
+        if run.get("phase") != phase:
+            # Round 62: the phase budget runs from the phase
+            # start, not the run start (see below).
+            run["phase_started_wall"] = int(time.time())
         run["phase"] = phase
     if version:
         run["version"] = str(version)
@@ -25336,13 +25369,24 @@ def _pid_alive(pid):
 # downloads + returning lock banner, live). For phases
 # with a known budget, a live pid inside the phase budget
 # is live; mutation phases keep the strict heartbeat rule.
+# Round 62: the budget was 420s measured from the RUN start,
+# but a legitimate run outlives it: prepare's metadata legs
+# alone budget ~225s and the download phase then waits up
+# to 330s for the single-transfer mutex plus its own 300s
+# download deadline. At 420s a live, progressing run was
+# declared dead and taken over -- the parallel-transfer
+# death above, plus the returning lock banner. Budgets now
+# run from each phase's own start and cover each phase's
+# real worst case (prepare metadata legs; download mutex
+# wait + download deadline + margin).
 _UPDATE_PHASE_BUDGET_SECONDS = {
-    "prepare": 420, "download": 420,
+    "prepare": 360, "download": 720,
 }
 
 
 def _update_run_provably_live(phase, started_wall,
-                              progress_wall, stale, now=None):
+                              progress_wall, stale, now=None,
+                              phase_started_wall=None):
     now = time.time() if now is None else now
     try:
         progress = float(progress_wall or 0)
@@ -25354,7 +25398,7 @@ def _update_run_provably_live(phase, started_wall,
     if not budget:
         return False
     try:
-        started = float(started_wall or 0)
+        started = float(phase_started_wall or started_wall or 0)
     except (TypeError, ValueError):
         started = 0
     return bool(started) and 0 <= now - started <= budget
@@ -25375,7 +25419,9 @@ def _live_update_run_record(app):
         app, "update_lock_stale_seconds", 120, 5, 3600)
     if not _update_run_provably_live(
             record.get("phase"), record.get("started_wall"),
-            record.get("progress_wall"), stale):
+            record.get("progress_wall"), stale,
+            phase_started_wall=record.get(
+                "phase_started_wall")):
         return None
     if not _pid_alive(record.get("pid")):
         return None
@@ -25409,6 +25455,7 @@ def _write_update_run_record_locked(run, force=False):
         "phase": run.get("phase"),
         "version": run.get("version") or "",
         "started_wall": run.get("started_wall"),
+        "phase_started_wall": run.get("phase_started_wall"),
         "progress_wall": run.get("progress_wall"),
         "pid": os.getpid(), "app_id": run.get("_app_id"),
     }
@@ -26060,7 +26107,9 @@ def _update_operation_info(app):
                 run.get("progress_wall"),
                 _update_cfg_seconds(
                     app, "update_lock_stale_seconds",
-                    120, 5, 3600)):
+                    120, 5, 3600),
+                phase_started_wall=run.get(
+                    "phase_started_wall")):
         info.update({
             "action": str(run.get("action") or
                           info.get("action") or "update"),
@@ -27719,7 +27768,9 @@ def _claim_update_run(app, action):
                 # prepare/download is not wedged.
                 wedged = not _update_run_provably_live(
                     run.get("phase"), run.get("started_wall"),
-                    run.get("progress_wall"), stale)
+                    run.get("progress_wall"), stale,
+                    phase_started_wall=run.get(
+                        "phase_started_wall"))
             else:
                 # Legacy flag shape (no run record): the old
                 # lock-lease evidence is all there is.
@@ -27766,6 +27817,7 @@ def _claim_update_run(app, action):
                     "version": "",
                     "started_mono": now_mono,
                     "started_wall": int(time.time()),
+                    "phase_started_wall": int(time.time()),
                     "progress_mono": now_mono,
                     "progress_wall": int(time.time()),
                     "_path": run_path,
@@ -36804,7 +36856,11 @@ def _clean_theme_css(css, inline=False):
     tokens = _css_tokens(css or "")
     out = []
     i = 0
-    prev_sig = ""  # previous significant raw token
+    # Round 62: in a style="" attribute the FIRST declaration
+    # has no preceding '{'/';', so behavior/-moz-binding as
+    # the first inline declaration survived. Seed prev_sig
+    # as if a declaration just ended.
+    prev_sig = ";" if inline else ""
     while i < len(tokens):
         kind, raw, value = tokens[i]
         low = value.lower()

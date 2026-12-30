@@ -9877,6 +9877,11 @@ class DnsSalesBot:
                 "payg_fixed", "payg_user", "payg_min",
                 "panel_min_balance", "panel_cap", "trial_days",
                 "panel_trial_days", "panel_trial_max_users",
+                # Round 62: abuse controls are owner settings
+                # too -- an extra admin could set
+                # pending_limit=0 (unlimited unpaid orders)
+                # or antispam_max=0 (spam gate off).
+                "pending_limit", "antispam_max", "cap_alert",
                 # Round 58: adding a forced-join channel is
                 # destination-changing (buyer funnel), like
                 # join delete/test already primary-only.
@@ -10934,7 +10939,19 @@ class DnsSalesBot:
                     "offer_price", "offer_stock",
                     "user_extend_days", "report_group",
                     "donate_url", "join_add", "dept_add",
-                    "edu_add"}
+                    "edu_add",
+                    # Round 62: typed-step parity with the
+                    # callback gate -- abuse controls, plus
+                    # wizard steps whose entry callback is
+                    # primary-only (a session opened before
+                    # demotion to extra admin must not finish
+                    # minting a plan/discount/broadcast).
+                    "pending_limit", "antispam_max",
+                    "cap_alert", "trial_days",
+                    "discount_days", "offer_new_title",
+                    "offer_new_price", "offer_new_months",
+                    "offer_new_max_users", "sched_text",
+                    "sched_hours", "edu_body"}
                 or field.startswith("panel_")):
             self.clear_session(conn, user_id)
             conn.commit()

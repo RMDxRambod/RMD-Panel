@@ -781,13 +781,20 @@ func (c *Checker) get(ctx context.Context, u string, limit int64) ([]byte, error
 				lastErr = fmt.Errorf(
 					"update: %s answered %s", u, resp.Status)
 				if resp.StatusCode == http.StatusTooManyRequests ||
-					resp.StatusCode == http.StatusServiceUnavailable {
+					resp.StatusCode == http.StatusServiceUnavailable ||
+					resp.StatusCode == http.StatusForbidden {
 					retryAfter = parseDownloadRetryAfter(
 						resp.Header.Get("Retry-After"),
 						time.Now())
 				}
+				// Round 62: GitHub's secondary rate limit
+				// answers 403 (the host panel already treats
+				// it as transient); it was deterministic
+				// here, so one rate-limited answer failed
+				// the whole server update with no retry.
 				if resp.StatusCode != http.StatusRequestTimeout &&
 					resp.StatusCode != http.StatusTooManyRequests &&
+					resp.StatusCode != http.StatusForbidden &&
 					resp.StatusCode < 500 {
 					// Deterministic answer: no retry.
 					attempt = downloadAttempts
@@ -798,6 +805,15 @@ func (c *Checker) get(ctx context.Context, u string, limit int64) ([]byte, error
 			b, rerr := readDownloadBody(resp.Body, remain, attemptCancel)
 			buf = append(buf, b...)
 			lastErr = rerr
+			if lastErr == nil && len(buf) == 0 {
+				// Round 62: a zero-byte 200 with no
+				// Content-Length (chunked/clean-cut lane)
+				// returned empty success and died later as
+				// a terminal checksum mismatch after one
+				// attempt. No release asset is empty.
+				lastErr = errors.New(
+					"update: download returned zero bytes")
+			}
 		}()
 		attemptCancel()
 		if lastErr == nil {

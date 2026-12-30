@@ -325,13 +325,13 @@ func TestARateLimitedUDPQueryPutsNothingOnTheWire(t *testing.T) {
 	}
 }
 
-// guards_test.go pins udpSize's 4096-byte ceiling as arithmetic, but no test drives a
+// guards_test.go pins udpSize's 1232-byte ceiling as arithmetic, but no test drives a
 // reply larger than that through serve() with an advertisement above it — so deleting the
-// min(size, 4096) would break nothing in the suite while letting a client ask to be sent
+// min(size, 1232) would break nothing in the suite while letting a client ask to be sent
 // 65 535 bytes for a 47-byte query. The ceiling is not about the client's buffer, which it
 // is entitled to state; it is about what one forged query is allowed to cost a third
 // party, and about staying inside an ordinary path MTU instead of being fragmented.
-func TestAUDPReplyIsCappedAt4096HoweverMuchTheClientAdvertises(t *testing.T) {
+func TestAUDPReplyIsCappedAt1232HoweverMuchTheClientAdvertises(t *testing.T) {
 	h, c, _ := newGuardHandler(t)
 
 	const name = "flood.internal.test."
@@ -381,7 +381,7 @@ func TestAUDPReplyIsCappedAt4096HoweverMuchTheClientAdvertises(t *testing.T) {
 	if w.msg == nil {
 		t.Fatal("nothing was written")
 	}
-	if out := wireLen(t, w.msg); out > 4096 {
+	if out := wireLen(t, w.msg); out > 1232 {
 		t.Errorf("wrote %d bytes to a client that advertised 65535 — a factor of %.0f on a %d-byte "+
 			"query, and a datagram that fragments on any ordinary path", out,
 			float64(out)/float64(wireLen(t, req)), wireLen(t, req))
