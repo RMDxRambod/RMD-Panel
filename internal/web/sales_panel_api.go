@@ -1126,33 +1126,33 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 				subIDs = append(subIDs, sub.PanelClientID)
 			}
 			// Round 52: reseller-scope bulk renewal settles billing
-		// first and never extends a user past the panel term;
-		// an already-ended term refuses instead of minting
-		// dead-but-extended users (host parity).
-		var bulkCapAt int64
-		if ws.salesScope != "" {
-			now := time.Now().Unix()
-			if err := ws.settleResellerBilling(ws.salesScope, now); err != nil {
-				return nil, err
+			// first and never extends a user past the panel term;
+			// an already-ended term refuses instead of minting
+			// dead-but-extended users (host parity).
+			var bulkCapAt int64
+			if ws.salesScope != "" {
+				now := time.Now().Unix()
+				if err := ws.settleResellerBilling(ws.salesScope, now); err != nil {
+					return nil, err
+				}
+				if reseller, err := ws.db.GetReseller(ws.salesScope); err == nil && reseller != nil {
+					bulkCapAt = ws.resellerClientExpiryCap(reseller, now)
+				}
+				if bulkCapAt > 0 && bulkCapAt <= now {
+					return nil, panelErr(http.StatusBadRequest,
+						"مدت پنل شما تمام شده است؛ برای تمدید کاربر اول پنل را تمدید کنید")
+				}
 			}
-			if reseller, err := ws.db.GetReseller(ws.salesScope); err == nil && reseller != nil {
-				bulkCapAt = ws.resellerClientExpiryCap(reseller, now)
-			}
-			if bulkCapAt > 0 && bulkCapAt <= now {
-				return nil, panelErr(http.StatusBadRequest,
-					"مدت پنل شما تمام شده است؛ برای تمدید کاربر اول پنل را تمدید کنید")
-			}
-		}
-		bulkSum := sha256.Sum256([]byte(in.IdempotencyKey))
+			bulkSum := sha256.Sum256([]byte(in.IdempotencyKey))
 			bulkID := hex.EncodeToString(bulkSum[:8])
 			for start := 0; start < len(subIDs); start += bulkPersistBatch {
 				chunk := subIDs[start:min(start+bulkPersistBatch, len(subIDs))]
 				var renewed []*database.Client
-			if bulkCapAt > 0 {
-				renewed, _ = ws.clients.RenewClientsBulkOnceCapped(chunk, in.Days, in.IdempotencyKey, bulkCapAt)
-			} else {
-				renewed, _ = ws.clients.RenewClientsBulkOnce(chunk, in.Days, in.IdempotencyKey)
-			}
+				if bulkCapAt > 0 {
+					renewed, _ = ws.clients.RenewClientsBulkOnceCapped(chunk, in.Days, in.IdempotencyKey, bulkCapAt)
+				} else {
+					renewed, _ = ws.clients.RenewClientsBulkOnce(chunk, in.Days, in.IdempotencyKey)
+				}
 				run.Extended += len(renewed)
 				for _, id := range chunk {
 					run.DoneSubs = append(run.DoneSubs, id)
