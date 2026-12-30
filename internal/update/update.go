@@ -218,7 +218,9 @@ func New(repo, current string) (*Checker, error) {
 				// disables HTTP/2 in Go; metadata (h2)
 				// worked while downloads (h1) stalled.
 				ForceAttemptHTTP2: true,
-				Proxy:             nil,
+				// Round 60: proxy-only egress hosts: metadata used
+				// ProxyFromEnvironment but downloads bypassed it.
+				Proxy: http.ProxyFromEnvironment,
 				DialContext: (&net.Dialer{
 					Timeout: downloadDialTimeout,
 				}).DialContext,
@@ -539,7 +541,24 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 	}
 	script := filepath.Join(dir, "install-rmd-panel.sh")
 	op.Touch(PhaseDownloading)
-	if err := c.fetchVerified(ctx, tag, script); err != nil {
+	// Round 60: two downloads can outlive the 5m stale guard;
+	// heartbeat the operation while fetching.
+	stopTouch := make(chan struct{})
+	go func() {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopTouch:
+				return
+			case <-t.C:
+				op.Touch(PhaseDownloading)
+			}
+		}
+	}()
+	err = c.fetchVerified(ctx, tag, script)
+	close(stopTouch)
+	if err != nil {
 		_ = os.RemoveAll(dir)
 		return fail(err)
 	}

@@ -384,11 +384,6 @@ func (ws *WebServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	// growing the tracker map without bound.
 	clientIP := netutil.ClientIP(r)
 
-	if ws.loginLimiter != nil && ws.loginLimiter.IsBlocked(clientIP) {
-		httpx.WriteJSONError(w, http.StatusTooManyRequests, "Too many failed login attempts. This address is locked for 10 minutes (the operator can unlock it sooner: Settings → Login Lockouts).")
-		return
-	}
-
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req struct {
 		Username string `json:"username"`
@@ -400,6 +395,11 @@ func (ws *WebServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request format or payload too large")
+		return
+	}
+	loginKey := "admin\x00" + clientIP + "\x00" + strings.ToLower(strings.TrimSpace(req.Username))
+	if ws.loginLimiter != nil && ws.loginLimiter.IsBlocked(loginKey) {
+		httpx.WriteJSONError(w, http.StatusTooManyRequests, "Too many failed login attempts. This address is locked for 10 minutes (the operator can unlock it sooner: Settings → Login Lockouts).")
 		return
 	}
 
@@ -499,7 +499,7 @@ func (ws *WebServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 
 	if !ok {
 		if ws.loginLimiter != nil {
-			ws.loginLimiter.RecordFailure(clientIP)
+			ws.loginLimiter.RecordFailure(loginKey)
 		}
 		if twofactorRequired {
 			w.Header().Set("Content-Type", "application/json")
@@ -515,7 +515,7 @@ func (ws *WebServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if ws.loginLimiter != nil {
-		ws.loginLimiter.RecordSuccess(clientIP)
+		ws.loginLimiter.RecordSuccess(loginKey)
 	}
 
 	// Mint a real server-side session token (wpdns_session_...) that the

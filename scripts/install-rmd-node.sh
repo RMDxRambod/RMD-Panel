@@ -91,7 +91,7 @@ RELEASE_TAG=""
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
 RELEASE_SHA256_AMD64="d821254b622d7a2894d4cd87f697f0e677164b092de1b5740b07e86148b0eb40"
 RELEASE_SHA256_ARM64="f14f9bb0e29fc892058249f5e8fb02b00cd1a433262240175bd86244f23ff43a"
-INSTALLER_VERSION="1.2.9"
+INSTALLER_VERSION="1.2.10"
 
 # ریشهٔ فایل‌سیستم: در حالت عادی خالی است. فقط برای تست با fake root مقدار
 # می‌گیرد تا همهٔ مسیرها زیر یک پوشهٔ موقت بروند و هیچ مسیر واقعی لمس نشود.
@@ -2565,7 +2565,7 @@ fetch_binary() {
         # Round 47: resume (-C -) across retries/attempts so
         # a cut GitHub connection continues from disk bytes;
         # the pinned checksum still decides acceptance.
-        if ! curl -fL -C - --retry 3 --retry-max-time "${dl_budget}" \
+        if ! curl -fL -C - --proto '=https' --proto-redir '=https' --retry 5 --retry-connrefused --retry-max-time "${dl_budget}" \
                 --connect-timeout 15 --max-time "${dl_budget}" \
                 --max-filesize 268435456 \
                 --speed-limit 1024 --speed-time 60 \
@@ -5489,8 +5489,9 @@ EOF_REINSTALL_DISK
             FW_OUTCOME="opened"
             ok "فایروال نود باز شد: فقط ورودی ${FW_RULES}."
         else
-            FW_OUTCOME="opened"
-            ok "فایروال نود بررسی و باز شد (پورت‌های فعال همین نود؛ جزئیات در پنل: نودها ← عملیات)."
+            # Round 60: no fresh status = claim nothing.
+            FW_OUTCOME="unknown"
+            warn "وضعیت تازهٔ فایروال نود ثبت نشد؛ بازبودن پورت‌ها از این نصب تأیید نمی‌شود (جزئیات در پنل: نودها ← عملیات)."
         fi
     fi
     local should_start=0
@@ -7703,11 +7704,11 @@ install_rmd_cli() {
     [ -n "${tmp}" ] || return 1
     sums="$(mktemp "${dest_dir}/.rmd-sums.XXXXXX" 2>/dev/null || true)"
     if [ -n "${sums}" ] \
-        && curl -fsSL --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto '=https' "${base}/SHA256SUMS.txt" -o "${sums}" 2>/dev/null; then
+        && curl -fsSL --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto '=https' --proto-redir '=https' "${base}/SHA256SUMS.txt" -o "${sums}" 2>/dev/null; then
         want="$(awk '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == "rmd.sh") print $1 }' "${sums}")"
     fi
     [ -n "${sums}" ] && rm -f "${sums}"
-    if curl -fsSL --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto '=https' "${base}/rmd.sh" -o "${tmp}" 2>/dev/null \
+    if curl -fsSL --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto '=https' --proto-redir '=https' "${base}/rmd.sh" -o "${tmp}" 2>/dev/null \
         && [ -s "${tmp}" ] && bash -n "${tmp}" 2>/dev/null \
         && [ "${#want}" -eq 64 ] \
         && got="$(sha256sum "${tmp}" | awk '{print $1}')" \

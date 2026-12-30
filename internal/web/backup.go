@@ -150,6 +150,11 @@ func (ws *WebServer) handleBackupRestore(w http.ResponseWriter, r *http.Request)
 		httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Round 60: restore can replace credentials/roles; every
+	// pre-restore session must die, restart_required or not.
+	if ws.sessions != nil {
+		ws.sessions.DeleteAll()
+	}
 	if ws.clients != nil {
 		ws.clients.Reload()
 	}
@@ -232,6 +237,11 @@ func (ws *WebServer) handleBackupSnapshotRestore(w http.ResponseWriter, r *http.
 	if err != nil {
 		httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	// Round 60: restore can replace credentials/roles; every
+	// pre-restore session must die, restart_required or not.
+	if ws.sessions != nil {
+		ws.sessions.DeleteAll()
 	}
 	if ws.clients != nil {
 		ws.clients.Reload()

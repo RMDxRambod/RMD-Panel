@@ -18603,7 +18603,8 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             except RuntimeError:
                 conn.execute(
                     "UPDATE sales_tickets SET status='open',"
-                    "answered_at=NULL,answered_by='' WHERE id=? "
+                    "answered_at=NULL,answered_by='',"
+                    "reply_text='' WHERE id=? "
                     "AND scope=? AND status='answered'",
                     (ticket_id, scope))
                 conn.commit()

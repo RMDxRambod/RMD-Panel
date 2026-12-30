@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/html"
@@ -69,6 +70,9 @@ type themesState struct {
 }
 
 const themesSettingKey = "sub_themes"
+
+// Round 60: load-modify-save of the whole themes record raced.
+var themesMu sync.Mutex
 
 func (ws *WebServer) loadThemes() themesState {
 	st, _ := ws.loadThemesErr()
@@ -447,6 +451,8 @@ func (ws *WebServer) resellerThemeCSS(reseller *database.Reseller) string {
 }
 
 func (ws *WebServer) handleThemes(w http.ResponseWriter, r *http.Request) {
+	themesMu.Lock()
+	defer themesMu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
@@ -752,6 +758,8 @@ func (ws *WebServer) resellerThemesView(reseller *database.Reseller) (map[string
 }
 
 func (ws *WebServer) handleResellerThemes(w http.ResponseWriter, r *http.Request, reseller *database.Reseller) {
+	themesMu.Lock()
+	defer themesMu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:

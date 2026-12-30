@@ -1682,16 +1682,17 @@ func (ws *WebServer) handleResellerLogin(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	clientIP := netutil.ClientIP(r)
-	if ws.loginLimiter != nil && ws.loginLimiter.IsBlocked(clientIP) {
-		httpx.WriteJSONError(w, http.StatusTooManyRequests, "Too many failed login attempts")
-		return
-	}
 	var in struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
 		httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	loginKey := "reseller\x00" + clientIP + "\x00" + strings.ToLower(strings.TrimSpace(in.Username))
+	if ws.loginLimiter != nil && ws.loginLimiter.IsBlocked(loginKey) {
+		httpx.WriteJSONError(w, http.StatusTooManyRequests, "Too many failed login attempts")
 		return
 	}
 	reseller, err := ws.db.GetResellerByUsername(strings.TrimSpace(in.Username))
@@ -1708,13 +1709,13 @@ func (ws *WebServer) handleResellerLogin(w http.ResponseWriter, r *http.Request)
 	release()
 	if err != nil || !ok || !reseller.Enabled {
 		if ws.loginLimiter != nil {
-			ws.loginLimiter.RecordFailure(clientIP)
+			ws.loginLimiter.RecordFailure(loginKey)
 		}
 		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 	if ws.loginLimiter != nil {
-		ws.loginLimiter.RecordSuccess(clientIP)
+		ws.loginLimiter.RecordSuccess(loginKey)
 	}
 	if ws.sessions == nil {
 		httpx.WriteJSONError(w, http.StatusInternalServerError, "sessions unavailable")

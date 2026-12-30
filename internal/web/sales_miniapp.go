@@ -566,6 +566,47 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 				delete(rt.state.MiniAppSessions, k)
 			}
 		}
+		// Round 60: cap sessions per buyer and globally (oldest
+		// first) so repeated exchanges cannot bloat state.
+		for {
+			mine, oldestKey, oldestExp := 0, "", int64(0)
+			for k, sess := range rt.state.MiniAppSessions {
+				if sess.UserID == user.ID {
+					mine++
+					if oldestKey == "" || sess.ExpiresAt < oldestExp {
+						oldestKey, oldestExp = k, sess.ExpiresAt
+					}
+				}
+			}
+			if mine < 4 || oldestKey == "" {
+				break
+			}
+			delete(rt.state.MiniAppSessions, oldestKey)
+		}
+		for len(rt.state.MiniAppSessions) >= 4096 {
+			oldestKey, oldestExp := "", int64(0)
+			for k, sess := range rt.state.MiniAppSessions {
+				if oldestKey == "" || sess.ExpiresAt < oldestExp {
+					oldestKey, oldestExp = k, sess.ExpiresAt
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(rt.state.MiniAppSessions, oldestKey)
+		}
+		for len(rt.state.MiniAppInitSeen) >= 8192 {
+			oldestKey, oldestExp := "", int64(0)
+			for k, exp := range rt.state.MiniAppInitSeen {
+				if oldestKey == "" || exp < oldestExp {
+					oldestKey, oldestExp = k, exp
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(rt.state.MiniAppInitSeen, oldestKey)
+		}
 		rt.state.MiniAppInitSeen[initKey] = now.Unix() +
 			int64((miniAppInitDataMaxAge+miniAppInitDataFutureSkew)/time.Second)
 		issuedSession = sbRandomHex(24)

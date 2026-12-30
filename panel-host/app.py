@@ -12415,7 +12415,9 @@ def _ber_read(data, pos):
 
 def _ldap_recv(sock):
     """One LDAPMessage: (message_id, op_tag, op_content_bytes)."""
-    buf = b""
+    # Round 60: keep bytes past the first message (entry+done in
+    # one segment) for the next call instead of dropping them.
+    buf = getattr(sock, "_rmd_ldap_buf", b"")
     while True:
         if len(buf) >= 2:
             try:
@@ -12426,6 +12428,10 @@ def _ldap_recv(sock):
                     msg_id = int.from_bytes(body[s1:e1], "big",
                                             signed=True)
                     op_tag, s2, e2, _n2 = _ber_read(body, nxt)
+                    try:
+                        sock._rmd_ldap_buf = buf[end:]
+                    except Exception:
+                        pass
                     return msg_id, op_tag, body[s2:e2]
             except ValueError:
                 pass
@@ -22970,7 +22976,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.9"
+PANEL_VERSION = "1.2.10"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23232,7 +23238,13 @@ def _update_urlopen(req, timeout=10, read_timeout=None):
         proxy_opener = urllib.request.build_opener(
             urllib.request.ProxyHandler(proxies),
             _UpdateRedirectHandler())
-        return proxy_opener.open(req, timeout=timeout)
+        # Round 60: proxy leg must keep the body/header read
+        # timeout, not die at the short connect budget (zero
+        # bytes on proxy-only hosts while curl succeeds).
+        return proxy_opener.open(
+            req, timeout=max(
+                float(timeout),
+                float(read_timeout or 0)))
 
 
 def _update_opener(opener=None, timeout=6):
@@ -30976,7 +30988,8 @@ def parse_reseller_form(app, req, conn, existing=None):
     }, None
 
 
-def _sync_reseller_bot(app, conn, reseller_id, previous_token=""):
+def _sync_reseller_bot(app, conn, reseller_id, previous_token="",
+                       commit_first=True):
     try:
         import dns_sales
         fresh = get_reseller(conn, reseller_id)
@@ -30988,7 +31001,8 @@ def _sync_reseller_bot(app, conn, reseller_id, previous_token=""):
             # Every caller is at a complete-write point here and
             # commits again after; sync's own writes stay for
             # that commit.
-            conn.commit()
+            if commit_first:
+                conn.commit()
             dns_sales.sync_reseller_webhook(
                 app, conn, fresh, previous_token=previous_token)
     except Exception:
@@ -31033,7 +31047,8 @@ def _settle_gateway_billing(conn, gateway_id, now):
         "AND u.reseller_id<>''", (gateway_id,)).fetchall(), now)
 
 
-def _save_reseller(app, conn, values, existing=None):
+def _save_reseller(app, conn, values, existing=None,
+                   sync_commit_first=True):
     now = app.now()
     mode = values.get("billing_mode") or ""
     if existing is None:
@@ -31255,8 +31270,10 @@ def _save_reseller(app, conn, values, existing=None):
         prev = ""
         if existing is not None and existing["bot_token_enc"]:
             prev = decrypt_secret(app, existing["bot_token_enc"]) or ""
-        _sync_reseller_bot(app, conn, reseller_id,
-                           prev if prev != values["bot_token"] else "")
+        _sync_reseller_bot(
+            app, conn, reseller_id,
+            prev if prev != values["bot_token"] else "",
+            commit_first=sync_commit_first)
     return reseller_id
 
 
@@ -47225,6 +47242,13 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
         gateway_id = node["gateway_id"] if node else ""
         action, sub = match.group(2), match.group(3)
         if action == "renew":
+            # Round 60: honour Idempotency-Key like wallet ops.
+            _idem_begin(conn)
+            _replay, _idem_key = _idem_replay(
+                conn, identity, req, rest, data)
+            if _replay is not None:
+                conn.rollback()
+                return _replay
             def _renew_int(value):
                 if isinstance(value, bool):
                     return None
@@ -47243,6 +47267,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             months = _renew_int(raw_months)
             if (raw_days is not None and days is None) or \
                     (raw_months is not None and months is None):
+                conn.rollback()
                 return _rest_fail(req, 400, "bad_request",
                                   "days/months must be numbers")
             if days is None and months is None:
@@ -47258,6 +47283,7 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                     (not days and not months) or \
                     months > 120 or days > 3650 or \
                     months * 31 + days > 3650:
+                conn.rollback()
                 return _rest_fail(
                     req, 400, "bad_request",
                     "days/months must be positive and total at "
@@ -47298,11 +47324,15 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             emit_webhook_event(conn, "client.renewed", {
                 "client": _rest_client_json(conn, fresh, now)},
                 now=now)
-            conn.commit()
             kick_webhook_delivery(app)
             client = _rest_client_json(
                 conn, fresh, now, app, identity)
-            return _rest_ok(req, 200, dict(client, client=client))
+            _obj = {"ok": True,
+                    "data": dict(client, client=client)}
+            _idem_store(conn, identity, req, rest, data,
+                        _idem_key, 200, _obj, now)
+            conn.commit()
+            return json_respond(req, 200, _obj)
         if action == "toggle":
             enabled = _rest_bool(data.get("enabled"))
             if enabled is None:
@@ -47600,7 +47630,12 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                     conn.rollback()
                     return _replay
             try:
-                _save_reseller(app, conn, values, existing=reseller)
+                # Round 60: with an Idempotency-Key the sync must
+                # not commit (and release the write lock) before
+                # the idempotency record is stored.
+                _save_reseller(
+                    app, conn, values, existing=reseller,
+                    sync_commit_first=not _idem_key)
             except sqlite3.IntegrityError:
                 conn.rollback()
                 return _rest_fail(req, 409, "conflict",
@@ -47841,7 +47876,8 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             except Exception:
                 conn.execute(
                     "UPDATE sales_tickets SET status='open',"
-                    "answered_at=NULL,answered_by='' WHERE id=? "
+                    "answered_at=NULL,answered_by='',"
+                    "reply_text='' WHERE id=? "
                     "AND status='answered'", (ticket["id"],))
                 conn.commit()
                 return _rest_fail(req, 502, "delivery_failed",

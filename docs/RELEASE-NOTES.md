@@ -1,3 +1,17 @@
+# RMD PANEL v1.2.10
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.10
+
+- **آپدیت و دانلود**: مسیر پروکسی دانلود آپدیت پنل هاست مهلت خواندن بدنه را از دست نمی‌دهد (نامزد صفر بایت روی هاست پروکسی‌محور)؛ دانلود آپدیت پنل سرور از پروکسی محیطی استفاده می‌کند و قفل آپدیت وسط دانلود طولانی کهنه نمی‌شود؛ نصاب‌ها روی connection-refused ریترای می‌کنند و ریدایرکت فقط HTTPS است؛ خلاصهٔ نصب نود بدون وضعیت تازهٔ فایروال ادعای «باز شد» نمی‌کند.
+- **امنیت ورود و نشست**: قفل حدس رمز بر اساس سطح و حساب جدا شد تا ورود موفق نماینده شکست‌های مدیر را پاک نکند؛ بازیابی بکاپ همهٔ نشست‌ها را باطل می‌کند؛ لوگوی ذخیره‌شده هنگام سرو از روی بایت‌ها اعتبارسنجی می‌شود و Content-Type ذخیره‌شده (مثلاً از بکاپ دست‌کاری‌شده) اعتماد نمی‌شود.
+- **DoH و نود**: کش لینک شخصی DoH با ابطال هم‌زمان سکرت باطل‌شده را زنده نمی‌کند؛ آدرس دوم پنل داخلی شنوندهٔ DoT/DoH هم می‌گیرد. آماده‌بودن بیرونی DoH/DoT همچنان فقط با probe واقعی اعلام می‌شود و موفقیت دروغین ساخته نمی‌شود.
+- **پول و پشتیبانی**: تمدید مشتری در API هاست Idempotency-Key را رعایت می‌کند و commit پنهان sync ربات دیگر قفل تمدید دستی نماینده را پیش از ثبت idempotency آزاد نمی‌کند؛ پاسخ تیکتِ ارسال‌نشده دیگر در مینی‌اپ خریدار دیده نمی‌شود؛ پیام‌های LDAP هم‌segment گم نمی‌شوند؛ سقف نشست مینی‌اپ و قفل ایمپورت تم جلوی بادکردن state و گم‌شدن تم را می‌گیرد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.10: host update downloads through the ambient proxy keep the body read timeout (zero-byte candidate on proxy-only hosts); the Go panel update download honours the environment proxy and heartbeats its operation lock through long downloads; installers retry connection-refused and pin redirects to HTTPS; the node installer no longer claims the firewall opened without fresh status; login lockout is scoped per surface+account so a reseller success cannot clear admin failures; backup restore revokes all sessions; the stored subscription logo is re-validated from its bytes at serve time instead of trusting stored Content-Type; personal DoH link cache cannot resurrect an invalidated secret; the internal panel's second address gets DoT/DoH listeners too (external readiness still only from a real probe, never faked); host API client renewal honours Idempotency-Key and the reseller-bot sync no longer commits away the manual-renewal idempotency lock; undelivered ticket replies no longer show in the buyer mini-app; coalesced LDAP messages are not dropped; mini-app sessions are capped and theme import/delete is serialised. The node install command is unchanged.
+
 # RMD PANEL v1.2.9
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

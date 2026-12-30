@@ -45,6 +45,8 @@ type deviceLinks struct {
 	mu     sync.Mutex
 	binder DeviceBinder
 	seen   map[string]deviceEntry
+	gen    map[string]uint64
+	allGen uint64
 }
 
 // SetDeviceBinder enables personal DoH links. Without it /dns-query/<token>/<secret> answers 404.
@@ -52,6 +54,7 @@ func (h *DoHHandler) SetDeviceBinder(b DeviceBinder) {
 	h.devices.mu.Lock()
 	h.devices.binder = b
 	h.devices.seen = make(map[string]deviceEntry)
+	h.devices.allGen++
 	h.devices.mu.Unlock()
 }
 
@@ -66,9 +69,14 @@ func (h *DoHHandler) InvalidateDeviceLink(token string) {
 	defer h.devices.mu.Unlock()
 	if token == "" {
 		h.devices.seen = make(map[string]deviceEntry)
+		h.devices.allGen++
 		return
 	}
 	delete(h.devices.seen, token)
+	if h.devices.gen == nil {
+		h.devices.gen = make(map[string]uint64)
+	}
+	h.devices.gen[token]++
 }
 
 // splitDevicePath extracts token and secret from /dns-query/<token>/<secret>.
@@ -99,6 +107,7 @@ func (d *deviceLinks) bind(token, secret, ip string) int {
 		d.mu.Unlock()
 		return 0
 	}
+	gen, allGen := d.gen[token], d.allGen
 	d.mu.Unlock()
 
 	if err := binder(token, secret, ip); err != nil {
@@ -109,13 +118,20 @@ func (d *deviceLinks) bind(token, secret, ip string) int {
 		// Probing stays bounded by the per-source rate limiter
 		// in ServeHTTP.
 		d.mu.Lock()
-		delete(d.seen, token)
+		if d.gen[token] == gen && d.allGen == allGen {
+			delete(d.seen, token)
+		}
 		d.mu.Unlock()
 		// One answer for unknown link, wrong secret, suspended, expired, out of
 		// quota and address-in-use: the caller learns nothing about which.
 		return http.StatusForbidden
 	}
 	d.mu.Lock()
+	if d.gen[token] != gen || d.allGen != allGen {
+		// Invalidated while binder ran: do not resurrect.
+		d.mu.Unlock()
+		return http.StatusForbidden
+	}
 	if len(d.seen) >= maxDeviceCache {
 		d.seen = make(map[string]deviceEntry)
 	}

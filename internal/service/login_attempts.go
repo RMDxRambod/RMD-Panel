@@ -63,6 +63,13 @@ func NewLoginAttemptTracker() *LoginAttemptTracker {
 // normally controls a whole /64, so per-address keys let them rotate addresses
 // past the lockout. Unparseable input is kept as-is.
 func lockoutKey(ip string) string {
+	// Round 60: composite keys scope\x00ip\x00username keep a
+	// successful low-privilege login from clearing another
+	// account's failures; fold only the address part.
+	if parts := strings.Split(ip, "\x00"); len(parts) == 3 {
+		parts[1] = lockoutKey(parts[1])
+		return strings.Join(parts, "\x00")
+	}
 	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
 	if err != nil {
 		return ip
@@ -152,6 +159,13 @@ func (t *LoginAttemptTracker) Reset(ip string) bool {
 	defer t.mu.Unlock()
 	_, existed := t.attempts[ip]
 	delete(t.attempts, ip)
+	// Operator unlock by address clears every scoped key for it.
+	for k := range t.attempts {
+		if parts := strings.Split(k, "\x00"); len(parts) == 3 && parts[1] == ip {
+			delete(t.attempts, k)
+			existed = true
+		}
+	}
 	return existed
 }
 

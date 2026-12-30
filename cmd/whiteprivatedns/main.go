@@ -955,6 +955,8 @@ func main() {
 		bind := serverSettings.BindHost
 		if bind != "" && bind != "0.0.0.0" && bind != "::" && bind != sec {
 			dnsServer.SetExtraBindHosts(sec)
+			// Round 60: second address also needs DoT/DoH listeners.
+			dnsServer.SetExtraTLSBindHosts(sec)
 		}
 	}
 	dnsServer.SetTransportHostname(transportHost)

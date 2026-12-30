@@ -91,7 +91,15 @@ func (ws *WebServer) handleSubscriptionLogo(w http.ResponseWriter, r *http.Reque
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Type", logo.ContentType)
+		// Round 60: never trust stored Content-Type (a crafted
+		// backup could store text/html); derive from bytes.
+		contentType, verr := validateLogoImage(data)
+		if verr != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		w.Header().Set("Cache-Control", "public, max-age=300")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if r.Method == http.MethodHead {

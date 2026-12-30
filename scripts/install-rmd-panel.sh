@@ -43,7 +43,7 @@ umask 077
 # the resolve+download consistently on mismatch.
 RELEASE_TAG=""
 # Stamped by the release workflow (round 58).
-INSTALLER_VERSION="1.2.9"
+INSTALLER_VERSION="1.2.10"
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
 RELEASE_SHA256_AMD64="d821254b622d7a2894d4cd87f697f0e677164b092de1b5740b07e86148b0eb40"
 RELEASE_SHA256_ARM64="f14f9bb0e29fc892058249f5e8fb02b00cd1a433262240175bd86244f23ff43a"
@@ -2984,8 +2984,8 @@ update)
     if [ "${dl_timeout}" -lt 10 ]; then
         fail "update time budget exhausted before downloading the installer; nothing ran, ask for the update again"
     fi
-    curl -fsSL --retry 3 --retry-delay 2 --retry-max-time "${dl_timeout}" --connect-timeout 15 --max-time "${dl_timeout}" \
-        --speed-limit 1024 --speed-time 30 --proto '=https' \
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --retry-connrefused --retry-delay 2 --retry-max-time "${dl_timeout}" --connect-timeout 15 --max-time "${dl_timeout}" \
+        --speed-limit 1024 --speed-time 30 --proto '=https' --proto-redir '=https' \
         --max-filesize 1048576 \
         -o "${work}/SHA256SUMS.txt" "${base}/SHA256SUMS.txt" \
         || fail "could not download SHA256SUMS.txt for ${tag}"
@@ -2994,8 +2994,8 @@ update)
     if [ "${dl_timeout}" -lt 10 ]; then
         fail "update time budget exhausted before downloading the installer; nothing ran, ask for the update again"
     fi
-    curl -fsSL --retry 3 --retry-delay 2 --retry-max-time "${dl_timeout}" --connect-timeout 15 --max-time "${dl_timeout}" \
-        --speed-limit 1024 --speed-time 30 --proto '=https' \
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 --retry-connrefused --retry-delay 2 --retry-max-time "${dl_timeout}" --connect-timeout 15 --max-time "${dl_timeout}" \
+        --speed-limit 1024 --speed-time 30 --proto '=https' --proto-redir '=https' \
         --max-filesize 1048576 \
         -o "${work}/install-rmd-panel.sh" "${base}/install-rmd-panel.sh" \
         || fail "could not download installer for ${tag}"
@@ -3631,7 +3631,7 @@ while [ "${_dl_attempt}" -lt 3 ]; do
     # retries and attempts instead of restarting from zero.
     # The pinned sha256 below still decides acceptance; a
     # mismatch truncates before the next attempt.
-    if ! curl -fL -C - --retry 3 --retry-max-time "${_dl_budget}" \
+    if ! curl -fL -C - --proto '=https' --proto-redir '=https' --retry 5 --retry-connrefused --retry-max-time "${_dl_budget}" \
         --connect-timeout 15 --max-time "${_dl_budget}" \
         --max-filesize 268435456 \
         --speed-limit 1024 --speed-time 60 \
@@ -4607,11 +4607,11 @@ install_rmd_cli() {
     [ -n "${tmp}" ] || return 1
     sums="$(mktemp /tmp/.rmd-sums.XXXXXX 2>/dev/null || true)"
     if [ -n "${sums}" ] \
-        && curl -fsSL --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto '=https' "${base}/SHA256SUMS.txt" -o "${sums}" 2>/dev/null; then
+        && curl -fsSL --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto '=https' --proto-redir '=https' "${base}/SHA256SUMS.txt" -o "${sums}" 2>/dev/null; then
         want="$(awk '{ f=$2; sub(/^\*/, "", f); sub(/^\.\//, "", f); if (f == "rmd.sh") print $1 }' "${sums}")"
     fi
     [ -n "${sums}" ] && rm -f "${sums}"
-    if curl -fsSL --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto '=https' "${base}/rmd.sh" -o "${tmp}" 2>/dev/null \
+    if curl -fsSL --connect-timeout 10 --max-time 120 --max-filesize 1048576 --proto '=https' --proto-redir '=https' "${base}/rmd.sh" -o "${tmp}" 2>/dev/null \
         && [ -s "${tmp}" ] && bash -n "${tmp}" 2>/dev/null \
         && [ "${#want}" -eq 64 ] \
         && got="$(sha256sum "${tmp}" | awk '{print $1}')" \

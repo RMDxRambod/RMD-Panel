@@ -1382,7 +1382,7 @@ update_all() { # update_all [--allow-downgrade]
   # release flip mid-operation paired files from two releases
   # -- and the CLI updated even when the panel update failed.
   local version="" tag="" base=""
-  if curl -fsSL --connect-timeout 15 --max-time 120 --max-filesize 1048576 --proto '=https' \
+  if curl -fsSL --connect-timeout 15 --max-time 120 --max-filesize 1048576 --proto '=https' --proto-redir '=https' \
       "$REL/panel-version.json" -o "$tmp/panel-version.json" 2>/dev/null; then
     version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
       "$tmp/panel-version.json" | head -n 1)
@@ -1419,7 +1419,7 @@ update_all() { # update_all [--allow-downgrade]
     echo "نسخهٔ فعلی پنل خوانده نشد؛ مقایسهٔ downgrade ممکن نیست و آپدیت به $version ادامه پیدا می‌کند." >&2
   fi
   base="https://github.com/RMDxRambod/RMD-Panel/releases/download/$tag"
-  if ! curl -fsSL --connect-timeout 15 --max-time 120 --max-filesize 1048576 --proto '=https' \
+  if ! curl -fsSL --connect-timeout 15 --max-time 120 --max-filesize 1048576 --proto '=https' --proto-redir '=https' \
       "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" 2>/dev/null; then
     echo "آپدیت ناموفق بود: SHA256SUMS.txt ریلیز $tag دانلود نشد؛ چیزی تغییر نکرد." >&2
     rm -rf "$tmp"
@@ -1427,7 +1427,7 @@ update_all() { # update_all [--allow-downgrade]
   fi
   # Installer is executed as root: verify it against the pinned
   # release SHA256SUMS.txt first, exactly like the binary.
-  if curl -fsSL --connect-timeout 15 --max-time 300 --max-filesize 1048576 --proto '=https' "$base/install-rmd-panel.sh" -o "$tmp/p.sh" \
+  if curl -fsSL --connect-timeout 15 --max-time 300 --max-filesize 1048576 --proto '=https' --proto-redir '=https' "$base/install-rmd-panel.sh" -o "$tmp/p.sh" \
       && verify_release_file install-rmd-panel.sh "$tmp/p.sh" "$tmp/SHA256SUMS.txt" \
       && bash -n "$tmp/p.sh" && RMD_PANEL_LOCK_HELD=1 bash "$tmp/p.sh"; then
     :
@@ -1442,7 +1442,7 @@ update_all() { # update_all [--allow-downgrade]
   local cli_tmp=""
   cli_tmp=$(mktemp "$BIN_DIR/.rmd.XXXXXX" 2>/dev/null || true)
   if [ -n "$cli_tmp" ] \
-      && curl -fsSL --connect-timeout 15 --max-time 120 --max-filesize 1048576 --proto '=https' "$base/rmd.sh" -o "$cli_tmp" \
+      && curl -fsSL --connect-timeout 15 --max-time 120 --max-filesize 1048576 --proto '=https' --proto-redir '=https' "$base/rmd.sh" -o "$cli_tmp" \
       && [ -s "$cli_tmp" ] && bash -n "$cli_tmp" \
       && verify_release_file rmd.sh "$cli_tmp" "$tmp/SHA256SUMS.txt"; then
     chmod 0755 "$cli_tmp"
