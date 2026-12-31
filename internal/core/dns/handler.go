@@ -1456,12 +1456,19 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 	// identical concurrent misses and short-caching SERVFAILs.
 	resp, shared, negCached, err := h.exchangeCoalesced(r)
 	if negCached {
-		h.logQuery(start, clientIP, accountName, proto, domain, "SERVFAIL (negative cache)", "SERVFAIL", true)
+		act := "SERVFAIL"
+		if logAction != "" {
+			act = logAction
+		}
+		h.logQuery(start, clientIP, accountName, proto, domain, "SERVFAIL (negative cache)", act, true)
 		return resp
 	}
 	if err != nil {
 		if !shared {
 			h.upstreamErrLog.Printf("[DNS] Upstream query error for %s: %v", domain, err)
+		}
+		if logAction != "" {
+			h.logQuery(start, clientIP, accountName, proto, domain, ruleName, logAction, shared)
 		}
 		m := new(dns.Msg)
 		m.SetRcode(r, dns.RcodeServerFailure)

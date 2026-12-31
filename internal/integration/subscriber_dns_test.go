@@ -269,7 +269,7 @@ func TestDisabledSubscriberIsRefusedWhenAllowAllIsOff(t *testing.T) {
 // package alone: that the limit sold through ProvisionClient is the limit the resolver
 // enforces, and that it bites against the in-memory ledger — an account that burns its
 // allowance is cut off in the same second, not at the next thirty-second flush.
-func TestExhaustedQuotaIsRefusedAndLogged(t *testing.T) {
+func TestExhaustedQuotaDegradesDirectAndLogged(t *testing.T) {
 	f := newFixture(t, false)
 	c := f.provision(t, service.CreateClientRequest{
 		Name:           "Metered Customer",
@@ -282,11 +282,22 @@ func TestExhaustedQuotaIsRefusedAndLogged(t *testing.T) {
 
 	f.svc.AddTraffic(c.ID, 2*gib)
 
-	wantRefused(t, f.resolve(t, subscriberIP))
+	// Round 75: quota degrades to direct-only; the fixture's
+	// upstream is deliberately dead, so the direct leg surfaces
+	// as SERVFAIL — crucially not the node IP and not REFUSED.
+	resp := f.resolve(t, subscriberIP)
+	if resp.Rcode == dns.RcodeRefused {
+		t.Fatalf("quota query was REFUSED; round 75 degrades to direct-only")
+	}
+	for _, rr := range resp.Answer {
+		if a, ok := rr.(*dns.A); ok && a.A.String() == testPublicIP {
+			t.Fatalf("quota-exhausted client still got the relay address")
+		}
+	}
 	entry := f.log.last(t)
-	if entry.Action != "QUOTA" {
-		t.Errorf("the refusal was logged as %q, want %q: the panel filters on this string, "+
-			"so an operator answering \"why did it stop working\" cannot see the reason", entry.Action, "QUOTA")
+	if entry.Action != "QUOTA_DIRECT" {
+		t.Errorf("the degrade was logged as %q, want %q: the panel filters on this string, "+
+			"so an operator answering \"why did it stop working\" cannot see the reason", entry.Action, "QUOTA_DIRECT")
 	}
 	if entry.AccountName != c.Name {
 		t.Errorf("the refusal was logged against %q, want %q", entry.AccountName, c.Name)
@@ -353,8 +364,16 @@ func TestAllowAllStopsEnforcingQuotaOnceTheAccountExpires(t *testing.T) {
 	f.svc.AddTraffic(c.ID, 2*gib)
 
 	// While the account is live its quota is enforced even with allow_all on: being
-	// known to the resolver is what makes a limit applicable at all.
-	wantRefused(t, f.resolve(t, subscriberIP))
+	// known to the resolver is what makes a limit applicable at all. Round 75:
+	// enforcement is direct-only degrade (SERVFAIL on the dead fixture upstream),
+	// never the relay address.
+	if resp := f.resolve(t, subscriberIP); resp.Rcode == dns.RcodeSuccess {
+		for _, rr := range resp.Answer {
+			if a, ok := rr.(*dns.A); ok && a.A.String() == testPublicIP {
+				t.Fatalf("over-quota live account still got the relay address under allow_all")
+			}
+		}
+	}
 
 	past := time.Now().Add(-time.Hour)
 	if _, err := f.svc.UpdateClient(c.ID, service.UpdateClientRequest{ExpiresAt: &past}); err != nil {

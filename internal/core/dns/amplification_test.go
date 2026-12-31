@@ -269,14 +269,17 @@ func TestNoSelfComposedRefusalCanAmplify(t *testing.T) {
 			rcode:   dns.RcodeRefused,
 		},
 
-		// A client the access provider does recognise, refused one guard further in.
+		// Round 75: a recognised client that has spent its quota
+		// degrades to direct-only instead of REFUSED; with the
+		// dead test upstream that surfaces as SERVFAIL, still
+		// self-composed and still no larger than the query.
 		{
 			name:    "a recognised client that has spent its quota",
 			handler: overQuotaHandler,
 			req:     bareQuery("playvalorant.com.", dns.TypeA),
 			proto:   "UDP",
 			client:  "203.0.113.55",
-			rcode:   dns.RcodeRefused,
+			rcode:   dns.RcodeServerFailure,
 		},
 
 		// Over the rate limit on a stream transport, where the limiter answers rather than

@@ -465,8 +465,10 @@ func TestOtherRefusalsDoNotClaimProhibited(t *testing.T) {
 	req.SetQuestion("playvalorant.com.", dns.TypeA)
 	req.SetEdns0(1232, false)
 	resp := h.ProcessQuery(req, "203.0.113.7", "TCP")
-	if resp == nil || resp.Rcode != dns.RcodeRefused {
-		t.Fatalf("quota query was not refused: %v", resp)
+	// Round 75: quota degrades to direct-only; the dead test
+	// upstream makes that SERVFAIL, never REFUSED/Prohibited.
+	if resp == nil || resp.Rcode == dns.RcodeRefused {
+		t.Fatalf("quota query was refused instead of direct-only: %v", resp)
 	}
 	if opt := resp.IsEdns0(); opt != nil {
 		for _, o := range opt.Option {
