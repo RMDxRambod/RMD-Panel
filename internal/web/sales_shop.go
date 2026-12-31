@@ -982,6 +982,20 @@ func (rt *salesBotRuntime) redeemGift(u *salesBotUser, code string) (int64, stri
 	c.UsedCount++
 	c.UsedBy[strconv.FormatInt(u.ID, 10)]++
 	if err := rt.saveState(); err != nil {
+		// Round 66: roll back in memory (transfer parity).
+		// Leaving the mutation let the miniapp idempotency
+		// defer persist it on its own save while the buyer
+		// saw an error; retry then read exhausted/per_user.
+		c.UsedCount--
+		c.UsedBy[strconv.FormatInt(u.ID, 10)]--
+		rt.walletMove(u.ID, -c.Value, "gift",
+			"gift:"+normalizeCouponCode(code)+":"+
+				strconv.Itoa(c.UsedCount+1)+":rollback")
+		if rt.walletTxnSeen != nil {
+			delete(rt.walletTxnSeen, walletTxnKey(u.ID,
+				"gift", "gift:"+normalizeCouponCode(code)+
+					":"+strconv.Itoa(c.UsedCount+1)))
+		}
 		return 0, "save_failed"
 	}
 	return c.Value, ""

@@ -959,7 +959,18 @@ func (t *tenantRuntime) noteRegisteredIP(client *database.Client) {
 	}
 	t.updateState(func(st *tenantState) {
 		next := make(map[string]*database.Client, len(st.clientsByIP)+len(client.AllowedIPs))
+		// Round 66: prune this client's stale IPs first; the
+		// old map only ever grew, so a cap=1 user who moved
+		// left the old IP candidate here (ambiguous refuse
+		// for its next holder, free service meanwhile).
+		keep := make(map[string]bool, len(client.AllowedIPs))
+		for _, ip := range client.AllowedIPs {
+			keep[ip] = true
+		}
 		for ip, c := range st.clientsByIP {
+			if c.ID == client.ID && !keep[ip] {
+				continue
+			}
 			next[ip] = c
 		}
 		cp := *client

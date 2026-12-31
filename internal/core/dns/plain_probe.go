@@ -127,6 +127,12 @@ func ProbePlainDNSExternal(ctx context.Context, ip string, port int) PlainDNSPro
 		{"tcp", &out.TCPOK, &out.TCPInconclusive, &out.TCPRcode},
 	} {
 		rcode, err := plainProbeExchange(ctx, leg.proto, addr)
+		// Round 66 (host parity): one lost UDP packet was a
+		// definite failure against three control IPs; retry
+		// the node UDP leg itself before the controls.
+		for try := 0; err != nil && leg.proto == "udp" && try < 2; try++ {
+			rcode, err = plainProbeExchange(ctx, leg.proto, addr)
+		}
 		if err == nil {
 			*leg.ok = true
 			*leg.rcode = rcode

@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.17
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.17
+
+- **بازی و سرویس با DNS ساده**: رکورد SRV دامنهٔ دلخواه دیگر نمی‌تواند نام بازی را برای همهٔ مشتری‌ها direct و از رله خارج کند (فقط SRV داخل زون پروکسی با هدف پروکسی یاد گرفته می‌شود)؛ بافر دریافت UDP نود ۱۲۳۲ بایت شد تا کوئری EDNS بزرگ‌تر از ۵۱۲ بایت بریده نشود؛ IP قدیمی بعد از ثبت IP جدید از اسنپ‌شات نود پاک می‌شود تا دارندهٔ بعدی آدرس مبهم/REFUSED نگیرد؛ مشتری سهمیه‌تمام‌شده در پنل هاست هم مثل سرور می‌تواند IP تازه ثبت کند.
+- **آپدیت داخل پنل**: لینک دانلود کهنه یا مخزن اشتباه از کش دیگر کاندیدای دانلود نمی‌شود و فقط زیپ رسمی همین مخزن گرفته می‌شود؛ کاندیدایی که بعد از چند بایت استال کند بقیه را نمی‌کشد؛ heartbeat نود زیر قفل دیتابیس بودجهٔ کلی دارد و replay زامبی صف را شلوغ نمی‌کند تا اعمال تنظیمات دقیقه‌ها طول نکشد؛ چک خارجی DNS ساده با چند تلاش UDP و hysteresis نوسان نمی‌کند.
+- **امنیت و پول**: صفحهٔ «پرداخت قبلاً تأیید شده» کال‌بک فقط بعد از verify موفق می‌آید؛ هدیه و ارسال مجدد رسید مینی‌اپ سرور هنگام خطای ذخیره rollback می‌شوند و بی‌صدا persist نمی‌شوند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.17: arbitrary SRV records can no longer poison a game name direct for the whole tenant (only proxied-zone SRV with a proxied target is learned); node UDP receive buffer is 1232 bytes so EDNS queries over 512B are not truncated; stale IPs are pruned from the node routing snapshot on re-registration; quota-exhausted host-panel buyers can bind a fresh IP like on the server panel. Stale/foreign-repo update zip URLs are never download candidates again, a stalled candidate no longer kills the update, node heartbeat replay is time-budgeted so config apply stops taking minutes, and the plain-DNS external probe retries UDP with hysteresis. The already-confirmed gateway callback page requires successful verification; miniapp gift/receipt-resend roll back on save failure instead of silently persisting. The node install command is unchanged.
+
 # RMD PANEL v1.2.16
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

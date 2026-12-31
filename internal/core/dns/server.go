@@ -334,7 +334,9 @@ func (s *Server) start(strict bool) error {
 	}
 	s.setPlainBindErr(true, nil)
 	s.udpConn = pc
-	s.udpServer = &dns.Server{PacketConn: pc, Handler: s.handler}
+	// Round 66: UDPSize 0 = 512-byte receive buffer in
+	// miekg/dns; EDNS queries over 512B were truncated.
+	s.udpServer = &dns.Server{PacketConn: pc, Handler: s.handler, UDPSize: 1232}
 	// Capture the server in a local for the closure (v2.1.0 B-05 remediation):
 	// the goroutine read the shared field, and the TCP-bind failure path below
 	// nils it — a race whose loser dereferenced nil and took the whole process
@@ -500,7 +502,7 @@ func (s *Server) startExtraBindHosts() {
 			log.Printf("[DNS] Secondary listener address %s not serving (TCP bind failed): %v", addr, err)
 			continue
 		}
-		udpSrv := &dns.Server{PacketConn: pc, Handler: s.handler}
+		udpSrv := &dns.Server{PacketConn: pc, Handler: s.handler, UDPSize: 1232}
 		tcpSrv := &dns.Server{
 			Listener:      netutil.LimitListener(ln, maxTCPConns),
 			Handler:       s.handler,

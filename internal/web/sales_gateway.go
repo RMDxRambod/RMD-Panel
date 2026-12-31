@@ -1266,6 +1266,16 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 		}
 		order.CallbackInFlightAt = 0
 		if order.Status == "approved" {
+			// Round 66: round 65 made approved orders verify,
+			// but phase 2 ignored the result -- a bad
+			// signature still got the green already-confirmed
+			// page (payment-status oracle).
+			if !verified {
+				rt.saveState()
+				fail()
+				return
+			}
+			order.CallbackAttempts = 0
 			rt.saveState()
 			page(true, "پرداخت شما قبلاً تأیید شده است.", "Your payment was already confirmed.")
 			return

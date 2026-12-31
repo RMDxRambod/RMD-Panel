@@ -312,13 +312,13 @@ class UpdateDiskTest(Round11Base):
         release = {"tag_name": "v9.9.9", "assets": [
             {"name": "panel-version.json",
              "browser_download_url":
-             "https://github.com/x/panel-version.json"},
+             "https://github.com/RMDxRambod/RMD-Panel/releases/download/v9.9.9/panel-version.json"},
             {"name": "RMD-PANEL-Host-cPanel.zip",
              "browser_download_url":
-             "https://github.com/x/RMD.zip"},
+             "https://github.com/RMDxRambod/RMD-Panel/releases/download/v9.9.9/RMD-PANEL-Host-cPanel.zip"},
             {"name": "SHA256SUMS.txt",
              "browser_download_url":
-             "https://github.com/x/SHA256SUMS.txt"}]}
+             "https://github.com/RMDxRambod/RMD-Panel/releases/download/v9.9.9/SHA256SUMS.txt"}]}
 
         class Resp:
             def __init__(self, data):

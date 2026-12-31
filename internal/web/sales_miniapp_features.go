@@ -126,6 +126,10 @@ func (rt *salesBotRuntime) resendReceiptMini(u *salesBotUser, orderID, receipt s
 			return "coupon:" + reason
 		}
 	}
+	// Round 66: snapshot for save-failure rollback below.
+	snapshot := *order
+	couponWasCounted := order.CouponCounted
+	walletWasRefunded := order.WalletRefunded
 	sum := sha256.Sum256([]byte("||" + receipt))
 	hash := hex.EncodeToString(sum[:])
 	for _, o := range rt.state.Orders {
@@ -148,6 +152,19 @@ func (rt *salesBotRuntime) resendReceiptMini(u *salesBotUser, orderID, receipt s
 	order.ReceiptResubmits++
 	order.UpdatedAt = rt.now
 	if err := rt.saveState(); err != nil {
+		// Round 66: roll back in memory; leaving the
+		// mutation let the idempotency defer persist a
+		// pending order the admin was never notified of.
+		if order.CouponCounted && !couponWasCounted {
+			rt.releaseCouponUse(order)
+		}
+		walletMoved := order.WalletUsed > 0 &&
+			walletWasRefunded && !order.WalletRefunded
+		*order = snapshot
+		if walletMoved {
+			rt.walletMove(u.ID, order.WalletUsed,
+				"refund", order.ID+":resend-rollback")
+		}
 		return "receipt_save_failed"
 	}
 	// notifyAdminOrder also runs card-review "none" auto-approve.

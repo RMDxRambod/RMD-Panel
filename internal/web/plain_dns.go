@@ -281,12 +281,21 @@ func applyPlainProbeVerdict(cur *database.Gateway, probe coredns.PlainDNSProbe, 
 	switch {
 	case probe.Verified():
 		next.FailStreak = 0
+	case probe.Inconclusive() && prev.Verified() && prev.IP == ip && prev.FailStreak < 2:
+		// Round 66 (host parity): an inconclusive round
+		// (panel egress intermittent live) dropped a
+		// verified verdict instantly and the label
+		// flapped. Hold the verified legs through 2
+		// inconclusive rounds; the 3rd drops it.
+		next.PlainDNSProbe.UDPOK = prev.UDPOK
+		next.PlainDNSProbe.TCPOK = prev.TCPOK
+		next.PlainDNSProbe.UDPRcode = prev.UDPRcode
+		next.PlainDNSProbe.TCPRcode = prev.TCPRcode
+		next.PlainDNSProbe.UDPInconclusive = false
+		next.PlainDNSProbe.TCPInconclusive = false
+		next.FailStreak = prev.FailStreak + 1
 	case probe.Inconclusive():
 		next.FailStreak = prev.FailStreak
-		// Keep a previously verified verdict visible as
-		// inconclusive-now, not verified: the stored legs
-		// are this run's, so Verified() reads false and the
-		// warning shows. The streak is what is preserved.
 	case prev.Verified() && prev.IP == ip && prev.FailStreak < 2:
 		// Definite failure 1-2 against a verified verdict:
 		// keep the verified legs, advance the streak and the

@@ -590,8 +590,10 @@ class DownloadBoundTest(unittest.TestCase):
                     {"version": "9.9.9", "zip_url": self.URL,
                      "sha256": ""}, opener=opener)
         self.assertTrue(caught.exception.download_deadline)
-        # Deadline abort does not retry the next candidate.
-        self.assertEqual(len(calls), 1, calls)
+        # Round 66: a stalled candidate hands its partial to
+        # the next candidate instead of killing the update.
+        self.assertGreaterEqual(len(calls), 1, calls)
+        self.assertLessEqual(len(calls), 2, calls)
 
 
 class AutoUpdateBackoffTest(_ClientBase):

@@ -23007,7 +23007,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.16"
+PANEL_VERSION = "1.2.17"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23325,9 +23325,15 @@ def _official_release_path(url):
     shown as the official link and even tried first)."""
     try:
         parsed = urllib.parse.urlparse(url or "")
+        port = parsed.port
     except Exception:
         return False
-    return parsed.hostname == "github.com" and \
+    # Round 66: http/userinfo/odd-port variants of the
+    # official path are not official either.
+    return parsed.scheme == "https" and \
+        parsed.hostname == "github.com" and \
+        not parsed.username and not parsed.password and \
+        port in (None, 443) and \
         parsed.path.startswith(
             "/%s/releases/" % UPDATE_REPO)
 
@@ -23491,7 +23497,13 @@ def _update_zip_candidate_urls(status):
     against the exact expected SHA-256."""
     urls = []
     primary = str((status or {}).get("zip_url") or "")
-    if primary and _safe_update_url(primary):
+    # Round 66: a stale/foreign cached zip_url (live:
+    # rashedi-2006/RMD-PANEL 404) passed the host-only check
+    # and was tried first, eating the download budget. Only
+    # the official repo path is ever a candidate.
+    if primary and _official_release_path(primary) and \
+            urllib.parse.urlparse(primary).path.endswith(
+                "/" + PANEL_ZIP_ASSET):
         urls.append(primary)
     version = str((status or {}).get("version") or "").lstrip("v").strip()
     if version and re.fullmatch(r"[0-9A-Za-z._-]+", version):
@@ -24053,9 +24065,13 @@ def _download_update_zip(status, opener=None, initial=b""):
             if "exceeds max size" in str(exc):
                 raise
             if exc.download_deadline:
-                # Round 65: a candidate that stalled with no
-                # bytes must not kill the remaining candidates
-                # while overall budget remains.
+                # Round 65/66: a candidate that stalled (even
+                # after a few bytes, live) must not kill the
+                # remaining candidates while overall budget
+                # remains; partial resumes on the next one.
+                if _cand_idx + 1 < len(_candidates) and \
+                        time.monotonic() < _deadline_at:
+                    continue
                 if exc.received == 0 and \
                         _cand_idx + 1 < len(_candidates) and \
                         time.monotonic() < _deadline_at:
@@ -24364,8 +24380,10 @@ def _cached_update_status(app):
             continue
         if _version_tuple(version) <= _version_tuple(PANEL_VERSION):
             continue
+        _meta_zip = str(meta.get("zip_url") or "")
         status = {"version": version, "sha256": sha,
-                  "zip_url": str(meta.get("zip_url") or ""),
+                  "zip_url": _meta_zip if _official_release_path(
+                      _meta_zip) else "",
                   "available": True, "blacklisted": False}
         if _read_update_cache(app, status) is None:
             continue
@@ -24470,7 +24488,7 @@ def fetch_panel_update(opener=None, error_out=None):
                   if isinstance(a, dict)}
         version = str(release.get("tag_name") or "").lstrip("v")
         _vurl = assets.get("panel-version.json") or ""
-        if _safe_update_url(_vurl):
+        if _official_release_path(_vurl):
             try:
                 _vinfo = json.loads(_fetch_update_bytes(
                     _vurl, 64 * 1024,
@@ -24483,7 +24501,7 @@ def fetch_panel_update(opener=None, error_out=None):
         zip_url = assets.get(PANEL_ZIP_ASSET) or ""
         sums_url = assets.get("SHA256SUMS.txt") or ""
         sha = ""
-        if _safe_update_url(sums_url):
+        if _official_release_path(sums_url):
             sums = _fetch_update_bytes(sums_url,
                 256 * 1024, opener=opener).decode("utf-8", "replace")
             for line in sums.splitlines():
@@ -24492,7 +24510,7 @@ def fetch_panel_update(opener=None, error_out=None):
                         bits[-1].lstrip("*") == PANEL_ZIP_ASSET and \
                         re.fullmatch(r"[0-9a-fA-F]{64}", bits[0]):
                     sha = bits[0].lower()
-        if not version or not _safe_update_url(zip_url):
+        if not version or not _official_release_path(zip_url):
             return None
         if not sha and _version_tuple(version) > \
                 _version_tuple(PANEL_VERSION):
@@ -24711,6 +24729,12 @@ def panel_update_status(app, conn, force=False, opener=None,
                     for _key in ("zip_url", "sha256"):
                         if not found.get(_key) and cached.get(_key):
                             found[_key] = cached[_key]
+                # Round 66: never persist a foreign zip_url
+                # back into the DB cache (it outlived every
+                # failed check and was tried first live).
+                if found.get("zip_url") and not \
+                        _official_release_path(found["zip_url"]):
+                    found["zip_url"] = ""
                 cached = found
                 checked = now
                 check_failed = False
@@ -27453,7 +27477,9 @@ def _prepare_panel_update(app, conn, opener=None,
             _version_tuple(PANEL_VERSION) and \
             re.fullmatch(r"[0-9a-f]{64}",
                          str(_db_cached.get("sha256") or "")) and \
-            _safe_update_url(_db_cached.get("zip_url") or "") and \
+            (not (_db_cached.get("zip_url") or "") or
+             _official_release_path(
+                 _db_cached.get("zip_url") or "")) and \
             str(_db_cached.get("version")) not in \
             _blacklisted_versions(conn):
         if app.now() - _db_checked < 6 * 3600:
@@ -38536,18 +38562,20 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
                 "and try again." if en else
                 "رمز ثبت IP اشتباه است و چیزی ثبت نشد؛ رمز را "
                 "از فروشنده بررسی کن و دوباره بزن."))
-    if user_status_key(user, app.now()) != "active" or (
-            user["traffic_cap_bytes"]
-            and int(user["usage_bytes"] or 0)
-            >= int(user["traffic_cap_bytes"])):
+    # Round 66 (round-65 parity): quota must not block IP
+    # registration -- with the second DNS box empty, a
+    # quota-exhausted buyer who moved IP lost even direct
+    # DNS. Only disabled/expired block the bind; quota
+    # applies on the proxy/relay path.
+    if user_status_key(user, app.now()) != "active":
         return subscription_page(
             req, conn, user, reseller, now=app.now(), sub_token=token, status=403,
             reg_message=(
-                "This subscription is not active (disabled, "
-                "expired, or out of volume), so the IP was not "
-                "registered. Message the seller." if en else
-                "این اشتراک فعال نیست (غیرفعال، منقضی یا حجمش "
-                "تمام شده) و IP ثبت نشد؛ به فروشنده پیام بده."))
+                "This subscription is not active (disabled or "
+                "expired), so the IP was not registered. "
+                "Message the seller." if en else
+                "این اشتراک فعال نیست (غیرفعال یا منقضی) و "
+                "IP ثبت نشد؛ به فروشنده پیام بده."))
     manual_ip = normalize_digits(
         req.form.get("manual_ip") or "").strip()
     try:
@@ -42297,21 +42325,40 @@ def _plain_dns_exchange(proto, ip, port, timeout=3.0):
     txid, wire = _plain_dns_wire_query()
     family = socket.AF_INET6 if ":" in ip else socket.AF_INET
     if proto == "udp":
-        sock = socket.socket(family, socket.SOCK_DGRAM)
-        try:
-            sock.settimeout(timeout)
-            sock.connect((ip, port))
-            sock.send(wire)
-            data = sock.recv(4096)
-        finally:
-            sock.close()
+        # Round 66: one lost UDP packet was a definite
+        # failure against three control IPs; retry the node
+        # leg itself (fresh txid each try) before controls.
+        last_exc = None
+        data = b""
+        for _try in range(3):
+            txid, wire = _plain_dns_wire_query()
+            sock = socket.socket(family, socket.SOCK_DGRAM)
+            try:
+                sock.settimeout(max(0.3, timeout / 3.0))
+                sock.connect((ip, port))
+                sock.send(wire)
+                data = sock.recv(4096)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+            finally:
+                sock.close()
+        if last_exc is not None:
+            raise last_exc
     else:
+        # Round 66: overall deadline; per-recv timeouts let
+        # a trickling answer hold the probe thread/semaphore
+        # past the claim lease and lose the verdict.
+        _deadline = time.monotonic() + timeout
         sock = socket.create_connection((ip, port), timeout)
         try:
             sock.settimeout(timeout)
             sock.sendall(len(wire).to_bytes(2, "big") + wire)
             head = b""
             while len(head) < 2:
+                sock.settimeout(max(
+                    0.05, _deadline - time.monotonic()))
                 chunk = sock.recv(2 - len(head))
                 if not chunk:
                     raise OSError("empty DNS response")
@@ -42321,6 +42368,8 @@ def _plain_dns_exchange(proto, ip, port, timeout=3.0):
                 raise OSError("bad DNS response length")
             data = b""
             while len(data) < length:
+                sock.settimeout(max(
+                    0.05, _deadline - time.monotonic()))
                 chunk = sock.recv(length - len(data))
                 if not chunk:
                     raise OSError("truncated DNS response")
@@ -42499,6 +42548,22 @@ def _apply_plain_probe_verdict(conn, gateway_id, result,
     stored = dict(result)
     if verified:
         stored["fail_streak"] = 0
+    elif inconclusive and prev_verified and \
+            prev.get("ip") == result.get("ip") and streak < 2:
+        # Round 66: an inconclusive round (panel egress
+        # intermittent live) dropped a verified verdict
+        # instantly and the label flapped verified ->
+        # unverified -> verified. Hold the verified legs
+        # through 2 inconclusive rounds like definite
+        # failures; the 3rd drops it, so a permanently
+        # blocked egress cannot launder it forever.
+        stored["udp_ok"] = prev.get("udp_ok")
+        stored["tcp_ok"] = prev.get("tcp_ok")
+        stored["udp_rcode"] = prev.get("udp_rcode") or ""
+        stored["tcp_rcode"] = prev.get("tcp_rcode") or ""
+        stored["udp_inconclusive"] = False
+        stored["tcp_inconclusive"] = False
+        stored["fail_streak"] = streak + 1
     elif inconclusive:
         stored["fail_streak"] = streak
     elif prev_verified and prev.get("ip") == result.get("ip") \
@@ -50385,6 +50450,7 @@ def dispatch(app, req):
         8 if req.path in ("/api/node/heartbeat",
                           "/api/node/join") else \
         4 if _register_ip_post else 1
+    _dispatch_started = time.monotonic()
     for attempt in range(attempts):
         try:
             response = _dispatch_inner(app, req)
@@ -50400,6 +50466,16 @@ def dispatch(app, req):
                     return api_error(req, 500, "internal_error",
                                      app=app)
                 raise
+            # Round 66: heartbeat replay had no total budget;
+            # 8 attempts x busy queue + rebuild outlived the
+            # node's 20s timeout, the node gave up and the
+            # zombie replay kept the writer queue hot for the
+            # next heartbeat (config apply ~10min live). Past
+            # 8s, honest 503 + Retry-After; node retries clean.
+            if req.path in ("/api/node/heartbeat",
+                            "/api/node/join") and \
+                    time.monotonic() - _dispatch_started > 8:
+                attempts = attempt + 1
             if attempt + 1 < attempts:
                 logger.warning(
                     "db locked on %s %s; retrying (%d/%d)",

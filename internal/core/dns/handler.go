@@ -105,7 +105,14 @@ var relayPorts = map[uint16]bool{
 	2099: true, 8393: true,
 }
 
-func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg) {
+// Round 66: only an SRV answer for a name that proxies for
+// THIS client may teach direct targets, and only targets
+// that themselves proxy for this client. Before, any SRV
+// record in any (even direct) answer poisoned the whole
+// tenant: a registered attacker published _svc._tcp on his
+// own domain pointing at a PlayStation/Roblox name on an
+// unrelayable port and that name went direct for everyone.
+func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Client) {
 	if resp == nil {
 		return
 	}
@@ -118,6 +125,15 @@ func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg) {
 		target := strings.TrimSuffix(
 			strings.ToLower(srv.Target), ".")
 		if target == "" || target == "." {
+			continue
+		}
+		if client != nil {
+			if act, _ := h.matcher.MatchForClientProfile(
+				target, client.ProfilePlan,
+				client.CustomPolicies); act != matcher.ActionProxy {
+				continue
+			}
+		} else if act, _ := h.matcher.Match(target); act != matcher.ActionProxy {
 			continue
 		}
 		ttl := time.Duration(srv.Hdr.Ttl) * time.Second
@@ -1039,8 +1055,8 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 			// a truncated cached chain still gives a direct-policy
 			// client the CNAME to re-query. Same for a forced-direct
 			// name's additional AAAA cached from upstream.
-			if q.Qtype == dns.TypeSRV {
-				h.rememberSRVDirectTargets(cachedResp)
+			if q.Qtype == dns.TypeSRV && logAction == "PROXY_SRV" {
+				h.rememberSRVDirectTargets(cachedResp, activeClient)
 			}
 			h.filterBailiwick(cachedResp, r, activeClient)
 			rule, act := "Cached", "CACHED"
@@ -1081,8 +1097,8 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 	// served the same partial to every client for a full TTL, and a TC=1 over
 	// a connection transport is a protocol violation. The racer now refuses to
 	// hand one back as a winner; this gate is the second fence.
-	if resp != nil && q.Qtype == dns.TypeSRV {
-		h.rememberSRVDirectTargets(resp)
+	if resp != nil && q.Qtype == dns.TypeSRV && logAction == "PROXY_SRV" {
+		h.rememberSRVDirectTargets(resp, activeClient)
 	}
 	if resp != nil {
 		h.filterBailiwick(resp, r, activeClient)
