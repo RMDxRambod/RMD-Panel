@@ -23230,7 +23230,7 @@ def _update_https_connection(host, port=443, timeout=10,
                 30.0,
                 (_slice_end - time.monotonic())
                 if _left > 1 else
-                (deadline - time.monotonic() + 30.0))))
+                (deadline - time.monotonic()))))
             try:
                 sock = context.wrap_socket(
                     sock, server_hostname=host)
@@ -23373,6 +23373,13 @@ def _update_urlopen(req, timeout=10, read_timeout=None,
             proxies = {}
         proxies = {k: v for k, v in proxies.items()
                    if k in ("https", "http") and v}
+        if not proxies:
+            # Round 69: never silently repeat the direct lane
+            # that just delivered zero bytes. curl in a shell
+            # may see a proxy Passenger does not; name it.
+            raise OSError(
+                "ambient proxy unavailable in panel process "
+                "(force_proxy lane, no https_proxy env)")
         if proxies:
             proxy_opener = urllib.request.build_opener(
                 urllib.request.ProxyHandler(proxies),
@@ -24829,7 +24836,7 @@ def panel_update_status(app, conn, force=False, opener=None,
             _lease_age = now - int(_old_lease or 0)
         except ValueError:
             _lease_age = 10 ** 9
-        if opener is None and 0 <= _lease_age < 180:
+        if opener is None and 0 <= _lease_age < 360:
             due = False
             _cur = None
         else:
@@ -24848,8 +24855,12 @@ def panel_update_status(app, conn, force=False, opener=None,
                 except Exception:
                     pass
                 _cur = None
-            if _cur is not None and _cur.rowcount == 0 and \
-                    opener is None:
+            # Round 69: fail-closed. A locked DB during claim
+            # used to leave due=True, fetch without a lease in
+            # parallel, then die on database is locked at
+            # persist. No lease = serve cache.
+            if opener is None and (_cur is None or
+                    _cur.rowcount == 0):
                 due = False
         if not due:
             pass
@@ -24902,7 +24913,24 @@ def panel_update_status(app, conn, force=False, opener=None,
                 "UPDATE settings SET value='0' WHERE key=? "
                 "AND value=?",
                 ("panel_update_check_lease_at", str(now)))
-            conn.commit()
+            # Round 69: persist must survive a transient
+            # database-is-locked instead of losing the check
+            # result and leaving the stale banner.
+            for _try in range(5):
+                try:
+                    conn.commit()
+                    break
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    if _try == 4:
+                        logger.warning(
+                            "update check persist locked; "
+                            "cache kept")
+                        break
+                    time.sleep(0.2 * (_try + 1))
     if not cached:
         cached = {"version": PANEL_VERSION,
                   "current": PANEL_VERSION, "available": False,

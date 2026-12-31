@@ -421,8 +421,18 @@ func (rt *salesBotRuntime) walletMove(userID, delta int64, kind, orderID string)
 		case "topup_card", "topup_online", "cashback", "commission", "gift", "admin_adjust":
 			if rt.walletTxnSeen == nil {
 				rt.walletTxnSeen = make(map[string]bool, len(rt.state.WalletTxns))
+				// Round 69: a credit cancelled by its :rollback
+				// row must not rebuild as seen, or a retry after
+				// a save failure consumes the gift code without
+				// crediting the wallet.
+				rolledBack := map[string]bool{}
 				for _, txn := range rt.state.WalletTxns {
-					if txn.OrderID != "" {
+					if strings.HasSuffix(txn.OrderID, ":rollback") {
+						rolledBack[walletTxnKey(txn.TelegramUser, txn.Kind, strings.TrimSuffix(txn.OrderID, ":rollback"))] = true
+					}
+				}
+				for _, txn := range rt.state.WalletTxns {
+					if txn.OrderID != "" && txn.Delta > 0 && !rolledBack[walletTxnKey(txn.TelegramUser, txn.Kind, txn.OrderID)] {
 						rt.walletTxnSeen[walletTxnKey(txn.TelegramUser, txn.Kind, txn.OrderID)] = true
 					}
 				}

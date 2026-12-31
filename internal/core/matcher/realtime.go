@@ -125,7 +125,6 @@ var forcedDirectGroups = []forcedDirectGroup{
 			// region-checked storefront API.
 			"ena.net.playstation.net",
 			"get.net.playstation.net",
-			"post.net.playstation.net",
 			"communication.playstation.net",
 			"*.communication.playstation.net",
 

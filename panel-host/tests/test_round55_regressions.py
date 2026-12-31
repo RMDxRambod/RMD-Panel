@@ -60,7 +60,7 @@ class HandshakeBudgetTest(unittest.TestCase):
         before = [v for k, v in events[:wrap_at]
                   if k == "settimeout"]
         self.assertTrue(before)
-        self.assertGreaterEqual(before[-1], 20.0)
+        self.assertGreaterEqual(before[-1], 19.0)  # round69: deadline-bounded
 
 
 class RestGatewayFieldsTest(unittest.TestCase):

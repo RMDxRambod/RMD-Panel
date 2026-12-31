@@ -1326,7 +1326,7 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 		}
 	}
 	username := "rs-" + sbRandomHex(4)
-	password := sbRandomHex(6)
+	password := sbRandomHex(12) // round 69: 96-bit, host parity
 	hash, err := crypto.HashPassword(password)
 	if err != nil {
 		return nil, "", err

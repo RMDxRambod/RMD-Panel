@@ -1431,6 +1431,13 @@ func tuneTCP(conn net.Conn) {
 // handshakeComplete reports whether buf already holds everything the parsers
 // need, so readHandshake can stop instead of blocking for the full deadline.
 func handshakeComplete(buf []byte, isTLS bool) bool {
+	// Round 69: sniff framing from the first byte, not the
+	// listen port. Plain HTTP on a PS port used to complete
+	// on segment one (Host may be in segment two); TLS on a
+	// plain port waited for a blank line that never comes.
+	if len(buf) > 0 {
+		isTLS = buf[0] == 0x16
+	}
 	if !isTLS {
 		if bytes.Contains(buf, []byte("\r\n\r\n")) || bytes.Contains(buf, []byte("\n\n")) {
 			return true
