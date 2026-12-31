@@ -891,9 +891,10 @@ func heartbeatWait(interval time.Duration, failures int,
 		if wait > 30*time.Second {
 			wait = 30 * time.Second
 		}
-		if wait < interval {
-			wait = interval
-		}
+		// Round 70: no interval floor on failure -- with a
+		// 300s configured interval the floor undid the cap
+		// and the first failure already left the panel's
+		// 120s online window.
 	}
 	if jitter != nil {
 		// Downward-only jitter (round 65): upward jitter pushed

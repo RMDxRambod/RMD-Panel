@@ -306,10 +306,19 @@ func (rt *routingTable) route(ip, domain string) (*tenantRuntime, *tenantState, 
 			// Refusing both killed two paying subscribers;
 			// the first holder (table order) keeps service
 			// and the later bind is the quarantined one.
+			// Round 70: unless that holder is quota-exhausted
+			// (client or tenant cap) and a later holder is
+			// not -- then the exhausted holder's refusal was
+			// killing the paying second subscriber too.
+			for _, cand := range strong {
+				if !(tenantAccess{cand.tenant}).QuotaExceeded(cand.client) {
+					return cand.tenant, cand.state, routeOK
+				}
+			}
 			return strong[0].tenant, strong[0].state, routeOK
 		}
 		for _, cand := range enabled {
-			if !cand.tenant.clients.QuotaExceeded(cand.client) {
+			if !(tenantAccess{cand.tenant}).QuotaExceeded(cand.client) {
 				return cand.tenant, cand.state, routeOK
 			}
 		}

@@ -146,7 +146,18 @@ func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Clien
 	now := time.Now()
 	for _, rr := range resp.Answer {
 		srv, ok := rr.(*dns.SRV)
-		if !ok || h.relayPortOK(srv.Port) {
+		if !ok {
+			continue
+		}
+		// Round 70: relayPortOK is a TCP port set. An SRV owner
+		// like _stun._udp.… port 3478 read as "relayable" once
+		// the PS ports joined the relay set, so the target's A
+		// got the node IP and the client's UDP went where
+		// nothing listens. Only _tcp SRV can ever be relayed;
+		// every other transport learns direct.
+		owner := strings.ToLower(srv.Hdr.Name)
+		if strings.Contains(owner, "._tcp.") &&
+			h.relayPortOK(srv.Port) {
 			continue
 		}
 		target := strings.TrimSuffix(

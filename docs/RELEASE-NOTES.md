@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.21
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.21
+
+- **آپدیت داخل پنل**: دانلود آپدیت حالا لاین curl هم دارد و تلاش‌ها بین curl و پایتون یکی‌درمیان‌اند؛ همان لاین که روی هاست زنده زیپ را زیر یک ثانیه می‌گرفت، درحالی‌که لاین پایتون تا 1.2.20 صفر بایت می‌مرد. ریدایرکت‌ها را curl دنبال نمی‌کند و هر آدرس قبل از درخواست بعدی با لیست مجاز سنجیده می‌شود؛ بررسی SHA256 سر جایش است. retry ذخیرهٔ نتیجهٔ چک آپدیت دیگر با rollback داده را دور نمی‌اندازد.
+- **بازی و سرویس با DNS ساده**: نام تست آپلود PlayStation ‏(post) کنار ena/get مستقیم شد تا دانلود و آپلود روی یک مسیر باشند (زنده: دانلود 55.7Mbps و آپلود 12.6kbps)؛ دامنه‌های Photon/Exit Games ‏(بک‌اند چندنفرهٔ استامبل گایز، UDP) صریحاً مستقیم قفل شدند؛ هدف SRV مربوط به UDP روی پورت رلهٔ TCP دیگر به IP نود نمی‌رود؛ نشست حضور ساکت رله تا یک ساعت قطع نمی‌شود؛ روی IP مشترک CGNAT مشتری سهمیه‌تمام‌شده دیگر مشتری دوم دارای سهمیه را نمی‌بندد؛ سقف انتظار heartbeat نود با interval بزرگ خنثی نمی‌شود.
+- **امنیت و پول**: کلید API با دسترسی admin با دومرحله‌ای روشن دوباره ساخته/چرخانده می‌شود (احراز تکراری کد را دوبار مصرف می‌کرد)؛ قفل ثبت IP اشتراک به‌ازای IP+اشتراک شد تا لینک لو رفته خریدار واقعی را قفل نکند؛ ثبت دستی IP چندپخشی/رزرو رد می‌شود و IP سالم را بیرون نمی‌اندازد؛ بخش نامعتبر تنظیمات نماینده دیگر «ذخیره شد» دروغ نمی‌گوید.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.21: update downloads alternate a curl lane (the lane that fetched the zip in <1s on the live host while the Python lane died at zero bytes through 1.2.20) with the Python lane; curl never follows redirects itself, each Location is allowlist-validated first, and the SHA256 pin is unchanged. Update-check persist retries no longer rollback the result away. PlayStation post joins ena/get direct so download/upload share a leg (live 55.7 Mbps vs 12.6 kbps); Photon/Exit Games UDP names are pinned direct; UDP SRV targets on TCP relay ports resolve direct; silent presence relays survive an hour; a quota-exhausted shared-CGNAT holder no longer blocks the paying second holder; heartbeat failure wait stays capped at large intervals. Admin-scope API keys work again with TOTP on, subscription IP lockout is per IP+token, multicast/reserved manual IPs are refused, and unknown reseller settings sections no longer report false success. The node install command is unchanged.
+
 # RMD PANEL v1.2.18
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

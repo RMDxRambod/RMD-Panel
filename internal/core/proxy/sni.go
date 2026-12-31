@@ -73,7 +73,11 @@ const (
 	// still bounded by the per-tenant/source caps and revalidated every
 	// relayRevalidateInterval, so a longer idle window does not pin a
 	// revoked or over-quota session.
-	minIdleTimeout     = 15 * time.Minute
+	// Round 70: 15m still severed PSN/Roblox presence sessions
+	// silent longer than that (keepalive is not activity), and
+	// the next game login then hung re-authenticating. One
+	// hour, still bounded by caps + 30s revalidation.
+	minIdleTimeout     = time.Hour
 	defaultIdleTimeout = minIdleTimeout
 	// maxIdleTimeout bounds a configured value so a relay slot cannot be
 	// held idle for an unbounded (or deadline-overflowing) span.

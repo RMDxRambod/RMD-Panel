@@ -26,6 +26,9 @@ func TestPlayStationNATPlaneIsForcedDirect(t *testing.T) {
 		"stun.playstation.net",
 		"ena.net.playstation.net", // connection-test hosts
 		"get.net.playstation.net", //
+		"post.net.playstation.net", // round 70: upload leg, same leg as ena/get
+		"ns.exitgames.com",         // Photon nameserver (Stumble Guys UDP)
+		"app.photonengine.io",      // Photon Cloud UDP plane
 	} {
 		t.Run(d, func(t *testing.T) {
 			if rule := mustMatch(t, m, d, ActionDirect); rule != RuleRealtimeDirect {

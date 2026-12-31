@@ -90,10 +90,10 @@ func TestRound48IdleTimeoutFloor(t *testing.T) {
 		set  time.Duration
 		want time.Duration
 	}{
-		{0, 15 * time.Minute},
-		{120 * time.Second, 15 * time.Minute},
-		{10 * time.Second, 15 * time.Minute},
-		{20 * time.Minute, 20 * time.Minute},
+		{0, time.Hour},
+		{120 * time.Second, time.Hour},
+		{10 * time.Second, time.Hour},
+		{20 * time.Minute, time.Hour}, // round 70 floor
 		{24 * time.Hour, time.Hour},
 	} {
 		s := NewServer(database.SNIProxySettings{Timeout: tc.set}, "127.0.0.1", "", nil)

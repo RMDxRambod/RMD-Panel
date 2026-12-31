@@ -31,6 +31,9 @@ func TestHeartbeatWaitBackoffPendingJitter(t *testing.T) {
 	if got := heartbeatWait(interval, 9, false, nil); got != 30*time.Second {
 		t.Fatalf("backoff cap = %v", got)
 	}
+	if got := heartbeatWait(300*time.Second, 1, false, nil); got > 30*time.Second {
+		t.Errorf("large-interval failure wait = %v, want <=30s (round 70)", got)
+	}
 	if got := heartbeatWait(interval, 9, false, func() float64 { return 1 }); got > 30*time.Second {
 		t.Fatalf("backoff cap+jitter = %v, want <=30s", got)
 	}

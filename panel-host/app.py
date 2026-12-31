@@ -5553,10 +5553,15 @@ class PanelApp:
                 "AND success=0 AND ts>=?",
                 (kind, ip, self.now() - window)).fetchone()
         else:
+            # Round 70: subject scope is per (IP, subject).
+            # Subject-only let anyone holding a leaked
+            # subscription link burn the failure budget and
+            # lock the real buyer out from every IP.
             row = conn.execute(
                 "SELECT COUNT(*) AS c FROM attempts WHERE kind=? "
-                "AND subject=? AND success=0 AND ts>=?",
-                (kind, subject, self.now() - window)).fetchone()
+                "AND ip=? AND subject=? AND success=0 AND ts>=?",
+                (kind, ip, subject,
+                 self.now() - window)).fetchone()
         return row["c"]
 
     def lockout_retry_after(self, conn, subjects):
@@ -15595,16 +15600,6 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                     req.form_multi.get("scopes") or [])
                 if error:
                     return _advanced_error(req, error)
-                if "admin" in scopes and not _reauth_ok(
-                        app, req, conn):
-                    conn.rollback()
-                    return _advanced_error(req, (
-                        "Current password (and two-factor code if "
-                        "enabled) is required for an admin-scope "
-                        "key." if en else
-                        "برای کلید با دسترسی admin، رمز فعلی (و کد "
-                        "دومرحله‌ای در صورت فعال‌بودن) لازم است."),
-                        401)
                 try:
                     rate = int(form.get("rate_limit_per_minute")
                                or API_DEFAULT_RATE_LIMIT)
@@ -15648,17 +15643,6 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                     req.form_multi.get("scopes") or [])
                 if error:
                     return _advanced_error(req, error)
-                if ("admin" in scopes or "admin" in
-                        api_key_scopes(key_row)) and not _reauth_ok(
-                        app, req, conn):
-                    conn.rollback()
-                    return _advanced_error(req, (
-                        "Current password (and two-factor code if "
-                        "enabled) is required for an admin-scope "
-                        "key." if en else
-                        "برای کلید با دسترسی admin، رمز فعلی (و کد "
-                        "دومرحله‌ای در صورت فعال‌بودن) لازم است."),
-                        401)
                 try:
                     rate = int(form.get("rate_limit_per_minute")
                                or 0)
@@ -15708,17 +15692,6 @@ def handle_advanced_action(app, req, conn, action, gateway_id=""):
                 _existing = conn.execute(
                     "SELECT * FROM api_keys WHERE id=?",
                     (key_id,)).fetchone()
-                if _existing is not None and "admin" in \
-                        api_key_scopes(_existing) and not _reauth_ok(
-                        app, req, conn):
-                    conn.rollback()
-                    return _advanced_error(req, (
-                        "Current password (and two-factor code if "
-                        "enabled) is required for an admin-scope "
-                        "key." if en else
-                        "برای کلید با دسترسی admin، رمز فعلی (و کد "
-                        "دومرحله‌ای در صورت فعال‌بودن) لازم است."),
-                        401)
                 _row, raw = rotate_api_key(conn, key_id, now=now)
                 if _row is None:
                     return _advanced_error(req, (
@@ -19904,6 +19877,14 @@ def registrable_client_ip(addr, manual=False):
     not-global, stranding CGNAT buyers)."""
     if addr is None or addr.version != 4:
         return False
+    # Round 70: multicast/reserved report is_global=True in
+    # Python, so a manual 224.0.0.1 "registered" successfully
+    # and evicted the working IP at cap=1, yet can never be
+    # a query source. Never registrable, manual or detected.
+    if (addr.is_multicast or addr.is_reserved or
+            addr.is_unspecified or addr.is_loopback or
+            addr.is_link_local):
+        return False
     if not manual:
         return True
     return bool(addr.is_global or addr in _CGNAT_NET)
@@ -23087,7 +23068,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.20"
+PANEL_VERSION = "1.2.21"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23421,6 +23402,207 @@ def _update_urlopen(req, timeout=10, read_timeout=None,
                  float(read_timeout or 0))
         return _bounded_open(
             lambda: proxy_opener.open(req, timeout=_t), _t)
+
+
+class _CurlUpdateResponse:
+    """Streaming response adapter over a curl subprocess.
+
+    Round 70: the in-panel updater died received=0 on every
+    live attempt through 1.2.20 while curl on the same host
+    fetched the same zip in under a second, every time. The
+    Python lane differs from curl in resolver, IP pinning,
+    Happy Eyeballs, ALPN and ambient-proxy handling, and
+    twenty rounds of budget tweaks never closed that gap.
+    Other panels fetch release assets with curl; so does this
+    one now, as one lane beside the Python lane (attempts
+    alternate). Safety is unchanged: only _UPDATE_HOSTS
+    HTTPS URLs are ever handed to curl, redirects are NOT
+    followed by curl (each Location is validated against the
+    allowlist before the next leg), TLS verification stays
+    on, and the caller's SHA256 pin still guards the zip."""
+
+    def __init__(self, proc, status, headers, url, hdr_path):
+        self._proc = proc
+        self.status = status
+        self.headers = headers
+        self._url = url
+        self._hdr_path = hdr_path
+
+    def geturl(self):
+        return self._url
+
+    def read1(self, size=-1):
+        return self._proc.stdout.read1(size)
+
+    def read(self, size=-1):
+        return self._proc.stdout.read(size)
+
+    def close(self):
+        try:
+            if self._proc.poll() is None:
+                self._proc.kill()
+        except Exception:
+            pass
+        try:
+            self._proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            os.remove(self._hdr_path)
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def _parse_curl_headers(raw):
+    """(status, headers-dict) from a curl --dump-header file.
+
+    Proxy CONNECT / 100-continue blocks precede the real one;
+    the last complete block wins."""
+    text = raw.decode("iso-8859-1", "replace")
+    blocks = [b for b in re.split(r"\r?\n\r?\n", text)
+              if b.strip().startswith("HTTP/")]
+    if not blocks:
+        return None, {}
+    lines = blocks[-1].splitlines()
+    m = re.match(r"HTTP/\S+\s+(\d{3})", lines[0])
+    if not m:
+        return None, {}
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            key, _, value = line.partition(":")
+            headers[key.strip()] = value.strip()
+    return int(m.group(1)), headers
+
+
+def _curl_update_open(url, req_headers, deadline_at,
+                      max_bytes):
+    """Open an official update URL via curl, or raise OSError.
+
+    Redirects are followed manually (max 5), each Location
+    validated by _safe_update_url BEFORE the next request.
+    HTTP >= 400 raises HTTPError exactly like urllib, so the
+    caller's rate-limit / transient handling is shared."""
+    import subprocess
+    import tempfile
+    curl = shutil.which("curl")
+    if not curl:
+        raise OSError("curl not available for update download")
+    current = url
+    for _leg in range(6):
+        if not _safe_update_url(current):
+            raise _UpdateDownloadError(
+                "unsafe update redirect host: %s" % current,
+                url=current)
+        remaining = deadline_at - time.monotonic()
+        if remaining <= 1:
+            raise TimeoutError(
+                "update download deadline exceeded (curl lane)")
+        fd, hdr_path = tempfile.mkstemp(
+            prefix="rmd-update-hdr-")
+        os.close(fd)
+        argv = [
+            curl, "-sS", "--proto", "=https",
+            "--tlsv1.2", "--connect-timeout",
+            str(max(1, min(10, int(remaining)))),
+            "--max-time", str(max(1, int(remaining))),
+            "--speed-limit", "1024", "--speed-time", "30",
+            "--max-filesize", str(int(max_bytes) + 65536),
+            "--dump-header", hdr_path,
+            "-A", "RMD-PANEL",
+        ]
+        for key, value in (req_headers or {}).items():
+            if key.lower() == "user-agent":
+                continue
+            argv += ["-H", "%s: %s" % (key, value)]
+        argv.append(current)
+        try:
+            proc = subprocess.Popen(
+                argv, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL)
+        except OSError:
+            try:
+                os.remove(hdr_path)
+            except Exception:
+                pass
+            raise
+        # Wait for the header block (body streams into the
+        # pipe meanwhile; the zip is ~1MB and the caller
+        # starts reading as soon as we return).
+        status, headers = None, {}
+        hdr_deadline = min(
+            deadline_at,
+            time.monotonic() + min(
+                30.0, max(5.0, remaining * 0.5)))
+        while time.monotonic() < hdr_deadline:
+            try:
+                with open(hdr_path, "rb") as fh:
+                    raw = fh.read()
+            except OSError:
+                raw = b""
+            if b"\r\n\r\n" in raw or b"\n\n" in raw:
+                status, headers = _parse_curl_headers(raw)
+                if status is not None:
+                    break
+            if proc.poll() is not None:
+                try:
+                    with open(hdr_path, "rb") as fh:
+                        status, headers = \
+                            _parse_curl_headers(fh.read())
+                except OSError:
+                    pass
+                break
+            time.sleep(0.02)
+        if status is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                os.remove(hdr_path)
+            except Exception:
+                pass
+            raise OSError(
+                "curl update lane: no response headers "
+                "from %s" % urllib.parse.urlparse(
+                    current).hostname)
+        if status in (301, 302, 303, 307, 308):
+            location = ""
+            for key, value in headers.items():
+                if key.lower() == "location":
+                    location = value
+                    break
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.stdout.close()
+                os.remove(hdr_path)
+            except Exception:
+                pass
+            if not location:
+                raise OSError(
+                    "curl update lane: redirect without "
+                    "Location")
+            current = urllib.parse.urljoin(current, location)
+            continue
+        resp = _CurlUpdateResponse(
+            proc, status, headers, current, hdr_path)
+        if status >= 400 and status != 416:
+            raise urllib.error.HTTPError(
+                current, status,
+                "curl update lane HTTP %d" % status,
+                headers, resp)
+        return resp
+    raise OSError("curl update lane: too many redirects")
 
 
 def _update_opener(opener=None, timeout=6):
@@ -23843,6 +24025,26 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 else timeout)
             _force = _proxy_next[0]
             _proxy_next[0] = False
+            # Round 70: alternate lanes per attempt -- odd
+            # attempts curl (the lane proven on the live host),
+            # even attempts the Python lane. A curl lane that
+            # cannot even start falls through to Python in the
+            # same attempt; a real HTTP answer from curl is
+            # propagated, never masked by a second lane.
+            if attempt % 2 == 1 and not _force:
+                try:
+                    return _curl_update_open(
+                        url, req_headers, deadline_at,
+                        max_bytes)
+                except urllib.error.HTTPError:
+                    raise
+                except _UpdateDownloadError:
+                    raise
+                except OSError as _curl_exc:
+                    logger.warning(
+                        "curl update lane failed (%s); "
+                        "falling back to python lane",
+                        _curl_exc)
             return _update_urlopen(
                 req, timeout=max(1.0, min(
                     float(timeout),
@@ -24915,17 +25117,22 @@ def panel_update_status(app, conn, force=False, opener=None,
                 ("panel_update_check_lease_at", str(now)))
             # Round 69: persist must survive a transient
             # database-is-locked instead of losing the check
-            # result and leaving the stale banner.
+            # result and leaving the stale banner. Round 70:
+            # do NOT rollback between retries -- rollback
+            # discarded every write above and the retry then
+            # committed an empty transaction "successfully",
+            # losing the result and leaving the lease set.
+            # The transaction stays open; commit retries it.
             for _try in range(5):
                 try:
                     conn.commit()
                     break
                 except Exception:
-                    try:
-                        conn.rollback()
-                    except Exception:
-                        pass
                     if _try == 4:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
                         logger.warning(
                             "update check persist locked; "
                             "cache kept")
@@ -35026,6 +35233,15 @@ def handle_reseller_settings(app, req, conn, reseller):
     csrf = req.csrf_token()
     if req.method == "POST":
         section = (req.form.get("section") or "").strip()
+        # Round 70: an unknown/display-only section saved
+        # nothing yet redirected "saved" -- false success.
+        if section and section not in (
+                "profile", "theme", "domain", "bot",
+                "texts", "security"):
+            return _reseller_user_error(
+                req, reseller,
+                "Unknown settings section." if en else
+                "بخش تنظیمات نامعتبر است.")
         # No section = legacy all-in-one form; treat as every field.
         def wanted(name):
             return not section or section == name

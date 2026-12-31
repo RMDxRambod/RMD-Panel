@@ -102,6 +102,10 @@ jobs:
             [ "$BASE" = "$V" ] || { echo "tag $GITHUB_REF_NAME != $f version $V"; exit 1; }
           done
           echo "tag $GITHUB_REF_NAME == PANEL_VERSION == version.json == offline-bundle/version.json == $BASE"
+          # Round 70: release notes title must match the tag
+          # (v1.2.19/v1.2.20 shipped with a v1.2.18 title).
+          HEAD1="$(head -n 1 docs/RELEASE-NOTES.md)"
+          [ "$HEAD1" = "# RMD PANEL v$BASE" ] || { echo "release notes title '$HEAD1' != v$BASE"; exit 1; }
 
       - name: Build minimal release assets
         run: |

@@ -108,23 +108,33 @@ var forcedDirectGroups = []forcedDirectGroup{
 			"stun.playstation.net",
 			"*.stun.playstation.net",
 
-			// PlayStation's connection-test and session-keepalive names.
-			// ena/get/post.net.playstation.net are the hosts the console
-			// test itself measures (the same three names PS DNS tools
-			// exempt from rewriting): answering them with the relay
-			// address makes the test measure the relay instead of the
-			// subscriber's line, and Sony's port list for these services
-			// includes TCP 3478-3480 and 8080, which the proxy does not
-			// bind. communication.playstation.net is the long-lived
-			// push/presence/friend-list channel; when that session is
-			// handed an address where its port is closed or its framing
-			// carries no SNI for the relay to read, PSN drops the whole
-			// sign-in (CE-34861-2, "connection to the server has been
-			// lost") even though store/auth HTTPS still works. Direct is
-			// the safe direction for all four: none of them is a
-			// region-checked storefront API.
+			// PlayStation's connection-test names. ena/get/post are
+			// the three hosts the console test itself measures (the
+			// same three names PS DNS tools exempt from rewriting):
+			// they must all sit on the same leg or the test is
+			// meaningless. Round 69 proxied post with the PSN
+			// communication plane and the live console test then
+			// measured download direct at 55.7 Mbps and upload
+			// through the relay at 12.6 kbps (round 70). The
+			// communication/presence plane stays proxied (round
+			// 69 experiment, relay now binds TCP 3478-3480/8080);
+			// the test trio does not.
 			"ena.net.playstation.net",
 			"get.net.playstation.net",
+			"post.net.playstation.net",
+
+			// Photon Cloud (Exit Games) — Stumble Guys' multiplayer
+			// backend (Photon Quantum) and many Unity titles. The
+			// nameserver/master/game legs are UDP 5058/5055/5056
+			// (and 27000-27002), which this TCP relay cannot carry.
+			// No preset claims these zones today, so they already
+			// resolve direct; listing them here pins that verdict
+			// so a future Scopely/Unity wildcard cannot blackhole
+			// matchmaking the way *.roblox.com blackholed qdmux.
+			"photonengine.io",
+			"*.photonengine.io",
+			"exitgames.com",
+			"*.exitgames.com",
 
 			// Roblox's game plane. Roblox documents the experience
 			// itself as UDP 49152-65535 and the website/launch
