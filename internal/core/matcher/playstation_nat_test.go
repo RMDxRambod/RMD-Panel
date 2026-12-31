@@ -24,8 +24,8 @@ func TestPlayStationNATPlaneIsForcedDirect(t *testing.T) {
 		"eu.np.stun.playstation.net",
 		"np.stun.playstation.net",
 		"stun.playstation.net",
-		"ena.net.playstation.net",  // connection-test hosts
-		"get.net.playstation.net",  //
+		"ena.net.playstation.net", // connection-test hosts
+		"get.net.playstation.net", //
 		"communication.playstation.net",
 		"np.communication.playstation.net",
 		"friend-list-view.ww.e1-np.communication.playstation.net",

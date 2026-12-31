@@ -751,9 +751,9 @@ func (ws *WebServer) updateResellerFromDashboard(w http.ResponseWriter, r *http.
 	// Parse a present-map exactly like the public API: a field the panel
 	// form omits keeps its stored value; an explicit zero/empty clears.
 	// Round 65: a 200KB logo is ~273KB of base64 inside
-		// this JSON; the old 64KB cap rejected the WHOLE
-		// settings save for any logo over ~48KB.
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 320<<10))
+	// this JSON; the old 64KB cap rejected the WHOLE
+	// settings save for any logo over ~48KB.
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 320<<10))
 	if err != nil {
 		httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 		return
