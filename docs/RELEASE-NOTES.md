@@ -5,9 +5,10 @@
 ## تازه‌های v1.2.27
 
 - **آپدیت داخل پنل**: بودجهٔ چک آپدیت از ۶۰ به ۱۵۰ ثانیه رسید و هر لاین دانلود کف واقعی گرفت (متادیتا ۲۵ ثانیه، زیپ ۶۰ ثانیه)؛ قبلاً هر لاین فقط ۹ تا ۱۸ ثانیه برای دو مرحلهٔ ریدایرکت داشت و قبل از اولین بایت کشته می‌شد، درحالی‌که curl شل بدون سقف موفق بود. مهلت اتصال curl تا ۱۵ ثانیه، stall متادیتا ۳۰ ثانیه، و stall زیپ از اولین بایت با ۴۵ ثانیه مهلت و دو پنجرهٔ کم‌سرعت پیاپی حساب می‌شود تا stall-then-flood نمیرد. خطاهای DNS/گواهی/پروکسی دیگر لاین‌های باقی‌مانده را نمی‌کشند.
+- **امنیت و پول**: ادمین اضافهٔ ربات دیگر نمی‌تواند سفارش خودش یا سفارش آنلاین پرداخت‌نشده را دستی تأیید کند و موجودی/اشتراک/اعتبار پنل بگیرد (هم‌سطح پنل هاست)؛ تأیید دستی آن‌ها فقط با مدیر اصلی است.
 - دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
 
-v1.2.27: update-check budget rises 60s to 150s and every download lane gets a real slice floor (metadata 25s, zip 60s) -- lanes previously got 9-18s for two redirect legs and died before first byte while uncapped shell curl succeeded. Curl connect timeout is 15s, metadata stall 30s, and zip stall counts from first byte with 45s grace plus two consecutive low windows so stall-then-flood survives. DNS/certificate/proxy errors no longer kill remaining lanes. The node install command is unchanged.
+v1.2.27: update-check budget rises 60s to 150s and every download lane gets a real slice floor (metadata 25s, zip 60s) -- lanes previously got 9-18s for two redirect legs and died before first byte while uncapped shell curl succeeded. Curl connect timeout is 15s, metadata stall 30s, and zip stall counts from first byte with 45s grace plus two consecutive low windows so stall-then-flood survives. DNS/certificate/proxy errors no longer kill remaining lanes. Extra bot admins can no longer approve their own or unpaid online orders to mint wallet/subscription/panel credit (host-panel parity); manual approval there is main-admin only. The node install command is unchanged.
 
 # RMD PANEL v1.2.26
 

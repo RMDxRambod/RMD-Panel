@@ -3878,6 +3878,20 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 		notify("ℹ️ این سفارش قبلاً بررسی شده است.")
 		return
 	}
+	// Round 76 (parity with Python admin_decide): an extra admin
+	// is an order/ticket operator, not a money owner. They must
+	// not approve their own order, nor manually approve a
+	// non-card / unpaid online order -- that minted wallet
+	// balance, subscriptions and panel credit with no payment.
+	// Main admin keeps the manual-settle rescue path.
+	if action == "approve" && !rt.isMainAdmin(adminID) &&
+		(order.TelegramUserID == adminID ||
+			order.Status == "awaiting_payment" ||
+			(order.PayMethod != "card" &&
+				order.PayMethod != "wallet_card")) {
+		notify("ℹ️ ادمین اضافه نمی‌تواند این سفارش را تأیید کند؛ تأیید آن با مدیر اصلی است.")
+		return
+	}
 	if order.Kind == "renewal" {
 		sub, ok := rt.state.Subscriptions[order.PanelClientID]
 		if !ok || sub.TelegramUserID != order.TelegramUserID || rt.clientFor(sub) == nil {
