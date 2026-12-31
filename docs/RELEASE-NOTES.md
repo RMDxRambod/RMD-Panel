@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.18
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.18
+
+- **بازی و سرویس با DNS ساده**: NXDOMAIN و پاسخ sinkhole (0.0.0.0 و آدرس خصوصی) سریع‌ترین resolver فیلترکننده دیگر برنده و کش نمی‌شود؛ اگر upstream سالم جواب واقعی بدهد همان برنده است. ثبت IPv6 روی نود IPv4-only دیگر «موفق» اعلام نمی‌شود و IP سالم قبلی را بیرون نمی‌اندازد؛ IP دستی CGNAT مثل ثبت خودکار پذیرفته می‌شود. حساب منقضی/غیرفعال دیگر IP بازیافتی را برای خریدار جدید قفل نمی‌کند و روی نود چندپنلی، دارندهٔ اول IP مشترک CGNAT سرویس می‌گیرد نه مرگ هر دو. پورت‌های relay با کانفیگ واقعی نود همگام شدند و SRV-direct برای هر مشتری جدا و کوتاه شد. ترتیب upstream بر اساس latency و خطای اندازه‌گیری‌شده است.
+- **آپدیت داخل پنل و بنر قفل**: رکورد آپدیت هم‌نسخه بعد از نصب دستی دیگر بنر «در حال انجام» نگه نمی‌دارد و هر فاز سقف مطلق دارد؛ انتظار پشت قفل دانلود دیگر پیشرفت حساب نمی‌شود؛ resolve پروکسی و پروب سلامت سقف‌دار شد؛ بنر دوتایی و صفرشدن تایمر با رفرش اصلاح شد؛ نویسنده‌های پس‌زمینه سقف صف گرفتند تا ثبت IP وسط آپدیت 503 نگیرد.
+- **امنیت و پول**: ادمین اضافهٔ ربات دیگر ادمین اصلی را بن نمی‌کند؛ تمدید دستی ربات اشتراک lifetime را محدود و از سقف مدت پنل نماینده رد نمی‌شود؛ continue-payment مینی‌اپ هنگام شکست ذخیره rollback دارد؛ رنج‌های خاص IPv6 در همهٔ مسیرها public حساب نمی‌شوند؛ فیلدهای مشتق از کیف‌پول و متن‌های ربات نماینده به کلید read نشت نمی‌کنند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.18: a filtered resolver's fast NXDOMAIN/sinkhole no longer wins or gets cached while a healthy upstream answers; IPv6 registration is refused on the IPv4-only node instead of evicting the working IPv4, and manual CGNAT binds like detected; expired/disabled holders no longer block recycled IPs and the first cross-panel holder of a shared CGNAT address keeps service; relay ports sync with the node's real bound set and SRV-direct is per-client; upstreams launch by measured latency/error. Same-version update records no longer banner after a manual install, phases have absolute caps, download-mutex waiting is not progress, proxy/probe resolves are bounded, duplicate banners and timer resets are fixed, and background writers are queue-capped so IP registration stops 503ing mid-update. Extra bot admins cannot ban the primary, bot manual extend keeps lifetime and the panel-term cap, miniapp continue-payment rolls back on save failure, special IPv6 ranges are never public, and wallet-derived reseller fields no longer leak to read keys. The node install command is unchanged.
+
 # RMD PANEL v1.2.17
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

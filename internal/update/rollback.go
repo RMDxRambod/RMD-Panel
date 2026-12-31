@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -1001,6 +1002,17 @@ func (c *Checker) MarkHealthy() {
 			return nil // corrupt state preserved, never overwritten
 		}
 		if st.TargetVersion == "" || st.Healthy || st.RolledBack {
+			// Round 67: a guard left by a manual install of
+			// the same/newer version bannered for the whole
+			// operation window. No pending state = no guard.
+			c.clearSupersededGuardLocked()
+			return nil
+		}
+		if versionAtLeast(c.current, st.TargetVersion) &&
+			c.current != st.TargetVersion {
+			// Running NEWER than the recorded target: the
+			// operation was superseded (manual install).
+			c.clearSupersededGuardLocked()
 			return nil
 		}
 		if c.current == st.PreviousVersion && st.RollbackStartedAt > 0 {
@@ -1026,6 +1038,48 @@ func (c *Checker) MarkHealthy() {
 			func([]byte) bool { return true })
 		return nil
 	})
+}
+
+// clearSupersededGuardLocked clears the operation guard
+// only when its tag is already installed (or absent) -- a
+// guard for a NEWER operation is never touched.
+func (c *Checker) clearSupersededGuardLocked() {
+	c.clearOperationMatchingLocked(func(raw []byte) bool {
+		var op operationState
+		if json.Unmarshal(raw, &op) != nil {
+			return false
+		}
+		return op.Tag == "" ||
+			versionAtLeast(c.current, op.Tag)
+	})
+}
+
+func versionAtLeast(a, b string) bool {
+	parse := func(v string) [3]int {
+		var out [3]int
+		v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+		if i := strings.IndexByte(v, '-'); i >= 0 {
+			v = v[:i]
+		}
+		for i, part := range strings.SplitN(v, ".", 3) {
+			n := 0
+			for _, ch := range part {
+				if ch < '0' || ch > '9' {
+					break
+				}
+				n = n*10 + int(ch-'0')
+			}
+			out[i] = n
+		}
+		return out
+	}
+	av, bv := parse(a), parse(b)
+	for i := range av {
+		if av[i] != bv[i] {
+			return av[i] > bv[i]
+		}
+	}
+	return true
 }
 
 // CurrentVersion is the running build's tag.

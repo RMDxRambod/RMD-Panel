@@ -556,7 +556,9 @@ class MiniApp:
         if user is None:
             raise MiniAppError("ورود تلگرام معتبر نیست یا منقضی شده "
                                "است؛ مینی‌اپ را دوباره باز کنید.", 401)
-        if self.bot.is_blocked(conn, user["id"], user["username"]):
+        if self.bot.is_blocked(conn, user["id"], user["username"]) \
+                and not self.bot.is_admin(
+                    settings, user["id"], conn):
             raise MiniAppError("دسترسی شما محدود شده است.", 403)
         now = self.app.now()
         token = secrets.token_urlsafe(32)
@@ -1264,7 +1266,9 @@ class MiniApp:
         lang = dns_sales.buyer_lang(conn, self.scope, user["id"])
         self.lang = lang
         if self.bot.is_blocked(conn, user["id"],
-                               user["username"]):
+                               user["username"]) \
+                and not self.bot.is_admin(
+                    settings, user["id"], conn):
             raise MiniAppError("دسترسی شما محدود شده است.", 403)
         if dns_sales.feature_on(settings, "rules") and \
                 not self.bot.rules_ok(conn, settings, user["id"],
@@ -1560,7 +1564,9 @@ class MiniApp:
 
     # -- actions ---------------------------------------------------------
     def _gate(self, conn, settings, user):
-        if self.bot.is_blocked(conn, user["id"], user["username"]):
+        if self.bot.is_blocked(conn, user["id"], user["username"]) \
+                and not self.bot.is_admin(
+                    settings, user["id"], conn):
             raise MiniAppError("دسترسی شما محدود شده است.", 403)
         if dns_sales.feature_on(settings, "rules") and \
                 not self.bot.rules_ok(conn, settings, user["id"],
@@ -1853,7 +1859,9 @@ class MiniApp:
             conn, self.scope, user["id"])
         body = body if isinstance(body, dict) else {}
         if self.bot.is_blocked(conn, user["id"],
-                               user["username"]):
+                               user["username"]) \
+                and not self.bot.is_admin(
+                    settings, user["id"], conn):
             raise MiniAppError("دسترسی شما محدود شده است.", 403)
         if name == "rules/accept":
             self.bot.accept_rules(conn, settings, user["id"],
@@ -2600,8 +2608,9 @@ class MiniApp:
                 # global in its IPv6 spelling.
                 addr = ipaddress.ip_address(
                     master.normalize_ip(manual_ip or req.ip))
-                if manual_ip and not addr.is_global:
-                    raise ValueError("not public")
+                if not master.registrable_client_ip(
+                        addr, manual=bool(manual_ip)):
+                    raise ValueError("not registrable")
                 current_ip = master.normalize_ip(str(addr))
             except ValueError:
                 raise MiniAppError(
@@ -2637,7 +2646,7 @@ class MiniApp:
             }.get(outcome,
                   "✅ IP شما (%s) ثبت شد." % current_ip)
             node = master.get_logical_node(conn, sub["node_id"])
-            if node is not None and outcome != "already":
+            if node is not None:  # round 67: already bumps too
                 master.bump_gateway_config(
                     conn, node["gateway_id"], self.app.now())
             result = {"message": message, "registered_ips": ips}

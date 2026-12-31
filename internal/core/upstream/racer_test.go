@@ -387,10 +387,10 @@ func TestRacingReturnsUpstreamVerdictWhenAllRefuse(t *testing.T) {
 	}
 }
 
-// TestRacingAcceptsNXDOMAINImmediately — NXDOMAIN is an answer, not a failure.
-// Retrying it elsewhere would double the cost of every typo and every game client
-// probing names that do not exist.
-func TestRacingAcceptsNXDOMAINImmediately(t *testing.T) {
+// TestRacingNXDOMAINDoesNotBeatRealAnswer — round 67: a
+// filtered resolver's fast NXDOMAIN must not win (and get
+// cached) while a healthy upstream answers for real.
+func TestRacingNXDOMAINDoesNotBeatRealAnswer(t *testing.T) {
 	nx := newTestResolver(t, always(answer{rcode: dns.RcodeNameError}), nil)
 	other := newTestResolver(t, forName(probeName, answer{
 		rcode: dns.RcodeSuccess,
@@ -400,20 +400,34 @@ func TestRacingAcceptsNXDOMAINImmediately(t *testing.T) {
 
 	p := newTestPool(t, []string{nx.addr, other.addr}, 2*time.Second, true, "")
 
-	start := time.Now()
 	resp, _, addr, err := p.Exchange(query(probeName))
-	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("Exchange: %v", err)
 	}
-	if resp.Rcode != dns.RcodeNameError {
-		t.Fatalf("rcode = %s, want NXDOMAIN", dns.RcodeToString[resp.Rcode])
+	if resp.Rcode != dns.RcodeSuccess {
+		t.Fatalf("rcode = %s, want NOERROR from healthy upstream",
+			dns.RcodeToString[resp.Rcode])
 	}
-	if addr != nx.addr {
-		t.Fatalf("winning upstream = %s, want the NXDOMAIN resolver %s", addr, nx.addr)
+	if addr != other.addr {
+		t.Fatalf("winning upstream = %s, want %s", addr, other.addr)
 	}
-	if elapsed > 100*time.Millisecond {
-		t.Fatalf("took %v — an NXDOMAIN was held back waiting for a slower upstream", elapsed)
+}
+
+// TestRacingSinkholeDoesNotBeatRealAnswer — round 67.
+func TestRacingSinkholeDoesNotBeatRealAnswer(t *testing.T) {
+	sink := newTestResolver(t, forName(probeName, answer{
+		rcode: dns.RcodeSuccess, ip: "0.0.0.0"}), nil)
+	other := newTestResolver(t, forName(probeName, answer{
+		rcode: dns.RcodeSuccess, ip: "198.51.100.9",
+		delay: 100 * time.Millisecond}), nil)
+	p := newTestPool(t, []string{sink.addr, other.addr},
+		2*time.Second, true, "")
+	resp, _, addr, err := p.Exchange(query(probeName))
+	if err != nil {
+		t.Fatalf("Exchange: %v", err)
+	}
+	if addr != other.addr || len(resp.Answer) == 0 {
+		t.Fatalf("sinkhole won: addr=%s resp=%v", addr, resp)
 	}
 }
 

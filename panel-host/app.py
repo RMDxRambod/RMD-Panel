@@ -5215,7 +5215,7 @@ DB_BUSY_TIMEOUT_MS = 10000
 # (next heartbeat / periodic tick), leaving windows where
 # foreground writes land immediately.
 BACKGROUND_BUSY_TIMEOUT_MS = 2000
-PROBE_BUSY_TIMEOUT_MS = 1500
+PROBE_BUSY_TIMEOUT_MS = 400
 
 # One idle "keeper" connection per (pid, db path), held for the
 # life of the worker and never used for queries.  Closing the
@@ -11643,8 +11643,46 @@ def _webhook_resolve(host, port, timeout=None, slots=None,
 
     if not timeout or timeout <= 0:
         return _lookup()
-    if not slots.acquire(blocking=False):
-        raise TimeoutError("%s DNS resolution busy" % label)
+    # Round 67: concurrent resolves of the SAME host share
+    # one lookup (single-flight) instead of each burning a
+    # slot; a busy pool waits briefly for a slot instead of
+    # failing instantly and burning the caller's attempt.
+    flight_key = (id(slots), host, port)
+    with _RESOLVE_FLIGHT_LOCK:
+        flight = _RESOLVE_FLIGHTS.get(flight_key)
+        if flight is None:
+            flight = {"event": threading.Event()}
+            _RESOLVE_FLIGHTS[flight_key] = flight
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        if not flight["event"].wait(timeout):
+            raise TimeoutError(
+                "%s DNS resolution timed out" % label)
+        if "error" in flight:
+            raise flight["error"]
+        return list(flight.get("ips") or [])
+    try:
+        return _webhook_resolve_leader(
+            _lookup, slots, timeout, label, flight)
+    finally:
+        with _RESOLVE_FLIGHT_LOCK:
+            _RESOLVE_FLIGHTS.pop(flight_key, None)
+        if not flight.get("deferred"):
+            flight["event"].set()
+
+
+_RESOLVE_FLIGHTS = {}
+_RESOLVE_FLIGHT_LOCK = threading.Lock()
+
+
+def _webhook_resolve_leader(_lookup, slots, timeout, label,
+                            flight):
+    if not slots.acquire(timeout=min(5.0, float(timeout))):
+        exc = TimeoutError("%s DNS resolution busy" % label)
+        flight["error"] = exc
+        raise exc
     result = {}
 
     def _run():
@@ -11659,11 +11697,24 @@ def _webhook_resolve(host, port, timeout=None, slots=None,
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
+        # Followers still get the eventual answer via the
+        # flight when the lookup thread lands.
+        def _publish():
+            worker.join()
+            if "error" in result:
+                flight["error"] = result["error"]
+            else:
+                flight["ips"] = result.get("ips") or []
+            flight["event"].set()
+        flight["deferred"] = True
+        threading.Thread(target=_publish, daemon=True).start()
         raise TimeoutError(
             "%s DNS resolution timed out" % label)
     if "error" in result:
+        flight["error"] = result["error"]
         raise result["error"]
-    return result.get("ips") or []
+    flight["ips"] = result.get("ips") or []
+    return flight["ips"]
 
 
 _WEBHOOK_NON_GLOBAL_NETS = tuple(
@@ -11681,7 +11732,8 @@ def _webhook_ip_is_public(ip):
         return False
     if (ip.is_private or ip.is_loopback or ip.is_link_local
             or ip.is_multicast or ip.is_reserved
-            or ip.is_unspecified or ip.is_site_local):
+            or ip.is_unspecified
+            or getattr(ip, "is_site_local", False)):
         return False
     return not any(ip in net for net in _WEBHOOK_NON_GLOBAL_NETS
                    if ip.version == net.version)
@@ -12190,7 +12242,7 @@ def parse_upstream_list(raw, limit=8):
             ip = ipaddress.ip_address(host)
         except ValueError:
             return None, item
-        if not ip.is_global:
+        if not _webhook_ip_is_public(ip):
             return None, item
         value = "%s:53" % ip.compressed if ip.version == 4 \
             else "[%s]:53" % ip.compressed
@@ -19838,6 +19890,25 @@ def parse_registered_ips(raw):
     return out[-16:]
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def registrable_client_ip(addr, manual=False):
+    """Round 67: the node binds IPv4 only, so an IPv6
+    registration can never match a console query -- yet it
+    reported success and (cap=1) evicted the working IPv4,
+    leaving the device with REFUSED on a single-DNS setup.
+    IPv6 is refused outright. A manual CGNAT address is
+    accepted exactly like the detected one (the detected
+    path always accepted it; manual rejected it as
+    not-global, stranding CGNAT buyers)."""
+    if addr is None or addr.version != 4:
+        return False
+    if not manual:
+        return True
+    return bool(addr.is_global or addr in _CGNAT_NET)
+
+
 def registered_ip_conflict(conn, gateway_id, ips,
                            exclude_user_id=""):
     """First of ``ips`` already registered to ANOTHER user on
@@ -19859,12 +19930,21 @@ def registered_ip_conflict(conn, gateway_id, ips,
     wanted = [normalize_ip(ip) for ip in (ips or []) if ip]
     if not wanted or not gateway_id:
         return None
+    # Round 67: only a LIVE holder conflicts. An expired or
+    # disabled account kept its registered_ip forever and
+    # blocked the recycled CGNAT address for every new buyer
+    # until an admin cleared it by hand -- the node snapshot
+    # already ignores dead holders (round 63); the panel
+    # check now agrees.
     rows = conn.execute(
         "SELECT u.registered_ip FROM node_users u "
         "JOIN nodes n ON n.id=u.node_id "
         "WHERE n.gateway_id=? AND u.id<>? "
-        "AND u.registered_ip<>''",
-        (gateway_id, exclude_user_id or "")).fetchall()
+        "AND u.registered_ip<>'' AND u.enabled<>0 "
+        "AND (u.expires_at IS NULL OR u.expires_at=0 "
+        "OR u.expires_at>?)",
+        (gateway_id, exclude_user_id or "",
+         int(time.time()))).fetchall()
     taken = set()
     for row in rows:
         taken.update(parse_registered_ips(row[0]))
@@ -23007,7 +23087,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.17"
+PANEL_VERSION = "1.2.18"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23089,7 +23169,7 @@ def _update_https_connection(host, port=443, timeout=10,
             addr = ipaddress.ip_address(value)
         except ValueError:
             continue
-        if addr.is_global and value not in addrs:
+        if _webhook_ip_is_public(addr) and value not in addrs:
             addrs.append(value)
     # IPv4 first (stable), then IPv6.
     addrs.sort(key=lambda v: ":" in v)
@@ -23241,6 +23321,36 @@ class _UpdateHTTPSHandler(urllib.request.HTTPSHandler):
             req)
 
 
+def _bounded_open(open_fn, timeout):
+    """Round 67: urllib's proxy lane resolves the proxy host
+    inside create_connection with NO timeout -- a hung
+    getaddrinfo held the download mutex forever and every
+    click joined the wedged run. Bound the open itself on a
+    daemon thread; an abandoned late response is closed."""
+    result = {}
+
+    def _run():
+        try:
+            result["resp"] = open_fn()
+        except BaseException as exc:  # noqa: BLE001
+            result["error"] = exc
+        if result.get("abandoned") and result.get("resp"):
+            try:
+                result["resp"].close()
+            except Exception:
+                pass
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(max(1.0, float(timeout or 10)) + 10)
+    if worker.is_alive():
+        result["abandoned"] = True
+        raise TimeoutError("update connect timed out")
+    if "error" in result:
+        raise result["error"]
+    return result["resp"]
+
+
 def _update_urlopen(req, timeout=10, read_timeout=None,
                     force_proxy=False):
     # ProxyHandler({}) first: a broken ambient https_proxy on
@@ -23267,10 +23377,11 @@ def _update_urlopen(req, timeout=10, read_timeout=None,
             proxy_opener = urllib.request.build_opener(
                 urllib.request.ProxyHandler(proxies),
                 _UpdateRedirectHandler())
-            return proxy_opener.open(
-                req, timeout=max(
-                    float(timeout),
-                    float(read_timeout or 0)))
+            _t = max(float(timeout),
+                     float(read_timeout or 0))
+            return _bounded_open(
+                lambda: proxy_opener.open(req, timeout=_t),
+                _t)
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _UpdateRedirectHandler(), _UpdateHTTPSHandler())
@@ -23299,10 +23410,10 @@ def _update_urlopen(req, timeout=10, read_timeout=None,
         # Round 60: proxy leg must keep the body/header read
         # timeout, not die at the short connect budget (zero
         # bytes on proxy-only hosts while curl succeeds).
-        return proxy_opener.open(
-            req, timeout=max(
-                float(timeout),
-                float(read_timeout or 0)))
+        _t = max(float(timeout),
+                 float(read_timeout or 0))
+        return _bounded_open(
+            lambda: proxy_opener.open(req, timeout=_t), _t)
 
 
 def _update_opener(opener=None, timeout=6):
@@ -24199,7 +24310,10 @@ class _update_download_mutex:
                     raise _UpdateDownloadError(
                         "another update download is still "
                         "running; retry in a minute")
-                _touch_update_lock()
+                # Round 67: waiting for the mutex is NOT
+                # download progress. Touching here kept
+                # progress fresh forever, so the waiter was
+                # immortal and every click joined it.
                 time.sleep(0.25)
 
     def __exit__(self, *exc):
@@ -25563,27 +25677,43 @@ def _pid_alive(pid):
 # real worst case (prepare metadata legs; download mutex
 # wait + download deadline + margin).
 _UPDATE_PHASE_BUDGET_SECONDS = {
-    "prepare": 360, "download": 720,
+    "prepare": 600, "download": 720,
 }
+
+
+def _update_target_superseded(version, phase):
+    """Round 67: a prepare/download record whose target is
+    already installed (manual cPanel install, hot reload in
+    the same pid) is finished, not a live banner."""
+    if str(phase or "") not in ("prepare", "download"):
+        return False
+    version = str(version or "")
+    return bool(version) and _version_tuple(
+        PANEL_VERSION) >= _version_tuple(version)
 
 
 def _update_run_provably_live(phase, started_wall,
                               progress_wall, stale, now=None,
                               phase_started_wall=None):
     now = time.time() if now is None else now
+    budget = _UPDATE_PHASE_BUDGET_SECONDS.get(str(phase or ""))
+    try:
+        started = float(phase_started_wall or started_wall or 0)
+    except (TypeError, ValueError):
+        started = 0
+    # Round 67: absolute phase cap. Fresh progress used to
+    # make a run immortal (10h prepare still "live", every
+    # click joined it, takeover never happened).
+    if budget and started and now - started > budget:
+        return False
     try:
         progress = float(progress_wall or 0)
     except (TypeError, ValueError):
         progress = 0
     if progress and abs(now - progress) <= stale:
         return True
-    budget = _UPDATE_PHASE_BUDGET_SECONDS.get(str(phase or ""))
     if not budget:
         return False
-    try:
-        started = float(phase_started_wall or started_wall or 0)
-    except (TypeError, ValueError):
-        started = 0
     return bool(started) and 0 <= now - started <= budget
 
 
@@ -25597,6 +25727,9 @@ def _live_update_run_record(app):
     is likewise finished, not running."""
     record = _read_update_run_record(app)
     if not record or not record.get("token"):
+        return None
+    if _update_target_superseded(record.get("version"),
+                                 record.get("phase")):
         return None
     stale = _update_cfg_seconds(
         app, "update_lock_stale_seconds", 120, 5, 3600)
@@ -26261,6 +26394,8 @@ def _update_operation_info(app):
     owner = probe._read_json(probe.owner_path)
     if owner and owner.get("state") == "held" and \
             owner.get("inode") == probe._path_inode() and \
+            not _update_target_superseded(
+                owner.get("version"), owner.get("phase")) and \
             _update_lock_holder_live(app):
         info.update({
             "action": str(owner.get("action") or
@@ -26285,6 +26420,8 @@ def _update_operation_info(app):
     # by another worker) must not resurrect the lock banner on
     # whichever worker the page happens to land on.
     if isinstance(run, dict) and run and \
+            not _update_target_superseded(
+                run.get("version"), run.get("phase")) and \
             _update_run_provably_live(
                 run.get("phase"), run.get("started_wall"),
                 run.get("progress_wall"),
@@ -26300,9 +26437,10 @@ def _update_operation_info(app):
                          info.get("phase") or ""),
             "version": str(run.get("version") or
                            info.get("version") or ""),
-            "started_wall": int(run.get("started_wall")
-                                or info.get("started_wall")
-                                or 0),
+            "started_wall": min(
+                [v for v in (int(run.get("started_wall") or 0),
+                             int(info.get("started_wall") or 0))
+                 if v] or [0]),
             "progress_wall": int(run.get("progress_wall")
                                  or info.get("progress_wall")
                                  or 0),
@@ -26323,9 +26461,11 @@ def _update_operation_info(app):
                              info.get("phase") or ""),
                 "version": str(record.get("version") or
                                info.get("version") or ""),
-                "started_wall": int(
-                    record.get("started_wall")
-                    or info.get("started_wall") or 0),
+                "started_wall": min(
+                    [v for v in (
+                        int(record.get("started_wall") or 0),
+                        int(info.get("started_wall") or 0))
+                     if v] or [0]),
                 "progress_wall": int(
                     record.get("progress_wall")
                     or info.get("progress_wall") or 0),
@@ -26989,8 +27129,9 @@ def _probe_panel_version(app, conn=None, opener=None,
             if open_url is not None:
                 resp = open_url(request, timeout=timeout)
             else:
-                resp = urllib.request.urlopen(
-                    request, timeout=timeout)
+                resp = _bounded_open(
+                    lambda: urllib.request.urlopen(
+                        request, timeout=timeout), timeout)
             with resp:
                 payload = json.loads(
                     resp.read(64 * 1024).decode("utf-8"))
@@ -27123,7 +27264,7 @@ def _kick_restart_watcher(app, install_dir, target_version="",
                     rounds = 1 if rounds > 1 else rounds
                 conn = None
                 try:
-                    conn = app.db()
+                    conn = app.db(busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
                     probed = _probe_panel_version(app, conn=conn)
                 except Exception:
                     logger.exception("restart probe failed")
@@ -27151,7 +27292,7 @@ def _kick_restart_watcher(app, install_dir, target_version="",
                                     "pending_health" and \
                                     str(journal.get("version")
                                         or "") == target_version:
-                                conn = app.db()
+                                conn = app.db(busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
                                 try:
                                     _confirm_pending_health_locked(
                                         app, conn, journal,
@@ -27183,7 +27324,7 @@ def _kick_restart_watcher(app, install_dir, target_version="",
                                     "pending_health" and \
                                     str(journal.get("version")
                                         or "") == target_version:
-                                conn = app.db()
+                                conn = app.db(busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
                                 try:
                                     _supersede_pending_health_locked(
                                         app, conn, journal,
@@ -27210,7 +27351,7 @@ def _kick_restart_watcher(app, install_dir, target_version="",
                         # new code is in fact serving, recovery
                         # confirms instead of rolling back.
                         try:
-                            conn = app.db()
+                            conn = app.db(busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
                             try:
                                 _recover_update_journal(
                                     app, install_dir, conn=conn,
@@ -28058,7 +28199,7 @@ def _run_update_thread(app, run, work, fail_message):
         ctx_token = _UPDATE_RUN_CTX.set(run)
         conn = None
         try:
-            conn = app.db()
+            conn = app.db(busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
             ok, message = work(conn)
             _store_update_result(app, conn, ok, message)
         except Exception as exc:
@@ -28066,7 +28207,7 @@ def _run_update_thread(app, run, work, fail_message):
                              run["action"])
             try:
                 if conn is None:
-                    conn = app.db()
+                    conn = app.db(busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
                 _store_update_result(
                     app, conn, False,
                     fail_message % exc)
@@ -28426,11 +28567,16 @@ def handle_panel_update(app, req, conn):
     # periodic/auto-update, not a running update; banner-ing
     # it made «بازیابی آپدیت قبلی از ۰ ثانیه پیش» stick
     # across refreshes and Restart.
-    if (_op_info.get("source") == "run" and not (
+    _busy_in_message = bool(message) and (
+        "در حال انجام" in message
+        or "in progress" in message)
+    if not _busy_in_message and not pending_html and ((
+            _op_info.get("source") == "run" and not (
             _op_info.get("phase") == "recovery" and
             not _op_info.get("journal_state"))) or (
             _op_info.get("source") == "lock" and
-            _op_info.get("phase") != "recovery"):
+            _op_info.get("phase") not in (
+                "recovery", "prepare"))):
         operation_html = alert_html("warn", _update_busy_message(
             app, _op_info) if not en else (
             "⏳ %s%s in progress (phase: %s); no manual cPanel "
@@ -38579,9 +38725,10 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
     manual_ip = normalize_digits(
         req.form.get("manual_ip") or "").strip()
     try:
-        addr = ipaddress.ip_address(manual_ip or req.ip)
-        if manual_ip and not addr.is_global:
-            raise ValueError("not public")
+        addr = ipaddress.ip_address(
+            normalize_ip(manual_ip or req.ip))
+        if not registrable_client_ip(addr, manual=bool(manual_ip)):
+            raise ValueError("not registrable")
         # Round 35: canonical dotted form for a v4-mapped
         # REMOTE_ADDR/manual entry (see normalize_ip).
         current_ip = normalize_ip(str(addr))
@@ -38664,7 +38811,10 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
         "Changer / Private DNS همین صفحه وصل شو."
         % current_ip))
     node = get_logical_node(conn, user["node_id"])
-    if node is not None and outcome != "already":
+    if node is not None:
+        # Round 67: "already" bumps too -- the panel may hold
+        # the IP while a restored/reset node snapshot does
+        # not, and re-registering used to change nothing.
         bump_gateway_config(conn, node["gateway_id"], app.now())
         log_node_event(conn, node["gateway_id"], "user_ip_registered",
                        "user %s updated registered IPs" % user["username"],
@@ -38760,7 +38910,8 @@ def check_domain_dns(app, domain):
     mine = set()
     for record in _doh_records(app, domain, "A"):
         try:
-            if ipaddress.ip_address(record).is_global:
+            if _webhook_ip_is_public(
+                    ipaddress.ip_address(record)):
                 mine.add(record)
         except Exception:
             continue
@@ -38769,7 +38920,8 @@ def check_domain_dns(app, domain):
     panel = set()
     for record in _doh_records(app, target, "A") if target else []:
         try:
-            if ipaddress.ip_address(record).is_global:
+            if _webhook_ip_is_public(
+                    ipaddress.ip_address(record)):
                 panel.add(record)
         except Exception:
             continue
@@ -38807,7 +38959,7 @@ def check_domain_tls(app, domain):
             addr = ipaddress.ip_address(ip)
         except ValueError:
             continue
-        if addr.is_global and ip not in targets:
+        if _webhook_ip_is_public(addr) and ip not in targets:
             targets.append(ip)
     if not targets:
         return False
@@ -41921,7 +42073,7 @@ def _probe_conn(db_path):
     return conn
 
 
-def _probe_write_with_retry(db_path, write_fn, attempts=4):
+def _probe_write_with_retry(db_path, write_fn, attempts=2):
     """Run write_fn(conn) -> result, retrying a locked DB.
 
     Each attempt queues at most PROBE_BUSY_TIMEOUT_MS inside

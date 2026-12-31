@@ -848,16 +848,16 @@ class RestAndMiniappIpTest(unittest.TestCase):
             "WHERE id='sub42'")
         self.assertEqual(rows[0]["registered_ip"],
                          "45.67.89.30")
-        # Mapped CGNAT is not public once canonicalised.
+        # Round 67: manual CGNAT is accepted exactly like
+        # detected CGNAT (canonicalised from mapped form).
         resp = api("sub/register-ip", {
             "sub_id": "sub42", "password": "reg-pass",
             "manual_ip": "::ffff:100.64.0.1"})
-        self.assertEqual(resp["status"], 400, resp["body"])
+        self.assertEqual(resp["status"], 200, resp["body"])
         rows = self.db(
             "SELECT registered_ip FROM node_users "
             "WHERE id='sub42'")
-        self.assertEqual(rows[0]["registered_ip"],
-                         "45.67.89.30")
+        self.assertIn("100.64.0.1", rows[0]["registered_ip"])
 
 
 if __name__ == "__main__":

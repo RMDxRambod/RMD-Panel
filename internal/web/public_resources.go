@@ -114,24 +114,28 @@ func (ws *WebServer) pubNodes(w http.ResponseWriter, r *http.Request, parts []st
 // viewResellerForIdent redacts payout/identity secrets for a
 // read-only scoped key (no resellers:write): card number/holder and
 // Telegram ids are not read data.
-func (ws *WebServer) viewResellerForIdent(r *database.Reseller, now int64, ident *pubIdentity) resellerView {
-	v := ws.viewReseller(r, now)
-	// Round 65: the wallet object (balance + PAYG prices) rode
-	// inside the reseller view for any scoped key, bypassing
-	// the wallet:write gate on the wallet route itself (host
-	// parity: with_wallet only for wallet:write).
+func redactResellerView(v resellerView, ident *pubIdentity) resellerView {
 	if ident.readOnlyFor(publicapi.ScopeWalletWrite) {
 		v.Wallet = nil
+		v.BillingMode = ""
+		v.ManualTrafficUsedBytes = 0
 	}
 	if ident.readOnlyFor(publicapi.ScopeResellersWrite) {
 		v.BotCardNumber, v.BotCardHolder = "", ""
 		v.TelegramUserID, v.BotAdminTelegramID = "", ""
 		v.BotWebhookURL, v.BotWebhookError = "", ""
-		// The TXT ownership token is the owner's to publish,
-		// not read data for a scoped key.
 		v.SubDomainToken = ""
+		v.BotSupport, v.BotWelcome = "", ""
+		v.BotRules, v.BotFAQ, v.BotBanner = "", "", ""
+		v.SubLogoData, v.PanelOfferOrderID = "", ""
+		v.SubDomainDetail = nil
 	}
 	return v
+}
+
+func (ws *WebServer) viewResellerForIdent(r *database.Reseller, now int64, ident *pubIdentity) resellerView {
+	v := ws.viewReseller(r, now)
+	return redactResellerView(v, ident)
 }
 
 // --- resellers ---------------------------------------------------------------
@@ -155,20 +159,8 @@ func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident 
 				return
 			}
 			views := ws.viewResellers(all, now)
-			if ident.readOnlyFor(publicapi.ScopeWalletWrite) {
-				for i := range views {
-					views[i].Wallet = nil
-				}
-			}
-			if ident.readOnlyFor(publicapi.ScopeResellersWrite) {
-				for i := range views {
-					views[i].BotCardNumber, views[i].BotCardHolder = "", ""
-					views[i].TelegramUserID, views[i].BotAdminTelegramID = "", ""
-					views[i].BotWebhookURL, views[i].BotWebhookError = "", ""
-					// Round 54: list redact missed the domain
-					// ownership token the single view hides.
-					views[i].SubDomainToken = ""
-				}
+			for i := range views {
+				views[i] = redactResellerView(views[i], ident)
 			}
 			limit, offset := pubPagination(r)
 			page, total := pubPage(views, limit, offset)

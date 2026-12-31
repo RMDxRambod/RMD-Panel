@@ -545,13 +545,21 @@ func (c *Checker) Apply(ctx context.Context, tag string) error {
 	// heartbeat the operation while fetching.
 	stopTouch := make(chan struct{})
 	go func() {
+		// Round 67: heartbeat is not progress. Touch at most
+		// the download budget; after that the stale window
+		// can recover a wedged fetch instead of the ticker
+		// keeping it immortal.
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()
+		deadline := time.Now().Add(6 * time.Minute)
 		for {
 			select {
 			case <-stopTouch:
 				return
 			case <-t.C:
+				if time.Now().After(deadline) {
+					return
+				}
 				op.Touch(PhaseDownloading)
 			}
 		}

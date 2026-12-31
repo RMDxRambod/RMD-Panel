@@ -97,6 +97,32 @@ type Handler struct {
 	// resolve direct until the SRV TTL-ish window expires.
 	srvMu     sync.Mutex
 	srvDirect map[string]time.Time
+	// relayPortSet is the node's REAL bound relay ports
+	// (round 67); nil = the standard six.
+	relayPortSet map[uint16]bool
+}
+
+// SetRelayPorts installs the node's actual bound relay
+// port set. A node installed with --disable-extra-ports or
+// custom game ports used to keep steering chat/Riot names
+// to the node IP on ports nobody listens on.
+func (h *Handler) SetRelayPorts(ports []int) {
+	set := map[uint16]bool{}
+	for _, port := range ports {
+		if port >= 1 && port <= 65535 {
+			set[uint16(port)] = true
+		}
+	}
+	if len(set) > 0 {
+		h.relayPortSet = set
+	}
+}
+
+func (h *Handler) relayPortOK(port uint16) bool {
+	if h.relayPortSet != nil {
+		return h.relayPortSet[port]
+	}
+	return relayPorts[port]
 }
 
 // relayPorts are the TCP ports the SNI/Host relay listens on.
@@ -112,14 +138,14 @@ var relayPorts = map[uint16]bool{
 // tenant: a registered attacker published _svc._tcp on his
 // own domain pointing at a PlayStation/Roblox name on an
 // unrelayable port and that name went direct for everyone.
-func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Client) {
+func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Client, clientIP string) {
 	if resp == nil {
 		return
 	}
 	now := time.Now()
 	for _, rr := range resp.Answer {
 		srv, ok := rr.(*dns.SRV)
-		if !ok || relayPorts[srv.Port] {
+		if !ok || h.relayPortOK(srv.Port) {
 			continue
 		}
 		target := strings.TrimSuffix(
@@ -140,9 +166,14 @@ func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Clien
 		if ttl < time.Minute {
 			ttl = time.Minute
 		}
-		if ttl > 10*time.Minute {
-			ttl = 10 * time.Minute
+		// Round 67: per-client and short. Tenant-wide for
+		// 10m let one service's unrelayable SRV knock the
+		// same host's HTTPS profile path direct for every
+		// subscriber.
+		if ttl > 2*time.Minute {
+			ttl = 2 * time.Minute
 		}
+		key := target + "|" + clientIP
 		h.srvMu.Lock()
 		if h.srvDirect == nil {
 			h.srvDirect = map[string]time.Time{}
@@ -155,21 +186,22 @@ func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Clien
 			}
 		}
 		if len(h.srvDirect) < 4096 {
-			h.srvDirect[target] = now.Add(ttl)
+			h.srvDirect[key] = now.Add(ttl)
 		}
 		h.srvMu.Unlock()
 	}
 }
 
-func (h *Handler) isSRVDirectTarget(domain string) bool {
+func (h *Handler) isSRVDirectTarget(domain, clientIP string) bool {
+	key := domain + "|" + clientIP
 	h.srvMu.Lock()
 	defer h.srvMu.Unlock()
-	until, ok := h.srvDirect[domain]
+	until, ok := h.srvDirect[key]
 	if !ok {
 		return false
 	}
 	if time.Now().After(until) {
-		delete(h.srvDirect, domain)
+		delete(h.srvDirect, key)
 		return false
 	}
 	return true
@@ -906,7 +938,7 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 		action, ruleName = h.matcher.Match(domain)
 	}
 
-	if action == matcher.ActionProxy && h.isSRVDirectTarget(domain) {
+	if action == matcher.ActionProxy && h.isSRVDirectTarget(domain, clientIP) {
 		action = matcher.ActionDirect
 		ruleName = "SRV direct target (unrelayable port)"
 	}
@@ -1056,7 +1088,7 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 			// client the CNAME to re-query. Same for a forced-direct
 			// name's additional AAAA cached from upstream.
 			if q.Qtype == dns.TypeSRV && logAction == "PROXY_SRV" {
-				h.rememberSRVDirectTargets(cachedResp, activeClient)
+				h.rememberSRVDirectTargets(cachedResp, activeClient, clientIP)
 			}
 			h.filterBailiwick(cachedResp, r, activeClient)
 			rule, act := "Cached", "CACHED"
@@ -1098,7 +1130,7 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 	// a connection transport is a protocol violation. The racer now refuses to
 	// hand one back as a winner; this gate is the second fence.
 	if resp != nil && q.Qtype == dns.TypeSRV && logAction == "PROXY_SRV" {
-		h.rememberSRVDirectTargets(resp, activeClient)
+		h.rememberSRVDirectTargets(resp, activeClient, clientIP)
 	}
 	if resp != nil {
 		h.filterBailiwick(resp, r, activeClient)

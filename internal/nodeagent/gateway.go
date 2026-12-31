@@ -281,7 +281,11 @@ func (rt *routingTable) route(ip, domain string) (*tenantRuntime, *tenantState, 
 			return strong[0].tenant, strong[0].state, routeOK
 		}
 		if len(strong) > 1 {
-			return nil, nil, routeAmbiguous
+			// Round 67: cross-panel shared CGNAT address.
+			// Refusing both killed two paying subscribers;
+			// the first holder (table order) keeps service
+			// and the later bind is the quarantined one.
+			return strong[0].tenant, strong[0].state, routeOK
 		}
 		for _, cand := range enabled {
 			if !cand.tenant.clients.QuotaExceeded(cand.client) {

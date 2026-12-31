@@ -10375,6 +10375,17 @@ class DnsSalesBot:
                                      chat_id, lang, target,
                                      message_id)
             elif act in ("ban", "unban"):
+                # Round 67 (Go parity): an admin (primary or
+                # extra) can never be banned -- an extra admin
+                # banned the primary and locked them out of
+                # the mini-app, which had no admin exemption.
+                if self.is_admin(settings, target, conn):
+                    self.present(
+                        token, chat_id, esc(
+                            "ادمین را نمی‌شود بن کرد."),
+                        kb([btn(tr(lang, "back"), "ds:adm")]),
+                        message_id)
+                    return
                 self.get_user(conn, target)
                 conn.execute(
                     "UPDATE sales_bot_users SET blocked=?,"
@@ -11182,13 +11193,36 @@ class DnsSalesBot:
                 "AND COALESCE(u.reseller_id,'')=? "
                 "AND u.enabled=1", (target, owner)).fetchall()
             master.settle_reseller_billing(conn, owner, now)
+            # Round 67: same lifetime + panel-term cap as
+            # bulk_extend_dns. This path silently turned a
+            # lifetime subscription into now+days and let a
+            # reseller extend past their panel term.
+            cap = None
+            if owner:
+                cap = master.reseller_client_expiry_cap(
+                    conn, master.get_reseller(conn, owner))
+                if cap is not None and cap <= now:
+                    return fail(
+                        "مدت پنل تمام شده است؛ اول پنل را "
+                        "تمدید کنید:")
+            extended = []
             for x in rows:
-                base = max(now, int(x["expires_at"] or 0))
+                if not x["expires_at"]:
+                    if cap is None:
+                        continue
+                    new_expiry = cap
+                else:
+                    base = max(now, int(x["expires_at"]))
+                    new_expiry = base + days * 86400
+                    if cap is not None:
+                        new_expiry = min(new_expiry, cap)
                 conn.execute(
                     "UPDATE node_users SET expires_at=?,"
                     "updated_at=? WHERE id=?",
-                    (base + days * 86400, now, x["id"]))
-            for gateway_id in {x["gateway_id"] for x in rows}:
+                    (new_expiry, now, x["id"]))
+                extended.append(x)
+            for gateway_id in {x["gateway_id"]
+                               for x in extended}:
                 master.bump_gateway_config(conn, gateway_id, now)
             self._log(conn, user_id, "user_extend",
                       "%s:%d:%d" % (target, days, len(rows)))
@@ -11198,7 +11232,7 @@ class DnsSalesBot:
                 conn, self._fresh(conn), token, chat_id, lang,
                 target,
                 intro="✅ %d اشتراک %d روز تمدید شد."
-                % (len(rows), days))
+                % (len(extended), days))
             return True
         if field == "user_panel_wallet_amount":
             amount = num()

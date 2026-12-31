@@ -340,6 +340,11 @@ func (p *UpstreamPool) Exchange(req *dns.Msg) (*dns.Msg, time.Duration, string, 
 		return nil, 0, "", errors.New("no upstream resolvers configured")
 	}
 
+	// Round 67: launch order by measured latency/error, not
+	// list order -- a slow/filtered head upstream taxed
+	// every query a hedge (or a full timeout sequential).
+	upstreams = p.orderByLatency(upstreams)
+
 	// No per-exchange slot (round 8): the semaphore counts
 	// ATTEMPTS (sockets), acquired in queryOne — one exchange
 	// racing N upstreams with TCP retries holds N+ sockets, and
@@ -385,6 +390,87 @@ func usableRcode(resp *dns.Msg) bool {
 	default:
 		return false
 	}
+}
+
+// suspectAnswer is a usable-but-untrusted answer (round 67):
+// NXDOMAIN or a sinkhole address (0.0.0.0/private/CGNAT/
+// loopback) from a filtered resolver. It must not win the
+// race or enter the cache while another upstream may answer
+// for real; it is held as fallback and only served when no
+// upstream gives a real answer (consensus by exhaustion).
+func suspectAnswer(resp *dns.Msg) bool {
+	if resp == nil {
+		return false
+	}
+	if resp.Rcode == dns.RcodeNameError {
+		return true
+	}
+	if resp.Rcode != dns.RcodeSuccess {
+		return false
+	}
+	for _, rr := range resp.Answer {
+		var ip net.IP
+		switch t := rr.(type) {
+		case *dns.A:
+			ip = t.A
+		case *dns.AAAA:
+			ip = t.AAAA
+		default:
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.IsUnspecified() || addr.IsLoopback() ||
+			addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+			(addr.Is4() && addr.As4()[0] == 100 &&
+				addr.As4()[1]&0xc0 == 64) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *UpstreamPool) orderByLatency(upstreams []string) []string {
+	if len(upstreams) < 2 {
+		return upstreams
+	}
+	type scored struct {
+		addr  string
+		score float64
+		idx   int
+	}
+	p.mu.RLock()
+	out := make([]scored, len(upstreams))
+	for i, addr := range upstreams {
+		score := float64(12 * time.Millisecond)
+		if st, ok := p.stats[addr]; ok {
+			st.mu.Lock()
+			score = float64(st.avgLatency)
+			if total := st.hits + st.errors; total > 0 {
+				score *= 1 + float64(st.errors)/float64(total)
+			}
+			st.mu.Unlock()
+		}
+		out[i] = scored{addr, score, i}
+	}
+	p.mu.RUnlock()
+	slices.SortStableFunc(out, func(a, b scored) int {
+		if a.score != b.score {
+			if a.score < b.score {
+				return -1
+			}
+			return 1
+		}
+		return a.idx - b.idx
+	})
+	ordered := make([]string, len(out))
+	for i, o := range out {
+		ordered[i] = o.addr
+	}
+	return ordered
 }
 
 // ErrQuestionMismatch is an upstream reply that answers something other than what
@@ -505,7 +591,8 @@ func (p *UpstreamPool) exchangeRacing(req *dns.Msg, upstreams []string, timeout 
 			resp, rtt, err := p.queryOne(ctx, req, addr)
 			dur := time.Since(start)
 			if err == nil || !errors.Is(err, context.Canceled) {
-				p.recordStat(addr, dur, err == nil && usableRcode(resp))
+				p.recordStat(addr, dur, err == nil &&
+					usableRcode(resp) && !suspectAnswer(resp))
 			}
 			select {
 			case resChan <- result{resp: resp, duration: rtt, upstream: addr, err: err}:
@@ -551,9 +638,15 @@ collect:
 			}
 		case res := <-resChan:
 			finished++
-			if res.err == nil && usableRcode(res.resp) {
+			if res.err == nil && usableRcode(res.resp) &&
+				!suspectAnswer(res.resp) {
 				cancel()
 				return res.resp, res.duration, res.upstream, nil
+			}
+			if res.err == nil && suspectAnswer(res.resp) &&
+				fallback == nil {
+				held := res
+				fallback = &held
 			}
 			if res.err != nil {
 				lastErr = res.err
@@ -610,10 +703,15 @@ func (p *UpstreamPool) exchangeSequential(req *dns.Msg, upstreams []string, time
 		}
 		start := time.Now()
 		resp, rtt, err := p.queryOne(ctx, req, u)
-		ok := err == nil && usableRcode(resp)
+		ok := err == nil && usableRcode(resp) &&
+			!suspectAnswer(resp)
 		p.recordStat(u, time.Since(start), ok)
 		if ok {
 			return resp, rtt, u, nil
+		}
+		if err == nil && suspectAnswer(resp) && fallback == nil {
+			fallback, fallbackRTT, fallbackAddr = resp, rtt, u
+			continue
 		}
 		// A SERVFAIL or REFUSED used to end the walk here, so a single filtered
 		// resolver at the head of the list meant the ones behind it were never
@@ -922,7 +1020,7 @@ func (p *UpstreamPool) LookupIP(ctx context.Context, host string) ([]netip.Addr,
 		if ttl <= 0 {
 			ttl = 30 * time.Second
 		}
-		ttl = min(max(ttl, 5*time.Second), 120*time.Second)
+		ttl = min(max(ttl, 5*time.Second), 30*time.Second)
 		if p.ipCache == nil || len(p.ipCache) >= 4096 {
 			p.ipCache = map[string]ipCacheEntry{}
 		}
@@ -932,6 +1030,16 @@ func (p *UpstreamPool) LookupIP(ctx context.Context, host string) ([]netip.Addr,
 	close(call.done)
 	p.ipMu.Unlock()
 	return addrs, err
+}
+
+// InvalidateIP drops a cached relay target (round 67): a
+// dead CDN address must not be re-dialed for the cache TTL.
+func (p *UpstreamPool) InvalidateIP(host string) {
+	key := strings.ToLower(
+		strings.TrimSuffix(strings.TrimSpace(host), "."))
+	p.ipMu.Lock()
+	delete(p.ipCache, key)
+	p.ipMu.Unlock()
 }
 
 func (p *UpstreamPool) lookupIPUncached(ctx context.Context, host string) ([]netip.Addr, time.Duration, error) {
@@ -1149,7 +1257,13 @@ func (p *UpstreamPool) lookupCNAMEChain(ctx context.Context, name string) ([]str
 			return chain, err
 		}
 		if resp == nil || resp.Rcode != dns.RcodeSuccess {
-			return chain, nil
+			// Round 67: a negative/error chain is NOT
+			// cacheable -- caching the empty chain refused
+			// relay admission for 60s after one upstream
+			// hiccup. Error = caller treats as no chain,
+			// next connection re-resolves.
+			return chain, fmt.Errorf(
+				"upstream: CNAME chain %s rcode %v", name, resp)
 		}
 		next := ""
 		for _, rr := range resp.Answer {

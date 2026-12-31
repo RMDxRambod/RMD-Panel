@@ -78,8 +78,15 @@ func (rt *salesBotRuntime) continuePaymentOrder(u *salesBotUser, orderID, gatewa
 		rt.now-order.PayLinkClaimAt < 120 && order.Status == "awaiting_payment" {
 		return order, order.PayLinkURL, ""
 	}
+	// Round 67: snapshot before startOnlinePayment mutates
+	// the EXISTING order. On save failure the mutation used
+	// to stay in memory and the idempotency defer persisted
+	// a GatewayRef whose link the buyer never saw, silently
+	// invalidating the link in their hand.
+	snapshot := *order
 	payURL, _, err := rt.startOnlinePayment(order, gatewayID)
 	if err != nil {
+		*order = snapshot
 		if ce, ok := err.(*checkoutError); ok {
 			return nil, "", ce.code
 		}
@@ -88,7 +95,10 @@ func (rt *salesBotRuntime) continuePaymentOrder(u *salesBotUser, orderID, gatewa
 	order.PayLinkURL = payURL
 	order.PayLinkGateway = gatewayID
 	order.PayLinkClaimAt = rt.now
-	rt.saveState()
+	if err := rt.saveState(); err != nil {
+		*order = snapshot
+		return nil, "", "state_unavailable"
+	}
 	return order, payURL, ""
 }
 

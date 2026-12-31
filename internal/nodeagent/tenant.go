@@ -297,6 +297,7 @@ func rateLimitFor(cfg *InstanceConfig, remote RemoteTenant) int {
 
 func (t *tenantRuntime) newHandler(m *matcher.Matcher, pool *upstream.UpstreamPool, rateLimitQPS int, prev *dns.Handler) *dns.Handler {
 	h := dns.NewHandler(tenantAccess{t}, t.cache, m, pool, t.stats, t.cfg.PublicIP)
+	h.SetRelayPorts(t.cfg.relayPorts())
 	h.SetPlainActivityTracker(&t.plainActivity)
 	h.SetRateLimit(rateLimitQPS)
 	// Handler replacement (pool/rate-limit/matcher swap) inherits
