@@ -130,6 +130,7 @@ func (c *InstanceConfig) relayPorts() []int {
 	for _, p := range []int{
 		c.GameChatXMPPPort, c.GameChatTLSPort,
 		c.RiotRTMPort, c.RiotPatcherPort,
+		3478, 3479, 3480, 8080,
 	} {
 		if p >= 1 && p <= 65535 {
 			ports = append(ports, p)

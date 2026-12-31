@@ -129,6 +129,7 @@ func (h *Handler) relayPortOK(port uint16) bool {
 var relayPorts = map[uint16]bool{
 	80: true, 443: true, 5222: true, 5223: true,
 	2099: true, 8393: true,
+	3478: true, 3479: true, 3480: true, 8080: true,
 }
 
 // Round 66: only an SRV answer for a name that proxies for
@@ -1251,7 +1252,7 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 		}
 		owner := strings.TrimSuffix(norm(rr.Header().Name), ".")
 		v := verdictFor(owner)
-		act, rule := v.act, v.rule
+		act := v.act
 		if act == matcher.ActionProxy || act == matcher.ActionBlock {
 			return false
 		}

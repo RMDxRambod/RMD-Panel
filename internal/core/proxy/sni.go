@@ -537,16 +537,27 @@ func (s *Server) start(strict bool) error {
 	}
 
 	ports := []struct {
-		port  int
-		isTLS bool
-		name  string
+		port     int
+		isTLS    bool
+		name     string
+		optional bool
 	}{
-		{s.settings.HTTPSPort, true, "HTTPS SNI Proxy"},
-		{s.settings.HTTPPort, false, "HTTP Proxy"},
-		{s.settings.GameChatTLSPort, true, "Gaming Chat TLS"},
-		{s.settings.GameChatXMPPPort, false, "Gaming Chat XMPP"},
-		{s.settings.RiotRTMPort, true, "Riot PVP.net RTM"},
-		{s.settings.RiotPatcherPort, false, "Riot Patcher"},
+		{s.settings.HTTPSPort, true, "HTTPS SNI Proxy", false},
+		{s.settings.HTTPPort, false, "HTTP Proxy", false},
+		{s.settings.GameChatTLSPort, true, "Gaming Chat TLS", false},
+		{s.settings.GameChatXMPPPort, false, "Gaming Chat XMPP", false},
+		{s.settings.RiotRTMPort, true, "Riot PVP.net RTM", false},
+		{s.settings.RiotPatcherPort, false, "Riot Patcher", false},
+	}
+	// Round 69: PlayStation TCP 3478-3480/8080, best-effort.
+	// Framing is sniffed per connection in handleConnection.
+	for _, port := range s.settings.PlayStationPorts {
+		ports = append(ports, struct {
+			port     int
+			isTLS    bool
+			name     string
+			optional bool
+		}{port, true, "PlayStation relay", true})
 	}
 
 	for _, p := range ports {
@@ -567,7 +578,7 @@ func (s *Server) start(strict bool) error {
 		}
 		ln, err := net.Listen("tcp", net.JoinHostPort(listenHost, strconv.Itoa(p.port)))
 		if err != nil {
-			if strict {
+			if strict && !p.optional {
 				return fail(fmt.Errorf("bind %s %s: %w", p.name, addr, err))
 			}
 			log.Printf("[SNI Proxy] Warning: Failed to bind %s on %s: %v", p.name, addr, err)
@@ -826,6 +837,13 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	var hostname string
 	var err error
 	isXMPP := false
+	// Round 69: sniff framing on optional game ports (and as
+	// a fallback everywhere): a TLS record opens 0x16, plain
+	// HTTP/XMPP does not. The listen port alone no longer
+	// decides, so PS 3478-3480/8080 carry either framing.
+	if n > 0 {
+		isTLS = buf[0] == 0x16
+	}
 	if isTLS {
 		hostname, err = ExtractSNI(buf[:n])
 	} else {

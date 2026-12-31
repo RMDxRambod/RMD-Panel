@@ -253,6 +253,13 @@ type SNIProxySettings struct {
 	RiotRTMPort      int `json:"riot_rtm_port"`
 	RiotPatcherPort  int `json:"riot_patcher_port"`
 
+	// PlayStationPorts are optional best-effort relay listeners
+	// (round 69): Sony's port list includes TCP 3478-3480 and
+	// 8080, and a proxied name dialed on a port nothing binds
+	// blackholes game entry while sign-in/download work. A
+	// bind conflict only skips that port, never the relay.
+	PlayStationPorts []int `json:"playstation_ports,omitempty"`
+
 	Timeout             time.Duration `json:"timeout"`
 	EnableFragmentation bool          `json:"enable_fragmentation"`
 	FragmentSize        int           `json:"fragment_size"`

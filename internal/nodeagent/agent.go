@@ -615,6 +615,9 @@ func (a *Agent) prepare() error {
 		FragmentSize:        2,
 		FragmentDelayMs:     2,
 	}
+	if !transportsDisabled {
+		sniSettings.PlayStationPorts = []int{3478, 3479, 3480, 8080}
+	}
 	a.proxyServer = proxy.NewServer(sniSettings, a.cfg.BindIP, a.cfg.Domain, nil)
 	a.proxyServer.SetRouter(a)
 	a.proxyServer.SetSelfAddrProvider(a.publicIPForSelf)
