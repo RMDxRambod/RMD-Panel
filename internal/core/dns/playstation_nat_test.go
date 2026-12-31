@@ -103,7 +103,7 @@ func TestPlayStationNATAndProfileAnswers(t *testing.T) {
 	wantEmpty("us.np.stun.playstation.net", dns.TypeHTTPS)
 	// Connection-test and push names take the same direct path.
 	wantA("ena.net.playstation.net", realIP)
-	wantA("np.communication.playstation.net", realIP)
+	wantA("np.communication.playstation.net", nodeIP) // round69: PSN presence proxied
 	wantEmpty("np.communication.playstation.net", dns.TypeAAAA)
 	// A STUN label inside another publisher's wildcard zone too.
 	wantA("stun.xboxlive.com", realIP)
