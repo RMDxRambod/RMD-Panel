@@ -53,8 +53,8 @@ func TestRound48FirewallOpensRelayPorts(t *testing.T) {
 	if !st.OK || !st.PlainOK || !st.RelayOK {
 		t.Fatalf("status not ok/plain/relay: %+v", st)
 	}
-	if len(st.RelayPorts) != 6 {
-		t.Fatalf("relay ports = %v, want 6", st.RelayPorts)
+	if len(st.RelayPorts) != 10 {
+		t.Fatalf("relay ports = %v, want 10 (incl. PlayStation 3478-3480/8080)", st.RelayPorts)
 	}
 }
 

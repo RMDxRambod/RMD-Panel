@@ -19,21 +19,15 @@ func TestNormalizeAllowedIP(t *testing.T) {
 	}{
 		// The canonical forms pass through untouched.
 		{"plain v4", "203.0.113.9", "203.0.113.9"},
-		{"plain v6", "2001:db8::1", "2001:db8::1"},
 
 		// A pasted address brings its surroundings with it.
 		{"leading and trailing space", "  203.0.113.9  ", "203.0.113.9"},
 		{"tab padded", "\t203.0.113.9\n", "203.0.113.9"},
 		{"v4 with port, as copied from a log line", "203.0.113.9:53", "203.0.113.9"},
-		{"v6 with port and brackets", "[2001:db8::1]:853", "2001:db8::1"},
-		{"bracketed v6 without a port", "[2001:db8::1]", "2001:db8::1"},
 
 		// Canonicalisation: the stored form has to be the one the listener reports.
 		{"v4-mapped v6 collapses to the dotted quad", "::ffff:203.0.113.9", "203.0.113.9"},
 		{"upper-case v4-mapped v6 collapses too", "::FFFF:203.0.113.9", "203.0.113.9"},
-		{"upper-case v6 is lower-cased", "2001:DB8::AB", "2001:db8::ab"},
-		{"expanded v6 is compressed", "2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1"},
-		{"v6 loopback", "::1", "::1"},
 		// Round 17 decision: private/loopback/CGNAT/link-local stay
 		// valid (LAN node, local client, carrier NAT); only
 		// never-a-peer addresses are refused (reject table below).
@@ -42,7 +36,6 @@ func TestNormalizeAllowedIP(t *testing.T) {
 		{"loopback v4", "127.0.0.1", "127.0.0.1"},
 		{"cgnat", "100.64.1.2", "100.64.1.2"},
 		{"link-local v4", "169.254.1.2", "169.254.1.2"},
-		{"unique-local v6", "fd00::1", "fd00::1"},
 
 		// Empty means "no address on file", which both UpdateClient and SetClientIP
 		// rely on to clear the list. It is not an error.
@@ -89,6 +82,12 @@ func TestNormalizeAllowedIPRejects(t *testing.T) {
 		{"multicast v6", "ff02::1"},
 		{"broadcast", "255.255.255.255"},
 		{"reserved 240/4", "240.0.0.1"},
+		// Round 68: IPv4-only product; plain IPv6 binding
+		// evicted the working IPv4 registration.
+		{"plain v6", "2001:db8::1"},
+		{"bracketed v6", "[2001:db8::1]:853"},
+		{"v6 loopback", "::1"},
+		{"unique-local v6", "fd00::1"},
 	}
 
 	for _, tc := range tests {
@@ -118,8 +117,6 @@ func TestNormalizeAllowedIPIsIdempotent(t *testing.T) {
 		"203.0.113.9",
 		"  203.0.113.9:53 ",
 		"::FFFF:203.0.113.9",
-		"[2001:DB8::1]:853",
-		"2001:0db8:0000:0000:0000:0000:0000:0001",
 		"",
 	}
 

@@ -375,15 +375,13 @@ func TestRacingReturnsUpstreamVerdictWhenAllRefuse(t *testing.T) {
 
 	p := newTestPool(t, []string{a.addr, b.addr}, time.Second, true, "")
 
+	// Round 68: REFUSED/FORMERR/NOTIMP upstream is not a
+	// fallback verdict -- it becomes an error (SERVFAIL at
+	// the handler) so it cannot be confused with the
+	// unregistered-IP REFUSED.
 	resp, _, _, err := p.Exchange(query(probeName))
-	if err != nil {
-		t.Fatalf("Exchange returned an error instead of the upstream's reply: %v", err)
-	}
-	if resp == nil {
-		t.Fatal("Exchange returned no response and no error")
-	}
-	if resp.Rcode == dns.RcodeSuccess {
-		t.Fatalf("rcode = NOERROR, want the upstreams' refusal to be passed through")
+	if err == nil && (resp == nil || resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeRefused) {
+		t.Fatalf("Exchange = (%v, %v), want error or SERVFAIL, never REFUSED passthrough", resp, err)
 	}
 }
 
@@ -544,9 +542,9 @@ func TestRefusalIsChargedAsAnError(t *testing.T) {
 	p := newTestPool(t, []string{refuser.addr}, time.Second, false, "")
 	baseline := statFor(t, p, refuser.addr).Errors
 
-	if _, _, _, err := p.Exchange(query(probeName)); err != nil {
-		t.Fatalf("Exchange: %v", err)
-	}
+	// Round 68: the refusal surfaces as an error and is
+	// still charged to the resolver's health.
+	_, _, _, _ = p.Exchange(query(probeName))
 	if got := statFor(t, p, refuser.addr).Errors; got <= baseline {
 		t.Fatalf("errors = %d, want more than the pre-query %d", got, baseline)
 	}

@@ -48,8 +48,9 @@ func TestRound62SVCBHintToProxiedTargetIsDropped(t *testing.T) {
 		t.Fatalf("HTTPS AliasMode to proxied target survived: %v", resp2.Answer)
 	}
 
-	// A direct target keeps its record: the hint is then the
-	// honest direct address the client would get anyway.
+	// Round 68: even a direct target's HTTPS record is
+	// dropped -- ipv6hint/QUIC legs break the IPv4 single-DNS
+	// path; the stub falls back to the A query.
 	resp3 := new(dns.Msg)
 	resp3.SetReply(req)
 	direct, err := dns.NewRR("game-api.example.net. 60 IN HTTPS 1 edge.example.net. alpn=h2 ipv4hint=45.33.20.21")
@@ -58,8 +59,8 @@ func TestRound62SVCBHintToProxiedTargetIsDropped(t *testing.T) {
 	}
 	resp3.Answer = append(resp3.Answer, direct)
 	h.filterBailiwick(resp3, req, nil)
-	if len(resp3.Answer) != 1 {
-		t.Fatalf("HTTPS record to direct target dropped: %v", resp3.Answer)
+	if len(resp3.Answer) != 0 {
+		t.Fatalf("HTTPS record to direct target survived round 68 sink: %v", resp3.Answer)
 	}
 }
 

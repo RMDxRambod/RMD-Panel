@@ -163,7 +163,15 @@ func TestFirewallIptablesIdempotentExactRule(t *testing.T) {
 		"-A INPUT -p tcp -m tcp --dport 80 -m comment --comment rmd-node-dns -j ACCEPT\n" +
 		"-A INPUT -p tcp -m tcp --dport 443 -m comment --comment rmd-node-dns -j ACCEPT\n" +
 		"-A INPUT -p tcp -m tcp --dport 853 -m comment --comment rmd-node-dns -j ACCEPT\n" +
-		"-A INPUT -p tcp -m tcp --dport 8443 -m comment --comment rmd-node-dns -j ACCEPT\n"
+		"-A INPUT -p tcp -m tcp --dport 8443 -m comment --comment rmd-node-dns -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 5222 -m comment --comment rmd-node-dns -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 5223 -m comment --comment rmd-node-dns -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 2099 -m comment --comment rmd-node-dns -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 8393 -m comment --comment rmd-node-dns -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 3478 -m comment --comment rmd-node-dns -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 3479 -m comment --comment rmd-node-dns -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 3480 -m comment --comment rmd-node-dns -j ACCEPT\n" +
+		"-A INPUT -p tcp -m tcp --dport 8080 -m comment --comment rmd-node-dns -j ACCEPT\n"
 	f2 := &fakeFirewall{
 		tools: map[string]bool{"iptables": true, "ip6tables": true},
 		outputs: map[string]string{

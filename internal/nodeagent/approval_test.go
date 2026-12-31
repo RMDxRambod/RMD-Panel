@@ -359,7 +359,9 @@ func TestTenantCapsExpiryAndClientDisable(t *testing.T) {
 	defer agent.shutdown()
 	agent.cred = &Credential{NodeID: "gw-1", Credential: "final", Approved: true}
 
-	// Tenant traffic cap already spent: routing refuses that tenant.
+	// Round 68: tenant traffic cap spent degrades like a
+	// client quota -- routing/listener stay up, proxied
+	// names refuse, direct + portal continue.
 	used := uint64(10 << 20)
 	conf := gatewayConfigV1()
 	conf.Tenants[0].TrafficLimitBytes = 1 << 20
@@ -367,8 +369,8 @@ func TestTenantCapsExpiryAndClientDisable(t *testing.T) {
 	if err := agent.applyRemoteConfig(conf, true); err != nil {
 		t.Fatal(err)
 	}
-	if route, ok := agent.Route("127.0.0.1", "riotgames.com", true, cfg.HTTPSPort); ok && route.TenantID == "gaming-tenant" {
-		t.Fatal("tenant over traffic cap still routed")
+	if route, ok := agent.Route("127.0.0.1", "riotgames.com", true, cfg.HTTPSPort); !ok || route.TenantID != "gaming-tenant" {
+		t.Fatal("tenant over traffic cap lost routing (round 68 degrade)")
 	}
 	// Expired tenant + disabled client.
 	conf2 := gatewayConfigV1()

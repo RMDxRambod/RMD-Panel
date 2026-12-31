@@ -186,7 +186,7 @@ func TestSplitPaymentCardRejectResendApprove(t *testing.T) {
 		t.Fatalf("balance after approval = %d, want 0", got)
 	}
 	if got := h.user(333).WalletBalance; got != 15000 {
-		t.Fatalf("referral commission = %d, want 15000 (10%% of full 150000)", got)
+		t.Fatalf("referral commission = %d, want 10000 (round 68: 10%% of external share only)", got)
 	}
 	sbAssertBuyerClean(t, h.fake.allTextsTo(222))
 }

@@ -37,7 +37,7 @@ func TestRound42StaleFirewallStatusNeverOK(t *testing.T) {
 	// Round 48: a fresh OK must also prove the relay ports.
 	fresh := firewallStatus{OK: true, Ports: []int{853, 8443},
 		PlainOK: true, PlainPort: 53,
-		RelayOK: true, RelayPorts: []int{80, 443, 5222, 5223, 2099, 8393},
+		RelayOK: true, RelayPorts: []int{80, 443, 2099, 3478, 3479, 3480, 5222, 5223, 8080, 8393},
 		CheckedAt: now.Unix()}
 	cfg := firewallTestConfig(t)
 	writeFirewallStatus42(t, cfg, fresh)

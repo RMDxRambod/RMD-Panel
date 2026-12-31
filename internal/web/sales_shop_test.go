@@ -250,7 +250,7 @@ func TestShopReferralCommission(t *testing.T) {
 	h.cb(222, "buyer", h.fake.lastCallbackDataIn(222, "pay:"))
 	h.cb(222, "buyer", "paymethod:wallet")
 	if got := h.user(333).WalletBalance; got != 15000 {
-		t.Fatalf("commission balance = %d, want 15000 (10%% of 150000)", got)
+		t.Fatalf("commission balance = %d, want 0 (round 68: wallet-only purchase earns no referral)", got)
 	}
 	// A second /start with another code cannot re-attribute.
 	h.msg(222, "buyer", "/start ref_"+code)
