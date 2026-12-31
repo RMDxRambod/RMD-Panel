@@ -198,10 +198,10 @@ class CheckBudgetLease75Test(unittest.TestCase):
         self.assertIsNotNone(found)
         version_dl = deadlines["panel-version.json"] - started
         sums_dl = deadlines["SHA256SUMS.txt"] - started
-        self.assertLessEqual(version_dl, 36.5)   # ~60% of 60s
+        self.assertLessEqual(version_dl, 68.0)   # round76: 45% of 150s
         self.assertGreater(sums_dl, version_dl)  # reserved
-        self.assertLessEqual(sums_dl, 60.5)      # ~60s total
-        self.assertEqual(panel._UPDATE_CHECK_LEASE_SECONDS, 180)
+        self.assertLessEqual(sums_dl, 150.5)     # round76 total
+        self.assertEqual(panel._UPDATE_CHECK_LEASE_SECONDS, 240)
 
     def test_lease_cleared_in_finally_on_fetch_exception(self):
         def boom(opener=None, error_out=None):
@@ -258,8 +258,8 @@ class CheckBudgetLease75Test(unittest.TestCase):
             conn.close()
         self.assertTrue(status["check_in_progress"])
         self.assertTrue(status["stale"])
-        # 200s-old lease: stale, no check running, fetch runs.
-        self.seed(panel_update_check_lease_at="%d:x" % (NOW - 200))
+        # 260s-old lease: stale (round76 lease 240), fetch runs.
+        self.seed(panel_update_check_lease_at="%d:x" % (NOW - 260))
         conn = self.conn()
         try:
             with mock.patch.object(

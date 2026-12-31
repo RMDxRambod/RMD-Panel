@@ -23080,7 +23080,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.26"
+PANEL_VERSION = "1.2.27"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23513,7 +23513,7 @@ _CURL_CANDIDATE_PATHS = ("/usr/bin/curl", "/usr/local/bin/curl",
 # whole attempt slice. The zip is judged on throughput: a
 # 20s window under the floor kills the leg (the partial body
 # is salvaged for Range resume exactly like a deadline kill).
-_CURL_METADATA_STALL_SECONDS = 12.0
+_CURL_METADATA_STALL_SECONDS = 30.0  # round 76: asset host stalls >15s routinely
 _CURL_ZIP_STALL_WINDOW_SECONDS = 20.0
 
 
@@ -23702,7 +23702,7 @@ def _curl_update_open(url, req_headers, deadline_at,
         argv = [
             curl, "-q", "-sS",
             "--connect-timeout",
-            str(max(1, min(5, int(remaining)))),
+            str(max(1, min(15, int(remaining)))),
             "--max-time", str(max(1, int(remaining))),
             "--max-filesize", str(int(max_bytes) + 65536),
             "-D", hdr_path, "-o", body_path,
@@ -23742,6 +23742,8 @@ def _curl_update_open(url, req_headers, deadline_at,
                 _last_growth = _leg_start
                 _win_start = _leg_start
                 _win_bytes = 0
+                _low_windows = 0
+                _first_byte_at = None
                 _last_touch = _leg_start
                 while True:
                     left = deadline_at - time.monotonic()
@@ -23770,6 +23772,10 @@ def _curl_update_open(url, req_headers, deadline_at,
                     if _size > _last_size:
                         _last_size = _size
                         _last_growth = _now
+                        if _first_byte_at is None:
+                            _first_byte_at = _now
+                            _win_start = _now
+                            _win_bytes = _size
                     if _profile == "metadata":
                         if _now - _last_growth >= \
                                 _CURL_METADATA_STALL_SECONDS:
@@ -23780,20 +23786,37 @@ def _curl_update_open(url, req_headers, deadline_at,
                                     _CURL_METADATA_STALL_SECONDS,
                                     _size))
                     else:
-                        _win = _now - _win_start
-                        if _win >= \
-                                _CURL_ZIP_STALL_WINDOW_SECONDS:
-                            _rate = (_size - _win_bytes) / _win
-                            if _rate < _floor:
+                        # Round 76: stall window starts at the
+                        # FIRST body byte (45s grace before it:
+                        # asset host routinely stalls 15-60s
+                        # pre-body) and needs two consecutive
+                        # low windows like the Python lane --
+                        # one low window killed stall-then-flood.
+                        if _first_byte_at is None:
+                            if _now - _leg_start >= 45.0:
                                 stalled = (
-                                    "zip stall: %.0f B/s over "
-                                    "%.0fs window (floor %.0f "
-                                    "B/s, received=%d), killed"
-                                    % (_rate, _win, _floor,
-                                       _size))
-                            else:
+                                    "zip stall: no first byte "
+                                    "for 45s (received=0), "
+                                    "killed")
+                        else:
+                            _win = _now - _win_start
+                            if _win >= \
+                                    _CURL_ZIP_STALL_WINDOW_SECONDS:
+                                _rate = (_size - _win_bytes) / _win
                                 _win_start = _now
                                 _win_bytes = _size
+                                if _rate < _floor:
+                                    _low_windows += 1
+                                    if _low_windows >= 2:
+                                        stalled = (
+                                            "zip stall: %.0f B/s "
+                                            "over %.0fs window "
+                                            "(floor %.0f B/s, "
+                                            "received=%d), killed"
+                                            % (_rate, _win, _floor,
+                                               _size))
+                                else:
+                                    _low_windows = 0
                     if stalled:
                         try:
                             proc.kill()
@@ -24095,7 +24118,10 @@ def _is_transient_download_error(exc):
             # Round 71: a curl-lane failure (exit code /
             # stderr now in the message) retries the next
             # curl attempt, then the Python lane.
-            "curl update lane", "curl not available"))
+            "curl update lane", "curl not available",
+            # Round 76: these killed remaining lanes.
+            "resolution busy", "certificate verify",
+            "proxy unavailable", "ssl", "tls"))
     return False
 
 
@@ -24210,9 +24236,9 @@ _UPDATE_FETCH_DEADLINE_SECONDS = 90.0  # round 74: per-fetch floor kept; the sha
 # ~180s (3x the check cap: a live check never looks stale,
 # a dead one stops blocking other workers sooner), cleared
 # in a finally with our own token.
-_UPDATE_CHECK_DEADLINE_SECONDS = 60.0
-_UPDATE_CHECK_VERSION_FRACTION = 0.6
-_UPDATE_CHECK_LEASE_SECONDS = 180
+_UPDATE_CHECK_DEADLINE_SECONDS = 150.0  # round 76: 60s starved every lane (9-18s slices)
+_UPDATE_CHECK_VERSION_FRACTION = 0.45
+_UPDATE_CHECK_LEASE_SECONDS = 240
 _UPDATE_DOWNLOAD_MIN_BPS = 16384.0
 _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 20.0
 # Round 53: body inactivity limit for the zip, separate from
@@ -24515,9 +24541,17 @@ def _download_update_bytes(url, max_bytes, opener=None,
             _now = time.monotonic()
             _left = max(0.0, deadline_at - _now)
             _attempts_left = _effective_attempts - attempt + 1
+            # Round 76: lane slice floor. Equal slices of a
+            # short check budget gave each lane 9-18s for two
+            # redirect legs (fresh DNS/TLS each) -- every lane
+            # died before first byte while shell curl (no caps)
+            # succeeded. A lane gets a real floor; later lanes
+            # shrink if the overall deadline approaches.
+            _floor = 25.0 if int(max_bytes) <= 2 * 1024 * 1024 else 60.0
             _attempt_deadline[0] = min(
                 deadline_at,
-                _now + _left / max(1, _attempts_left))
+                _now + max(_left / max(1, _attempts_left),
+                           min(_floor, _left)))
         _touch_update_lock()
         _check_progress(attempt, len(buf), total_size)
         offset = len(buf)
