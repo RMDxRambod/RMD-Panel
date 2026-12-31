@@ -60,7 +60,7 @@ func forName(qname string, a answer) func(string) answer {
 		if q == qname {
 			return a
 		}
-		return answer{rcode: dns.RcodeSuccess, ip: "127.0.0.1"}
+		return answer{rcode: dns.RcodeSuccess, ip: "93.184.216.34"}
 	}
 }
 
@@ -82,7 +82,7 @@ type testResolver struct {
 func newTestResolver(t *testing.T, udpReply, tcpReply func(string) answer) *testResolver {
 	t.Helper()
 	if udpReply == nil {
-		udpReply = always(answer{rcode: dns.RcodeSuccess, ip: "127.0.0.1"})
+		udpReply = always(answer{rcode: dns.RcodeSuccess, ip: "93.184.216.34"})
 	}
 	if tcpReply == nil {
 		tcpReply = udpReply
