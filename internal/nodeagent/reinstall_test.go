@@ -193,7 +193,10 @@ func readReinstallResult(t *testing.T, cfg *InstanceConfig) reinstallResult {
 
 func fakeInstallerServer(t *testing.T, code int) *httptest.Server {
 	t.Helper()
-	installerBody := "#!/usr/bin/env bash\n# RMD NODE installer\ncmd_reinstall() { :; }\n"
+	// INSTALLER_VERSION far in the future: the round-71
+	// anti-downgrade check must pass for the fake installer
+	// whatever the running test binary's version is.
+	installerBody := "#!/usr/bin/env bash\n# RMD NODE installer\nINSTALLER_VERSION=\"999.0.0\"\ncmd_reinstall() { :; }\n"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if code != http.StatusOK {
 			w.WriteHeader(code)

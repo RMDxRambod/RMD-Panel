@@ -924,8 +924,9 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 
 	case "wallet_adjust":
 		var in struct {
-			UserID int64 `json:"user_id"`
-			Delta  int64 `json:"delta"`
+			UserID         int64  `json:"user_id"`
+			Delta          int64  `json:"delta"`
+			IdempotencyKey string `json:"idempotency_key"`
 		}
 		if err := decodeInto(req.Data, &in); err != nil {
 			return nil, err
@@ -933,10 +934,43 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if in.UserID == 0 || in.Delta == 0 {
 			return nil, fmt.Errorf("user_id and a non-zero delta are required")
 		}
-		if _, exists := st.Users[strconv.FormatInt(in.UserID, 10)]; !exists {
+		// Round 71 idempotency: one key per confirmed adjust
+		// intent, kept by the panel across a failed/lost
+		// attempt. A replay returns the current balance
+		// without moving money or re-notifying the user —
+		// for debits too, not only credits. The key rides
+		// the ledger as the admin_adjust order id, so the
+		// record and the balance commit together. Optional
+		// for older callers that send no key (they keep the
+		// legacy non-idempotent behaviour).
+		in.IdempotencyKey = strings.TrimSpace(in.IdempotencyKey)
+		if len(in.IdempotencyKey) > 128 {
+			return nil, fmt.Errorf("idempotency_key too long")
+		}
+		user, exists := st.Users[strconv.FormatInt(in.UserID, 10)]
+		if !exists {
 			return nil, panelErr(http.StatusNotFound, "user not found")
 		}
-		balance, ok := rt.walletMove(in.UserID, in.Delta, "admin_adjust", "")
+		orderID := ""
+		if in.IdempotencyKey != "" {
+			orderID = "adjust:" + in.IdempotencyKey
+			for _, txn := range st.WalletTxns {
+				if txn.Kind != "admin_adjust" ||
+					txn.OrderID != orderID {
+					continue
+				}
+				if txn.TelegramUser != in.UserID ||
+					txn.Delta != in.Delta {
+					return nil, panelErr(http.StatusConflict,
+						"idempotency_key was already used with different wallet_adjust parameters")
+				}
+				return map[string]any{
+					"balance":  user.WalletBalance,
+					"replayed": true,
+				}, nil
+			}
+		}
+		balance, ok := rt.walletMove(in.UserID, in.Delta, "admin_adjust", orderID)
 		if !ok {
 			return nil, fmt.Errorf("balance would go negative")
 		}

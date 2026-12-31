@@ -65,7 +65,8 @@
 # فایروال: نصاب فقط ورودی دقیق پورت‌های خود نود را در فایروال همین
 # سرور باز می‌کند (بدون flush و بدون تغییر سیاست): DNS ساده 53
 # (UDP/TCP)، relay روی 80/443 و پورت‌های بازی فعال
-# 5222/5223/2099/8393 و DoT/DoH فعال (پیش‌فرض 853 و 8443). با
+# 5222/5223/2099/8393 و پلی‌استیشن 3478/3479/3480/8080 و DoT/DoH
+# فعال (پیش‌فرض 853 و 8443). با
 # --disable-extra-ports فقط 53/80/443 باز می‌شود. پورتی که سرویس
 # دیگری گرفته باشد برای آن سرویس باز نمی‌شود و علتش گزارش می‌شود.
 # فایروال ارائه‌دهنده (بیرون سرور) همچنان با خودتان است.
@@ -91,7 +92,7 @@ RELEASE_TAG=""
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
 RELEASE_SHA256_AMD64="d821254b622d7a2894d4cd87f697f0e677164b092de1b5740b07e86148b0eb40"
 RELEASE_SHA256_ARM64="f14f9bb0e29fc892058249f5e8fb02b00cd1a433262240175bd86244f23ff43a"
-INSTALLER_VERSION="1.2.19"
+INSTALLER_VERSION="1.2.22"
 
 # ریشهٔ فایل‌سیستم: در حالت عادی خالی است. فقط برای تست با fake root مقدار
 # می‌گیرد تا همهٔ مسیرها زیر یک پوشهٔ موقت بروند و هیچ مسیر واقعی لمس نشود.
@@ -104,8 +105,11 @@ FAKE_ROOT=0
 [ -n "${ROOT}" ] && FAKE_ROOT=1
 
 # پورت‌های استاندارد کاربر نهایی (اجباری) و پورت‌های اضافهٔ باینری.
+# 3478/3479/3480/8080 پورت‌های TCP پلی‌استیشن‌اند (round 71):
+# best-effort گرفته می‌شوند؛ اشغال بودنشان نصب را نمی‌خواباند
+# ولی در preflight و گزارش سلامت degraded اعلام می‌شود.
 CORE_PORTS="53 80 443"
-EXTRA_PORTS="853 8443 5222 5223 2099 8393"
+EXTRA_PORTS="853 8443 5222 5223 2099 8393 3478 3479 3480 8080"
 
 # ورودی‌ها
 COMMAND=""
@@ -392,8 +396,8 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
                         حالت معمول IP خودکار تشخیص داده می‌شود
   --public-ip <IP>      فقط پشت NAT، اگر IP عمومی با IP bind فرق دارد؛
                         روی روتر/NAT باید 53 (UDP/TCP) و 80/443 و
-                        853/8443 و پورت‌های بازی 5222/5223/2099/8393
-                        فوروارد شوند (با --disable-extra-ports فقط
+                        853/8443 و پورت‌های بازی 5222/5223/2099/8393 و
+                        پلی‌استیشن 3478/3479/3480/8080 فوروارد شوند (با --disable-extra-ports فقط
                         53/80/443)
   --panel-url <آدرس>    آدرس پنل همین مشتری (همان که در صفحهٔ کد اتصال
                         پنل او نوشته شده، مثل https://panel-a.example.com)؛
@@ -406,7 +410,7 @@ stop/restart/kill نمی‌شود و فایروال/Docker/کرنل/کانفیگ
                         فایل/سرویسی تغییر نمی‌کند و کد پرسیده/مصرف نمی‌شود
   --memory-max <سقف>    سقف RAM نمونه، مثل 768M یا 1G (پیش‌فرض 768M، حداقل 256M)
   --cpu-quota <درصد>    سقف CPU نمونه، مثل 100% (پیش‌فرض 100%، حداقل 25%)
-  --disable-extra-ports فقط 53/80/443؛ پورت‌های 853/8443/5222/5223/2099/8393
+  --disable-extra-ports فقط 53/80/443؛ پورت‌های 853/8443/5222/5223/2099/8393/3478/3479/3480/8080
                         گرفته نمی‌شوند
   --keep-data           در uninstall دادهٔ همان نود/نمونه بماند و نصب
                         دوباره با همان نام ممکن باشد (کد/credential
@@ -1631,7 +1635,7 @@ nat_forward_text() {
     if [ "${DISABLE_EXTRA:-0}" = "1" ]; then
         printf '%s' "53 (UDP/TCP) و 80/443"
     else
-        printf '%s' "53 (UDP/TCP) و 80/443 و 853/8443 (DoT/DoH) و پورت‌های بازی 5222/5223/2099/8393"
+        printf '%s' "53 (UDP/TCP) و 80/443 و 853/8443 (DoT/DoH) و پورت‌های بازی 5222/5223/2099/8393 و پلی‌استیشن 3478/3479/3480/8080"
     fi
 }
 
@@ -1850,6 +1854,46 @@ check_port() { # check_port <proto> <port> <label>
     done < "${LISTENERS_FILE}"
     if [ "${found}" = "0" ]; then
         info "  ${proto}/${port} (${label}): روی ${BIND_IP} آزاد است."
+    fi
+}
+
+# check_port_optional (round 71): best-effort relay ports
+# (PlayStation 3478/3479/3480/8080). Occupied by another
+# service is degraded, not a conflict: the node installs and
+# serves without that port, DNS treats it as unrelayable,
+# and heartbeat health reports the bind failure. It must
+# never die here the way a required port does, and never
+# pass silently either.
+check_port_optional() { # check_port_optional <port> <label>
+    local port="$1" label="$2"
+    local found=0 lproto laddr lport lpid lproc owner
+    while IFS="$(printf '\t')" read -r lproto laddr lport lpid lproc; do
+        [ "${lproto}" = "tcp" ] || continue
+        [ "${lport}" = "${port}" ] || continue
+        case "${laddr}" in
+            "${BIND_IP}"|"0.0.0.0"|"::"|"*"|"") : ;;
+            *) continue ;;
+        esac
+        found=1
+        owner="$(listener_owner "${lpid}" "${lproc}")"
+        case "${owner}" in
+            own)
+                info "  tcp/${port} (${label}): در اختیار همین نمونه است (نصب دوباره/آپدیت)."
+                ;;
+            own-other:*)
+                if [ -n "${ADD_TO_GATEWAY}" ] && [ "${owner#own-other:}" = "${ADD_TO_GATEWAY}" ]; then
+                    info "  tcp/${port} (${label}): در اختیار gateway موجود «${ADD_TO_GATEWAY}» است؛ bind جدا گرفته نمی‌شود."
+                else
+                    warn "  tcp/${port} (${label}): در اختیار نمونهٔ RMD «${owner#own-other:}» روی همین IP است؛ این پورت degraded می‌ماند و بقیهٔ نود نصب می‌شود."
+                fi
+                ;;
+            *)
+                warn "  tcp/${port} (${label}): روی ${BIND_IP} اشغال است${lproc:+ (پروسه: ${lproc}${lpid:+، pid ${lpid}})}؛ این سرویس دست‌نخورده می‌ماند، نود بدون این پورت نصب می‌شود (degraded) و در گزارش سلامت پنل دیده می‌شود."
+                ;;
+        esac
+    done < "${LISTENERS_FILE}"
+    if [ "${found}" = "0" ]; then
+        info "  tcp/${port} (${label}): روی ${BIND_IP} آزاد است."
     fi
 }
 
@@ -2450,7 +2494,7 @@ EOF_PF_PORTS
     check_port tcp "${pf_http}" "HTTP"
     check_port tcp "${pf_https}" "HTTPS/SNI"
     if [ "${DISABLE_EXTRA}" = "1" ]; then
-        info "  پورت‌های اضافه (${pf_dot}/${pf_doh}/${pf_gxmpp}/${pf_gtls}/${pf_rtm}/${pf_patch}) خاموش‌اند و گرفته نمی‌شوند."
+        info "  پورت‌های اضافه (${pf_dot}/${pf_doh}/${pf_gxmpp}/${pf_gtls}/${pf_rtm}/${pf_patch}/3478/3479/3480/8080) خاموش‌اند و گرفته نمی‌شوند."
     else
         if preflight_dot_doh_will_run; then
             check_port tcp "${pf_dot}" "DNS-over-TLS"
@@ -2463,6 +2507,11 @@ EOF_PF_PORTS
         [ "${pf_gtls}" -ge 1 ] 2>/dev/null && check_port tcp "${pf_gtls}" "چت بازی TLS"
         [ "${pf_rtm}" -ge 1 ] 2>/dev/null && check_port tcp "${pf_rtm}" "بازی"
         [ "${pf_patch}" -ge 1 ] 2>/dev/null && check_port tcp "${pf_patch}" "بازی"
+        # Round 71: PlayStation relay ports are best-effort.
+        check_port_optional 3478 "پلی‌استیشن"
+        check_port_optional 3479 "پلی‌استیشن"
+        check_port_optional 3480 "پلی‌استیشن"
+        check_port_optional 8080 "پلی‌استیشن"
     fi
 
     # نمونهٔ RMD دیگری روی همین IP (حتی اگر الان متوقف باشد) یعنی هنگام
@@ -5783,9 +5832,9 @@ EOF_REINSTALL_DISK
     if [ "${DISABLE_EXTRA}" = "1" ]; then
         info "  پورت‌های اضافه خاموش‌اند؛ بعد از تأیید فقط 53/80/443 گرفته می‌شود."
     elif [ "${CERT_READY}" = "1" ]; then
-        info "  پورت‌های اضافهٔ همین IP بعد از تأیید: 853 (DoT)، 8443 (DoH)، 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ نصاب ورودی همهٔ پورت‌های فعال نود (53 و relay و DoT/DoH) را در فایروال همین سرور باز می‌کند (نتیجه‌اش پایین آمده). برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
+        info "  پورت‌های اضافهٔ همین IP بعد از تأیید: 853 (DoT)، 8443 (DoH)، 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)، 3478/3479/3480/8080 (پلی‌استیشن)؛ نصاب ورودی همهٔ پورت‌های فعال نود (53 و relay و DoT/DoH) را در فایروال همین سرور باز می‌کند (نتیجه‌اش پایین آمده). برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
     else
-        info "  DoT/DoH خاموش است؛ پورت‌های بازی همین IP بعد از تأیید: 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)؛ برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
+        info "  DoT/DoH خاموش است؛ پورت‌های بازی همین IP بعد از تأیید: 5222 (چت بازی XMPP)، 5223 (چت بازی TLS)، 2099 (Riot RTM)، 8393 (Riot patcher)، 3478/3479/3480/8080 (پلی‌استیشن)؛ برای فقط 53/80/443 با --disable-extra-ports نصب کنید."
     fi
     info "  پوشه: ${INST_DIR_REAL} | سرویس: ${INST_UNIT} | کاربر: ${INST_USER}"
     info "  سقف منابع: حافظه ${MEMORY_MAX}، CPU ${CPU_QUOTA}"

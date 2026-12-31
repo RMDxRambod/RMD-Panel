@@ -45,6 +45,13 @@ import (
 const (
 	nodeJoinCodeTTLSeconds      = 30 * 60
 	nodeHeartbeatIntervalSecond = 30
+	// Round 71 fast-poll: while a config change or a
+	// directive (update/reinstall/benchmark, credential
+	// delivery, pending approval) is in flight, the node
+	// polls every 5s so apply/confirmation latency is
+	// seconds, not a full 30s cadence; steady state stays
+	// 30s so idle nodes do not hammer the panel.
+	nodeHeartbeatFastPollSecond = 5
 	nodeOnlineWindowSeconds     = 120
 	// Provisional/previous credentials live at most this long
 	// after join/approve/rotate; after it they are refused and
@@ -1127,6 +1134,12 @@ type nodeReport struct {
 		ConfigVersion int64  `json:"config_version"`
 		LastError     string `json:"last_error"`
 		UptimeSec     int64  `json:"uptime_sec"`
+		// Round 71: real relay bind outcome. Optional ports
+		// that failed to bind ride RelayBindError so a
+		// "serving" node with a dead PlayStation port does
+		// not read as fully healthy.
+		RelayBoundPorts []int  `json:"relay_bound_ports"`
+		RelayBindError  string `json:"relay_bind_error"`
 	} `json:"health"`
 	Usage struct {
 		DNSQueries  uint64  `json:"dns_queries"`
@@ -1238,6 +1251,10 @@ func sanitizeNodeReport(rep *nodeReport) {
 	}
 	rep.PublicKey = capNodeString(rep.PublicKey, 512)
 	rep.Health.LastError = capNodeString(rep.Health.LastError, nodeReportErrorCap)
+	rep.Health.RelayBindError = capNodeString(rep.Health.RelayBindError, nodeReportErrorCap)
+	if len(rep.Health.RelayBoundPorts) > 32 {
+		rep.Health.RelayBoundPorts = rep.Health.RelayBoundPorts[:32]
+	}
 	rep.Transports.Error = capNodeString(rep.Transports.Error, nodeReportErrorCap)
 	rep.Transports.ProbeError = capNodeString(rep.Transports.ProbeError, nodeReportErrorCap)
 	rep.Transports.FirewallError = capNodeString(rep.Transports.FirewallError, nodeReportErrorCap)
@@ -1534,7 +1551,19 @@ func (ws *WebServer) recordGatewayReportLocked(g *database.Gateway, rep *nodeRep
 	g.LastReportedStatus = rep.State
 	g.LastHealthStatus = rep.Health.State
 	g.LastError = rep.Health.LastError
-	if rep.Health.LastError != "" {
+	// Round 71: a degraded relay bind (optional port held by
+	// another service) surfaces through the existing
+	// last-error channel instead of hiding behind "serving".
+	if rep.Health.RelayBindError != "" {
+		note := "relay bind degraded: " + rep.Health.RelayBindError
+		if g.LastError == "" {
+			g.LastError = note
+		} else if !strings.Contains(g.LastError, note) {
+			g.LastError = capNodeString(
+				g.LastError+"; "+note, nodeReportErrorCap)
+		}
+	}
+	if g.LastError != "" {
 		g.LastErrorAt = now
 	}
 	g.CPUPercent, g.MemoryPercent = rep.Usage.CPUPercent, rep.Usage.MemPercent
@@ -1854,8 +1883,8 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 					"service_active": enabled, "credential": credential,
 					"credential_type": "bearer",
 					"public_ip":       gateway.ServerIP, "domain": gateway.Domain,
-					"heartbeat_interval_seconds": nodeHeartbeatIntervalSecond,
-					"heartbeat_interval_sec":     nodeHeartbeatIntervalSecond,
+					"heartbeat_interval_seconds": nodeHeartbeatFastPollSecond,
+					"heartbeat_interval_sec":     nodeHeartbeatFastPollSecond,
 					"config_version":             config["config_version"], "config": config,
 					"server_time": now,
 				})
@@ -1926,8 +1955,8 @@ func (ws *WebServer) handleNodeJoin(w http.ResponseWriter, r *http.Request) {
 		"service_active": false, "credential": provisional,
 		"credential_type": "bearer", "credential_state": "provisional",
 		"public_ip": gateway.ServerIP, "domain": gateway.Domain,
-		"heartbeat_interval_seconds": nodeHeartbeatIntervalSecond,
-		"heartbeat_interval_sec":     nodeHeartbeatIntervalSecond,
+		"heartbeat_interval_seconds": nodeHeartbeatFastPollSecond,
+		"heartbeat_interval_sec":     nodeHeartbeatFastPollSecond,
 		"config_version":             config["config_version"], "config": config,
 		"server_time": now,
 	})
@@ -2093,14 +2122,19 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			}
 			gatewayMu.Unlock()
 		}
+		// Round 71: pending approval is a decision in
+		// flight — fast-poll it; a rejection is terminal
+		// and keeps the steady cadence.
+		interval := nodeHeartbeatIntervalFor(
+			status == "pending_approval", false)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status": status, "code": status, "gateway_id": gateway.ID,
 			"node_id": gateway.ID, "approval_status": approval,
 			"enabled": false, "service_active": false,
 			"credential_state": kind, "public_ip": gateway.ServerIP,
 			"domain":                     gateway.Domain,
-			"heartbeat_interval_seconds": nodeHeartbeatIntervalSecond,
-			"heartbeat_interval_sec":     nodeHeartbeatIntervalSecond,
+			"heartbeat_interval_seconds": interval,
+			"heartbeat_interval_sec":     interval,
 			"config_version":             config["config_version"], "config": config,
 			"server_time": now,
 		})
@@ -2476,7 +2510,29 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		body["credential_type"] = "bearer"
 		body["status"], body["code"] = "approved", "approved"
 	}
+	// Round 71 fast-poll: a changed config or any directive
+	// in this response drops the next poll to 5s so the
+	// apply/terminal report lands in seconds; an unchanged,
+	// directive-free heartbeat keeps the 30s cadence.
+	_, hasUpdate := body["update"]
+	_, hasReinstall := body["reinstall"]
+	_, hasBenchmark := body["benchmark"]
+	interval := nodeHeartbeatIntervalFor(
+		!unchanged || delivered != "",
+		hasUpdate || hasReinstall || hasBenchmark)
+	body["heartbeat_interval_seconds"] = interval
+	body["heartbeat_interval_sec"] = interval
 	writeJSON(w, http.StatusOK, body)
+}
+
+// nodeHeartbeatIntervalFor is the round-71 fast-poll rule:
+// 5s while a config change or directive is in flight, else
+// the steady 30s.
+func nodeHeartbeatIntervalFor(configChanged, directive bool) int {
+	if configChanged || directive {
+		return nodeHeartbeatFastPollSecond
+	}
+	return nodeHeartbeatIntervalSecond
 }
 
 // --- reinstall --new-token: node-initiated credential rotation ----------

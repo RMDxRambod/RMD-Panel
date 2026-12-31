@@ -10,9 +10,11 @@ import "strings"
 // address — which only reaches the operator's proxy if the proxy happens to be
 // listening on the port the client chose, and only produces a relay if the first
 // bytes the client sends name the destination. internal/core/proxy/sni.go binds
-// TCP and nothing else, on six ports — HTTPSPort, HTTPPort, 5223, 5222, 2099,
-// 8393 — and reads the destination out of a TLS SNI extension or an HTTP Host
-// header.
+// TCP and nothing else, on the relay ports — HTTPSPort, HTTPPort, 5223, 5222,
+// 2099, 8393 and (best-effort, round 69) the PlayStation ports 3478-3480/8080 —
+// and reads the destination out of a TLS SNI extension or an HTTP Host header.
+// Binding a port does not make a binary protocol relayable: without a readable
+// destination the connection still has nowhere to go (round 71, below).
 //
 // Two ways a name can fail that, both with the same symptom:
 //
@@ -116,12 +118,24 @@ var forcedDirectGroups = []forcedDirectGroup{
 			// communication plane and the live console test then
 			// measured download direct at 55.7 Mbps and upload
 			// through the relay at 12.6 kbps (round 70). The
-			// communication/presence plane stays proxied (round
-			// 69 experiment, relay now binds TCP 3478-3480/8080);
 			// the test trio does not.
 			"ena.net.playstation.net",
 			"get.net.playstation.net",
 			"post.net.playstation.net",
+
+			// PlayStation push/presence (communication) plane.
+			// Round 69 proxied it hoping the relay's new TCP
+			// 3478-3480/8080 listeners would carry it; the live
+			// 1.2.19 console test then failed to enter games
+			// (Roblox/Stumble Guys stuck at login, PSN drop):
+			// this plane speaks Sony's binary framing, which
+			// the SNI/Host relay cannot read a destination
+			// from, so a proxied answer is a black hole, not a
+			// relay (round 71). Direct again, as before
+			// round 69. The account/profile/store HTTPS plane
+			// stays proxied (see the reviewed list above).
+			"communication.playstation.net",
+			"*.communication.playstation.net",
 
 			// Photon Cloud (Exit Games) — Stumble Guys' multiplayer
 			// backend (Photon Quantum) and many Unity titles. The

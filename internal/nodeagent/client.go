@@ -275,6 +275,13 @@ type HealthReport struct {
 	LastError     string         `json:"last_error"`
 	UptimeSec     int64          `json:"uptime_sec"`
 	Tenants       []TenantStatus `json:"tenants,omitempty"`
+	// RelayBoundPorts is the set of relay TCP ports the proxy
+	// really bound (round 71), RelayBindError the optional
+	// ports that failed while the rest serve. Configured is
+	// not bound: a panel must not read "serving" as "every
+	// relay port answers".
+	RelayBoundPorts []int  `json:"relay_bound_ports,omitempty"`
+	RelayBindError  string `json:"relay_bind_error,omitempty"`
 }
 
 // NodeUsage is approximate-but-real usage from the core counters since

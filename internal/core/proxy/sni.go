@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -239,6 +240,13 @@ type Server struct {
 	// refusedLog samples guard-refusal lines (round 6).
 	refusedLog *logsample.Sampler
 	listeners  []net.Listener
+	// boundPorts/bindErrors are the REAL bind outcome of the
+	// last start (round 71), guarded by mu: configured is not
+	// bound — an optional PlayStation port another service
+	// holds used to vanish into one warning line while DNS
+	// kept steering clients to the node address on it.
+	boundPorts []int
+	bindErrors map[int]string
 	mu         sync.Mutex
 	cancel     context.CancelFunc
 	running    bool
@@ -504,11 +512,41 @@ func (s *Server) idleTimeout() time.Duration {
 
 func (s *Server) Start() error { return s.start(false) }
 
-// StartStrict is Start for the node agent: every configured port must bind
+// StartStrict is Start for the node agent: every required port must bind
 // on the configured address or nothing stays up and the error names the
 // conflicting address. Two logical nodes must never half-share an IP:port
-// set with one of them silently missing 443.
+// set with one of them silently missing 443. Optional ports (the
+// PlayStation set) may fail to bind; that is degraded, not fatal, and
+// is reported through BindErrors/BoundPorts (round 71) instead of
+// being silently missing.
 func (s *Server) StartStrict() error { return s.start(true) }
+
+// BoundPorts returns the sorted TCP ports the last start
+// actually bound (round 71). Empty when stopped or never
+// started. This — not the configured set — is what DNS may
+// treat as relayable.
+func (s *Server) BoundPorts() []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := append([]int(nil), s.boundPorts...)
+	sort.Ints(out)
+	return out
+}
+
+// BindErrors returns the per-port bind failures of the last
+// start (round 71): optional ports that could not bind while
+// the rest serve, and the fatal one when a strict start
+// failed. Kept after Stop so the failure stays reportable
+// until the next start.
+func (s *Server) BindErrors() map[int]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[int]string, len(s.bindErrors))
+	for port, msg := range s.bindErrors {
+		out[port] = msg
+	}
+	return out
+}
 
 func (s *Server) start(strict bool) error {
 	if !s.settings.Enabled {
@@ -523,6 +561,8 @@ func (s *Server) start(strict bool) error {
 		return fmt.Errorf("SNI proxy already running")
 	}
 	s.running = true
+	s.boundPorts = nil
+	s.bindErrors = map[int]string{}
 	s.mu.Unlock()
 	fail := func(err error) error {
 		s.Stop()
@@ -564,10 +604,16 @@ func (s *Server) start(strict bool) error {
 		}{port, true, "PlayStation relay", true})
 	}
 
+	seenPorts := map[int]bool{}
 	for _, p := range ports {
-		if p.port <= 0 {
+		if p.port <= 0 || seenPorts[p.port] {
+			// A port named twice (e.g. 8080 as both the HTTP
+			// port and a PlayStation port) binds once; the
+			// second attempt would fail against ourselves
+			// and record a phantom bind error (round 71).
 			continue
 		}
+		seenPorts[p.port] = true
 		addr := net.JoinHostPort(host, strconv.Itoa(p.port))
 		// Dual-stack: an unspecified "0.0.0.0" binds IPv4 only, but a host
 		// with AAAA records is validated over IPv6 by ACME (and reached over
@@ -582,14 +628,21 @@ func (s *Server) start(strict bool) error {
 		}
 		ln, err := net.Listen("tcp", net.JoinHostPort(listenHost, strconv.Itoa(p.port)))
 		if err != nil {
+			s.mu.Lock()
+			s.bindErrors[p.port] = err.Error()
+			s.mu.Unlock()
 			if strict && !p.optional {
 				return fail(fmt.Errorf("bind %s %s: %w", p.name, addr, err))
 			}
-			log.Printf("[SNI Proxy] Warning: Failed to bind %s on %s: %v", p.name, addr, err)
+			// Degraded, honestly: this port is NOT relayable
+			// and BoundPorts excludes it, so DNS stops
+			// steering its traffic to the node address.
+			log.Printf("[SNI Proxy] DEGRADED: failed to bind %s on %s: %v (port %d is not relayable until this is fixed)", p.name, addr, err, p.port)
 			continue
 		}
 		s.mu.Lock()
 		s.listeners = append(s.listeners, ln)
+		s.boundPorts = append(s.boundPorts, p.port)
 		s.mu.Unlock()
 
 		go s.acceptLoop(ctx, ln, p.isTLS, p.port)
@@ -623,6 +676,9 @@ func (s *Server) Stop() {
 	s.running = false
 	listeners := s.listeners
 	s.listeners = nil
+	// Nothing is bound once stopped; bindErrors stays for
+	// reporting until the next start replaces it.
+	s.boundPorts = nil
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()

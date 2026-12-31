@@ -88,6 +88,12 @@ type Agent struct {
 	// daemon, so this is what heartbeat reports as the
 	// degraded reason until a reconcile binds cleanly.
 	bindErr string
+	// relayBoundPorts/relayBindErr are the proxy's REAL bind
+	// outcome (round 71): optional ports that failed to bind
+	// while the rest serve. Heartbeat health reports both,
+	// and tenant handlers get exactly the bound set.
+	relayBoundPorts []int
+	relayBindErr    string
 	// tenantGC is the last deleted-tenant GC sweep report,
 	// surfaced in status.json (see tenant.go).
 	tenantGC TenantGCStatus
@@ -1176,6 +1182,12 @@ func (a *Agent) applyRemoteConfigStagedFor(conn *panelConnection, rc *RemoteConf
 				continue
 			}
 			a.tenants[key] = tenant
+			if a.serving && a.relayBoundPorts != nil {
+				// Round 71: a tenant created while the
+				// proxy already serves inherits the real
+				// bound set, not the configured one.
+				tenant.setBoundRelayPorts(a.relayBoundPorts)
+			}
 			a.mu.Unlock()
 			a.unmarkStagingTenant(tenantDir)
 			created = true
@@ -1508,11 +1520,28 @@ func (a *Agent) reconcileLocked() {
 		}
 		if err := a.proxyServer.StartStrict(); err != nil {
 			a.dnsServer.Stop()
+			a.relayBoundPorts = nil
+			a.relayBindErr = formatRelayBindErrors(
+				a.proxyServer.BindErrors())
 			a.markBindFailureLocked(err)
 			log.Printf("[Node] SNI start failed: %v", err)
 			return
 		}
 		a.serving = true
+		// Round 71: install the REAL bound set on every
+		// tenant handler (configured-but-unbound optional
+		// ports read as unrelayable) and keep the bind
+		// outcome for heartbeat health. Degraded optional
+		// ports are logged and reported, never silent.
+		a.relayBoundPorts = a.proxyServer.BoundPorts()
+		a.relayBindErr = formatRelayBindErrors(
+			a.proxyServer.BindErrors())
+		for _, tenant := range a.tenants {
+			tenant.setBoundRelayPorts(a.relayBoundPorts)
+		}
+		if a.relayBindErr != "" {
+			log.Printf("[Node] DEGRADED: relay bind incomplete: %s (bound: %v)", a.relayBindErr, a.relayBoundPorts)
+		}
 		if a.bindErr != "" {
 			// Listeners recovered (the conflicting process
 			// went away): the stale bind error must not
@@ -1529,12 +1558,34 @@ func (a *Agent) reconcileLocked() {
 		a.proxyServer.Stop()
 		a.dnsServer.Stop()
 		a.serving = false
+		a.relayBoundPorts = nil
+		a.relayBindErr = ""
 		log.Printf("[Node] listeners closed (no servable tenant on any panel)")
 	}
 	for _, conn := range a.connections {
 		conn.state = a.deriveConnStateLocked(conn)
 	}
 	a.syncLegacyLocked()
+}
+
+// formatRelayBindErrors renders the proxy's per-port bind
+// failures as one stable line for logs and heartbeat health
+// (round 71); "" when every configured port bound.
+func formatRelayBindErrors(errs map[int]string) string {
+	if len(errs) == 0 {
+		return ""
+	}
+	ports := make([]int, 0, len(errs))
+	for port := range errs {
+		ports = append(ports, port)
+	}
+	sort.Ints(ports)
+	parts := make([]string, 0, len(ports))
+	for _, port := range ports {
+		parts = append(parts,
+			fmt.Sprintf("tcp/%d: %s", port, errs[port]))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // markBindFailureLocked records a shared-listener bind failure on the
@@ -1836,8 +1887,14 @@ func (a *Agent) heartbeatConnectionOnce(ctx context.Context, conn *panelConnecti
 	if cred == nil {
 		return fmt.Errorf("panel %s: not joined", conn.label())
 	}
-	req := a.buildHeartbeatRequestFor(conn, cred)
+	req, nextCursor, advanceCursor :=
+		a.buildHeartbeatRequestPending(conn, cred)
 	resp, err := conn.client.Heartbeat(ctx, cred, req)
+	if err == nil {
+		// Round 71: the usage window is only consumed once
+		// the panel accepted the heartbeat carrying it.
+		a.commitUsageCursor(conn, nextCursor, advanceCursor)
+	}
 	if err != nil {
 		// Fail-closed answers (unknown status, 401/403/404 without a
 		// known decision) close this connection's tenants; heartbeat
@@ -2155,8 +2212,31 @@ func (a *Agent) buildHeartbeatRequest(cred *Credential) HeartbeatRequest {
 
 // buildHeartbeatRequestFor reports only this connection's tenants and
 // usage to its panel, under the panel's own tenant_ids. Another
-// customer's tenants, clients and usage never appear here.
+// customer's tenants, clients and usage never appear here. It does
+// NOT advance the usage cursor: a built-but-unsent (or failed)
+// heartbeat must re-report the same window next time (round 71).
+// Senders use buildHeartbeatRequestPending and commit the cursor
+// only after the panel answers successfully.
 func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential) HeartbeatRequest {
+	req, _, _ := a.buildHeartbeatRequestPending(conn, cred)
+	return req
+}
+
+// commitUsageCursor advances the rotating client-usage window
+// after a heartbeat the panel accepted (round 71). Before, the
+// cursor moved at build time, so one failed heartbeat silently
+// skipped a whole 2000-row window until the rotation came back
+// around.
+func (a *Agent) commitUsageCursor(conn *panelConnection, next int, advance bool) {
+	if !advance {
+		return
+	}
+	a.mu.Lock()
+	conn.usageCursor = next
+	a.mu.Unlock()
+}
+
+func (a *Agent) buildHeartbeatRequestPending(conn *panelConnection, cred *Credential) (HeartbeatRequest, int, bool) {
 	a.mu.Lock()
 	state, enabled, cfgVersion, lastErr := conn.state, conn.enabled, conn.configVersion, conn.lastErr
 	// Round 22: never report a heartbeat transport/transient
@@ -2190,6 +2270,9 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 	}
 	recentQueries := a.recentQueriesLocked(conn)
 	transports := a.transportReportForLocked(conn)
+	relayBoundPorts := append([]int(nil), a.relayBoundPorts...)
+	relayBindErr := a.relayBindErr
+	usageCursor := conn.usageCursor
 	a.mu.Unlock()
 
 	// Page client-usage reports BEFORE building them (round 6):
@@ -2205,11 +2288,13 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 		totalUsage += tenant.clients.Count()
 	}
 	windowStart, windowLen := 0, totalUsage
+	nextCursor, advanceCursor := usageCursor, false
 	if totalUsage > maxClientUsagePerHeartbeat {
-		a.mu.Lock()
-		windowStart = conn.usageCursor % totalUsage
-		conn.usageCursor = windowStart + maxClientUsagePerHeartbeat
-		a.mu.Unlock()
+		windowStart = usageCursor % totalUsage
+		// Pending only: committed by the sender after a
+		// successful heartbeat (round 71).
+		nextCursor = windowStart + maxClientUsagePerHeartbeat
+		advanceCursor = true
 		windowLen = maxClientUsagePerHeartbeat
 	}
 	var tenantUsages []TenantUsage
@@ -2259,6 +2344,9 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 	if lastErr != "" {
 		alerts = append(alerts, "last_error")
 	}
+	if relayBindErr != "" {
+		alerts = append(alerts, "relay_bind_degraded")
+	}
 	return HeartbeatRequest{
 		NodeID:            cred.NodeID,
 		InstanceID:        instanceID,
@@ -2286,6 +2374,9 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 			LastError:     lastErr,
 			UptimeSec:     int64(time.Since(a.startedAt).Seconds()),
 			Tenants:       tenantStatuses,
+			// Round 71: real bind outcome, not configured.
+			RelayBoundPorts: relayBoundPorts,
+			RelayBindError:  relayBindErr,
 		},
 		Usage:           usage,
 		Tenants:         tenantUsages,
@@ -2295,7 +2386,7 @@ func (a *Agent) buildHeartbeatRequestFor(conn *panelConnection, cred *Credential
 		BenchmarkResult: a.benchmarkResultFor(conn),
 		RecentQueries:   recentQueries,
 		Transports:      transports,
-	}
+	}, nextCursor, advanceCursor
 }
 
 // nodeUsageFor aggregates only this connection's tenant usage. On a

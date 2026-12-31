@@ -300,7 +300,10 @@ var (
 	// The *.playstation.net wildcard is a claim about the whole zone, so
 	// the names inside it that are not HTTPS-with-SNI are lifted back out
 	// by forcedDirectGroups (realtime.go): the STUN subtree, the
-	// connection-test hosts and the push/communication channel. What
+	// connection-test hosts and the push/communication channel
+	// (communication.playstation.net — binary framing the relay cannot
+	// carry; round 69 proxied it, the live 1.2.19 test failed, round 71
+	// put it back). What
 	// stays here is the account plane a sanctioned-region subscriber
 	// needs relayed — sign-in, store, profile/avatar APIs and images.
 	// The dl.playstation.net package tree stays proxied with the rest

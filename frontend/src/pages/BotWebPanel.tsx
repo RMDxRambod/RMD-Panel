@@ -653,8 +653,32 @@ function OrdersTable({ ctx }: { ctx: Ctx }) {
   )
 }
 
+// Round 71 wallet_adjust idempotency: one key per confirmed
+// adjust intent (user+delta), kept across a failed/lost attempt
+// so a retry replays server-side instead of moving money twice
+// (debits included); success clears it so the next deliberate
+// adjust of the same amount is a new intent.
+function useWalletAdjustKeys() {
+  const keys = useRef<Map<string, string>>(new Map())
+  const keyFor = (userId: number, delta: number) => {
+    const fingerprint = `${userId}|${delta}`
+    let key = keys.current.get(fingerprint)
+    if (!key) {
+      key = globalThis.crypto?.randomUUID?.() ??
+        `adjust-${Date.now()}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`
+      keys.current.set(fingerprint, key)
+    }
+    return key
+  }
+  const clear = (userId: number, delta: number) => {
+    keys.current.delete(`${userId}|${delta}`)
+  }
+  return { keyFor, clear }
+}
+
 function Users({ ctx }: { ctx: Ctx }) {
   const { d, L } = ctx
+  const adjustKeys = useWalletAdjustKeys()
   const [q, setQ] = useState('')
   const [filter, setFilter] = useState('all')
   const [bulk, setBulk] = useState({ mode: 'bot', amount: 0, days: 0 })
@@ -745,7 +769,7 @@ function Users({ ctx }: { ctx: Ctx }) {
                       okText={L('Yes, do it', 'بله، انجام بده')}
                       cancelText={L('Cancel', 'انصراف')}
                       okButtonProps={{ danger: delta < 0, loading: ctx.busy, disabled: ctx.busy }}
-                      onConfirm={() => { if (!ctx.busy) ctx.doAct('wallet_adjust', { user_id: u.id, delta }) }}
+                      onConfirm={() => { if (!ctx.busy) ctx.doAct('wallet_adjust', { user_id: u.id, delta, idempotency_key: adjustKeys.keyFor(u.id, delta) }, () => adjustKeys.clear(u.id, delta)) }}
                     >
                       <Button size="small" loading={ctx.busy} disabled={ctx.busy} aria-label={`${delta > 0 ? L('Credit', 'شارژ') : L('Debit', 'کسر')} 10,000: ${u.username ? '@' + u.username : u.id}`}>
                         {delta > 0 ? '+10,000' : '−10,000'}
@@ -1706,6 +1730,7 @@ function Pay({ ctx }: { ctx: Ctx }) {
 
 function Wallet({ ctx }: { ctx: Ctx }) {
   const { d, L } = ctx
+  const adjustKeys = useWalletAdjustKeys()
   const [userId, setUserId] = useState<number | null>(null)
   const [delta, setDelta] = useState(0)
   return (
@@ -1749,7 +1774,7 @@ function Wallet({ ctx }: { ctx: Ctx }) {
             okButtonProps={{ danger: delta < 0, loading: ctx.busy, disabled: ctx.busy || !userId || !delta }}
             onConfirm={() => {
               if (!ctx.busy && userId && delta)
-                ctx.doAct('wallet_adjust', { user_id: userId, delta }, () => { setUserId(null); setDelta(0) })
+                ctx.doAct('wallet_adjust', { user_id: userId, delta, idempotency_key: adjustKeys.keyFor(userId, delta) }, () => { adjustKeys.clear(userId, delta); setUserId(null); setDelta(0) })
             }}
           >
             <Button type="primary" loading={ctx.busy} disabled={!userId || !delta || ctx.busy}>

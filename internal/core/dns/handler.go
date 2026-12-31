@@ -98,14 +98,24 @@ type Handler struct {
 	srvMu     sync.Mutex
 	srvDirect map[string]time.Time
 	// relayPortSet is the node's REAL bound relay ports
-	// (round 67); nil = the standard six.
-	relayPortSet map[uint16]bool
+	// (round 67); nil box = the standard set below. Atomic
+	// (round 71): the agent installs the actually-bound set
+	// after the proxy starts, while queries are already
+	// reading it on other goroutines.
+	relayPortSet atomic.Pointer[relayPortSetBox]
 }
+
+type relayPortSetBox struct{ set map[uint16]bool }
 
 // SetRelayPorts installs the node's actual bound relay
 // port set. A node installed with --disable-extra-ports or
 // custom game ports used to keep steering chat/Riot names
-// to the node IP on ports nobody listens on.
+// to the node IP on ports nobody listens on. Round 71:
+// only ports the proxy really bound may be installed (a
+// configured-but-unbound optional port, e.g. a PlayStation
+// port another service holds, must read as unrelayable),
+// and an empty set is installed as empty — nothing bound
+// means nothing is relayable, not "fall back to standard".
 func (h *Handler) SetRelayPorts(ports []int) {
 	set := map[uint16]bool{}
 	for _, port := range ports {
@@ -113,14 +123,12 @@ func (h *Handler) SetRelayPorts(ports []int) {
 			set[uint16(port)] = true
 		}
 	}
-	if len(set) > 0 {
-		h.relayPortSet = set
-	}
+	h.relayPortSet.Store(&relayPortSetBox{set: set})
 }
 
 func (h *Handler) relayPortOK(port uint16) bool {
-	if h.relayPortSet != nil {
-		return h.relayPortSet[port]
+	if box := h.relayPortSet.Load(); box != nil {
+		return box.set[port]
 	}
 	return relayPorts[port]
 }
@@ -132,13 +140,42 @@ var relayPorts = map[uint16]bool{
 	3478: true, 3479: true, 3480: true, 8080: true,
 }
 
-// Round 66: only an SRV answer for a name that proxies for
-// THIS client may teach direct targets, and only targets
-// that themselves proxy for this client. Before, any SRV
-// record in any (even direct) answer poisoned the whole
-// tenant: a registered attacker published _svc._tcp on his
-// own domain pointing at a PlayStation/Roblox name on an
-// unrelayable port and that name went direct for everyone.
+// srvServedTTLMax caps the TTL an SRV answer is served with
+// (round 71). The direct-target learning below lives exactly
+// as long as the served TTL: shorter, and the client still
+// holds the SRV record while its target's A flips back to the
+// proxy answer mid-session; longer (or tenant-wide), and one
+// service's unrelayable SRV knocks the same host's HTTPS path
+// direct for everyone (round 67). Capping the served TTL at
+// the learning bound keeps the two equal by construction.
+const srvServedTTLMax = 120
+
+// learnSRVDirectTargets caps the served SRV TTLs in resp at
+// srvServedTTLMax, then remembers the unrelayable targets.
+// Call it on the exact message about to be served, after
+// bailiwick filtering and cache TTL clamping, so the TTL the
+// client receives is the TTL the learning lives for. Round
+// 71: it runs for EVERY SRV answer, whatever the qname's own
+// verdict — a direct qname (a game's discovery name outside
+// every preset) can still point at a target that proxies for
+// this client, and that target's A must not get the node
+// address on a port nothing binds. The round-66 poisoning
+// guard is the target check inside: only a target that
+// proxies for THIS client is learned, and (round 67) only
+// for this client's IP, so an attacker's SRV record can at
+// most send his own traffic direct for srvServedTTLMax.
+func (h *Handler) learnSRVDirectTargets(resp *dns.Msg, client *database.Client, clientIP string) {
+	if resp == nil {
+		return
+	}
+	for _, rr := range resp.Answer {
+		if srv, ok := rr.(*dns.SRV); ok && srv.Hdr.Ttl > srvServedTTLMax {
+			srv.Hdr.Ttl = srvServedTTLMax
+		}
+	}
+	h.rememberSRVDirectTargets(resp, client, clientIP)
+}
+
 func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Client, clientIP string) {
 	if resp == nil {
 		return
@@ -154,9 +191,14 @@ func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Clien
 		// the PS ports joined the relay set, so the target's A
 		// got the node IP and the client's UDP went where
 		// nothing listens. Only _tcp SRV can ever be relayed;
-		// every other transport learns direct.
-		owner := strings.ToLower(srv.Hdr.Name)
-		if strings.Contains(owner, "._tcp.") &&
+		// every other transport learns direct. Round 71: the
+		// transport is the SECOND label of the owner
+		// (_service._proto.name) — a substring search also
+		// matched "x.y._tcp.example", a name whose service
+		// label merely contains _tcp deeper down.
+		labels := strings.Split(
+			strings.ToLower(srv.Hdr.Name), ".")
+		if len(labels) >= 2 && labels[1] == "_tcp" &&
 			h.relayPortOK(srv.Port) {
 			continue
 		}
@@ -174,17 +216,16 @@ func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Clien
 		} else if act, _ := h.matcher.Match(target); act != matcher.ActionProxy {
 			continue
 		}
-		ttl := time.Duration(srv.Hdr.Ttl) * time.Second
-		if ttl < time.Minute {
-			ttl = time.Minute
-		}
-		// Round 67: per-client and short. Tenant-wide for
-		// 10m let one service's unrelayable SRV knock the
-		// same host's HTTPS profile path direct for every
-		// subscriber.
-		if ttl > 2*time.Minute {
-			ttl = 2 * time.Minute
-		}
+		// Round 71: the learning lives exactly as long as
+		// the TTL served with this answer (learnSRVDirectTargets
+		// already capped it at srvServedTTLMax; cap again here
+		// so a direct caller cannot teach a longer window).
+		// No floor: a short served TTL means the client
+		// re-asks SRV soon and re-teaches the target, while a
+		// floored window kept the host direct past the answer
+		// the client was told to trust. Per-client (round 67).
+		ttl := time.Duration(
+			min(srv.Hdr.Ttl, srvServedTTLMax)) * time.Second
 		key := target + "|" + clientIP
 		h.srvMu.Lock()
 		if h.srvDirect == nil {
@@ -551,7 +592,7 @@ func (h *Handler) serve(w dns.ResponseWriter, r *dns.Msg, proto string) {
 	// Datagram replies must fit what the client said it can receive, otherwise
 	// the write fails outright or the answer is fragmented and dropped.
 	if proto == "UDP" {
-		resp.Truncate(udpSize(r))
+		fitUDPResponse(resp, udpSize(r))
 	}
 	_ = w.WriteMsg(resp)
 }
@@ -678,6 +719,45 @@ func udpSize(r *dns.Msg) int {
 		}
 	}
 	return min(size, 1232)
+}
+
+// fitUDPResponse makes a datagram reply fit size without IP
+// fragmentation (round 71, live PS5 evidence: NAT Type 3 with
+// "router does not support IP packet fragmentation", games not
+// entering). Truncate alone sets TC=1 and relies on the stub
+// retrying over TCP — console stubs are not guaranteed to, and
+// an answer that only overflows because of its additional /
+// authority sections does not need the retry at all: the
+// additional addresses are a convenience (the client queries
+// the target itself; SRV learning depends on exactly that) and
+// authority records only tune negative caching. Drop Extra,
+// then Ns, and only if the answer section itself still does
+// not fit fall back to TC truncation. The OPT record lives in
+// Extra but is not droppable: it carries the EDNS contract
+// (and any EDE/keepalive already attached).
+func fitUDPResponse(resp *dns.Msg, size int) {
+	if resp == nil || resp.Len() <= size {
+		return
+	}
+	if len(resp.Extra) > 0 {
+		kept := resp.Extra[:0]
+		for _, rr := range resp.Extra {
+			if rr.Header().Rrtype == dns.TypeOPT {
+				kept = append(kept, rr)
+			}
+		}
+		resp.Extra = kept
+		if resp.Len() <= size {
+			return
+		}
+	}
+	if len(resp.Ns) > 0 {
+		resp.Ns = nil
+		if resp.Len() <= size {
+			return
+		}
+	}
+	resp.Truncate(size)
 }
 
 // questionName is the queried name for logging, without its trailing dot. A
@@ -1099,10 +1179,15 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 			// a truncated cached chain still gives a direct-policy
 			// client the CNAME to re-query. Same for a forced-direct
 			// name's additional AAAA cached from upstream.
-			if q.Qtype == dns.TypeSRV && logAction == "PROXY_SRV" {
-				h.rememberSRVDirectTargets(cachedResp, activeClient, clientIP)
-			}
 			h.filterBailiwick(cachedResp, r, activeClient)
+			// Round 71: every SRV answer teaches its
+			// unrelayable proxied targets, whatever the
+			// qname's verdict (see learnSRVDirectTargets).
+			// After the filter, so only records actually
+			// served teach, with the served TTL.
+			if q.Qtype == dns.TypeSRV {
+				h.learnSRVDirectTargets(cachedResp, activeClient, clientIP)
+			}
 			rule, act := "Cached", "CACHED"
 			if logAction != "" {
 				act = logAction + "_CACHED"
@@ -1141,9 +1226,6 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 	// served the same partial to every client for a full TTL, and a TC=1 over
 	// a connection transport is a protocol violation. The racer now refuses to
 	// hand one back as a winner; this gate is the second fence.
-	if resp != nil && q.Qtype == dns.TypeSRV && logAction == "PROXY_SRV" {
-		h.rememberSRVDirectTargets(resp, activeClient, clientIP)
-	}
 	if resp != nil {
 		h.filterBailiwick(resp, r, activeClient)
 	}
@@ -1174,6 +1256,14 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 
 	if shared && h.cache != nil && resp != nil {
 		h.cache.ClampTTLs(resp)
+	}
+	// Round 71: learn SRV direct targets from the exact
+	// answer being served — after bailiwick filtering and
+	// TTL clamping, for every SRV qname verdict — so the
+	// learning window equals the served TTL (capped at
+	// srvServedTTLMax inside).
+	if resp != nil && q.Qtype == dns.TypeSRV {
+		h.learnSRVDirectTargets(resp, activeClient, clientIP)
 	}
 	normalizeUpstreamReply(resp, r)
 	if logAction == "" {

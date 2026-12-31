@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -276,6 +277,11 @@ func (a *reinstallApplier) apply(ctx context.Context) error {
 	}
 	installer, err := a.downloadInstaller(ctx)
 	if err != nil {
+		if errors.Is(err, errReinstallDowngrade) {
+			return finish("failed",
+				"نصب مجدد شروع نشد: نسخهٔ نصاب رسمی از نسخهٔ فعلی نود قدیمی‌تر بود و برای جلوگیری از برگشت نسخه اجرا نشد؛ چیزی تغییر نکرد.",
+				fmt.Errorf("download node installer: %w", err))
+		}
 		return finish("failed",
 			"نصب مجدد شروع نشد: دانلود نصاب رسمی نود ناموفق بود؛ اتصال سرور نود به اینترنت را بررسی کنید و دوباره درخواست بدهید.",
 			fmt.Errorf("download node installer: %w", err))
@@ -550,6 +556,20 @@ func (a *reinstallApplier) downloadInstaller(ctx context.Context) (string, error
 		!strings.Contains(text, "cmd_reinstall") {
 		return "", fmt.Errorf("downloaded file is not the RMD node installer; refusing to execute it")
 	}
+	// Round 71 anti-downgrade: "latest" can move backwards
+	// (a release pulled/replaced), and a panel reinstall
+	// must never install a strictly older release than the
+	// running binary or the applied-update floor. The same
+	// version is the ordinary reinstall and stays allowed.
+	// The manual install command is unchanged.
+	installerVersion, ok := parseInstallerVersion(text)
+	if !ok {
+		return "", fmt.Errorf("%w: installer carries no parseable INSTALLER_VERSION; refusing to execute it", errReinstallDowngrade)
+	}
+	if err := checkReinstallAntiDowngrade(
+		installerVersion, a.cfg); err != nil {
+		return "", err
+	}
 	tmp, err := os.CreateTemp(a.etcDir, ".reinstall-installer-*")
 	if err != nil {
 		return "", err
@@ -578,6 +598,67 @@ func (a *reinstallApplier) downloadInstaller(ctx context.Context) (string, error
 		return "", err
 	}
 	return tmpName, nil
+}
+
+// errReinstallDowngrade marks a reinstall refused because
+// the downloaded installer is strictly older than this node
+// (round 71), so the panel message can say so honestly
+// instead of blaming the download.
+var errReinstallDowngrade = errors.New("reinstall downgrade refused")
+
+// parseInstallerVersion extracts the release-stamped
+// INSTALLER_VERSION="x.y.z" line from the installer script.
+func parseInstallerVersion(text string) (string, bool) {
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "INSTALLER_VERSION=") {
+			continue
+		}
+		v := strings.TrimSpace(
+			strings.TrimPrefix(line, "INSTALLER_VERSION="))
+		v = strings.Trim(v, `"'`)
+		if _, ok := parseUpdateVersion(v); !ok {
+			return "", false
+		}
+		return v, true
+	}
+	return "", false
+}
+
+// checkReinstallAntiDowngrade refuses an installer strictly
+// older than the running binary or the applied-update floor
+// (round 71); the same version is allowed. A corrupt applied
+// record refuses too — it may hide the floor.
+func checkReinstallAntiDowngrade(installerVersion string, cfg *InstanceConfig) error {
+	floors := []string{}
+	if rv := runningVersion(); rv != "" {
+		floors = append(floors, rv)
+	}
+	if cfg != nil {
+		raw, err := readStateFileBounded(
+			cfg.appliedUpdateMeta(), 64<<10)
+		switch {
+		case err == nil:
+			var applied stagedUpdate
+			if err := json.Unmarshal(raw, &applied); err != nil {
+				return fmt.Errorf("%w: applied update state is corrupt and was preserved; refusing to reinstall", errReinstallDowngrade)
+			}
+			if applied.Version != "" {
+				floors = append(floors, applied.Version)
+			}
+		case os.IsNotExist(err):
+			// Fresh install: no applied floor yet.
+		default:
+			return fmt.Errorf("%w: read applied update state: %v", errReinstallDowngrade, err)
+		}
+	}
+	for _, floor := range floors {
+		if _, ok := parseUpdateVersion(floor); ok &&
+			updateVersionNewer(floor, installerVersion) {
+			return fmt.Errorf("%w: installer %s is older than running/applied %s", errReinstallDowngrade, installerVersion, floor)
+		}
+	}
+	return nil
 }
 
 // sha256SumsEntry extracts one file's hex digest from a

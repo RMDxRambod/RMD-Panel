@@ -527,8 +527,12 @@ func (a *Agent) reportReinstallRunning(ctx context.Context, conn *panelConnectio
 	}
 	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	req := a.buildHeartbeatRequestFor(conn, cred)
+	req, nextCursor, advanceCursor :=
+		a.buildHeartbeatRequestPending(conn, cred)
 	if _, err := conn.client.Heartbeat(rctx, cred, req); err != nil {
 		log.Printf("[Node] panel %s: reporting reinstall running failed (will report on next heartbeat): %v", conn.label(), err)
+	} else {
+		// Round 71: consume the usage window only on success.
+		a.commitUsageCursor(conn, nextCursor, advanceCursor)
 	}
 }

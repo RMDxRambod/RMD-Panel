@@ -415,8 +415,11 @@ func (rt *salesBotRuntime) walletMove(userID, delta int64, kind, orderID string)
 	// Idempotent credits: a settle retry after a save failure must
 	// not credit the same order twice. Indexed lookup (round 15):
 	// the old scan of the whole ledger per credit was O(n^2) in a
-	// bulk charge.
-	if delta > 0 && orderID != "" {
+	// bulk charge. Round 71: an admin_adjust DEBIT with an
+	// idempotency order id is seen-checked too — a retried
+	// wallet_adjust must not deduct twice.
+	if orderID != "" && (delta > 0 ||
+		(delta < 0 && kind == "admin_adjust")) {
 		switch kind {
 		case "topup_card", "topup_online", "cashback", "commission", "gift", "admin_adjust":
 			if rt.walletTxnSeen == nil {
@@ -432,7 +435,11 @@ func (rt *salesBotRuntime) walletMove(userID, delta int64, kind, orderID string)
 					}
 				}
 				for _, txn := range rt.state.WalletTxns {
-					if txn.OrderID != "" && txn.Delta > 0 && !rolledBack[walletTxnKey(txn.TelegramUser, txn.Kind, txn.OrderID)] {
+					// Round 71: admin_adjust debits rebuild
+					// as seen too (see above).
+					if txn.OrderID != "" && (txn.Delta > 0 ||
+						(txn.Delta < 0 && txn.Kind == "admin_adjust")) &&
+						!rolledBack[walletTxnKey(txn.TelegramUser, txn.Kind, txn.OrderID)] {
 						rt.walletTxnSeen[walletTxnKey(txn.TelegramUser, txn.Kind, txn.OrderID)] = true
 					}
 				}

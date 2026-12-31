@@ -6011,7 +6011,9 @@ SAFE_SETTING_KEYS = [
     "panel_update_blacklist", "panel_update_latest",
     "panel_update_checked_at", "panel_update_last_attempt_at",
     "panel_update_check_failed", "panel_update_check_error",
-    "panel_update_check_error_at", "auto_update_last_attempt_at",
+    "panel_update_check_error_at",
+    "panel_update_check_failed_version",
+    "auto_update_last_attempt_at",
     "auto_update_last_result", "dns_sales_cap_alert_key",
     "split_payment_backfill_done",
 ]
@@ -8749,7 +8751,8 @@ def process_auto_update(app, conn, opener=None):
         cached = _cached_update_status(app)
         if not cached or str(cached.get("version")) in \
                 _blacklisted_versions(conn):
-            if status.get("check_failed"):
+            if status.get("check_failed") or status.get(
+                    "check_failed_raw"):
                 _short_backoff()
             return False
     # A cached available update still applies even when the
@@ -9574,7 +9577,8 @@ MSG_FA = {
     "reseller_enabled": "نماینده فعال شد.",
     "reseller_disabled": "نماینده غیرفعال شد؛ کاربرانش در تنظیمات بعدی "
                          "غیرفعال می‌شوند.",
-    "reseller_deleted": "نماینده حذف شد؛ کاربرانش به مدیر منتقل شدند.",
+    "reseller_deleted": "نماینده و همهٔ کاربرانش حذف شدند؛ "
+                  "سفارش‌ها، موجودی خریداران و کدها به مدیر منتقل شدند.",
     "node_reinstall_requested": "درخواست نصب مجدد نود ثبت شد؛ اگر نود آفلاین باشد تا ۲۴ ساعت در صف می‌ماند و در اولین اتصال خودکار به نود می‌رسد و نتیجه فقط وقتی موفق است که خود نود گزارش کند.",
     "node_benchmark_requested": "درخواست بنچمارک آپ‌استریم ثبت شد؛ در اتصال خودکار بعدی به نود می‌رسد و تأخیرها فقط وقتی نمایش داده می‌شوند که خود نود گزارش کند (نود قدیمی بدون پشتیبانی بنچمارک نتیجه‌ای برنمی‌گرداند).",
     "gateway_credential_rotated": "تعویض کلید اتصال شروع شد؛ کلید اتصالٔ جدید در اتصال خودکار بعدی تحویل و قدیمی بعد از اولین استفاده از جدید باطل می‌شود.",
@@ -9638,8 +9642,9 @@ MSG_EN = {
     "reseller_enabled": "Reseller enabled.",
     "reseller_disabled": "Reseller disabled; its users are disabled "
                          "in the next config.",
-    "reseller_deleted": "Reseller deleted; its users moved to the "
-                        "admin.",
+    "reseller_deleted": "Reseller and all its users deleted; "
+                        "orders, buyer balances and codes moved to "
+                        "the admin.",
     "node_reinstall_requested": "Node reinstall requested; if the node is offline it stays queued for up to 24 hours and reaches the node on its first heartbeat, and only counts as successful when the node itself reports success.",
     "node_benchmark_requested": "Upstream benchmark requested; it reaches the node on its next heartbeat and latencies show only when the node itself reports them (an older node build without benchmark support returns no result).",
     "gateway_credential_rotated": "Credential rotation started; the new credential is delivered on the next heartbeat and the old one dies when the new one is first used.",
@@ -18098,13 +18103,16 @@ def handle_dashboard(app, req, conn):
     # the warning + the last stored error here too.
     if upd.get("check_failed") and _is_admin_role(req):
         _err = str(upd.get("check_error") or "").strip()
+        _age = _check_error_age_text(upd, en, lang)
         update_banner += alert_html("warn", (
-            "⚠ Panel update check failed — it is unknown "
-            "whether an update exists." + (
+            "⚠ Panel update check failed%s — it is unknown "
+            "whether an update exists." % (
+                " (%s)" % _age if _age else "") + (
                 " Last error: %s" % _err if _err else "")
             + " See the update page to retry.") if en else (
-            "⚠ بررسی آپدیت پنل ناموفق بود — معلوم نیست "
-            "آپدیتی هست یا نه." + (
+            "⚠ بررسی آپدیت پنل ناموفق بود%s — معلوم نیست "
+            "آپدیتی هست یا نه." % (
+                " (%s)" % _age if _age else "") + (
                 " آخرین خطا: %s" % _err if _err else "")
             + " برای تلاش دوباره به صفحهٔ آپدیت بروید."))
     _remember_probe_host(app, conn, getattr(req, "host", ""))
@@ -23068,7 +23076,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.21"
+PANEL_VERSION = "1.2.22"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23404,8 +23412,24 @@ def _update_urlopen(req, timeout=10, read_timeout=None,
             lambda: proxy_opener.open(req, timeout=_t), _t)
 
 
+class _CurlHeaders(dict):
+    """Header dict with lowercase keys and case-insensitive
+    lookup (round 71: HTTP/2 delivers lowercase names, and
+    callers asking for "Content-Range" must still find
+    "content-range")."""
+
+    def get(self, key, default=None):
+        return super().get(str(key).lower(), default)
+
+    def __getitem__(self, key):
+        return super().__getitem__(str(key).lower())
+
+    def __contains__(self, key):
+        return super().__contains__(str(key).lower())
+
+
 class _CurlUpdateResponse:
-    """Streaming response adapter over a curl subprocess.
+    """File-backed response adapter over a curl download.
 
     Round 70: the in-panel updater died received=0 on every
     live attempt through 1.2.20 while curl on the same host
@@ -23414,43 +23438,53 @@ class _CurlUpdateResponse:
     Happy Eyeballs, ALPN and ambient-proxy handling, and
     twenty rounds of budget tweaks never closed that gap.
     Other panels fetch release assets with curl; so does this
-    one now, as one lane beside the Python lane (attempts
-    alternate). Safety is unchanged: only _UPDATE_HOSTS
-    HTTPS URLs are ever handed to curl, redirects are NOT
-    followed by curl (each Location is validated against the
-    allowlist before the next leg), TLS verification stays
-    on, and the caller's SHA256 pin still guards the zip."""
+    one now, as one lane beside the Python lane.
+    Round 71: curl downloads to a temp FILE (-o body, -D
+    headers) instead of streaming through a pipe whose header
+    file was polled -- the pipe version lost stderr, could
+    not report curl's exit code, and a full pipe could wedge
+    curl before the caller started reading. Safety is
+    unchanged: only _UPDATE_HOSTS HTTPS URLs are ever handed
+    to curl, redirects are NOT followed by curl (each
+    Location is validated against the allowlist before the
+    next leg), TLS verification stays on, and the caller's
+    SHA256 pin still guards the zip."""
 
-    def __init__(self, proc, status, headers, url, hdr_path):
-        self._proc = proc
+    def __init__(self, body_path, status, headers, url,
+                 extra_paths=()):
+        self._fh = open(body_path, "rb")
         self.status = status
         self.headers = headers
         self._url = url
-        self._hdr_path = hdr_path
+        self._paths = [body_path] + list(extra_paths)
+        self._closed = False
 
     def geturl(self):
         return self._url
 
+    @property
+    def closed(self):
+        return self._closed
+
     def read1(self, size=-1):
-        return self._proc.stdout.read1(size)
+        return self._fh.read1(size)
 
     def read(self, size=-1):
-        return self._proc.stdout.read(size)
+        return self._fh.read(size)
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         try:
-            if self._proc.poll() is None:
-                self._proc.kill()
+            self._fh.close()
         except Exception:
             pass
-        try:
-            self._proc.stdout.close()
-        except Exception:
-            pass
-        try:
-            os.remove(self._hdr_path)
-        except Exception:
-            pass
+        for path in self._paths:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
 
     def __enter__(self):
         return self
@@ -23460,41 +23494,154 @@ class _CurlUpdateResponse:
         return False
 
 
-def _parse_curl_headers(raw):
-    """(status, headers-dict) from a curl --dump-header file.
+# Round 71: Passenger/cPanel workers often run with a PATH
+# that has no curl even though /usr/bin/curl exists (the
+# shell where curl "worked" had a different PATH). Resolve
+# an absolute path: PATH first, then the usual locations.
+_CURL_CANDIDATE_PATHS = ("/usr/bin/curl", "/usr/local/bin/curl",
+                         "/bin/curl")
 
-    Proxy CONNECT / 100-continue blocks precede the real one;
-    the last complete block wins."""
+
+def _find_curl():
+    found = shutil.which("curl")
+    if found:
+        return found
+    for path in _CURL_CANDIDATE_PATHS:
+        try:
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+        except Exception:
+            continue
+    return None
+
+
+def _curl_temp_paths():
+    """(body, headers, stderr) temp paths for one curl leg.
+
+    Round 71: prefer panel-data/update-cache beside the app
+    (writable on the live host, same tree as the zip cache);
+    a read-only install tree or a missing panel-data falls
+    back to the system temp dir instead of failing the lane.
+    """
+    import tempfile
+    dirs = []
+    try:
+        dirs.append(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "panel-data", "update-cache"))
+    except Exception:
+        pass
+    try:
+        cwd_dir = os.path.join(os.getcwd(), "panel-data",
+                               "update-cache")
+        if cwd_dir not in dirs:
+            dirs.append(cwd_dir)
+    except Exception:
+        pass
+    dirs.append(None)  # system temp dir
+    # Sweep temp files a killed worker left behind (older
+    # than any possible download deadline), best effort.
+    for directory in dirs:
+        if directory is None:
+            continue
+        try:
+            for name in os.listdir(directory):
+                if not name.startswith("rmd-update-curl-"):
+                    continue
+                path = os.path.join(directory, name)
+                try:
+                    if time.time() - os.path.getmtime(path) \
+                            > 3600:
+                        os.remove(path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    last_exc = None
+    for directory in dirs:
+        paths = []
+        try:
+            if directory is not None:
+                os.makedirs(directory, exist_ok=True)
+            for suffix in ("body", "hdr", "err"):
+                fd, path = tempfile.mkstemp(
+                    prefix="rmd-update-curl-%s-" % suffix,
+                    dir=directory)
+                os.close(fd)
+                paths.append(path)
+            return tuple(paths)
+        except OSError as exc:
+            last_exc = exc
+            for path in paths:
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+    raise OSError(
+        "curl update lane: no writable temp dir (%s)"
+        % last_exc)
+
+
+def _parse_curl_headers(raw):
+    """(status, headers-dict) from a curl -D header file.
+
+    Round 71: proxy CONNECT blocks ("200 Connection
+    established") and 1xx informational blocks precede the
+    real response and are REJECTED, never mistaken for it
+    (a CONNECT 200 used to be able to win as the final
+    status). Header names are stored lowercase; lookup via
+    _CurlHeaders/_resp_header is case-insensitive. The last
+    real block wins."""
     text = raw.decode("iso-8859-1", "replace")
-    blocks = [b for b in re.split(r"\r?\n\r?\n", text)
-              if b.strip().startswith("HTTP/")]
-    if not blocks:
-        return None, {}
-    lines = blocks[-1].splitlines()
-    m = re.match(r"HTTP/\S+\s+(\d{3})", lines[0])
-    if not m:
-        return None, {}
-    headers = {}
-    for line in lines[1:]:
-        if ":" in line:
-            key, _, value = line.partition(":")
-            headers[key.strip()] = value.strip()
-    return int(m.group(1)), headers
+    status, headers = None, _CurlHeaders()
+    for block in re.split(r"\r?\n\r?\n", text):
+        lines = [ln for ln in block.splitlines() if ln.strip()]
+        if not lines or not lines[0].startswith("HTTP/"):
+            continue
+        m = re.match(r"HTTP/\S+\s+(\d{3})\b(.*)", lines[0])
+        if not m:
+            continue
+        code = int(m.group(1))
+        reason = (m.group(2) or "").strip().lower()
+        if 100 <= code < 200:
+            continue
+        if "connection established" in reason:
+            continue
+        parsed = _CurlHeaders()
+        for line in lines[1:]:
+            if ":" in line:
+                key, _, value = line.partition(":")
+                parsed[key.strip().lower()] = value.strip()
+        status, headers = code, parsed
+    return status, headers
 
 
 def _curl_update_open(url, req_headers, deadline_at,
                       max_bytes):
     """Open an official update URL via curl, or raise OSError.
 
+    Round 71 rewrite: download to temp files, wait with the
+    caller's deadline (kill + wait on expiry), capture
+    stderr and the exit code into every error, minimal argv
+    (-q first so a stray ~/.curlrc cannot inject options;
+    no --proto/--tlsv1.2/--speed-* or custom headers -- old
+    curl builds on shared hosting reject unknown flags with
+    exit 2, and only the Range header is ever sent).
     Redirects are followed manually (max 5), each Location
     validated by _safe_update_url BEFORE the next request.
-    HTTP >= 400 raises HTTPError exactly like urllib, so the
-    caller's rate-limit / transient handling is shared."""
+    HTTP >= 400 raises HTTPError exactly like urllib (fp
+    already closed, temp files removed), so the caller's
+    rate-limit / transient handling is shared. A partial
+    body from a cut/timed-out transfer is returned as-is:
+    the caller validates Content-Length/Content-Range/SHA
+    and Range-resumes from the bytes that did arrive."""
     import subprocess
-    import tempfile
-    curl = shutil.which("curl")
+    curl = _find_curl()
     if not curl:
-        raise OSError("curl not available for update download")
+        raise OSError(
+            "curl not available for update download "
+            "(not on PATH and not in %s)"
+            % ", ".join(_CURL_CANDIDATE_PATHS))
     current = url
     for _leg in range(6):
         if not _safe_update_url(current):
@@ -23505,103 +23652,167 @@ def _curl_update_open(url, req_headers, deadline_at,
         if remaining <= 1:
             raise TimeoutError(
                 "update download deadline exceeded (curl lane)")
-        fd, hdr_path = tempfile.mkstemp(
-            prefix="rmd-update-hdr-")
-        os.close(fd)
+        body_path, hdr_path, err_path = _curl_temp_paths()
+        paths = [body_path, hdr_path, err_path]
+        range_value = ""
+        for key, value in (req_headers or {}).items():
+            if str(key).lower() == "range" and re.fullmatch(
+                    r"bytes=\d+-", str(value).strip()):
+                range_value = str(value).strip()
         argv = [
-            curl, "-sS", "--proto", "=https",
-            "--tlsv1.2", "--connect-timeout",
+            curl, "-q", "-sS",
+            "--connect-timeout",
             str(max(1, min(10, int(remaining)))),
             "--max-time", str(max(1, int(remaining))),
-            "--speed-limit", "1024", "--speed-time", "30",
             "--max-filesize", str(int(max_bytes) + 65536),
-            "--dump-header", hdr_path,
-            "-A", "RMD-PANEL",
+            "-D", hdr_path, "-o", body_path,
         ]
-        for key, value in (req_headers or {}).items():
-            if key.lower() == "user-agent":
-                continue
-            argv += ["-H", "%s: %s" % (key, value)]
-        argv.append(current)
+        if range_value:
+            argv += ["-H", "Range: %s" % range_value]
+        argv += ["--", current]
+        proc = None
+        timed_out = False
         try:
-            proc = subprocess.Popen(
-                argv, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL)
-        except OSError:
-            try:
-                os.remove(hdr_path)
-            except Exception:
-                pass
-            raise
-        # Wait for the header block (body streams into the
-        # pipe meanwhile; the zip is ~1MB and the caller
-        # starts reading as soon as we return).
-        status, headers = None, {}
-        hdr_deadline = min(
-            deadline_at,
-            time.monotonic() + min(
-                30.0, max(5.0, remaining * 0.5)))
-        while time.monotonic() < hdr_deadline:
-            try:
-                with open(hdr_path, "rb") as fh:
-                    raw = fh.read()
-            except OSError:
-                raw = b""
-            if b"\r\n\r\n" in raw or b"\n\n" in raw:
-                status, headers = _parse_curl_headers(raw)
-                if status is not None:
-                    break
-            if proc.poll() is not None:
+            with open(err_path, "wb") as err_fh:
+                proc = subprocess.Popen(
+                    argv, stdout=subprocess.DEVNULL,
+                    stderr=err_fh)
+                # Wait with the deadline; heartbeat the update
+                # lease so a long curl transfer is not taken
+                # over as stale, and honour fencing.
+                while True:
+                    left = deadline_at - time.monotonic()
+                    if left <= 0:
+                        timed_out = True
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        proc.wait()
+                        break
+                    try:
+                        proc.wait(timeout=min(5.0, left))
+                        break
+                    except subprocess.TimeoutExpired:
+                        _touch_update_lock()
+                        _assert_update_fence()
+            returncode = proc.returncode
+        except BaseException:
+            if proc is not None and proc.poll() is None:
                 try:
-                    with open(hdr_path, "rb") as fh:
-                        status, headers = \
-                            _parse_curl_headers(fh.read())
-                except OSError:
+                    proc.kill()
+                except Exception:
                     pass
-                break
-            time.sleep(0.02)
-        if status is None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                os.remove(hdr_path)
-            except Exception:
-                pass
-            raise OSError(
-                "curl update lane: no response headers "
-                "from %s" % urllib.parse.urlparse(
-                    current).hostname)
-        if status in (301, 302, 303, 307, 308):
-            location = ""
-            for key, value in headers.items():
-                if key.lower() == "location":
-                    location = value
-                    break
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                proc.stdout.close()
-                os.remove(hdr_path)
-            except Exception:
-                pass
+                try:
+                    proc.wait()
+                except Exception:
+                    pass
+            for path in paths:
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+            raise
+        try:
+            with open(hdr_path, "rb") as fh:
+                status, headers = _parse_curl_headers(fh.read())
+        except OSError:
+            status, headers = None, _CurlHeaders()
+        try:
+            with open(err_path, "rb") as fh:
+                stderr_text = " ".join(
+                    fh.read(4096).decode(
+                        "utf-8", "replace").split())[:300]
+        except OSError:
+            stderr_text = ""
+        try:
+            body_size = os.path.getsize(body_path)
+        except OSError:
+            body_size = 0
+        host = urllib.parse.urlparse(current).hostname
+
+        def _cleanup():
+            for path in paths:
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+
+        def _detail():
+            bits = ["exit %s" % returncode]
+            if timed_out:
+                bits.append("deadline exceeded, killed")
+            if stderr_text:
+                bits.append(stderr_text)
+            return "; ".join(bits)
+
+        if status in (301, 302, 303, 307, 308) and \
+                not timed_out:
+            location = headers.get("location") or ""
+            _cleanup()
             if not location:
                 raise OSError(
                     "curl update lane: redirect without "
-                    "Location")
+                    "Location from %s (%s)"
+                    % (host, _detail()))
             current = urllib.parse.urljoin(current, location)
             continue
-        resp = _CurlUpdateResponse(
-            proc, status, headers, current, hdr_path)
-        if status >= 400 and status != 416:
+        if status is None or status in (301, 302, 303, 307,
+                                         308):
+            _cleanup()
+            if timed_out:
+                raise TimeoutError(
+                    "curl update lane: no response headers "
+                    "from %s (%s)" % (host, _detail()))
+            raise OSError(
+                "curl update lane: no response headers "
+                "from %s (%s)" % (host, _detail()))
+        if body_size > int(max_bytes) + 65536:
+            _cleanup()
+            raise OSError(
+                "curl update lane: body exceeds max size "
+                "from %s (%s)" % (host, _detail()))
+        if status >= 400 and not (
+                status == 416 and range_value):
+            # Close the fp and remove every temp file BEFORE
+            # raising: the caller only reads exc.headers and
+            # never closes fp, so the old code leaked the
+            # subprocess pipe + header file per HTTP error.
+            resp = _CurlUpdateResponse(
+                body_path, status, headers, current,
+                extra_paths=[hdr_path, err_path])
+            resp.close()
             raise urllib.error.HTTPError(
                 current, status,
-                "curl update lane HTTP %d" % status,
+                "curl update lane HTTP %d (%s)"
+                % (status, _detail()),
                 headers, resp)
-        return resp
+        if returncode != 0 or timed_out:
+            # Salvage a partial 200/206 body for Range resume;
+            # anything else is a hard lane failure with the
+            # real curl diagnostic attached.
+            if status not in (200, 206) or body_size == 0:
+                _cleanup()
+                if timed_out:
+                    raise TimeoutError(
+                        "curl update lane timed out from %s "
+                        "(%s)" % (host, _detail()))
+                raise OSError(
+                    "curl update lane failed from %s (%s)"
+                    % (host, _detail()))
+            logger.warning(
+                "curl update lane partial body from %s (%s); "
+                "caller will validate/resume",
+                host, _detail())
+        # Success (or salvaged partial): hdr/err files are
+        # done; the response owns the body file until close.
+        for path in (hdr_path, err_path):
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+        return _CurlUpdateResponse(
+            body_path, status, headers, current)
     raise OSError("curl update lane: too many redirects")
 
 
@@ -23765,7 +23976,11 @@ def _is_transient_download_error(exc):
             "update connect failed",
             "name or service not known",
             "no address associated with hostname",
-            "network is unreachable"))
+            "network is unreachable",
+            # Round 71: a curl-lane failure (exit code /
+            # stderr now in the message) retries the next
+            # curl attempt, then the Python lane.
+            "curl update lane", "curl not available"))
     return False
 
 
@@ -23785,14 +24000,31 @@ def _parse_content_range(value):
     return start, end, total
 
 
-def _resp_header(resp, name):
-    headers = getattr(resp, "headers", None)
+def _header_value(headers, name):
+    """Case-insensitive header lookup for dicts and
+    email.message-style headers (round 71: curl/HTTP2 names
+    arrive lowercase, urllib title-cases them)."""
     if headers is None:
         return ""
     try:
-        return str(headers.get(name) or "").strip()
+        value = headers.get(name)
+    except Exception:
+        value = None
+    if value:
+        return str(value).strip()
+    try:
+        items = headers.items()
     except Exception:
         return ""
+    wanted = str(name).lower()
+    for key, val in items:
+        if str(key).lower() == wanted:
+            return str(val or "").strip()
+    return ""
+
+
+def _resp_header(resp, name):
+    return _header_value(getattr(resp, "headers", None), name)
 
 
 def _resp_status(resp):
@@ -23948,6 +24180,48 @@ def _download_update_bytes(url, max_bytes, opener=None,
     # Round 61: one zero-byte body failure switches the NEXT
     # attempt to the ambient proxy lane (see _update_urlopen).
     _proxy_next = [False]
+    # Round 71: lane order is curl, curl, then Python. A
+    # curl failure is its OWN attempt (it used to fall
+    # through to Python inside the same attempt, so Python
+    # inherited curl's spent budget and the curl diagnostic
+    # vanished from the final error / check_error). Each
+    # attempt gets an equal slice of the remaining deadline
+    # so one hung lane cannot starve the others, and every
+    # lane's error is kept for the final message. The real
+    # lanes need at least 3 attempts to all run, even when
+    # the caller asked for 2 (metadata fetches).
+    _effective_attempts = max(1, int(max_attempts))
+    if opener is None:
+        _effective_attempts = max(_effective_attempts, 3)
+    _lane_errors = []
+    _current_lane = ["opener" if opener is not None else "curl"]
+    _attempt_deadline = [deadline_at]
+
+    def _record_lane_error(lane, exc):
+        if opener is not None:
+            return  # injected test opener: no real lanes
+        entry = "%s lane: %s: %s" % (
+            lane, type(exc).__name__,
+            " ".join(str(exc).split())[:320])
+        if entry not in _lane_errors:
+            _lane_errors.append(entry)
+
+    def _augment_error(exc):
+        if not _lane_errors:
+            return exc
+        summary = " | ".join(_lane_errors)
+        if summary in str(exc):
+            return exc
+        return _UpdateDownloadError(
+            "%s; lanes: %s" % (exc, summary),
+            cause=exc.cause or exc, received=exc.received,
+            total=exc.total, attempts=exc.attempts,
+            url=exc.url or url, sha_mismatch=exc.sha_mismatch,
+            download_deadline=exc.download_deadline,
+            partial=exc.partial, too_slow=exc.too_slow,
+            restarted_from_zero=exc.restarted_from_zero,
+            rate_limited=exc.rate_limited,
+            retry_after=exc.retry_after)
 
     def _check_progress(attempt, received, total):
         # Round 64: a COMPLETE body is never killed by the
@@ -24023,35 +24297,26 @@ def _download_update_bytes(url, max_bytes, opener=None,
             _read_timeout = float(
                 read_timeout if read_timeout is not None
                 else timeout)
+            # Round 71: attempts 1-2 curl, attempt 3+ Python.
+            # No same-attempt fallback: a curl failure ends
+            # that attempt (its error is recorded for the
+            # final message) and Python runs on its own
+            # attempt with its own deadline slice.
+            if attempt <= 2:
+                _current_lane[0] = "curl"
+                return _curl_update_open(
+                    url, req_headers, _attempt_deadline[0],
+                    max_bytes)
+            _current_lane[0] = "python"
             _force = _proxy_next[0]
             _proxy_next[0] = False
-            # Round 70: alternate lanes per attempt -- odd
-            # attempts curl (the lane proven on the live host),
-            # even attempts the Python lane. A curl lane that
-            # cannot even start falls through to Python in the
-            # same attempt; a real HTTP answer from curl is
-            # propagated, never masked by a second lane.
-            if attempt % 2 == 1 and not _force:
-                try:
-                    return _curl_update_open(
-                        url, req_headers, deadline_at,
-                        max_bytes)
-                except urllib.error.HTTPError:
-                    raise
-                except _UpdateDownloadError:
-                    raise
-                except OSError as _curl_exc:
-                    logger.warning(
-                        "curl update lane failed (%s); "
-                        "falling back to python lane",
-                        _curl_exc)
             return _update_urlopen(
                 req, timeout=max(1.0, min(
                     float(timeout),
-                    deadline_at - time.monotonic())),
+                    _attempt_deadline[0] - time.monotonic())),
                 read_timeout=max(1.0, min(
                     _read_timeout,
-                    deadline_at - time.monotonic())),
+                    _attempt_deadline[0] - time.monotonic())),
                 force_proxy=_force)
         try:
             return opener(url, req_headers)
@@ -24071,13 +24336,20 @@ def _download_update_bytes(url, max_bytes, opener=None,
     total_size = None
     last_exc = None
     attempts = 0
-    for attempt in range(1, max(1, int(max_attempts)) + 1):
+    for attempt in range(1, _effective_attempts + 1):
         attempts = attempt
         # New connection, new throughput epoch (see above):
         # the attempt-start check enforces only the overall
         # deadline, never a rate measured over connect time.
         _epoch[0] = None
         _low_windows[0] = 0
+        if opener is None:
+            _now = time.monotonic()
+            _left = max(0.0, deadline_at - _now)
+            _attempts_left = _effective_attempts - attempt + 1
+            _attempt_deadline[0] = min(
+                deadline_at,
+                _now + _left / max(1, _attempts_left))
         _touch_update_lock()
         _check_progress(attempt, len(buf), total_size)
         offset = len(buf)
@@ -24211,7 +24483,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
             if expected_sha:
                 actual = hashlib.sha256(payload).hexdigest()
                 if actual != expected_sha:
-                    if attempt < max_attempts and (
+                    if attempt < _effective_attempts and (
                             offset > 0 or len(payload) < 65536):
                         # Round 62: a short body with no
                         # Content-Length (live: 21 bytes) is a
@@ -24230,6 +24502,8 @@ def _download_update_bytes(url, max_bytes, opener=None,
                             "sha256 mismatch after resume",
                             received=len(payload), total=total_size,
                             attempts=attempt, url=url, sha_mismatch=True)
+                        _record_lane_error(
+                            _current_lane[0], last_exc)
                         continue
                     raise _UpdateDownloadError(
                         "sha256 mismatch: expected %s got %s"
@@ -24244,19 +24518,20 @@ def _download_update_bytes(url, max_bytes, opener=None,
             # connection (Range-resuming from buf) while
             # attempts and overall budget remain; only the
             # overall deadline / hard errors are terminal.
-            if exc.too_slow and attempt < max_attempts and \
+            _record_lane_error(_current_lane[0], exc)
+            if exc.too_slow and attempt < _effective_attempts and \
                     time.monotonic() < deadline_at:
                 if opener is None:
                     _proxy_next[0] = True
                 last_exc = exc
             else:
-                raise
+                raise _augment_error(exc)
         except _urlerr.HTTPError as exc:
             if exc.code in (403, 429):
                 _ra = ""
                 try:
-                    _ra = str((exc.headers or {}).get(
-                        "Retry-After") or "").strip()
+                    _ra = _header_value(
+                        exc.headers, "Retry-After")
                 except Exception:
                     _ra = ""
                 if _ra:
@@ -24267,7 +24542,8 @@ def _download_update_bytes(url, max_bytes, opener=None,
                         _ra_s = int(float(_ra))
                     except ValueError:
                         _ra_s = 0
-                    raise _UpdateDownloadError(
+                    _record_lane_error(_current_lane[0], exc)
+                    raise _augment_error(_UpdateDownloadError(
                         "GitHub rate limited the download "
                         "(HTTP %d, Retry-After %s); retry "
                         "after the limit lifts"
@@ -24276,12 +24552,12 @@ def _download_update_bytes(url, max_bytes, opener=None,
                         total=total_size, attempts=attempt,
                         url=url, partial=bytes(buf),
                         restarted_from_zero=_restarted[0],
-                        rate_limited=True, retry_after=_ra_s)
+                        rate_limited=True, retry_after=_ra_s))
             if exc.code == 416 and offset > 0:
                 _cr416 = re.match(
                     r"^\s*bytes\s+\*/(\d+)\s*$",
-                    str((exc.headers or {}).get(
-                        "Content-Range") or ""), re.I)
+                    _header_value(
+                        exc.headers, "Content-Range"), re.I)
                 if _cr416 and int(_cr416.group(1)) == \
                         len(buf) and buf and (
                         not expected_sha or
@@ -24295,10 +24571,12 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 _restarted[0] = True
                 total_size = None
                 last_exc = exc
-                if attempt < max_attempts:
+                _record_lane_error(_current_lane[0], exc)
+                if attempt < _effective_attempts:
                     continue
             last_exc = exc
-            if opener is None and attempt < max_attempts and \
+            _record_lane_error(_current_lane[0], exc)
+            if opener is None and attempt < _effective_attempts and \
                     _is_transient_download_error(exc):
                 # Round 62: a transient HTTP answer (403
                 # secondary rate limit / 5xx on the shared
@@ -24306,14 +24584,15 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 # proxy lane; only connect/body failures did.
                 _proxy_next[0] = True
             if not _is_transient_download_error(exc) or \
-                    attempt >= max_attempts:
+                    attempt >= _effective_attempts:
                 break
         except Exception as exc:
             last_exc = exc
-            if opener is None and attempt < max_attempts:
+            _record_lane_error(_current_lane[0], exc)
+            if opener is None and attempt < _effective_attempts:
                 _proxy_next[0] = True
             if not _is_transient_download_error(exc) or \
-                    attempt >= max_attempts:
+                    attempt >= _effective_attempts:
                 break
         if backoff_seconds > 0 and sleep_fn is not None:
             delay = min(8.0, backoff_seconds * (2 ** (attempt - 1)))
@@ -24325,9 +24604,11 @@ def _download_update_bytes(url, max_bytes, opener=None,
     err_name = type(last_exc).__name__ if last_exc else "DownloadError"
     err_detail = str(last_exc) if last_exc else "unknown error"
     raise _UpdateDownloadError(
-        "%s: %s (attempts=%d, received=%d, total=%s)"
+        "%s: %s (attempts=%d, received=%d, total=%s)%s"
         % (err_name, err_detail, attempts, len(buf),
-           total_size if total_size is not None else "?"),
+           total_size if total_size is not None else "?",
+           ("; lanes: " + " | ".join(_lane_errors))
+           if _lane_errors else ""),
         cause=last_exc, received=len(buf), total=total_size,
         attempts=attempts, url=url, partial=bytes(buf),
         restarted_from_zero=_restarted[0])
@@ -24962,6 +25243,25 @@ def _kick_update_check(app, force=False):
     return True
 
 
+def _check_error_age_text(status, en, lang="fa"):
+    """Human age of the stored check failure (round 71), or
+    "" when unknown -- a three-day-old error must not read
+    like it just happened."""
+    age = int((status or {}).get(
+        "check_error_age_seconds") or 0)
+    if age <= 0:
+        return ""
+    if age < 3600:
+        value, unit_en, unit_fa = max(1, age // 60), "min", "دقیقه"
+    elif age < 86400:
+        value, unit_en, unit_fa = age // 3600, "h", "ساعت"
+    else:
+        value, unit_en, unit_fa = age // 86400, "d", "روز"
+    if en:
+        return "%d%s ago" % (value, unit_en)
+    return "%s %s پیش" % (fa_digits(str(value), lang), unit_fa)
+
+
 def panel_update_status(app, conn, force=False, opener=None,
                         inline_refresh=False):
     """Cached update status; checks GitHub at most every 6 hours.
@@ -25006,6 +25306,16 @@ def panel_update_status(app, conn, force=False, opener=None,
             conn, "panel_update_check_error_at", "0") or 0)
     except ValueError:
         check_error_at = 0
+    # Round 71: a check failure belongs to the panel version
+    # that recorded it. After a MANUAL install of a newer
+    # version the old failure must not banner forever on the
+    # new code (live: 1.2.20's failure kept warning on
+    # 1.2.21). Legacy rows with no version are treated the
+    # same way; the short retry interval below still uses
+    # the raw flag, so a fresh check re-records it under the
+    # running version within 30 minutes.
+    check_error_version = get_setting(
+        conn, "panel_update_check_failed_version", "")
     if not isinstance(cached, dict):
         cached = {}
     # Round 33: a FAILED check retries in 30 minutes, not 6
@@ -25035,9 +25345,17 @@ def panel_update_status(app, conn, force=False, opener=None,
         _old_lease = get_setting(
             conn, "panel_update_check_lease_at", "")
         try:
-            _lease_age = now - int(_old_lease or 0)
+            _lease_age = now - int(
+                str(_old_lease).split(":")[0] or 0)
         except ValueError:
             _lease_age = 10 ** 9
+        # Round 71: the lease value carries a random token,
+        # not just the second -- two workers claiming in the
+        # same second used to be indistinguishable, so the
+        # persist step could not tell whether the lease was
+        # still ours.
+        _lease_value = "%d:%s" % (now, secrets.token_hex(4))
+        _lease_owned = False
         if opener is None and 0 <= _lease_age < 360:
             due = False
             _cur = None
@@ -25048,9 +25366,11 @@ def panel_update_status(app, conn, force=False, opener=None,
                     "ON CONFLICT(key) DO UPDATE SET "
                     "value=excluded.value "
                     "WHERE settings.value=?",
-                    ("panel_update_check_lease_at", str(now),
-                     _old_lease))
+                    ("panel_update_check_lease_at",
+                     _lease_value, _old_lease))
                 conn.commit()
+                _lease_owned = _cur is not None and \
+                    _cur.rowcount == 1
             except Exception:
                 try:
                     conn.rollback()
@@ -25087,57 +25407,103 @@ def panel_update_status(app, conn, force=False, opener=None,
                 cached = found
                 checked = now
                 check_failed = False
-                set_setting(conn, "panel_update_checked_at", now)
-                set_setting(conn, "panel_update_latest",
-                            json.dumps(found))
-                set_setting(conn, "panel_update_check_failed", "0")
                 check_error = ""
                 check_error_at = 0
-                set_setting(conn, "panel_update_check_error", "")
-                set_setting(conn, "panel_update_check_error_at", 0)
+                check_error_version = ""
+                _writes = [
+                    ("panel_update_checked_at", now),
+                    ("panel_update_latest", json.dumps(found)),
+                    ("panel_update_check_failed", "0"),
+                    ("panel_update_check_error", ""),
+                    ("panel_update_check_error_at", 0),
+                    ("panel_update_check_failed_version", ""),
+                ]
             else:
                 check_failed = True
-                set_setting(conn, "panel_update_check_failed", "1")
                 # Round 34: keep the last error for the dashboard
                 # banner; a bare flag told the admin nothing.
+                # Round 71: the cap must fit BOTH lane errors
+                # (curl + python) -- 300 chars truncated the
+                # curl diagnostic out of check_error.
                 check_error = "؛ ".join(
                     " ".join(str(e).split()) for e in _errors
-                )[:300] or "دریافت نسخه از GitHub ناموفق بود"
+                )[:1200] or "دریافت نسخه از GitHub ناموفق بود"
                 check_error_at = now
-                set_setting(conn, "panel_update_check_error",
-                            check_error)
-                set_setting(conn, "panel_update_check_error_at", now)
-            set_setting(conn, "panel_update_last_attempt_at", now)
-            # Round 65: clear only OUR lease. The unconditional
-            # clear wiped a second worker's lease when ours had
-            # expired mid-fetch, letting a third fetch in.
-            conn.execute(
-                "UPDATE settings SET value='0' WHERE key=? "
-                "AND value=?",
-                ("panel_update_check_lease_at", str(now)))
-            # Round 69: persist must survive a transient
-            # database-is-locked instead of losing the check
-            # result and leaving the stale banner. Round 70:
-            # do NOT rollback between retries -- rollback
-            # discarded every write above and the retry then
-            # committed an empty transaction "successfully",
-            # losing the result and leaving the lease set.
-            # The transaction stays open; commit retries it.
+                check_error_version = PANEL_VERSION
+                _writes = [
+                    ("panel_update_check_failed", "1"),
+                    ("panel_update_check_error", check_error),
+                    ("panel_update_check_error_at", now),
+                    ("panel_update_check_failed_version",
+                     PANEL_VERSION),
+                ]
+            _writes.append(
+                ("panel_update_last_attempt_at", now))
+            # Round 71 persist: retry WITH rollback, then
+            # re-apply the idempotent writes. Round 70 kept
+            # the transaction open across commit retries,
+            # which held the SQLite write lock for the whole
+            # retry window and starved every other writer;
+            # rollback between tries releases the lock, and
+            # re-applying the same set_setting list makes the
+            # retry safe (round 70's empty-commit bug came
+            # from rolling back WITHOUT re-applying). Persist
+            # only while the lease is still ours: if another
+            # worker took over mid-fetch, its verdict wins
+            # and ours must not overwrite it.
+            _lease_lost = False
             for _try in range(5):
                 try:
-                    conn.commit()
-                    break
-                except Exception:
-                    if _try == 4:
+                    if _lease_owned and get_setting(
+                            conn,
+                            "panel_update_check_lease_at",
+                            "") != _lease_value:
+                        _lease_lost = True
                         try:
                             conn.rollback()
                         except Exception:
                             pass
+                        break
+                    for _key, _value in _writes:
+                        set_setting(conn, _key, _value)
+                    if _lease_owned:
+                        # Round 65: clear only OUR lease.
+                        conn.execute(
+                            "UPDATE settings SET value='0' "
+                            "WHERE key=? AND value=?",
+                            ("panel_update_check_lease_at",
+                             _lease_value))
+                    conn.commit()
+                    break
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    if _try == 4:
                         logger.warning(
                             "update check persist locked; "
                             "cache kept")
                         break
                     time.sleep(0.2 * (_try + 1))
+            if _lease_lost:
+                logger.warning(
+                    "update check lease lost mid-fetch; "
+                    "serving the other worker's verdict")
+                check_failed = get_setting(
+                    conn, "panel_update_check_failed",
+                    "") == "1"
+                check_error = get_setting(
+                    conn, "panel_update_check_error", "")
+                try:
+                    check_error_at = int(get_setting(
+                        conn, "panel_update_check_error_at",
+                        "0") or 0)
+                except ValueError:
+                    check_error_at = 0
+                check_error_version = get_setting(
+                    conn,
+                    "panel_update_check_failed_version", "")
     if not cached:
         cached = {"version": PANEL_VERSION,
                   "current": PANEL_VERSION, "available": False,
@@ -25164,9 +25530,24 @@ def panel_update_status(app, conn, force=False, opener=None,
         cached.get("version")) > _version_tuple(PANEL_VERSION) \
         and not cached["blacklisted"]
     cached["checked_at"] = checked
-    cached["check_failed"] = bool(check_failed)
-    cached["check_error"] = check_error if check_failed else ""
-    cached["check_error_at"] = check_error_at if check_failed else 0
+    # Round 71: only a failure recorded by THIS version
+    # banners; an older version's failure (manual install
+    # since) is stale news, not a current warning.
+    _check_failed_now = bool(check_failed) and \
+        check_error_version == PANEL_VERSION
+    cached["check_failed"] = _check_failed_now
+    # Raw flag (any version) for retry/backoff decisions;
+    # only the banner is version-scoped.
+    cached["check_failed_raw"] = bool(check_failed)
+    cached["check_error"] = \
+        check_error if _check_failed_now else ""
+    cached["check_error_at"] = \
+        check_error_at if _check_failed_now else 0
+    cached["check_error_version"] = \
+        check_error_version if _check_failed_now else ""
+    cached["check_error_age_seconds"] = max(
+        0, now - check_error_at) if (
+            _check_failed_now and check_error_at) else 0
     cached["last_attempt_at"] = attempt
     return cached
 
@@ -25488,6 +25869,8 @@ def _confirm_pending_health_locked(app, conn, journal,
         set_setting(conn, "panel_update_check_failed", "0")
         set_setting(conn, "panel_update_check_error", "")
         set_setting(conn, "panel_update_check_error_at", 0)
+        set_setting(
+            conn, "panel_update_check_failed_version", "")
         set_setting(conn, "auto_update_last_result",
                     "ok: نسخه %s بعد از Restart خودکار سالم "
                     "تأیید شد." % target)
@@ -25536,6 +25919,8 @@ def _supersede_pending_health_locked(app, conn, journal,
         set_setting(conn, "panel_update_check_failed", "0")
         set_setting(conn, "panel_update_check_error", "")
         set_setting(conn, "panel_update_check_error_at", 0)
+        set_setting(
+            conn, "panel_update_check_failed_version", "")
         set_setting(conn, "panel_update_last_result",
                     "ok: نسخه %s در حال اجراست و از هدف "
                     "journal آپدیت قبلی (%s) جلوتر است؛ "
@@ -28215,6 +28600,8 @@ def _apply_panel_update_locked(app, conn, opener=None,
     set_setting(conn, "panel_update_check_failed", "0")
     set_setting(conn, "panel_update_check_error", "")
     set_setting(conn, "panel_update_check_error_at", 0)
+    set_setting(
+        conn, "panel_update_check_failed_version", "")
     conn.commit()
     # Keep only the newest (validated) backup.
     _prune_update_backups(app, keep_path=backup_path)
@@ -28311,6 +28698,8 @@ def _rollback_panel_update_locked(app, conn, install_dir=None):
     set_setting(conn, "panel_update_check_failed", "0")
     set_setting(conn, "panel_update_check_error", "")
     set_setting(conn, "panel_update_check_error_at", 0)
+    set_setting(
+        conn, "panel_update_check_failed_version", "")
     conn.commit()
     _prune_update_backups(app, keep_path=snapshot_path)
     _touch_restart(app, install_dir)
@@ -28624,12 +29013,28 @@ def handle_panel_update(app, req, conn):
             # held a worker for minutes and LiteSpeed answered
             # 503 for everyone. Kick the background check and
             # return the cached status at once.
-            _kick_update_check(app, force=True)
-            message = (
-                "Checking for a new version in the background; "
-                "refresh this page in a few seconds." if en else
-                "بررسی نسخهٔ تازه در پس‌زمینه شروع شد؛ چند "
-                "ثانیه دیگر این صفحه را تازه کنید.")
+            _kicked = _kick_update_check(app, force=True)
+            if _kicked:
+                message = (
+                    "Checking for a new version in the "
+                    "background; refresh this page in a few "
+                    "seconds." if en else
+                    "بررسی نسخهٔ تازه در پس‌زمینه شروع شد؛ چند "
+                    "ثانیه دیگر این صفحه را تازه کنید.")
+            else:
+                # Round 71: the click did NOT start a check
+                # (one is already running, or the thread could
+                # not start) -- say so instead of claiming a
+                # fresh check began.
+                message_ok = False
+                message = (
+                    "No new check was started: a check is "
+                    "already running (or could not start). "
+                    "Refresh this page in a few seconds."
+                    if en else
+                    "بررسی تازه‌ای شروع نشد: یک بررسی در حال "
+                    "انجام است (یا شروع نشد). چند ثانیه دیگر "
+                    "این صفحه را تازه کنید.")
         elif action == "apply":
             message_ok, message = _kick_panel_update(
                 app, probe_host=getattr(req, "host", ""))
@@ -28839,10 +29244,12 @@ def handle_panel_update(app, req, conn):
                _op_info.get("phase") or "working")))
     check_error_html = ""
     if status.get("check_failed") and status.get("check_error"):
+        _age = _check_error_age_text(status, en, lang)
         check_error_html = (
-            '<p class="muted small">%s: <span class="mono">'
+            '<p class="muted small">%s%s: <span class="mono">'
             '%s</span></p>' % (
                 "Last check error" if en else "آخرین خطای بررسی",
+                (" (%s)" % _age) if _age else "",
                 esc(status["check_error"])))
     body = (
         '<div class="page-head"><h1>⬆ %s</h1></div>'
@@ -31437,7 +31844,13 @@ def _reseller_form_fields(lang, conn, values=None, creating=True):
         "sync();})();</script>")
     rest_hidden = ' hidden' if creating and not mode else ""
     return (
-        type_html + type_js
+        # Round 71: one-time token on the EDIT form; a manual
+        # renewal (manual_duration_days>0) claims it, so a
+        # double-submit cannot extend term/volume twice.
+        ("" if creating else
+         '<input type="hidden" name="form_token" value="%s">'
+         % uuid.uuid4().hex)
+        + type_html + type_js
         + '<div data-panel-rest%s>' % rest_hidden
         + '<div class="grid2">'
         '<div><label>%s *</label>'
@@ -32060,10 +32473,14 @@ def handle_resellers(app, req, conn, form_error="", form_values=None,
         menu.append(menu_action(
             csrf, "/admin/resellers/%s/delete" % rid,
             "Delete" if en else "حذف", danger=True,
-            confirm=("Delete this reseller? Its users move to the "
-                     "admin." if en else
-                     "این نماینده حذف شود؟ کاربرانش به مدیر منتقل "
-                     "می‌شوند."),
+            confirm=("Delete this reseller? ALL its users will "
+                     "be permanently deleted (they do NOT move to "
+                     "the admin). Orders, buyer balances and codes "
+                     "move to the admin." if en else
+                     "این نماینده حذف شود؟ همهٔ کاربرانش برای همیشه "
+                     "حذف می‌شوند و به مدیر منتقل نمی‌شوند. "
+                     "سفارش‌ها، موجودی خریداران و کدها به مدیر "
+                     "منتقل می‌شوند."),
             confirm_ok="Delete" if en else "حذف"))
         cap_users = "%d / %s" % (
             stats["users"], reseller["max_users"] or
@@ -32498,12 +32915,14 @@ def handle_admin_reseller_detail(app, req, conn, reseller):
                               else "متوقف"))])
         + ("" if _manual else
            '<form method="post" action="/admin/resellers/%s/'
-           'wallet-charge">%s<div class="grid2">'
+           'wallet-charge">%s'
+           '<input type="hidden" name="form_token" value="%s">'
+           '<div class="grid2">'
            '<div><label>%s</label><input type="number" '
            'name="amount" dir="ltr" min="1"></div></div>'
            '<div class="form-foot"><button class="btn" '
            'type="submit">%s</button></div></form>'
-           % (rid, csrf_field(csrf),
+           % (rid, csrf_field(csrf), uuid.uuid4().hex,
               "Manual charge (Toman)" if en else
               "شارژ دستی (تومان)",
               "Charge panel wallet" if en else
@@ -32567,6 +32986,31 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
                 form_values=_reseller_form_submitted(req),
                 form_target="edit-reseller-%s" % reseller_id,
                 status=400)
+        if int(values.get("manual_duration_days") or 0) > 0:
+            # Round 71: a manual renewal extends term (and
+            # re-bases volume) in _save_reseller, so it is a
+            # money operation: claim the edit form's one-time
+            # token in the same transaction. A double-submit /
+            # retry of the same form adds no days or volume
+            # again. An empty token stays allowed for legacy
+            # direct callers (claim_form_token contract); the
+            # rendered form always carries one. A later
+            # IntegrityError rollback also un-claims the token.
+            import dns_sales
+            if not dns_sales.claim_form_token(
+                    conn, req.form.get("form_token"), now=now):
+                conn.rollback()
+                return handle_resellers(
+                    app, req, conn,
+                    form_error=(
+                        "This form was already submitted; the "
+                        "manual term was not extended again."
+                        if en else
+                        "این فرم قبلاً ارسال شده است؛ مدت دستی "
+                        "دوباره تمدید نشد."),
+                    form_values=_reseller_form_submitted(req),
+                    form_target="edit-reseller-%s" % reseller_id,
+                    status=400)
         try:
             _save_reseller(app, conn, values, existing=reseller)
         except sqlite3.IntegrityError:
@@ -32623,9 +33067,32 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
         if amount is None:
             return _resellers_error(
                 req, "مبلغ شارژ معتبر نیست.")
+        # Round 71: claim the form's one-time token and key
+        # the credit by it, so a double-submit / retry never
+        # charges the panel wallet twice (the claim rejects
+        # the replay; order_id makes the credit itself
+        # idempotent even if a replay slipped past). An empty
+        # token stays allowed for legacy direct callers and
+        # carries no order_id (a shared "manual:" key would
+        # block every later tokenless charge); the rendered
+        # form always carries a token. A credit failure rolls
+        # the claim back with the rest, so a corrected retry
+        # of the same form still works.
+        import dns_sales
+        _form_token = (req.form.get("form_token") or "").strip()[:200]
+        if not dns_sales.claim_form_token(
+                conn, _form_token, now=now):
+            conn.rollback()
+            return _resellers_error(
+                req, "This form was already submitted; the "
+                     "wallet was not charged again." if en else
+                     "این فرم قبلاً ارسال شده است؛ کیف پول "
+                     "دوباره شارژ نشد.")
         try:
             credit_reseller_wallet(
-                conn, reseller_id, amount, kind="manual", now=now)
+                conn, reseller_id, amount, kind="manual",
+                order_id=("manual:" + _form_token)
+                if _form_token else "", now=now)
         except ValueError as exc:
             conn.rollback()
             return _resellers_error(
@@ -32675,8 +33142,38 @@ def handle_reseller_action(app, req, conn, reseller_id, action):
             "gateway_id IN (SELECT id FROM gateways WHERE "
             "owner_reseller_id=?) AND used_at IS NULL AND "
             "revoked_at IS NULL", (now, reseller_id))
-        conn.execute("UPDATE node_users SET reseller_id='' "
-                     "WHERE reseller_id=?", (reseller_id,))
+        # Round 71 (server parity): the reseller's users are
+        # cascade-DELETED in this same transaction, never
+        # transferred to the admin for free. Financial data
+        # is not destroyed with them: orders, buyer balances,
+        # tickets and gift/discount codes still move to main
+        # below (round 3), so no paid record vanishes. A
+        # pending renewal order for a deleted user loses its
+        # renew target instead of dangling: it stays pending
+        # under main, where the admin can approve it as a
+        # fresh (paid) subscription or reject/refund it --
+        # approving a dangling renew_user_id could only fail.
+        # Approved orders keep provisioned_user_id as history.
+        # Users owned by somebody else on this reseller's own
+        # node are NOT deleted: the gateway above is disabled
+        # and its credential revoked, so they get no service
+        # unless the admin deliberately re-joins that node.
+        conn.execute(
+            "DELETE FROM sales_auto_renew_claims WHERE user_id IN "
+            "(SELECT id FROM node_users WHERE reseller_id=?)",
+            (reseller_id,))
+        conn.execute(
+            "DELETE FROM sales_reminders "
+            "WHERE subject_type<>'reseller' AND subject_id IN "
+            "(SELECT id FROM node_users WHERE reseller_id=?)",
+            (reseller_id,))
+        conn.execute(
+            "UPDATE sales_orders SET renew_user_id='' "
+            "WHERE status='pending' AND renew_user_id IN "
+            "(SELECT id FROM node_users WHERE reseller_id=?)",
+            (reseller_id,))
+        conn.execute("DELETE FROM node_users WHERE reseller_id=?",
+                     (reseller_id,))
         # Pending orders move to main below; their discount
         # reservations must move with them, or a later reject
         # would release (decrement) a same-named main code.
@@ -46148,20 +46645,23 @@ REST_ENDPOINTS = (
      "Adjust buyer wallet {amount_toman signed} + "
      "Idempotency-Key [wallet:write]"),
     ("GET", "orders", "List orders (?owner,status,kind,"
-     "telegram_user_id,limit,offset) [read; discount_code "
-     "masked unless orders:read/orders:write/admin]"),
-    ("GET", "orders/{id}", "One order [read; discount_code "
-     "masked unless orders:read/orders:write/admin]"),
+     "telegram_user_id,limit,offset) [orders:read; read and "
+     "orders:write also allowed, discount_code masked for "
+     "read]"),
+    ("GET", "orders/{id}", "One order [orders:read; read and "
+     "orders:write also allowed, discount_code masked for "
+     "read]"),
     ("POST", "orders/{id}/approve",
      "Approve + provision an order; returns delivery_text "
      "[orders:write]"),
     ("POST", "orders/{id}/reject",
      "Reject a pending order {reason} [orders:write]"),
     ("GET", "tickets", "List support tickets (?scope,status,"
-     "telegram_user_id,department) [read; text/reply_text "
-     "redacted unless tickets:read/tickets:write/admin]"),
-    ("GET", "tickets/{id}", "One ticket [read; text redacted "
-     "unless tickets:read/tickets:write/admin]"),
+     "telegram_user_id,department) [tickets:read; read and "
+     "tickets:write also allowed, text/reply_text empty for "
+     "read]"),
+    ("GET", "tickets/{id}", "One ticket [tickets:read; read "
+     "and tickets:write also allowed, text empty for read]"),
     ("POST", "tickets/{id}/reply",
      "Reply to the buyer on Telegram {text} [tickets:write]"),
     ("POST", "tickets/{id}/close", "Close a ticket [tickets:write]"),
@@ -47019,9 +47519,19 @@ def _rest_required_scope(method, rest):
                 len(_parts) >= 3 and _parts[0] == "resellers"
                 and _parts[2] == "wallet"):
             return "wallet:write"
-        # Tickets read with plain "read" (same contract as the
-        # server panel and the published scope table); reply/close
-        # still need tickets:write below.
+        # Round 71 (server parity, publicapi.RequiredScope):
+        # orders/tickets carry their own read scopes. A key
+        # with only orders:read / tickets:read must be able to
+        # read that resource (it could not when these required
+        # the blanket "read"); _rest_scope_allowed still lets
+        # blanket "read" and the write scope read them, with
+        # discount codes / ticket text redacted for "read"
+        # (see _api_can_see). Reply/close/approve/reject still
+        # need the write scopes below.
+        if rest == "orders" or rest.startswith("orders/"):
+            return "orders:read"
+        if rest == "tickets" or rest.startswith("tickets/"):
+            return "tickets:read"
         return "read"
     if rest.startswith("api-keys"):
         return "admin"
@@ -47062,6 +47572,26 @@ def _rest_required_scope(method, rest):
     if rest.startswith(("nodes", "gateways")):
         return "nodes:write"
     return "admin"
+
+
+def _rest_scope_allowed(identity, method, rest):
+    """Server parity (publicapi.Allowed): the required scope,
+    admin/master, blanket "read" for orders/tickets, or the
+    resource's write scope reading its own resource."""
+    required = _rest_required_scope(method, rest)
+    if api_scope_ok(identity, required):
+        return True
+    if method not in ("GET", "HEAD"):
+        return False
+    if required in ("orders:read", "tickets:read"):
+        write_scope = required.replace(":read", ":write")
+        return (api_scope_ok(identity, "read")
+                or api_scope_ok(identity, write_scope))
+    if required == "read":
+        write_scope = _rest_required_scope("POST", rest)
+        return (write_scope != "admin"
+                and api_scope_ok(identity, write_scope))
+    return False
 
 
 def _rest_amount(data, *names):
@@ -49887,12 +50417,7 @@ def _handle_rest_api_inner(app, req, conn, version, rest):
             extra_headers=rate_headers + [
                 ("Retry-After", str(max(1, reset_at - now)))])
     required = _rest_required_scope(req.method, rest)
-    if not api_scope_ok(identity, required) and not (
-            required == "read"
-            and req.method in ("GET", "HEAD")
-            and api_scope_ok(
-                identity, _rest_required_scope("POST", rest))
-            and _rest_required_scope("POST", rest) != "admin"):
+    if not _rest_scope_allowed(identity, req.method, rest):
         body = json.dumps({
             "ok": False,
             "error": {"code": "forbidden",

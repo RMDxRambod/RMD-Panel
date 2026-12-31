@@ -84,6 +84,12 @@ type tenantRuntime struct {
 	// record reported to its own panel only.
 	plainActivity dns.PlainActivityTracker
 
+	// boundRelayPorts is the proxy's REAL bound port set
+	// (round 71), installed by the agent after each proxy
+	// start and inherited by every handler rebuild. Nil until
+	// the first start: handlers then use the configured set.
+	boundRelayPorts atomic.Pointer[boundPortsBox]
+
 	relayBytes atomic.Uint64
 	// usageLedger persists this logical node's relayed bytes by local
 	// day/month/total, in this tenant's own data directory.
@@ -295,9 +301,29 @@ func rateLimitFor(cfg *InstanceConfig, remote RemoteTenant) int {
 	return cfg.RateLimitQPS
 }
 
+type boundPortsBox struct{ ports []int }
+
+// setBoundRelayPorts installs the proxy's actually-bound
+// relay ports (round 71) on this tenant: the live handler
+// now, and every handler a later config apply rebuilds. A
+// configured-but-unbound optional port (PlayStation set)
+// must read as unrelayable in SRV learning, not steer
+// clients to the node address on a port nothing binds.
+func (t *tenantRuntime) setBoundRelayPorts(ports []int) {
+	cp := append([]int(nil), ports...)
+	t.boundRelayPorts.Store(&boundPortsBox{ports: cp})
+	if h := t.currentHandler(); h != nil {
+		h.SetRelayPorts(cp)
+	}
+}
+
 func (t *tenantRuntime) newHandler(m *matcher.Matcher, pool *upstream.UpstreamPool, rateLimitQPS int, prev *dns.Handler) *dns.Handler {
 	h := dns.NewHandler(tenantAccess{t}, t.cache, m, pool, t.stats, t.cfg.PublicIP)
-	h.SetRelayPorts(t.cfg.relayPorts())
+	if box := t.boundRelayPorts.Load(); box != nil {
+		h.SetRelayPorts(box.ports)
+	} else {
+		h.SetRelayPorts(t.cfg.relayPorts())
+	}
 	h.SetPlainActivityTracker(&t.plainActivity)
 	h.SetRateLimit(rateLimitQPS)
 	// Handler replacement (pool/rate-limit/matcher swap) inherits

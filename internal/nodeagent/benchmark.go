@@ -528,9 +528,13 @@ func (a *Agent) reportBenchmarkNow(ctx context.Context, conn *panelConnection, c
 	}
 	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	req := a.buildHeartbeatRequestFor(conn, cred)
+	req, nextCursor, advanceCursor :=
+		a.buildHeartbeatRequestPending(conn, cred)
 	if _, err := conn.client.Heartbeat(rctx, cred, req); err != nil {
 		log.Printf("[Node] panel %s: reporting benchmark result failed (will report on next heartbeat): %v", conn.label(), err)
+	} else {
+		// Round 71: consume the usage window only on success.
+		a.commitUsageCursor(conn, nextCursor, advanceCursor)
 	}
 }
 

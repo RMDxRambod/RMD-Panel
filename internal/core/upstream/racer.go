@@ -417,15 +417,19 @@ func suspectAnswer(resp *dns.Msg) bool {
 	}
 	// Round 68: filtered NODATA -- NOERROR with no address
 	// for an A/AAAA question -- won the race and was cached.
+	// Round 71: a CNAME-only answer is NOT that. A CDN name
+	// legitimately answers A with just the CNAME (the target's
+	// address is a separate lookup, suspect-checked on its
+	// own); calling it suspect held every such answer as
+	// fallback, kept it out of the cache, and let a slower
+	// upstream's answer win over a real one.
 	if len(resp.Question) == 1 &&
 		(resp.Question[0].Qtype == dns.TypeA ||
 			resp.Question[0].Qtype == dns.TypeAAAA) {
 		hasAddr := false
 		for _, rr := range resp.Answer {
-			if _, ok := rr.(*dns.A); ok {
-				hasAddr = true
-			}
-			if _, ok := rr.(*dns.AAAA); ok {
+			switch rr.(type) {
+			case *dns.A, *dns.AAAA, *dns.CNAME:
 				hasAddr = true
 			}
 		}

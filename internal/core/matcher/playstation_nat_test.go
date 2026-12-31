@@ -27,6 +27,8 @@ func TestPlayStationNATPlaneIsForcedDirect(t *testing.T) {
 		"ena.net.playstation.net", // connection-test hosts
 		"get.net.playstation.net", //
 		"post.net.playstation.net", // round 70: upload leg, same leg as ena/get
+		"communication.playstation.net",    // round 71: binary push/presence plane, relay cannot carry it
+		"np.communication.playstation.net", // round 71: same subtree
 		"ns.exitgames.com",         // Photon nameserver (Stumble Guys UDP)
 		"app.photonengine.io",      // Photon Cloud UDP plane
 	} {

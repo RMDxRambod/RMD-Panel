@@ -19,16 +19,19 @@ import app as panel
 
 def _fake_curl(directory, header_block, body=b""):
     path = os.path.join(directory, "curl")
+    # Round 71: curl downloads to files (-D headers, -o body).
     script = (
         "#!/bin/sh\n"
         "hdr=''\n"
+        "body=''\n"
         "prev=''\n"
         "for a in \"$@\"; do\n"
-        "  if [ \"$prev\" = '--dump-header' ]; then hdr=\"$a\"; fi\n"
+        "  if [ \"$prev\" = '-D' ]; then hdr=\"$a\"; fi\n"
+        "  if [ \"$prev\" = '-o' ]; then body=\"$a\"; fi\n"
         "  prev=\"$a\"\n"
         "done\n"
         "printf '%s' \"$FAKE_HDR\" > \"$hdr\"\n"
-        "printf '%s' \"$FAKE_BODY\"\n"
+        "printf '%s' \"$FAKE_BODY\" > \"$body\"\n"
     )
     with open(path, "w") as fh:
         fh.write(script)
@@ -60,7 +63,7 @@ class CurlLaneTest(unittest.TestCase):
                b"HTTP/2 302\r\nLocation: https://github.com/x\r\n\r\n")
         status, headers = panel._parse_curl_headers(raw)
         self.assertEqual(status, 302)
-        self.assertEqual(headers["Location"], "https://github.com/x")
+        self.assertEqual(headers["location"], "https://github.com/x")
 
     def test_body_streams_through_adapter(self):
         fake = _fake_curl(
