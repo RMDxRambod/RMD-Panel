@@ -920,6 +920,12 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 		var err error
 		n, err = readHandshake(clientConn, buf, isTLS)
 		if err != nil || n == 0 {
+			// Round 74: binary fast-close still counts as
+			// unreadable (disjoint from refused), same as the
+			// parser-miss path below.
+			if errors.Is(err, errUnreadableHandshake) {
+				s.unreadable.Add(1)
+			}
 			return
 		}
 	}
