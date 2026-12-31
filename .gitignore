@@ -165,4 +165,3 @@ docs/superpowers/
 # The React panel needs a lockfile so CI can run `npm ci` and rebuild web/ui reproducibly.
 !frontend/package-lock.json
 host-node/
-panel-host/screenshots/
