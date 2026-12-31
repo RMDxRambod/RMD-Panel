@@ -24102,7 +24102,7 @@ _UPDATE_DOWNLOAD_DEADLINE_SECONDS = 300.0
 # 1.1.5: api.github.com trickled 3 bytes and ate the whole
 # 60s fetch budget before the direct-asset fallback even
 # started, so the update looked locked for minutes.
-_UPDATE_FETCH_DEADLINE_SECONDS = 45.0  # round 74: was 90; 5 sequential fetches could eat 450s > 360s lease
+_UPDATE_FETCH_DEADLINE_SECONDS = 90.0  # round 74: per-fetch floor kept; the shared 120s check deadline caps the total
 _UPDATE_DOWNLOAD_MIN_BPS = 16384.0
 _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 20.0
 # Round 53: body inactivity limit for the zip, separate from
