@@ -2713,8 +2713,12 @@ def _schema_stamp():
     digest.update(SCHEMA.encode("utf-8"))
     for ddl in LIVE_TABLE_DDL + _EXTRA_INDEXES:
         digest.update(ddl.encode("utf-8"))
-    return "%s:r%d:%s" % (
-        PANEL_VERSION, _SCHEMA_REVISION, digest.hexdigest()[:16])
+    # Round 74: panel version is NOT part of the stamp. It
+    # forced a full ~200-statement migration (and 503 queue)
+    # on the first boot after every update even when the
+    # schema was byte-identical.
+    return "r%d:%s" % (
+        _SCHEMA_REVISION, digest.hexdigest()[:16])
 
 
 def _schema_stamp_current(conn):
@@ -23076,7 +23080,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.24"
+PANEL_VERSION = "1.2.25"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -24098,7 +24102,7 @@ _UPDATE_DOWNLOAD_DEADLINE_SECONDS = 300.0
 # 1.1.5: api.github.com trickled 3 bytes and ate the whole
 # 60s fetch budget before the direct-asset fallback even
 # started, so the update looked locked for minutes.
-_UPDATE_FETCH_DEADLINE_SECONDS = 90.0
+_UPDATE_FETCH_DEADLINE_SECONDS = 45.0  # round 74: was 90; 5 sequential fetches could eat 450s > 360s lease
 _UPDATE_DOWNLOAD_MIN_BPS = 16384.0
 _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 20.0
 # Round 53: body inactivity limit for the zip, separate from
@@ -24647,7 +24651,8 @@ def _download_update_bytes(url, max_bytes, opener=None,
 
 
 
-def _fetch_update_bytes(url, limit, opener=None, attempts=2):
+def _fetch_update_bytes(url, limit, opener=None, attempts=2,
+                        deadline_at=None):
     """GET an update asset with bounded retries (round 37).
 
     Round 49: 25s overall and a 10s throughput window -- a
@@ -24660,6 +24665,7 @@ def _fetch_update_bytes(url, limit, opener=None, attempts=2):
         backoff_seconds=0.3, timeout=20,
         overall_deadline_seconds=
         _UPDATE_FETCH_DEADLINE_SECONDS,
+        deadline_at=deadline_at,
         min_throughput_bps=1024.0,
         throughput_window_seconds=10.0)
 
@@ -25065,6 +25071,12 @@ def fetch_panel_update(opener=None, error_out=None):
     pinned to the official checksum either way."""
     base = ("https://github.com/%s/releases/latest/download/"
             % UPDATE_REPO)
+    # Round 74: one shared deadline for the whole check.
+    # Sequential 45-90s fetches (version, sums, API fallback,
+    # version, sums) could run ~450s -- past the 360s check
+    # lease, so a second worker started a parallel check and
+    # the first result was discarded. 120s total, shared.
+    _check_deadline = time.monotonic() + 120.0
 
     def _sha_from_sums(text):
         for line in str(text or "").splitlines():
@@ -25086,7 +25098,7 @@ def fetch_panel_update(opener=None, error_out=None):
         # when a newer version actually needs its checksum.
         info = json.loads(_fetch_update_bytes(
             base + "panel-version.json", 64 * 1024,
-            opener).decode("utf-8"))
+            opener, deadline_at=_check_deadline).decode("utf-8"))
         _v0 = str(info.get("version") or "").strip()
         sums = ""
         _sums_tried = False
@@ -25101,7 +25113,8 @@ def fetch_panel_update(opener=None, error_out=None):
                 sums = _fetch_update_bytes(
                     "https://github.com/%s/releases/download/"
                     "v%s/SHA256SUMS.txt" % (UPDATE_REPO, _v0),
-                    256 * 1024, opener).decode("utf-8", "replace")
+                    256 * 1024, opener,
+                    deadline_at=_check_deadline).decode("utf-8", "replace")
             except Exception:
                 sums = ""
         _touch_update_lock()
@@ -25115,7 +25128,8 @@ def fetch_panel_update(opener=None, error_out=None):
                 sums = _fetch_update_bytes(
                     "https://github.com/%s/releases/download/"
                     "v%s/SHA256SUMS.txt" % (UPDATE_REPO, version),
-                    256 * 1024, opener=opener).decode(
+                    256 * 1024, opener=opener,
+                        deadline_at=_check_deadline).decode(
                         "utf-8", "replace")
                 sha = _sha_from_sums(sums)
             except Exception:
@@ -25151,7 +25165,7 @@ def fetch_panel_update(opener=None, error_out=None):
         release = json.loads(_fetch_update_bytes(
             "https://api.github.com/repos/%s/releases/latest"
             % UPDATE_REPO, 2 * 1024 * 1024,
-            opener=opener).decode("utf-8"))
+            opener=opener, deadline_at=_check_deadline).decode("utf-8"))
         _touch_update_lock()
         assets = {a.get("name"): a.get("browser_download_url")
                   for a in release.get("assets") or []
@@ -25162,7 +25176,8 @@ def fetch_panel_update(opener=None, error_out=None):
             try:
                 _vinfo = json.loads(_fetch_update_bytes(
                     _vurl, 64 * 1024,
-                    opener=opener).decode("utf-8"))
+                    opener=opener,
+                    deadline_at=_check_deadline).decode("utf-8"))
                 _v = str(_vinfo.get("version") or "").strip()
                 if re.fullmatch(r"\d+\.\d+\.\d+", _v):
                     version = _v
@@ -25171,9 +25186,12 @@ def fetch_panel_update(opener=None, error_out=None):
         zip_url = assets.get(PANEL_ZIP_ASSET) or ""
         sums_url = assets.get("SHA256SUMS.txt") or ""
         sha = ""
-        if _official_release_path(sums_url):
+        if _official_release_path(sums_url) and \
+                _version_tuple(version) > \
+                _version_tuple(PANEL_VERSION):
             sums = _fetch_update_bytes(sums_url,
-                256 * 1024, opener=opener).decode("utf-8", "replace")
+                256 * 1024, opener=opener,
+                        deadline_at=_check_deadline).decode("utf-8", "replace")
             for line in sums.splitlines():
                 bits = line.split()
                 if len(bits) >= 2 and \
@@ -39430,6 +39448,15 @@ def apply_registered_ip_change(conn, user_id, current_ip,
                    for row in conflict):
                 return "conflict", ips, user
     if current_ip in ips:
+        # Round 74: re-registering refreshes recency. Without
+        # this, cap replacement dropped the just-confirmed IP
+        # as "oldest" while a stale one stayed.
+        if ips[-1] != current_ip:
+            ips = [x for x in ips if x != current_ip] + [current_ip]
+            conn.execute(
+                "UPDATE node_users SET registered_ip=?,"
+                "updated_at=? WHERE id=?",
+                (",".join(ips), now, user["id"]))
         return "already", ips, user
     if len(ips) < cap:
         ips.append(current_ip)

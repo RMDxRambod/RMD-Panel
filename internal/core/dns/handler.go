@@ -1070,7 +1070,11 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 		action = matcher.ActionDirect
 		ruleName = "SRV direct target (unrelayable port)"
 	}
-	if quotaExceeded && action == matcher.ActionProxy {
+	// Round 74: quota refuses only the A leg. SRV discovery and
+	// AAAA/HTTPS sinks must keep their normal answers; REFUSED
+	// there hard-closed game login and some stubs treat it as
+	// resolver failure.
+	if quotaExceeded && action == matcher.ActionProxy && q.Qtype == dns.TypeA {
 		m := new(dns.Msg)
 		m.SetRcode(r, dns.RcodeRefused)
 		h.logQuery(start, clientIP, accountName, proto, domain, "Traffic quota exceeded", "QUOTA", false)
@@ -1390,7 +1394,14 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 		owner := strings.TrimSuffix(norm(rr.Header().Name), ".")
 		v := verdictFor(owner)
 		act := v.act
-		if act == matcher.ActionProxy || act == matcher.ActionBlock {
+		// Round 74: a forced-direct/downloads-veto qname keeps
+		// its verdict through its CNAME chain. The chain target
+		// often sits under a proxied wildcard zone; truncating
+		// there sent the console back for the target alone and
+		// it got the node IP -- upload/presence/game legs the
+		// relay cannot carry went straight back into it.
+		if act == matcher.ActionBlock ||
+			(act == matcher.ActionProxy && !qForcedDirect) {
 			return false
 		}
 		// Round 68: IPv4 single-DNS product -- AAAA/HTTPS/
@@ -1401,7 +1412,6 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 		if rr.Header().Rrtype != dns.TypeA {
 			return false
 		}
-		_ = qForcedDirect
 		// Round 62: an HTTPS/SVCB record is judged by its
 		// TARGET as well as its owner. A direct qname whose
 		// ServiceMode/AliasMode target is proxied for this
@@ -1442,7 +1452,8 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 			}
 			targetDomain := strings.TrimSuffix(target, ".")
 			act, _ := h.matchForClient(targetDomain, activeClient)
-			if act == matcher.ActionProxy || act == matcher.ActionBlock {
+			if act == matcher.ActionBlock ||
+				(act == matcher.ActionProxy && !qForcedDirect) {
 				continue // do not admit the target into the chain
 			}
 			chain[target] = true

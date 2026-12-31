@@ -63,6 +63,7 @@ const (
 	// parseable ClientHello or Host header.
 	handshakeTimeout = 5 * time.Second
 
+
 	// minIdleTimeout is the shortest inactivity window a relay may be
 	// reaped on, and the default when settings.Timeout is unset. Round 48:
 	// the old 120 s killed long-lived game presence/chat sessions that are
@@ -96,6 +97,8 @@ const (
 	// so the event is sampled instead of dropped or reported in full.
 	unreadableLogSample = 64
 )
+
+var errUnreadableHandshake = errors.New("unreadable handshake framing")
 
 var (
 	handshakeBufPool = sync.Pool{
@@ -720,6 +723,22 @@ func (s *Server) acceptLoop(ctx context.Context, ln net.Listener, isTLS bool, li
 	}
 }
 
+// isHTTPMethodStart reports whether buf can still be the start
+// of an HTTP request line (round 74 binary fast-close).
+func isHTTPMethodStart(buf []byte) bool {
+	for _, m := range []string{"GET ", "POST ", "PUT ", "HEAD ",
+		"DELETE ", "OPTIONS ", "PATCH ", "CONNECT ", "TRACE "} {
+		n := len(buf)
+		if n > len(m) {
+			n = len(m)
+		}
+		if string(buf[:n]) == m[:n] {
+			return true
+		}
+	}
+	return false
+}
+
 // readHandshake fills buf until the opening message is complete: a whole TLS
 // record for TLS, or the end of the request headers for plain HTTP. A single
 // Read was assumed to deliver the entire ClientHello, so a hello split across
@@ -733,6 +752,17 @@ func readHandshake(conn net.Conn, buf []byte, isTLS bool) (int, error) {
 	for total < len(buf) {
 		n, err := conn.Read(buf[total:])
 		total += n
+		// Round 74: binary framing (game/PS presence legs that
+		// landed on the relay) is neither TLS (0x16), HTTP, nor
+		// XMPP ('<'); it never produces a blank line, so it sat
+		// the full handshakeTimeout per retry -- the console's
+		// "stuck on Logging in" shape. Close at once so the
+		// client falls back fast instead of retrying into 5s
+		// stalls.
+		if total > 0 && buf[0] != 0x16 && buf[0] != '<' &&
+			!isHTTPMethodStart(buf[:total]) {
+			return total, errUnreadableHandshake
+		}
 		if total > 0 && handshakeComplete(buf[:total], isTLS) {
 			return total, nil
 		}

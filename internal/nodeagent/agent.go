@@ -1513,18 +1513,22 @@ func (a *Agent) reconcileLocked() {
 	a.adoptLegacyLocked()
 	shouldServe := a.table.Load().anyListenerWanted()
 	if shouldServe && !a.serving {
-		if err := a.dnsServer.StartStrict(); err != nil {
-			a.markBindFailureLocked(err)
-			log.Printf("[Node] DNS start failed: %v", err)
-			return
-		}
+		// Round 74: relay first, DNS second. DNS answering
+		// with the node IP before the relay listens blackholed
+		// proxied names during every node restart/update --
+		// exactly mid customer test.
 		if err := a.proxyServer.StartStrict(); err != nil {
-			a.dnsServer.Stop()
 			a.relayBoundPorts = nil
 			a.relayBindErr = formatRelayBindErrors(
 				a.proxyServer.BindErrors())
 			a.markBindFailureLocked(err)
 			log.Printf("[Node] SNI start failed: %v", err)
+			return
+		}
+		if err := a.dnsServer.StartStrict(); err != nil {
+			a.proxyServer.Stop()
+			a.markBindFailureLocked(err)
+			log.Printf("[Node] DNS start failed: %v", err)
 			return
 		}
 		a.serving = true
