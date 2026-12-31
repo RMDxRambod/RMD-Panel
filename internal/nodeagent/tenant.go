@@ -329,6 +329,7 @@ func (t *tenantRuntime) newHandler(m *matcher.Matcher, pool *upstream.UpstreamPo
 	// Handler replacement (pool/rate-limit/matcher swap) inherits
 	// the global in-flight budget and this tenant's slice of it.
 	if prev != nil {
+		h.InheritSRVDirectFrom(prev)
 		if budget, cap := prev.InFlightBudgetOf(); budget != nil {
 			h.SetInFlightBudget(budget, cap)
 		}

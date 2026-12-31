@@ -245,6 +245,42 @@ func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Clien
 	}
 }
 
+// InheritSRVDirectFrom carries unexpired SRV-direct learning
+// across a handler rebuild (round 73): a config apply that
+// swapped the handler used to forget targets the client still
+// holds SRV records for, steering their A back to the node IP
+// on a port nothing binds until the client re-asked SRV.
+func (h *Handler) InheritSRVDirectFrom(prev *Handler) {
+	if prev == nil || prev == h {
+		return
+	}
+	now := time.Now()
+	prev.srvMu.Lock()
+	copied := make(map[string]time.Time, len(prev.srvDirect))
+	for k, until := range prev.srvDirect {
+		if now.Before(until) {
+			copied[k] = until
+		}
+	}
+	prev.srvMu.Unlock()
+	if len(copied) == 0 {
+		return
+	}
+	h.srvMu.Lock()
+	if h.srvDirect == nil {
+		h.srvDirect = map[string]time.Time{}
+	}
+	for k, until := range copied {
+		if len(h.srvDirect) >= 4096 {
+			break
+		}
+		if cur, ok := h.srvDirect[k]; !ok || until.After(cur) {
+			h.srvDirect[k] = until
+		}
+	}
+	h.srvMu.Unlock()
+}
+
 func (h *Handler) isSRVDirectTarget(domain, clientIP string) bool {
 	key := domain + "|" + clientIP
 	h.srvMu.Lock()

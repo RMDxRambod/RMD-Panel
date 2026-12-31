@@ -23076,7 +23076,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.23"
+PANEL_VERSION = "1.2.24"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23617,7 +23617,7 @@ def _parse_curl_headers(raw):
 
 
 def _curl_update_open(url, req_headers, deadline_at,
-                      max_bytes):
+                      max_bytes, noproxy=False):
     """Open an official update URL via curl, or raise OSError.
 
     Round 71 rewrite: download to temp files, wait with the
@@ -23662,11 +23662,15 @@ def _curl_update_open(url, req_headers, deadline_at,
         argv = [
             curl, "-q", "-sS",
             "--connect-timeout",
-            str(max(1, min(10, int(remaining)))),
+            str(max(1, min(5, int(remaining)))),
             "--max-time", str(max(1, int(remaining))),
             "--max-filesize", str(int(max_bytes) + 65536),
             "-D", hdr_path, "-o", body_path,
         ]
+        if noproxy:
+            # Round 73: Passenger env may carry a dead proxy the
+            # shell does not; curl-direct is the shell path.
+            argv += ["--noproxy", "*"]
         if range_value:
             argv += ["-H", "Range: %s" % range_value]
         argv += ["--", current]
@@ -24094,7 +24098,7 @@ _UPDATE_DOWNLOAD_DEADLINE_SECONDS = 300.0
 # 1.1.5: api.github.com trickled 3 bytes and ate the whole
 # 60s fetch budget before the direct-asset fallback even
 # started, so the update looked locked for minutes.
-_UPDATE_FETCH_DEADLINE_SECONDS = 45.0
+_UPDATE_FETCH_DEADLINE_SECONDS = 90.0
 _UPDATE_DOWNLOAD_MIN_BPS = 16384.0
 _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 20.0
 # Round 53: body inactivity limit for the zip, separate from
@@ -24325,10 +24329,11 @@ def _download_update_bytes(url, max_bytes, opener=None,
             # final message) and Python runs on its own
             # attempt with its own deadline slice.
             if attempt <= 2:
-                _current_lane[0] = "curl"
+                _current_lane[0] = ("curl" if attempt == 1
+                                    else "curl-direct")
                 return _curl_update_open(
                     url, req_headers, _attempt_deadline[0],
-                    max_bytes)
+                    max_bytes, noproxy=(attempt == 2))
             _current_lane[0] = "python"
             # Round 72: attempt 3 is Python DIRECT, attempt 4+
             # Python via ambient proxy. Curl failures used to
@@ -25084,9 +25089,11 @@ def fetch_panel_update(opener=None, error_out=None):
             opener).decode("utf-8"))
         _v0 = str(info.get("version") or "").strip()
         sums = ""
+        _sums_tried = False
         if re.fullmatch(r"\d+\.\d+\.\d+", _v0) and \
                 _version_tuple(_v0) > \
                 _version_tuple(PANEL_VERSION):
+            _sums_tried = True
             try:
                 # Round 72: tagged sums first -- latest can flip
                 # between the version fetch and this one, pairing
@@ -25100,7 +25107,8 @@ def fetch_panel_update(opener=None, error_out=None):
         _touch_update_lock()
         version = str(info.get("version") or "").strip()
         sha = _sha_from_sums(sums)
-        if re.fullmatch(r"\d+\.\d+\.\d+", version) \
+        if not _sums_tried and \
+                re.fullmatch(r"\d+\.\d+\.\d+", version) \
                 and not sha and _version_tuple(version) > \
                 _version_tuple(PANEL_VERSION):
             try:

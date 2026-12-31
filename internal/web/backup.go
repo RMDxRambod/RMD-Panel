@@ -70,11 +70,11 @@ func (ws *WebServer) backupRecipient(b backupBotSettings) string {
 	if b.Recipient != "" {
 		return b.Recipient
 	}
-	return ws.loadSalesBot().AdminID
+	return ws.loadMasterSalesBot().AdminID
 }
 
 func (ws *WebServer) backupBotViewOf(b backupBotSettings) backupBotView {
-	manager := ws.loadSalesBot().AdminID
+	manager := ws.loadMasterSalesBot().AdminID
 	override := b.Recipient
 	if override == manager {
 		override = ""

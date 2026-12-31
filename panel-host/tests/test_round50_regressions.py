@@ -63,9 +63,13 @@ class DirectFetchFirstTest(unittest.TestCase):
         # Round 52: prepare runs outside the lock, so the
         # metadata budget is realistic for shared-host egress
         # (15s killed live updates before the zip started);
-        # it must still be bounded.
+        # it must still be bounded. Round 73: four lanes share
+        # the budget, so 45s starved each lane to ~11s and the
+        # live check died on deadline; floor is now 90s.
         self.assertLessEqual(
-            panel._UPDATE_FETCH_DEADLINE_SECONDS, 60)
+            panel._UPDATE_FETCH_DEADLINE_SECONDS, 90)
+        self.assertGreaterEqual(
+            panel._UPDATE_FETCH_DEADLINE_SECONDS, 90)
         self.assertGreaterEqual(
             panel._UPDATE_DOWNLOAD_MIN_BPS, 16384)
 

@@ -1966,6 +1966,15 @@ func (rt *salesBotRuntime) showProfiles(chatID int64, lang, mode string) {
 			prefix+profile)})
 	}
 	rows = append(rows, sbBackCancelRow(lang, "menu:main"))
+	backupRow := []map[string]any{
+		kbButton(admText(lang, "⚙️ تنظیمات", "⚙️ Settings"), "adm:settings"),
+	}
+	if rt.ws.salesScope == "" {
+		backupRow = []map[string]any{
+			kbButton(admText(lang, "💾 بکاپ", "💾 Backup"), "adm:backup"),
+			kbButton(admText(lang, "⚙️ تنظیمات", "⚙️ Settings"), "adm:settings"),
+		}
+	}
 	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
 }
 
@@ -2251,7 +2260,7 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 		}
 		return
 	case "/backup":
-		if rt.adminOnly(chatID, lang, userID) && rt.isMainAdmin(userID) {
+		if rt.ws.salesScope == "" && rt.adminOnly(chatID, lang, userID) && rt.isMainAdmin(userID) {
 			rt.admShowBackup(chatID, lang)
 		}
 		return
@@ -4993,10 +5002,7 @@ func (rt *salesBotRuntime) showAdmin(chatID int64, lang string, userID int64) {
 				fmt.Sprintf("🎫 تیکت‌ها (%d)", rt.openTicketCount()),
 				fmt.Sprintf("🎫 Tickets (%d)", rt.openTicketCount())), "adm:tickets"),
 		},
-		[]map[string]any{
-			kbButton(admText(lang, "💾 بکاپ", "💾 Backup"), "adm:backup"),
-			kbButton(admText(lang, "⚙️ تنظیمات", "⚙️ Settings"), "adm:settings"),
-		},
+		backupRow,
 		sbMainRow(lang),
 	))
 }
@@ -5401,6 +5407,14 @@ func (rt *salesBotRuntime) admShowSettings(chatID int64, lang, note string) {
 }
 
 func (rt *salesBotRuntime) adminAction(chatID int64, lang string, userID int64, data string) {
+	// Round 73: full-panel backup is master-scope only. A reseller
+	// bot admin is main admin of their own bot, so isMainAdmin alone
+	// let them trigger (and, via ambient salesScope, receive) the
+	// master backup archive.
+	if rt.ws.salesScope != "" && (data == "adm:backup" || data == "adm:backup:go") {
+		rt.refuseExtraAdmin(chatID, lang)
+		return
+	}
 	if mainAdminOnlyCallback(data) && !rt.isMainAdmin(userID) {
 		rt.refuseExtraAdmin(chatID, lang)
 		return
