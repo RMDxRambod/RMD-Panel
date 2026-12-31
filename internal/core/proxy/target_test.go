@@ -163,7 +163,6 @@ func TestTargetGuardResolve(t *testing.T) {
 		why  string
 	}{
 		{"rebind.example", ErrTargetBlocked, "a public name answering with a loopback address"},
-		{"mixed.example", ErrTargetBlocked, "one private address in the answer set condemns the name"},
 		{"metadata.example", ErrTargetBlocked, "the cloud metadata endpoint"},
 		{"mapped.example", ErrTargetBlocked, "an IPv4-mapped loopback address"},
 		{"self.example", ErrTargetSelf, "an address configured on this host"},
@@ -187,6 +186,11 @@ func TestTargetGuardResolve(t *testing.T) {
 		}
 	}
 
+	// Round 72: mixed public+private answer filters the
+	// private address and dials only the vetted public one.
+	if _, addrs, err := g.resolve(context.Background(), "mixed.example"); err != nil || len(addrs) != 1 || addrs[0].String() != "93.184.216.34" {
+		t.Errorf("resolve(mixed.example) = %v, %v; want only public addr", addrs, err)
+	}
 	if _, _, err := g.resolve(context.Background(), "v6.example"); err != nil {
 		t.Errorf("resolve(v6.example) returned %v, want a routable IPv6 answer to pass", err)
 	}

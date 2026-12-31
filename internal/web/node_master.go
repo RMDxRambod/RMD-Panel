@@ -2379,6 +2379,7 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			nodeAPIError(w, http.StatusInternalServerError, "internal_error")
 			return
 		}
+		needReload := false
 		err := ws.db.MutateClients(ids, func(fresh *database.Client) bool {
 			rep, ok := byID[fresh.ID]
 			if !ok || fresh.NodeID != rep.nodeID {
@@ -2395,11 +2396,13 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			// is repaired instead of blocking resets forever.
 			if applyReportedTrafficReset(fresh, rep.resetAt, rep.usedBytes, now) {
 				changed = true
+				needReload = true
 			}
 			if rep.hasIPs &&
 				strings.Join(rep.ips, ",") != strings.Join(fresh.AllowedIPs, ",") {
 				fresh.AllowedIPs = append([]string(nil), rep.ips...)
 				changed = true
+				needReload = true
 			}
 			return changed
 		})
@@ -2408,8 +2411,11 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			if usageErr == nil {
 				usageErr = err
 			}
-		} else if ws.clients != nil {
-			ws.clients.Reload()
+		} else if ws.clients != nil && needReload {
+			// Round 72: usage-only heartbeats no longer reload
+			// (and decrypt) every client twice; only IP/reset
+			// changes affect resolver indexes.
+			ws.clients.ReloadCacheOnly()
 		}
 	}
 	if usageErr != nil {

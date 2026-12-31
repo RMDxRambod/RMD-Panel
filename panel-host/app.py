@@ -23076,7 +23076,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.22"
+PANEL_VERSION = "1.2.23"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23772,6 +23772,14 @@ def _curl_update_open(url, req_headers, deadline_at,
             raise OSError(
                 "curl update lane: body exceeds max size "
                 "from %s (%s)" % (host, _detail()))
+        if status == 407:
+            # Round 72: proxy CONNECT auth failure is a lane
+            # failure, not a GitHub answer; HTTPError 407 was
+            # non-transient and killed Python lane too.
+            _cleanup()
+            raise OSError(
+                "curl proxy connect failed (407) from %s (%s)"
+                % (host, _detail()))
         if status >= 400 and not (
                 status == 416 and range_value):
             # Close the fp and remove every temp file BEFORE
@@ -23962,7 +23970,7 @@ def _is_transient_download_error(exc):
             "eof", "reset", "timed out", "timeout", "broken pipe",
             "connection aborted", "remote end closed",
             "remotedisconnected", "incompleteread",
-            "temporarily unavailable",
+            "temporarily unavailable", "proxy connect",
             # Round 51: refused/unreachable/DNS-blip are
             # transient network failures, but matched no
             # token, so one refused connect failed the whole
@@ -24192,7 +24200,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
     # the caller asked for 2 (metadata fetches).
     _effective_attempts = max(1, int(max_attempts))
     if opener is None:
-        _effective_attempts = max(_effective_attempts, 3)
+        _effective_attempts = max(_effective_attempts, 4)
     _lane_errors = []
     _current_lane = ["opener" if opener is not None else "curl"]
     _attempt_deadline = [deadline_at]
@@ -24233,6 +24241,18 @@ def _download_update_bytes(url, max_bytes, opener=None,
         if total is not None and received >= total:
             return
         now = time.monotonic()
+        if opener is None and now > _attempt_deadline[0] \
+                and now <= deadline_at:
+            # Round 72: a trickling lane must end at its own
+            # slice, not eat the whole candidate budget and
+            # starve the next lane (proxy after direct).
+            raise _UpdateDownloadError(
+                "update download lane deadline exceeded "
+                "(received=%d)" % received,
+                received=received, total=total,
+                attempts=attempt, url=url,
+                download_deadline=True, too_slow=True,
+                partial=bytes(buf))
         if now > deadline_at:
             raise _UpdateDownloadError(
                 "update download deadline exceeded "
@@ -24285,6 +24305,8 @@ def _download_update_bytes(url, max_bytes, opener=None,
                        if "/repos/" in url
                        else "application/octet-stream"),
             "Connection": "close",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
         }
         if offset > 0:
             req_headers["Range"] = "bytes=%d-" % offset
@@ -24308,7 +24330,12 @@ def _download_update_bytes(url, max_bytes, opener=None,
                     url, req_headers, _attempt_deadline[0],
                     max_bytes)
             _current_lane[0] = "python"
-            _force = _proxy_next[0]
+            # Round 72: attempt 3 is Python DIRECT, attempt 4+
+            # Python via ambient proxy. Curl failures used to
+            # set _proxy_next, so the only Python attempt was
+            # force_proxy and died "proxy unavailable" without
+            # ever trying direct (metadata zero-byte chain).
+            _force = attempt >= 4
             _proxy_next[0] = False
             return _update_urlopen(
                 req, timeout=max(1.0, min(
@@ -24895,7 +24922,11 @@ def _download_update_zip_cached_locked(app, status,
                         part_path, exc.partial)
             except OSError:
                 pass
-        elif part_path and exc.sha_mismatch:
+        elif part_path and (exc.sha_mismatch or
+                            exc.restarted_from_zero):
+            # Round 72: restarted-from-zero with empty partial
+            # must still drop the corrupt .part, else every
+            # click resumes the same bad offset forever.
             try:
                 os.remove(part_path)
             except OSError:
@@ -25057,9 +25088,13 @@ def fetch_panel_update(opener=None, error_out=None):
                 _version_tuple(_v0) > \
                 _version_tuple(PANEL_VERSION):
             try:
+                # Round 72: tagged sums first -- latest can flip
+                # between the version fetch and this one, pairing
+                # a new checksum with the old version.
                 sums = _fetch_update_bytes(
-                    base + "SHA256SUMS.txt", 256 * 1024,
-                    opener).decode("utf-8", "replace")
+                    "https://github.com/%s/releases/download/"
+                    "v%s/SHA256SUMS.txt" % (UPDATE_REPO, _v0),
+                    256 * 1024, opener).decode("utf-8", "replace")
             except Exception:
                 sums = ""
         _touch_update_lock()
@@ -25088,7 +25123,9 @@ def fetch_panel_update(opener=None, error_out=None):
                     "current": PANEL_VERSION,
                     "available": _version_tuple(version) >
                     _version_tuple(PANEL_VERSION),
-                    "zip_url": base + PANEL_ZIP_ASSET,
+                    "zip_url": ("https://github.com/%s/releases/download/"
+                            "v%s/%s" % (UPDATE_REPO, version,
+                                        PANEL_ZIP_ASSET)),
                     "sha256": sha,
                     "release_url":
                     "https://github.com/%s/releases/latest"
@@ -25549,6 +25586,18 @@ def panel_update_status(app, conn, force=False, opener=None,
         0, now - check_error_at) if (
             _check_failed_now and check_error_at) else 0
     cached["last_attempt_at"] = attempt
+    # Round 72: latest older than the running panel is a stale
+    # cache (manual install since), never proof of up-to-date.
+    cached["stale"] = _version_tuple(
+        cached.get("version")) < _version_tuple(PANEL_VERSION)
+    _lease_raw = get_setting(
+        conn, "panel_update_check_lease_at", "")
+    try:
+        _lease_at = int(str(_lease_raw).split(":")[0] or 0)
+    except ValueError:
+        _lease_at = 0
+    cached["check_in_progress"] = bool(
+        _lease_at and 0 <= now - _lease_at < 360)
     return cached
 
 _UPDATE_CORE_MODULES = ("app.py", "dns_sales.py", "miniapp.py",
@@ -29075,6 +29124,11 @@ def handle_panel_update(app, req, conn):
                 % fa_digits(latest, lang) if en else
                 "⛔ نسخه %s قبلاً خراب نصب شد و در لیست سیاه است"
                 % fa_digits(latest, lang))
+    elif status.get("check_in_progress") or status.get("stale"):
+        head = ("⏳ Version check in progress — latest known "
+                "version may be stale" if en else
+                "⏳ بررسی نسخه در حال انجام است — نسخهٔ شناخته‌شده "
+                "ممکن است قدیمی باشد")
     elif status.get("check_failed"):
         head = ("⚠ Version check failed — unknown whether an "
                 "update exists" if en else

@@ -302,14 +302,14 @@ class CurlLane71Test(unittest.TestCase):
         # curl, curl, then Python -- even though the caller
         # asked for only 2 attempts (metadata shape).
         self.assertEqual(len(self._logged_argv()), 2)
-        self.assertEqual(len(python_calls), 1)
+        self.assertEqual(len(python_calls), 2)  # round72 direct+proxy
         text = str(ctx.exception)
         self.assertIn("curl lane", text)
         self.assertIn("curl boom", text)
         self.assertIn("exit 2", text)
         self.assertIn("python lane", text)
         self.assertIn("python boom", text)
-        self.assertEqual(ctx.exception.attempts, 3)
+        self.assertEqual(ctx.exception.attempts, 4)
 
 
 class CheckPersistBanner71Test(unittest.TestCase):

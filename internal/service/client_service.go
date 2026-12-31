@@ -1069,6 +1069,13 @@ func (s *ClientService) Reload() {
 	s.ensureRegisterSecrets()
 }
 
+// ReloadCacheOnly rebuilds indexes without the register-secret
+// backfill scan (round 72: heartbeat usage batches called full
+// Reload, listing+decrypting every client twice per heartbeat).
+func (s *ClientService) ReloadCacheOnly() {
+	s.reloadCache()
+}
+
 // ProvisionClient creates a subscriber account from a full plan in a single write.
 // validateNodeID checks an explicit node assignment exists. Empty
 // is allowed (legacy/internal-served); a named node must be real so

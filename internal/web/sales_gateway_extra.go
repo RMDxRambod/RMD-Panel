@@ -94,18 +94,18 @@ func extraGatewayVerify(ctx context.Context, def salesGatewayDef, cfg *salesGate
 func gwNum(v any) (float64, bool) {
 	switch t := v.(type) {
 	case float64:
-		return t, true
+		// Round 72: NaN/Inf must fail closed -- NaN cover
+		// comparisons are false and passed amount checks.
+		return t, !math.IsNaN(t) && !math.IsInf(t, 0)
 	case json.Number:
 		f, err := t.Float64()
-		return f, err == nil
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 	case string:
 		f, err := strconv.ParseFloat(strings.TrimSpace(t), 64)
-		return f, err == nil
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 	case bool:
-		if t {
-			return 1, true
-		}
-		return 0, true
+		// Booleans are not amounts (Python _num parity).
+		return 0, false
 	case int64:
 		return float64(t), true
 	case int:

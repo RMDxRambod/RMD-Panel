@@ -1054,6 +1054,10 @@ var (
 		"*.play2xko.com",
 		"brawlhalla.com",
 		"*.brawlhalla.com",
+		// GOALS (round 72: no coverage at all -- account/
+		// matchmaking HTTPS went direct and never entered)
+		"playgoals.com",
+		"*.playgoals.com",
 		// Guilty Gear Strive (Arc System Works)
 		"arcsystemworks.com",
 		"*.arcsystemworks.com",

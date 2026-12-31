@@ -145,7 +145,7 @@ class DownloadRetryTest(unittest.TestCase):
         self.assertEqual(found["version"], "9.9.9")
         self.assertEqual(found["sha256"], sha)
         self.assertTrue(found["zip_url"].endswith(
-            "/releases/latest/download/"
+            "/releases/download/v9.9.9/"
             + master.PANEL_ZIP_ASSET))
 
 

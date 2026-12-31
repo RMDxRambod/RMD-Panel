@@ -325,13 +325,19 @@ func (g *targetGuard) resolveWith(ctx context.Context, host string, lookup Looku
 		resolved = resolved[:maxResolvedScan]
 	}
 	allowed := make([]netip.Addr, 0, maxDialAddrs)
+	var firstVetErr error
 	seen := make(map[netip.Addr]struct{}, maxDialAddrs)
 	for _, addr := range resolved {
-		// A single poisoned answer condemns the whole name: a rebinding attacker
-		// returns one public and one private address and relies on the proxy
-		// happening to pick the private one.
+		// Round 72: filter blocked/self addresses, dial only
+		// vetted ones. Condemning the whole name blackholed
+		// legitimate mixed CDN answers (public + CGNAT/private
+		// in one set); rebinding safety holds because blocked
+		// addresses are never dialed.
 		if err := g.vet(name, addr.Unmap()); err != nil {
-			return "", nil, err
+			if firstVetErr == nil {
+				firstVetErr = err
+			}
+			continue
 		}
 		if _, dup := seen[addr.Unmap()]; dup {
 			continue
@@ -342,6 +348,9 @@ func (g *targetGuard) resolveWith(ctx context.Context, host string, lookup Looku
 		}
 	}
 	if len(allowed) == 0 {
+		if firstVetErr != nil {
+			return "", nil, firstVetErr
+		}
 		return "", nil, fmt.Errorf("%w: %s has no usable addresses", ErrTargetBlocked, name)
 	}
 	return name, allowed, nil

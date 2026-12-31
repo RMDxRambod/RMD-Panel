@@ -576,19 +576,10 @@ func (ws *WebServer) handleIPPage(w http.ResponseWriter, r *http.Request) {
 	// language follows the same negotiation as the portal itself.
 	lang := negotiatePortalLang(w, r, ws.loadPanelBrand().Language)
 	t := portalBundle(lang)
+	// Round 72: neutral title only. Reading ambient
+	// ws.salesScope here raced scoped sales passes and
+	// could leak another tenant brand to a public page.
 	title := t.NeutralTitle
-	if ws.db != nil {
-		if name := strings.TrimSpace(service.LoadSalesBotConfig(ws.db).BrandName); name != "" && ws.salesScope == "" {
-			title = name
-		}
-	}
-	// A reseller-scoped shop uses that reseller's own brand, never master's.
-	if ws.salesScope != "" && ws.db != nil {
-		title = t.NeutralTitle
-		if reseller, err := ws.db.GetReseller(ws.salesScope); err == nil && reseller != nil && reseller.BrandName != "" {
-			title = reseller.BrandName
-		}
-	}
 	dir := portalDir(lang)
 	head, body := "IP registration API", "POST your new address here with your registration secret.<br>Open your <b>/sub/…</b> portal link to manage your IP."
 	if ws.ipRegisterNoPassword() {
