@@ -264,8 +264,14 @@ class CurlLane71Test(unittest.TestCase):
             "%d-%d/120\\r\\ncontent-length: %d\\r\\n\\r\\n' % "
             "(start, start + len(chunk) - 1, len(chunk)), "
             "chunk)\n")
-        with mock.patch.object(panel.shutil, "which",
-                               lambda name: fake):
+        # Round 75: without an ambient proxy the duplicate
+        # curl-direct lane is dropped, so pin a proxy env to
+        # keep both attempts on the curl lane (CI has none).
+        with mock.patch.dict(
+                os.environ,
+                {"https_proxy": "http://127.0.0.1:9"}), \
+                mock.patch.object(panel.shutil, "which",
+                                  lambda name: fake):
             got = panel._download_update_bytes(
                 URL, 65536, max_attempts=2, backoff_seconds=0,
                 overall_deadline_seconds=30,
