@@ -26,9 +26,6 @@ func TestPlayStationNATPlaneIsForcedDirect(t *testing.T) {
 		"stun.playstation.net",
 		"ena.net.playstation.net", // connection-test hosts
 		"get.net.playstation.net", //
-		"communication.playstation.net",
-		"np.communication.playstation.net",
-		"friend-list-view.ww.e1-np.communication.playstation.net",
 	} {
 		t.Run(d, func(t *testing.T) {
 			if rule := mustMatch(t, m, d, ActionDirect); rule != RuleRealtimeDirect {

@@ -125,8 +125,6 @@ var forcedDirectGroups = []forcedDirectGroup{
 			// region-checked storefront API.
 			"ena.net.playstation.net",
 			"get.net.playstation.net",
-			"communication.playstation.net",
-			"*.communication.playstation.net",
 
 			// Roblox's game plane. Roblox documents the experience
 			// itself as UDP 49152-65535 and the website/launch
