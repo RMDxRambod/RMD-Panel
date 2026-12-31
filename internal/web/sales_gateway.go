@@ -1164,10 +1164,11 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 			fail()
 			return true
 		}
-		if order.Status == "approved" {
-			page(true, "پرداخت شما قبلاً تأیید شده است.", "Your payment was already confirmed.")
-			return true
-		}
+		// Round 65: no success page for an approved order
+		// before verification -- anyone holding the callback
+		// URL got "already confirmed" with no payment/signature
+		// (host parity). Approved orders verify like the rest;
+		// phase 2 answers already-confirmed after verify.
 		// Round 13: a manually rejected awaiting_payment order is
 		// the same late-payment shape as an expired one — verify
 		// and refund to the wallet instead of stranding the money.
@@ -1175,7 +1176,7 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 		// A provisioning order is a paid order stranded
 		// mid-provisioning: a repeat callback may finish it
 		// (round 10 recovery), it is not a dead end.
-		if order.Status != "awaiting_payment" && order.Status != "provisioning" && !lateExpired {
+		if order.Status != "awaiting_payment" && order.Status != "provisioning" && order.Status != "approved" && !lateExpired {
 			fail()
 			return true
 		}
@@ -1327,6 +1328,13 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 		}
 		rt.saveState()
 		if err := rt.completeOnlineOrder(order, txID); err != nil {
+			// Round 65: a tx conflict/mismatch will never
+			// provision; the green "being prepared" page left
+			// the buyer waiting forever (host parity: fail).
+			if strings.Contains(err.Error(), "gateway tx") {
+				fail()
+				return
+			}
 			page(true,
 				"پرداخت تأیید شد؛ اشتراک شما در حال آماده‌سازی است و در ربات ارسال می‌شود.",
 				"Payment confirmed; your subscription is being prepared and will arrive in the bot.")

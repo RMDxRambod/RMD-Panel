@@ -190,12 +190,9 @@ func (db *DB) registerIPTx(id string, secret string, checkSecret bool, newIP str
 			resultErr = ErrClientSuspended
 			return nil
 		}
-		if client.TrafficLimitGB > 0 &&
-			uint64(client.TrafficLimitGB*1024*1024*1024) <= client.TrafficUsedBytes {
-			finish()
-			resultErr = ErrQuotaExceeded
-			return nil
-		}
+		// Round 65: quota-exhausted accounts may still bind a
+		// fresh IP; quota degrades proxied traffic only (see
+		// client_service.registerIP).
 
 		alreadyPresent = slices.Contains(client.AllowedIPs, newIP)
 		// A repeat visit from the same address changes nothing

@@ -23007,7 +23007,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.15"
+PANEL_VERSION = "1.2.16"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23112,8 +23112,12 @@ def _update_https_connection(host, port=443, timeout=10,
         # IP leaves budget for the next. A lone IP keeps the
         # generous round-55 budgets.
         _left = len(_candidates) - _idx
-        _slice = remaining if _left == 1 else max(
-            2.0, remaining / min(3, _left))
+        # Round 65: a ~6s slice starved the TLS handshake on
+        # filtered egress (connect ate 5s); floor the slice
+        # at 10s so handshake gets a real budget per IP.
+        _slice = remaining if _left == 1 else min(
+            remaining, max(
+                10.0, remaining / min(3, _left)))
         _slice_end = time.monotonic() + _slice
         try:
             _touch_update_lock()
@@ -23161,9 +23165,13 @@ def _update_https_connection(host, port=443, timeout=10,
             # the header wait killed attempts received=0
             # when release-assets stalled before headers,
             # while curl (no such cap) fetched fine.
-            _hdr_timeout = float(read_timeout) \
-                if read_timeout else max(
-                    0.1, deadline - time.monotonic())
+            # Round 65: the header wait inherited the 60s body
+            # read timeout, so two redirect legs could sit
+            # silent ~120s per attempt with received=0 and no
+            # throughput floor ever firing. Cap headers at 25s.
+            _hdr_timeout = min(
+                25.0,
+                float(read_timeout) if read_timeout else 25.0)
             sock.settimeout(max(0.1, _hdr_timeout))
             conn = _UpdateHTTPSConnection(
                 host, port,
@@ -23390,7 +23398,13 @@ def _is_transient_download_error(exc):
     import urllib.error as _urlerr
     if isinstance(exc, _urlerr.HTTPError):
         # 403: GitHub secondary rate limit on shared egress.
-        return exc.code in (403, 408, 425, 429, 500, 502, 503, 504)
+        # Round 65: 404 is GitHub's 9-byte "Not Found" for a
+        # release asset that is not uploaded/replaced yet --
+        # the publish window. One terminal attempt killed the
+        # update until the next check hours later; retry it
+        # (and the proxy lane) like other transient codes.
+        return exc.code in (403, 404, 408, 425, 429,
+                            500, 502, 503, 504)
     if isinstance(exc, (
             _http.IncompleteRead, _http.RemoteDisconnected,
             _http.BadStatusLine, ConnectionError, TimeoutError,
@@ -24000,13 +24014,23 @@ def _download_update_zip(status, opener=None, initial=b""):
     # hold the update lock for three budgets.
     _deadline_at = time.monotonic() + \
         _UPDATE_DOWNLOAD_DEADLINE_SECONDS
-    for url in _update_zip_candidate_urls(status):
+    _candidates = _update_zip_candidate_urls(status)
+    for _cand_idx, url in enumerate(_candidates):
+        # Round 65: each candidate gets its own budget slice
+        # of the overall deadline. The first candidate used to
+        # burn all 300s stalling received=0 and the tagged /
+        # mirror candidates were never tried.
+        _cand_deadline = min(
+            _deadline_at,
+            time.monotonic() +
+            _UPDATE_DOWNLOAD_DEADLINE_SECONDS /
+            max(1, len(_candidates) - _cand_idx))
         try:
             return _download_update_bytes(
                 url, 50 * 1024 * 1024, opener=opener,
                 expected_sha256=(status or {}).get("sha256") or "",
                 max_attempts=4, backoff_seconds=0.5, timeout=20,
-                deadline_at=_deadline_at, initial=partial,
+                deadline_at=_cand_deadline, initial=partial,
                 read_timeout=
                 _UPDATE_DOWNLOAD_READ_TIMEOUT_SECONDS)
         except _UpdateDownloadError as exc:
@@ -24026,8 +24050,16 @@ def _download_update_zip(status, opener=None, initial=b""):
                 # kill the others while overall budget and
                 # resumable partial bytes remain.
                 continue
-            if exc.download_deadline or \
-                    "exceeds max size" in str(exc):
+            if "exceeds max size" in str(exc):
+                raise
+            if exc.download_deadline:
+                # Round 65: a candidate that stalled with no
+                # bytes must not kill the remaining candidates
+                # while overall budget remains.
+                if exc.received == 0 and \
+                        _cand_idx + 1 < len(_candidates) and \
+                        time.monotonic() < _deadline_at:
+                    continue
                 raise
     raise last or _UpdateDownloadError(
         "no usable update zip URL")
@@ -24703,7 +24735,13 @@ def panel_update_status(app, conn, force=False, opener=None,
                             check_error)
                 set_setting(conn, "panel_update_check_error_at", now)
             set_setting(conn, "panel_update_last_attempt_at", now)
-            set_setting(conn, "panel_update_check_lease_at", 0)
+            # Round 65: clear only OUR lease. The unconditional
+            # clear wiped a second worker's lease when ours had
+            # expired mid-fetch, letting a third fetch in.
+            conn.execute(
+                "UPDATE settings SET value='0' WHERE key=? "
+                "AND value=?",
+                ("panel_update_check_lease_at", str(now)))
             conn.commit()
     if not cached:
         cached = {"version": PANEL_VERSION,

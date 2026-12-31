@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.16
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.16
+
+- **بازی و سرویس با DNS ساده**: حساب منقضیِ فعال‌نما دیگر آدرس مشترک CGNAT را در اسنپ‌شات نود نمی‌قاپد و حساب زنده را بی‌DNS نمی‌گذارد؛ مشتریِ سهمیه‌تمام‌شده هم می‌تواند IP تازه ثبت کند تا DNS مستقیمش نمیرد (سهمیه فقط روی رله اعمال می‌شود)؛ سقف انتظار heartbeat نود ۳۰ ثانیه و جیتر فقط کاهنده شد تا نود فلپ آفلاین/آنلاین نزند و ثبت IP و تنظیمات دقیقه‌ها دیر نرسند.
+- **آپدیت داخل پنل**: هر آدرس کاندیدای زیپ بودجهٔ جدا دارد و کاندیدای گیرکرده با صفر بایت بقیه را نمی‌کشد؛ 404 پنجرهٔ انتشار ریلیز گذرا و قابل retry شد؛ انتظار هدر سقف ۲۵ ثانیه گرفت و برش اتصال هر IP حداقل ۱۰ ثانیه شد تا دست‌دهی TLS روی هاست فیلترشده خفه نشود؛ lease چک آپدیت فقط توسط صاحبش پاک می‌شود.
+- **امنیت و پول**: موجودی کیف‌پول نماینده‌ها دیگر داخل نمای نماینده به کلید API بدون wallet:write نشت نمی‌کند؛ صفحهٔ موفقیت کال‌بک درگاه برای سفارش تأییدشده فقط بعد از verify می‌آید و تعارض تراکنش صفحهٔ خطا می‌دهد نه «در حال آماده‌سازی»؛ لوگوی نماینده تا ۲۰۰KB دیگر کل ذخیرهٔ تنظیمات را نمی‌شکند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.16: expired-but-enabled holders no longer claim a shared CGNAT address in node snapshot normalisation; quota-exhausted clients can still bind a fresh IP (quota degrades proxied traffic only); node heartbeat failure wait caps at 30s with downward-only jitter so config/IP delivery stops taking minutes and the node stops flapping. Each update-zip candidate URL gets its own budget slice and a zero-byte stall moves to the next candidate; release-window 404 is transient; header wait caps at 25s and per-IP connect slices floor at 10s; the update-check lease is cleared only by its owner. Reseller wallet balances no longer leak inside the reseller view to keys without wallet:write; gateway callback success for an approved order requires verification and tx conflicts fail instead of promising provisioning; 200KB reseller logos no longer break the whole settings save. The node install command is unchanged.
+
 # RMD PANEL v1.2.15
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

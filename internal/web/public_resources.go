@@ -116,6 +116,13 @@ func (ws *WebServer) pubNodes(w http.ResponseWriter, r *http.Request, parts []st
 // Telegram ids are not read data.
 func (ws *WebServer) viewResellerForIdent(r *database.Reseller, now int64, ident *pubIdentity) resellerView {
 	v := ws.viewReseller(r, now)
+	// Round 65: the wallet object (balance + PAYG prices) rode
+	// inside the reseller view for any scoped key, bypassing
+	// the wallet:write gate on the wallet route itself (host
+	// parity: with_wallet only for wallet:write).
+	if ident.readOnlyFor(publicapi.ScopeWalletWrite) {
+		v.Wallet = nil
+	}
 	if ident.readOnlyFor(publicapi.ScopeResellersWrite) {
 		v.BotCardNumber, v.BotCardHolder = "", ""
 		v.TelegramUserID, v.BotAdminTelegramID = "", ""
@@ -148,6 +155,11 @@ func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident 
 				return
 			}
 			views := ws.viewResellers(all, now)
+			if ident.readOnlyFor(publicapi.ScopeWalletWrite) {
+				for i := range views {
+					views[i].Wallet = nil
+				}
+			}
 			if ident.readOnlyFor(publicapi.ScopeResellersWrite) {
 				for i := range views {
 					views[i].BotCardNumber, views[i].BotCardHolder = "", ""
@@ -179,7 +191,7 @@ func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident 
 					}
 					return
 				}
-				pubOK(w, http.StatusCreated, ws.viewReseller(reseller, now))
+				pubOK(w, http.StatusCreated, ws.viewResellerForIdent(reseller, now, ident))
 			})
 		default:
 			methodNotAllowed(w, "GET, HEAD, POST")
@@ -243,7 +255,7 @@ func (ws *WebServer) pubResellers(w http.ResponseWriter, r *http.Request, ident 
 				pubErr(w, http.StatusInternalServerError, "internal", "reseller reload failed")
 				return
 			}
-			pubOK(w, http.StatusOK, ws.viewReseller(fresh, now))
+			pubOK(w, http.StatusOK, ws.viewResellerForIdent(fresh, now, ident))
 		})
 	default:
 		methodNotAllowed(w, "GET, HEAD, PUT, PATCH")

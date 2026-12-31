@@ -881,26 +881,26 @@ func heartbeatWait(interval time.Duration, failures int,
 			shift = 3
 		}
 		wait = interval << shift
-		// Round 31: cap the failure wait at 90s (was 5m).
-		// The panel counts a node online for 120s after its
-		// last recorded heartbeat; a 120-300s backoff made a
-		// serving node flap offline on the panel after two
-		// transient heartbeat failures, and delayed recovery
-		// long after the panel healed. 90s + 20% jitter +
-		// one heartbeat round trip stays inside the window,
-		// and jitter still spreads a reconnecting fleet.
-		if wait > 90*time.Second {
-			wait = 90 * time.Second
+		// Round 31: cap the failure wait (was 5m). Round 65:
+		// 90s was still too much -- the wait plus the next
+		// attempt's own 20s timeout exceeded the panel's
+		// 120s online window (flap offline/online live) and
+		// delayed config/IP delivery by minutes. 30s cap:
+		// 30 + 20 timeout stays well inside the window and a
+		// registered IP lands within one short cycle.
+		if wait > 30*time.Second {
+			wait = 30 * time.Second
 		}
 		if wait < interval {
 			wait = interval
 		}
 	}
 	if jitter != nil {
-		// ±20% jitter so a fleet reconnecting after a panel outage
-		// does not stampede in lockstep.
+		// Downward-only jitter (round 65): upward jitter pushed
+		// the wait past the panel online window; spreading a
+		// reconnecting fleet only needs the downward side.
 		wait = time.Duration(float64(wait) *
-			(0.8 + 0.4*jitter()))
+			(0.8 + 0.2*jitter()))
 	}
 	if wait < time.Second {
 		wait = time.Second

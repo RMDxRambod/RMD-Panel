@@ -469,7 +469,14 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 				seenTokens[tok] = c.ID
 				seenGlobalTokens[tok] = id + "/" + c.ID
 			}
-			if c.IsEnabled() {
+			// Round 65: an expired-but-enabled holder must not
+			// claim the address in snapshot normalisation and
+			// starve the live account behind the same CGNAT IP
+			// (the round-63 live predicate never reached here).
+			live := c.IsEnabled() &&
+				(int64(c.ExpiresAt) == 0 ||
+					int64(c.ExpiresAt) > time.Now().Unix())
+			if live {
 				kept := ips[:0]
 				for _, ip := range ips {
 					if other, dup := seenActiveIPs[ip]; dup {

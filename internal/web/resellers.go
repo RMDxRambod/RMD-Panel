@@ -750,7 +750,10 @@ func (ws *WebServer) handleAdminResellerItem(w http.ResponseWriter, r *http.Requ
 func (ws *WebServer) updateResellerFromDashboard(w http.ResponseWriter, r *http.Request, reseller *database.Reseller, now int64) {
 	// Parse a present-map exactly like the public API: a field the panel
 	// form omits keeps its stored value; an explicit zero/empty clears.
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	// Round 65: a 200KB logo is ~273KB of base64 inside
+		// this JSON; the old 64KB cap rejected the WHOLE
+		// settings save for any logo over ~48KB.
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 320<<10))
 	if err != nil {
 		httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 		return

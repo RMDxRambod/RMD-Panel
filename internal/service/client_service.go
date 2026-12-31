@@ -1757,13 +1757,12 @@ func (s *ClientService) registerIP(token, secret, newIP string, requireSecret bo
 		return nil, false, database.ErrClientNotFound
 	}
 
-	// Quota gate FIRST against the LIVE figure (persisted + unflushed ledger),
-	// the same number the resolver enforces against: a stored counter alone
-	// reads zero for a subscriber whose bytes are still pending, and the gate
-	// would wave them through (Mantis C-02 dynamic finding).
-	if view := s.ViewClient(cached); view.QuotaExceeded {
-		return nil, false, database.ErrQuotaExceeded
-	}
+	// Round 65: no quota gate on registration. Round 64 made
+	// quota exhaustion degrade to direct-only DNS, but this
+	// gate (and the database twin) refused binding a fresh IP,
+	// so after an address change even direct DNS REFUSED and
+	// the whole device died on the single-DNS path. Quota is
+	// enforced on the proxied/relay path, not on the bind.
 
 	// Canonicalize before storing (v2.1.0 B-24 remediation): the self-service
 	// path stored the raw header-derived string, and a non-canonical form such
