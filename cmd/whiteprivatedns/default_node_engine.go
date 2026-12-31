@@ -20,7 +20,23 @@ type defaultNodeEngine struct {
 	mu       sync.Mutex
 	sni      *proxy.Server
 	dns      *dns.Server
+	// handler is the single-tenant DNS handler (round 75):
+	// it must learn the relay's REAL bound ports after every
+	// start/stop, like a node tenant does -- the standard
+	// set (3478-3480/8080 included) read as relayable even
+	// when those optional ports never bound, steering SRV
+	// targets to the node IP on ports nobody listens on.
+	handler  *dns.Handler
 	settings *database.ServerSettings
+}
+
+// syncRelayPorts installs the relay's actually-bound port
+// set on the DNS handler (empty when stopped: nothing bound
+// means nothing relayable).
+func (e *defaultNodeEngine) syncRelayPorts() {
+	if e.handler != nil && e.sni != nil {
+		e.handler.SetRelayPorts(e.sni.BoundPorts())
+	}
 }
 
 // syncSecondary records the internal second-listener verdict:
@@ -49,6 +65,7 @@ func (e *defaultNodeEngine) Start() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.RunningLocked() {
+		e.syncRelayPorts()
 		e.syncSecondary()
 		return nil
 	}
@@ -62,10 +79,12 @@ func (e *defaultNodeEngine) Start() error {
 		if err := e.dns.Start(); err != nil {
 			e.sni.Stop()
 			e.sni.SetEnabled(false)
+			e.syncRelayPorts()
 			e.syncSecondary()
 			return err
 		}
 	}
+	e.syncRelayPorts()
 	e.syncSecondary()
 	return nil
 }
@@ -76,6 +95,7 @@ func (e *defaultNodeEngine) Stop() {
 	e.dns.Stop()
 	e.sni.Stop()
 	e.sni.SetEnabled(false)
+	e.syncRelayPorts()
 	e.syncSecondary()
 }
 

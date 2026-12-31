@@ -596,6 +596,9 @@ func main() {
 	// gateway (internal/nodeagent Route).
 	sniServer.SetLookupIP(u.LookupIP)
 	sniServer.SetLookupSRV(u.LookupSRV)
+	// Round 75: a dead cached relay target is invalidated
+	// and re-resolved once on dial failure (proxy retry).
+	sniServer.SetInvalidateIP(u.InvalidateIP)
 	proxiedViaChain := func(match func(string) bool, host string) bool {
 		if match(host) {
 			return true
@@ -668,6 +671,11 @@ func main() {
 	_ = sessionManager
 
 	dnsHandler := dns.NewHandler(clientService, c, m, u, statsService, serverSettings.PublicIP)
+	// Round 75: single-tenant relay ports are the REAL bound
+	// set, never the standard-set fallback. Empty until the
+	// relay starts (below / via the default node engine):
+	// 3478-3480/8080 are relayable only when actually bound.
+	dnsHandler.SetRelayPorts(sniServer.BoundPorts())
 	dohHandler := dns.NewDoHHandler(dnsHandler)
 	// Personal DoH links: /dns-query/<token>/<secret> keeps a device registered
 	// when its address changes.
@@ -875,6 +883,9 @@ func main() {
 		if err := sniServer.Start(); err != nil {
 			log.Printf("[Main] Warning: SNI Proxy: %v", err)
 		}
+		// Round 75: publish the actually-bound relay ports
+		// (partial bind included) to the DNS handler.
+		dnsHandler.SetRelayPorts(sniServer.BoundPorts())
 	}
 	// Issuance runs even with the default node disabled: the
 	// challenge is answered by a temporary challenge-only
@@ -981,7 +992,7 @@ func main() {
 	// back to the panel pair. Set + rebind under the DNS server's own lock is
 	// what keeps the stored record and the live listeners the same fact.
 	webServer.SetSNISettings(sniSettings)
-	defaultEngine := &defaultNodeEngine{sni: sniServer, dns: dnsServer, settings: serverSettings}
+	defaultEngine := &defaultNodeEngine{sni: sniServer, dns: dnsServer, handler: dnsHandler, settings: serverSettings}
 	webServer.SetDefaultNodeEngine(defaultEngine)
 	controlAdapter.defaultEngine = defaultEngine
 	webServer.SetDOTCertHolder(dotHolder, func(src *internalWeb.CertHolder) error {

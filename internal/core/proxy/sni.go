@@ -178,6 +178,10 @@ type Route struct {
 	// lookup, then the system resolver.
 	LookupIP  LookupIPFunc
 	LookupSRV LookupSRVFunc
+	// InvalidateIP drops this tenant pool's cached target
+	// for a host whose every dialed address just failed
+	// (round 75); nil = no cache to invalidate.
+	InvalidateIP func(host string)
 	// LocalHTTP, when set on a plain-HTTP connection, serves the request
 	// locally instead of relaying it. The gateway uses it for the
 	// subscription portal on the tenant/gateway domain (Host match):
@@ -222,6 +226,9 @@ type Server struct {
 	// connection through Route.LookupIP.
 	lookupIP  LookupIPFunc
 	lookupSRV LookupSRVFunc
+	// invalidateIP is the single-tenant twin of
+	// Route.InvalidateIP (round 75).
+	invalidateIP func(host string)
 	// dialFunc is the vetted-address dialer; a field so tests
 	// can relay to a loopback target the SSRF guard rightly
 	// refuses to resolve to. Nil = dialVetted.
@@ -472,6 +479,13 @@ func (s *Server) SetLookupIP(f LookupIPFunc) {
 
 func (s *Server) SetLookupSRV(f LookupSRVFunc) {
 	s.lookupSRV = f
+}
+
+// SetInvalidateIP installs the cached-target invalidator for
+// the single-tenant path (the daemon pool's InvalidateIP).
+// Wire before Start.
+func (s *Server) SetInvalidateIP(f func(host string)) {
+	s.invalidateIP = f
 }
 
 // SetRouter installs the multi-tenant gateway router. Wire before Start;
@@ -880,6 +894,7 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	var localHTTP http.Handler
 	lookupIP := s.lookupIP
 	lookupSRV := s.lookupSRV
+	invalidateIP := s.invalidateIP
 	tenantKey := "internal"
 	var client *database.Client
 	resolveClient := func() bool {
@@ -999,6 +1014,9 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 		if route.LookupSRV != nil {
 			lookupSRV = route.LookupSRV
 		}
+		if route.InvalidateIP != nil {
+			invalidateIP = route.InvalidateIP
+		}
 		// A local portal request is how an unregistered subscriber
 		// registers their address, so it must not pass the access gate
 		// first; the portal handler does its own token+secret check.
@@ -1116,17 +1134,15 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	}
 	var targetConn net.Conn
 	for _, cand := range candidates {
-		dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-		_, addrs, rerr := s.guard.resolveWith(dialCtx, cand.host, lookupIP)
-		cancel()
+		conn, rerr := s.dialCandidate(ctx, cand.host, cand.port,
+			lookupIP, invalidateIP, dial)
 		if rerr != nil {
 			if !errors.Is(rerr, ErrTargetMalformed) {
 				s.refusedLog.Printf("[SNI Proxy] Refused relay from %s: %v", clientIP, rerr)
 			}
 			continue
 		}
-		conn, derr := dial(ctx, addrs, cand.port)
-		if derr != nil {
+		if conn == nil {
 			continue
 		}
 		targetConn = conn
@@ -1292,6 +1308,48 @@ func drainDialResults(results <-chan dialResult, n int) {
 			_ = x.conn.Close()
 		}
 	}
+}
+
+// dialCandidate resolves and dials one candidate host. Round
+// 75: when dialing EVERY resolved address fails, the cached
+// target is presumed dead -- invalidate it, resolve once
+// fresh, and retry the dial exactly once. LookupIP caches
+// for up to 30s, so a CDN address that died kept being
+// re-dialed (and the connection dropped) for the whole TTL
+// even though a fresh resolve already pointed elsewhere.
+// The fresh answer goes through the same guard vetting; a
+// resolve failure is returned as-is (no retry), a second
+// dial failure returns (nil, nil) like the old loop.
+func (s *Server) dialCandidate(ctx context.Context, host string, port int,
+	lookupIP LookupIPFunc, invalidateIP func(string),
+	dial func(ctx context.Context, addrs []netip.Addr, port int) (net.Conn, error),
+) (net.Conn, error) {
+	resolve := func() ([]netip.Addr, error) {
+		dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+		defer cancel()
+		_, addrs, err := s.guard.resolveWith(dialCtx, host, lookupIP)
+		return addrs, err
+	}
+	addrs, err := resolve()
+	if err != nil {
+		return nil, err
+	}
+	conn, derr := dial(ctx, addrs, port)
+	if derr == nil {
+		return conn, nil
+	}
+	if invalidateIP != nil {
+		invalidateIP(host)
+	}
+	addrs, err = resolve()
+	if err != nil {
+		return nil, err
+	}
+	conn, derr = dial(ctx, addrs, port)
+	if derr != nil {
+		return nil, nil
+	}
+	return conn, nil
 }
 
 // dialVetted connects to the first vetted address to answer, racing addresses

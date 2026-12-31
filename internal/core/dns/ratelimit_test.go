@@ -295,7 +295,7 @@ func (q *quotaAccess) IsIPAllowed(string) (*database.Client, bool) { return q.cl
 func (q *quotaAccess) IsAllowAll() bool                            { return true }
 func (q *quotaAccess) QuotaExceeded(*database.Client) bool         { return q.exceeded }
 
-func TestHandlerRefusesOverQuotaClient(t *testing.T) {
+func TestHandlerOverQuotaClientDirectOnly(t *testing.T) {
 	c := cache.NewCache(1000, 60, 3600)
 	defer c.Close()
 	m := matcher.NewMatcher()
@@ -310,12 +310,18 @@ func TestHandlerRefusesOverQuotaClient(t *testing.T) {
 	req := new(dns.Msg)
 	req.SetQuestion("playvalorant.com.", dns.TypeA)
 
+	// Round 75: no REFUSED -- quota degrades to direct-only
+	// (real upstream A; here upstream is unreachable in the
+	// sandbox, so SERVFAIL/empty, but never REFUSED and
+	// never the node IP relay answer).
 	resp := h.ProcessQuery(req, "203.0.113.50", "TCP")
-	if resp == nil || resp.Rcode != dns.RcodeRefused {
-		t.Fatalf("over-quota client got %v, want REFUSED", resp)
+	if resp == nil || resp.Rcode == dns.RcodeRefused {
+		t.Fatalf("over-quota client got %v, want direct-only (not REFUSED)", resp)
 	}
-	if len(resp.Answer) != 0 {
-		t.Errorf("over-quota response carried %d answers, want none", len(resp.Answer))
+	for _, rr := range resp.Answer {
+		if a, ok := rr.(*dns.A); ok && a.A.String() == "198.51.100.1" {
+			t.Errorf("over-quota response carried the node IP %v, want direct-only", a.A)
+		}
 	}
 
 	// Raising the limit or resetting the counter has to restore service without

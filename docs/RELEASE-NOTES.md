@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.26
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.26
+
+- **آپدیت داخل پنل**: لاین curl دانلود حالا stall را تشخیص می‌دهد و تلاش ساکت/کم‌سرعت را زود می‌کشد، لاین تکراری وقتی پروکسی نیست حذف شد، چک آپدیت سقف مشترک کوتاه‌تر و بودجهٔ رزرو برای SHA256SUMS گرفت، prefetch دیگر چک بعدی را قفل نمی‌کند و بنر «بررسی در حال انجام» فقط وقتی چک واقعاً در جریان است می‌آید.
+- **بازی و سرویس با DNS ساده**: مقصد CNAME نام‌های مستقیم/دانلود (مثل تست آپلود PlayStation) برای همان مشتری مستقیم یاد گرفته می‌شود تا جدا پرسیده‌شده از رله نرود؛ پاسخ مشکوک فیلترینگی دیگر با prefetch کش سالم را مسموم نمی‌کند؛ سهمیهٔ تمام‌شده به‌جای REFUSED پاسخ مستقیم می‌دهد تا دستگاه نمیرد؛ پورت‌های relayable پنل با پورت‌های واقعاً bound یکی شدند؛ مقصد مردهٔ کش‌شده بعد از شکست dial باطل و یک بار تازه resolve می‌شود.
+- **امنیت و پول**: دانلود/بازگردانی بکاپ فروش در پنل سرور رمز فعلی/دومرحله‌ای را واقعاً بررسی می‌کند؛ تم ایمپورت‌شدهٔ خود نماینده برای خودش فعال می‌شود؛ گارد ref خالی و پاریتی مبلغ/ارز درگاه‌ها با پنل هاست یکی شد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.26: curl update lane kills stalled attempts early, duplicate lanes are dropped without a proxy, update check gets a shorter shared budget with a reserved SHA256SUMS slice, prefetch no longer blocks the next check, and the checking banner only shows while a check really runs. CNAME targets of forced-direct/download names are learned direct per client, suspect filtered answers no longer poison the cache via prefetch, exhausted quota degrades to direct instead of REFUSED, panel relayable ports match actually-bound ports, and dead cached relay destinations are invalidated with one fresh resolve. Sales backup export/restore now really verifies password/TOTP, reseller-imported themes activate for their owner, and gateway ref/amount parity matches the host panel. The node install command is unchanged.
+
 # RMD PANEL v1.2.25
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

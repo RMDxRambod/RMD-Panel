@@ -291,6 +291,8 @@ class CurlLane71Test(unittest.TestCase):
 
         with mock.patch.object(panel.shutil, "which",
                                lambda name: fake), \
+                mock.patch.object(panel, "_ambient_proxy_present",
+                                  lambda: True), \
                 mock.patch.object(panel, "_update_urlopen",
                                   fake_python):
             with self.assertRaises(

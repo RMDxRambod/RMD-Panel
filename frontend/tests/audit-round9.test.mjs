@@ -54,7 +54,9 @@ test('game downloads: switch alone keeps inheritance (matcher), bot buyer defaul
   const matcher = readGo('internal/core/matcher/matcher.go')
   // Downloads-only selection is not an explicit category list.
   assert.match(matcher, /p == "enable_downloads" \|\| p == RuleDownloads/)
-  assert.match(matcher, /if policyAllows\(policies, RuleDownloads\) \{/)
+  // Round 61 shape: the veto lift also excludes the
+  // PlayStation bulk trees (enable_downloads defaults ON).
+  assert.match(matcher, /if policyAllows\(policies, RuleDownloads\) &&\s*!isPlayStationBulkName\(d\) \{/)
   assert.doesNotMatch(matcher, /f\.perClient && policyAllows\(policies, RuleDownloads\)/)
   const svc = readGo('internal/service/client_service.go')
   assert.match(svc, /withBotGameDownloadsDefault\(req\.Note, policies\)/)

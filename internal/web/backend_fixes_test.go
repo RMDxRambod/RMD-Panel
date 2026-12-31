@@ -302,6 +302,8 @@ func TestBodyLimitRouteExemptions(t *testing.T) {
 	body, _ = json.Marshal(map[string]any{
 		"action": "backup_restore",
 		"data": map[string]any{
+			// Round 75: backup_restore is reauth-gated.
+			"current_password": testAdminPassword,
 			"format": "RMD-SALES-BACKUP-1", "confirm": true,
 			"shop": map[string]any{
 				"logo_data": img, "banner_data": img,

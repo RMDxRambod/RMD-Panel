@@ -16,12 +16,16 @@ class FakeResp(io.BytesIO):
 class Round73(unittest.TestCase):
     def test_second_curl_lane_is_noproxy(self):
         calls = []
-        def fake_curl(url, headers, deadline, max_bytes, noproxy=False):
+        def fake_curl(url, headers, deadline, max_bytes, noproxy=False, **kw):
             calls.append(noproxy)
             if not noproxy:
                 raise TimeoutError("dead proxy in Passenger env")
             return FakeResp(b'{"version":"9.9.9"}')
-        with mock.patch.object(panel, "_curl_update_open", fake_curl):
+        # Round 75: curl-direct only differs when a proxy is
+        # in the env; pin that so the lane exists.
+        with mock.patch.object(panel, "_ambient_proxy_present",
+                               lambda: True), \
+             mock.patch.object(panel, "_curl_update_open", fake_curl):
             out = panel._download_update_bytes(
                 URL, 65536, max_attempts=2, backoff_seconds=0,
                 overall_deadline_seconds=30, sleep_fn=lambda s: None)

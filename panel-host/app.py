@@ -23080,7 +23080,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.25"
+PANEL_VERSION = "1.2.26"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23505,6 +23505,40 @@ class _CurlUpdateResponse:
 _CURL_CANDIDATE_PATHS = ("/usr/bin/curl", "/usr/local/bin/curl",
                          "/bin/curl")
 
+# Round 75: stall detection for the curl lane, by polling the
+# body file in the wait loop (never --speed-*: old curl builds
+# on shared hosting reject unknown flags). Metadata is tiny:
+# ~12s with zero / non-growing body means the lane is wedged,
+# kill it and let the next lane try instead of burning the
+# whole attempt slice. The zip is judged on throughput: a
+# 20s window under the floor kills the leg (the partial body
+# is salvaged for Range resume exactly like a deadline kill).
+_CURL_METADATA_STALL_SECONDS = 12.0
+_CURL_ZIP_STALL_WINDOW_SECONDS = 20.0
+
+
+def _ambient_proxy_present():
+    """True when the panel process env carries a proxy curl /
+    urllib would actually use for the update hosts. Round 75:
+    with no ambient proxy the curl and curl-direct lanes are
+    the SAME lane (--noproxy is a no-op) and the Python proxy
+    lane can only fail "proxy unavailable", so the duplicate
+    lanes are dropped from the attempt sequence."""
+    try:
+        proxies = urllib.request.getproxies() or {}
+    except Exception:
+        proxies = {}
+    present = any(proxies.get(k) for k in ("https", "http")) or \
+        bool(os.environ.get("all_proxy") or
+             os.environ.get("ALL_PROXY"))
+    if not present:
+        return False
+    no_proxy = (os.environ.get("no_proxy") or
+                os.environ.get("NO_PROXY") or "").strip()
+    if no_proxy == "*":
+        return False
+    return True
+
 
 def _find_curl():
     found = shutil.which("curl")
@@ -23621,7 +23655,9 @@ def _parse_curl_headers(raw):
 
 
 def _curl_update_open(url, req_headers, deadline_at,
-                      max_bytes, noproxy=False):
+                      max_bytes, noproxy=False,
+                      stall_profile=None,
+                      stall_floor_bps=None):
     """Open an official update URL via curl, or raise OSError.
 
     Round 71 rewrite: download to temp files, wait with the
@@ -23680,6 +23716,15 @@ def _curl_update_open(url, req_headers, deadline_at,
         argv += ["--", current]
         proc = None
         timed_out = False
+        stalled = ""
+        # Round 75 stall profile: explicit from the caller, else
+        # inferred from the payload cap (metadata fetches are
+        # <=2MiB, the zip cap is 50MiB).
+        _profile = stall_profile or (
+            "metadata" if int(max_bytes) <= 2 * 1024 * 1024
+            else "zip")
+        _floor = float(stall_floor_bps or 0) or \
+            _UPDATE_DOWNLOAD_MIN_BPS
         try:
             with open(err_path, "wb") as err_fh:
                 proc = subprocess.Popen(
@@ -23687,7 +23732,17 @@ def _curl_update_open(url, req_headers, deadline_at,
                     stderr=err_fh)
                 # Wait with the deadline; heartbeat the update
                 # lease so a long curl transfer is not taken
-                # over as stale, and honour fencing.
+                # over as stale, and honour fencing. Round 75:
+                # poll the body file every second for stalls --
+                # a wedged lane used to sit out its whole
+                # attempt slice at received=0 while the next
+                # lane (which would have answered) waited.
+                _leg_start = time.monotonic()
+                _last_size = 0
+                _last_growth = _leg_start
+                _win_start = _leg_start
+                _win_bytes = 0
+                _last_touch = _leg_start
                 while True:
                     left = deadline_at - time.monotonic()
                     if left <= 0:
@@ -23699,11 +23754,53 @@ def _curl_update_open(url, req_headers, deadline_at,
                         proc.wait()
                         break
                     try:
-                        proc.wait(timeout=min(5.0, left))
+                        proc.wait(timeout=min(1.0, left))
                         break
                     except subprocess.TimeoutExpired:
+                        pass
+                    _now = time.monotonic()
+                    if _now - _last_touch >= 4.0:
+                        _last_touch = _now
                         _touch_update_lock()
-                        _assert_update_fence()
+                    _assert_update_fence()
+                    try:
+                        _size = os.path.getsize(body_path)
+                    except OSError:
+                        _size = _last_size
+                    if _size > _last_size:
+                        _last_size = _size
+                        _last_growth = _now
+                    if _profile == "metadata":
+                        if _now - _last_growth >= \
+                                _CURL_METADATA_STALL_SECONDS:
+                            stalled = (
+                                "metadata stall: no body "
+                                "growth for %.0fs (received=%d), "
+                                "killed" % (
+                                    _CURL_METADATA_STALL_SECONDS,
+                                    _size))
+                    else:
+                        _win = _now - _win_start
+                        if _win >= \
+                                _CURL_ZIP_STALL_WINDOW_SECONDS:
+                            _rate = (_size - _win_bytes) / _win
+                            if _rate < _floor:
+                                stalled = (
+                                    "zip stall: %.0f B/s over "
+                                    "%.0fs window (floor %.0f "
+                                    "B/s, received=%d), killed"
+                                    % (_rate, _win, _floor,
+                                       _size))
+                            else:
+                                _win_start = _now
+                                _win_bytes = _size
+                    if stalled:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        proc.wait()
+                        break
             returncode = proc.returncode
         except BaseException:
             if proc is not None and proc.poll() is None:
@@ -23750,12 +23847,14 @@ def _curl_update_open(url, req_headers, deadline_at,
             bits = ["exit %s" % returncode]
             if timed_out:
                 bits.append("deadline exceeded, killed")
+            if stalled:
+                bits.append(stalled)
             if stderr_text:
                 bits.append(stderr_text)
             return "; ".join(bits)
 
         if status in (301, 302, 303, 307, 308) and \
-                not timed_out:
+                not timed_out and not stalled:
             location = headers.get("location") or ""
             _cleanup()
             if not location:
@@ -23768,7 +23867,7 @@ def _curl_update_open(url, req_headers, deadline_at,
         if status is None or status in (301, 302, 303, 307,
                                          308):
             _cleanup()
-            if timed_out:
+            if timed_out or stalled:
                 raise TimeoutError(
                     "curl update lane: no response headers "
                     "from %s (%s)" % (host, _detail()))
@@ -23803,13 +23902,13 @@ def _curl_update_open(url, req_headers, deadline_at,
                 "curl update lane HTTP %d (%s)"
                 % (status, _detail()),
                 headers, resp)
-        if returncode != 0 or timed_out:
+        if returncode != 0 or timed_out or stalled:
             # Salvage a partial 200/206 body for Range resume;
             # anything else is a hard lane failure with the
             # real curl diagnostic attached.
             if status not in (200, 206) or body_size == 0:
                 _cleanup()
-                if timed_out:
+                if timed_out or stalled:
                     raise TimeoutError(
                         "curl update lane timed out from %s "
                         "(%s)" % (host, _detail()))
@@ -24102,7 +24201,18 @@ _UPDATE_DOWNLOAD_DEADLINE_SECONDS = 300.0
 # 1.1.5: api.github.com trickled 3 bytes and ate the whole
 # 60s fetch budget before the direct-asset fallback even
 # started, so the update looked locked for minutes.
-_UPDATE_FETCH_DEADLINE_SECONDS = 90.0  # round 74: per-fetch floor kept; the shared 120s check deadline caps the total
+_UPDATE_FETCH_DEADLINE_SECONDS = 90.0  # round 74: per-fetch floor kept; the shared check deadline caps the total
+# Round 75: the whole update CHECK (version + SHA256SUMS +
+# API fallback) caps at ~60s shared, and the version fetch
+# may use at most ~60% of it -- SHA256SUMS always keeps a
+# reserved slice instead of inheriting whatever a trickling
+# version leg left behind. The cross-worker check lease is
+# ~180s (3x the check cap: a live check never looks stale,
+# a dead one stops blocking other workers sooner), cleared
+# in a finally with our own token.
+_UPDATE_CHECK_DEADLINE_SECONDS = 60.0
+_UPDATE_CHECK_VERSION_FRACTION = 0.6
+_UPDATE_CHECK_LEASE_SECONDS = 180
 _UPDATE_DOWNLOAD_MIN_BPS = 16384.0
 _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 20.0
 # Round 53: body inactivity limit for the zip, separate from
@@ -24144,7 +24254,8 @@ def _download_update_bytes(url, max_bytes, opener=None,
                            min_throughput_bps=None,
                            throughput_window_seconds=None,
                            deadline_at=None, initial=b"",
-                           read_timeout=None):
+                           read_timeout=None,
+                           stall_profile=None):
     """Download an official GitHub update asset with retries,
     validated HTTP Range resume, chunked progress leases, and
     optional SHA-256 verification.
@@ -24206,9 +24317,27 @@ def _download_update_bytes(url, max_bytes, opener=None,
     # lane's error is kept for the final message. The real
     # lanes need at least 3 attempts to all run, even when
     # the caller asked for 2 (metadata fetches).
+    # Round 75: the lane sequence is built from what actually
+    # differs in this process. With an ambient proxy: curl
+    # (via proxy), curl-direct (--noproxy), Python direct,
+    # Python via proxy. Without one, curl and curl-direct are
+    # the identical lane and Python-via-proxy can only fail
+    # "proxy unavailable" -- both duplicates are dropped, so
+    # a metadata check no longer burns half its budget
+    # re-trying the same path under another name. Attempts
+    # beyond one pass cycle the sequence (a transient retry
+    # of a real lane, never an immediate duplicate).
+    if opener is None and _ambient_proxy_present():
+        _lanes = ("curl", "curl-direct", "python",
+                  "python-proxy")
+    elif opener is None:
+        _lanes = ("curl", "python")
+    else:
+        _lanes = ("opener",)
     _effective_attempts = max(1, int(max_attempts))
     if opener is None:
-        _effective_attempts = max(_effective_attempts, 4)
+        _effective_attempts = max(_effective_attempts,
+                                  len(_lanes))
     _lane_errors = []
     _current_lane = ["opener" if opener is not None else "curl"]
     _attempt_deadline = [deadline_at]
@@ -24332,19 +24461,22 @@ def _download_update_bytes(url, max_bytes, opener=None,
             # that attempt (its error is recorded for the
             # final message) and Python runs on its own
             # attempt with its own deadline slice.
-            if attempt <= 2:
-                _current_lane[0] = ("curl" if attempt == 1
-                                    else "curl-direct")
+            _lane = _lanes[(attempt - 1) % len(_lanes)]
+            if _lane in ("curl", "curl-direct"):
+                _current_lane[0] = _lane
                 return _curl_update_open(
                     url, req_headers, _attempt_deadline[0],
-                    max_bytes, noproxy=(attempt == 2))
+                    max_bytes,
+                    noproxy=(_lane == "curl-direct"),
+                    stall_profile=stall_profile,
+                    stall_floor_bps=min_throughput_bps)
             _current_lane[0] = "python"
-            # Round 72: attempt 3 is Python DIRECT, attempt 4+
-            # Python via ambient proxy. Curl failures used to
-            # set _proxy_next, so the only Python attempt was
-            # force_proxy and died "proxy unavailable" without
-            # ever trying direct (metadata zero-byte chain).
-            _force = attempt >= 4
+            # Round 72: Python DIRECT before Python via ambient
+            # proxy. Curl failures used to set _proxy_next, so
+            # the only Python attempt was force_proxy and died
+            # "proxy unavailable" without ever trying direct
+            # (metadata zero-byte chain).
+            _force = _lane == "python-proxy"
             _proxy_next[0] = False
             return _update_urlopen(
                 req, timeout=max(1.0, min(
@@ -24667,7 +24799,8 @@ def _fetch_update_bytes(url, limit, opener=None, attempts=2,
         _UPDATE_FETCH_DEADLINE_SECONDS,
         deadline_at=deadline_at,
         min_throughput_bps=1024.0,
-        throughput_window_seconds=10.0)
+        throughput_window_seconds=10.0,
+        stall_profile="metadata")
 
 
 def _download_update_zip(status, opener=None, initial=b""):
@@ -24704,7 +24837,8 @@ def _download_update_zip(status, opener=None, initial=b""):
                 max_attempts=4, backoff_seconds=0.5, timeout=20,
                 deadline_at=_cand_deadline, initial=partial,
                 read_timeout=
-                _UPDATE_DOWNLOAD_READ_TIMEOUT_SECONDS)
+                _UPDATE_DOWNLOAD_READ_TIMEOUT_SECONDS,
+                stall_profile="zip")
         except _UpdateDownloadError as exc:
             last = exc
             if exc.rate_limited:
@@ -25073,10 +25207,24 @@ def fetch_panel_update(opener=None, error_out=None):
             % UPDATE_REPO)
     # Round 74: one shared deadline for the whole check.
     # Sequential 45-90s fetches (version, sums, API fallback,
-    # version, sums) could run ~450s -- past the 360s check
-    # lease, so a second worker started a parallel check and
-    # the first result was discarded. 120s total, shared.
-    _check_deadline = time.monotonic() + 120.0
+    # version, sums) could run ~450s -- past the check lease,
+    # so a second worker started a parallel check and the
+    # first result was discarded. Round 75: ~60s total,
+    # shared, and every leg that precedes SHA256SUMS is
+    # capped at ~60% of the remaining budget so the checksum
+    # fetch always keeps a reserved slice (a version leg that
+    # trickled to the deadline used to leave sums zero time,
+    # and the check then failed "no checksum" on a healthy
+    # release).
+    _check_started = time.monotonic()
+    _check_deadline = _check_started + \
+        _UPDATE_CHECK_DEADLINE_SECONDS
+
+    def _pre_sums_deadline():
+        _now = time.monotonic()
+        return min(_check_deadline, _now +
+                   _UPDATE_CHECK_VERSION_FRACTION *
+                   max(0.0, _check_deadline - _now))
 
     def _sha_from_sums(text):
         for line in str(text or "").splitlines():
@@ -25098,7 +25246,8 @@ def fetch_panel_update(opener=None, error_out=None):
         # when a newer version actually needs its checksum.
         info = json.loads(_fetch_update_bytes(
             base + "panel-version.json", 64 * 1024,
-            opener, deadline_at=_check_deadline).decode("utf-8"))
+            opener,
+            deadline_at=_pre_sums_deadline()).decode("utf-8"))
         _v0 = str(info.get("version") or "").strip()
         sums = ""
         _sums_tried = False
@@ -25165,7 +25314,8 @@ def fetch_panel_update(opener=None, error_out=None):
         release = json.loads(_fetch_update_bytes(
             "https://api.github.com/repos/%s/releases/latest"
             % UPDATE_REPO, 2 * 1024 * 1024,
-            opener=opener, deadline_at=_check_deadline).decode("utf-8"))
+            opener=opener,
+            deadline_at=_pre_sums_deadline()).decode("utf-8"))
         _touch_update_lock()
         assets = {a.get("name"): a.get("browser_download_url")
                   for a in release.get("assets") or []
@@ -25177,7 +25327,8 @@ def fetch_panel_update(opener=None, error_out=None):
                 _vinfo = json.loads(_fetch_update_bytes(
                     _vurl, 64 * 1024,
                     opener=opener,
-                    deadline_at=_check_deadline).decode("utf-8"))
+                    deadline_at=_pre_sums_deadline()).decode(
+                        "utf-8"))
                 _v = str(_vinfo.get("version") or "").strip()
                 if re.fullmatch(r"\d+\.\d+\.\d+", _v):
                     version = _v
@@ -25259,6 +25410,18 @@ def _kick_update_check(app, force=False):
             conn = app.db(
                 busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
             status = panel_update_status(app, conn, force=True)
+            # Round 75: the check is DONE here -- its status is
+            # persisted -- so release the check flag BEFORE the
+            # prefetch. The zip prefetch can run for minutes;
+            # holding _update_check_running through it made
+            # every later check click refuse as "already
+            # running" and the banner claim a check was in
+            # progress long after it finished. Prefetch stays
+            # single-flighted by the download mutex itself.
+            with lock:
+                if getattr(app, "_update_check_token",
+                           None) is _check_token:
+                    app._update_check_running = False
             # Round 47 prefetch: while GitHub happens to
             # answer, pull the verified zip into the
             # persistent cache (outside any lock, partial
@@ -25419,7 +25582,8 @@ def panel_update_status(app, conn, force=False, opener=None,
         # still ours.
         _lease_value = "%d:%s" % (now, secrets.token_hex(4))
         _lease_owned = False
-        if opener is None and 0 <= _lease_age < 360:
+        if opener is None and 0 <= _lease_age < \
+                _UPDATE_CHECK_LEASE_SECONDS:
             due = False
             _cur = None
         else:
@@ -25450,123 +25614,145 @@ def panel_update_status(app, conn, force=False, opener=None,
         if not due:
             pass
         else:
-            _errors = []
-            found = fetch_panel_update(opener, error_out=_errors)
-            attempt = now
-            if found:
-                # Round 39: a discovery-only answer for the same
-                # version must not erase a previously cached
-                # apply-usable zip URL/checksum.
-                if cached.get("version") == found.get("version"):
-                    for _key in ("zip_url", "sha256"):
-                        if not found.get(_key) and cached.get(_key):
-                            found[_key] = cached[_key]
-                # Round 66: never persist a foreign zip_url
-                # back into the DB cache (it outlived every
-                # failed check and was tried first live).
-                if found.get("zip_url") and not \
-                        _official_release_path(found["zip_url"]):
-                    found["zip_url"] = ""
-                cached = found
-                checked = now
-                check_failed = False
-                check_error = ""
-                check_error_at = 0
-                check_error_version = ""
-                _writes = [
-                    ("panel_update_checked_at", now),
-                    ("panel_update_latest", json.dumps(found)),
-                    ("panel_update_check_failed", "0"),
-                    ("panel_update_check_error", ""),
-                    ("panel_update_check_error_at", 0),
-                    ("panel_update_check_failed_version", ""),
-                ]
-            else:
-                check_failed = True
-                # Round 34: keep the last error for the dashboard
-                # banner; a bare flag told the admin nothing.
-                # Round 71: the cap must fit BOTH lane errors
-                # (curl + python) -- 300 chars truncated the
-                # curl diagnostic out of check_error.
-                check_error = "؛ ".join(
-                    " ".join(str(e).split()) for e in _errors
-                )[:1200] or "دریافت نسخه از GitHub ناموفق بود"
-                check_error_at = now
-                check_error_version = PANEL_VERSION
-                _writes = [
-                    ("panel_update_check_failed", "1"),
-                    ("panel_update_check_error", check_error),
-                    ("panel_update_check_error_at", now),
-                    ("panel_update_check_failed_version",
-                     PANEL_VERSION),
-                ]
-            _writes.append(
-                ("panel_update_last_attempt_at", now))
-            # Round 71 persist: retry WITH rollback, then
-            # re-apply the idempotent writes. Round 70 kept
-            # the transaction open across commit retries,
-            # which held the SQLite write lock for the whole
-            # retry window and starved every other writer;
-            # rollback between tries releases the lock, and
-            # re-applying the same set_setting list makes the
-            # retry safe (round 70's empty-commit bug came
-            # from rolling back WITHOUT re-applying). Persist
-            # only while the lease is still ours: if another
-            # worker took over mid-fetch, its verdict wins
-            # and ours must not overwrite it.
-            _lease_lost = False
-            for _try in range(5):
-                try:
-                    if _lease_owned and get_setting(
-                            conn,
-                            "panel_update_check_lease_at",
-                            "") != _lease_value:
-                        _lease_lost = True
+            try:
+                _errors = []
+                found = fetch_panel_update(opener, error_out=_errors)
+                attempt = now
+                if found:
+                    # Round 39: a discovery-only answer for the same
+                    # version must not erase a previously cached
+                    # apply-usable zip URL/checksum.
+                    if cached.get("version") == found.get("version"):
+                        for _key in ("zip_url", "sha256"):
+                            if not found.get(_key) and cached.get(_key):
+                                found[_key] = cached[_key]
+                    # Round 66: never persist a foreign zip_url
+                    # back into the DB cache (it outlived every
+                    # failed check and was tried first live).
+                    if found.get("zip_url") and not \
+                            _official_release_path(found["zip_url"]):
+                        found["zip_url"] = ""
+                    cached = found
+                    checked = now
+                    check_failed = False
+                    check_error = ""
+                    check_error_at = 0
+                    check_error_version = ""
+                    _writes = [
+                        ("panel_update_checked_at", now),
+                        ("panel_update_latest", json.dumps(found)),
+                        ("panel_update_check_failed", "0"),
+                        ("panel_update_check_error", ""),
+                        ("panel_update_check_error_at", 0),
+                        ("panel_update_check_failed_version", ""),
+                    ]
+                else:
+                    check_failed = True
+                    # Round 34: keep the last error for the dashboard
+                    # banner; a bare flag told the admin nothing.
+                    # Round 71: the cap must fit BOTH lane errors
+                    # (curl + python) -- 300 chars truncated the
+                    # curl diagnostic out of check_error.
+                    check_error = "؛ ".join(
+                        " ".join(str(e).split()) for e in _errors
+                    )[:1200] or "دریافت نسخه از GitHub ناموفق بود"
+                    check_error_at = now
+                    check_error_version = PANEL_VERSION
+                    _writes = [
+                        ("panel_update_check_failed", "1"),
+                        ("panel_update_check_error", check_error),
+                        ("panel_update_check_error_at", now),
+                        ("panel_update_check_failed_version",
+                         PANEL_VERSION),
+                    ]
+                _writes.append(
+                    ("panel_update_last_attempt_at", now))
+                # Round 71 persist: retry WITH rollback, then
+                # re-apply the idempotent writes. Round 70 kept
+                # the transaction open across commit retries,
+                # which held the SQLite write lock for the whole
+                # retry window and starved every other writer;
+                # rollback between tries releases the lock, and
+                # re-applying the same set_setting list makes the
+                # retry safe (round 70's empty-commit bug came
+                # from rolling back WITHOUT re-applying). Persist
+                # only while the lease is still ours: if another
+                # worker took over mid-fetch, its verdict wins
+                # and ours must not overwrite it.
+                _lease_lost = False
+                for _try in range(5):
+                    try:
+                        if _lease_owned and get_setting(
+                                conn,
+                                "panel_update_check_lease_at",
+                                "") != _lease_value:
+                            _lease_lost = True
+                            try:
+                                conn.rollback()
+                            except Exception:
+                                pass
+                            break
+                        for _key, _value in _writes:
+                            set_setting(conn, _key, _value)
+                        if _lease_owned:
+                            # Round 65: clear only OUR lease.
+                            conn.execute(
+                                "UPDATE settings SET value='0' "
+                                "WHERE key=? AND value=?",
+                                ("panel_update_check_lease_at",
+                                 _lease_value))
+                        conn.commit()
+                        break
+                    except Exception:
                         try:
                             conn.rollback()
                         except Exception:
                             pass
-                        break
-                    for _key, _value in _writes:
-                        set_setting(conn, _key, _value)
-                    if _lease_owned:
-                        # Round 65: clear only OUR lease.
+                        if _try == 4:
+                            logger.warning(
+                                "update check persist locked; "
+                                "cache kept")
+                            break
+                        time.sleep(0.2 * (_try + 1))
+                if _lease_lost:
+                    logger.warning(
+                        "update check lease lost mid-fetch; "
+                        "serving the other worker's verdict")
+                    check_failed = get_setting(
+                        conn, "panel_update_check_failed",
+                        "") == "1"
+                    check_error = get_setting(
+                        conn, "panel_update_check_error", "")
+                    try:
+                        check_error_at = int(get_setting(
+                            conn, "panel_update_check_error_at",
+                            "0") or 0)
+                    except ValueError:
+                        check_error_at = 0
+                    check_error_version = get_setting(
+                        conn,
+                        "panel_update_check_failed_version", "")
+            finally:
+                # Round 75: the lease is cleared in a finally
+                # with OUR token, whatever the fetch/persist
+                # did -- an exception between claim and persist
+                # used to leave a fresh lease blocking every
+                # other worker's check for its whole window.
+                # Token-scoped: a lease another worker took
+                # over meanwhile is never cleared by us.
+                if _lease_owned:
+                    try:
                         conn.execute(
                             "UPDATE settings SET value='0' "
                             "WHERE key=? AND value=?",
                             ("panel_update_check_lease_at",
                              _lease_value))
-                    conn.commit()
-                    break
-                except Exception:
-                    try:
-                        conn.rollback()
+                        conn.commit()
                     except Exception:
-                        pass
-                    if _try == 4:
-                        logger.warning(
-                            "update check persist locked; "
-                            "cache kept")
-                        break
-                    time.sleep(0.2 * (_try + 1))
-            if _lease_lost:
-                logger.warning(
-                    "update check lease lost mid-fetch; "
-                    "serving the other worker's verdict")
-                check_failed = get_setting(
-                    conn, "panel_update_check_failed",
-                    "") == "1"
-                check_error = get_setting(
-                    conn, "panel_update_check_error", "")
-                try:
-                    check_error_at = int(get_setting(
-                        conn, "panel_update_check_error_at",
-                        "0") or 0)
-                except ValueError:
-                    check_error_at = 0
-                check_error_version = get_setting(
-                    conn,
-                    "panel_update_check_failed_version", "")
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
     if not cached:
         cached = {"version": PANEL_VERSION,
                   "current": PANEL_VERSION, "available": False,
@@ -25623,7 +25809,8 @@ def panel_update_status(app, conn, force=False, opener=None,
     except ValueError:
         _lease_at = 0
     cached["check_in_progress"] = bool(
-        _lease_at and 0 <= now - _lease_at < 360)
+        _lease_at and 0 <= now - _lease_at <
+        _UPDATE_CHECK_LEASE_SECONDS)
     return cached
 
 _UPDATE_CORE_MODULES = ("app.py", "dns_sales.py", "miniapp.py",
@@ -29150,11 +29337,25 @@ def handle_panel_update(app, req, conn):
                 % fa_digits(latest, lang) if en else
                 "⛔ نسخه %s قبلاً خراب نصب شد و در لیست سیاه است"
                 % fa_digits(latest, lang))
-    elif status.get("check_in_progress") or status.get("stale"):
+    elif status.get("check_in_progress"):
+        # Round 75: "check in progress" only while a check is
+        # really running (fresh lease). A merely stale cache
+        # (latest known older than the running panel, e.g.
+        # after a manual install) is its own state below --
+        # it used to wear this header forever with no check
+        # actually running.
         head = ("⏳ Version check in progress — latest known "
                 "version may be stale" if en else
                 "⏳ بررسی نسخه در حال انجام است — نسخهٔ شناخته‌شده "
                 "ممکن است قدیمی باشد")
+    elif status.get("stale"):
+        head = ("ℹ Latest known version (%s) is older than "
+                "this panel — no check is running; run a check "
+                "to refresh it" % fa_digits(latest, lang)
+                if en else
+                "ℹ آخرین نسخهٔ شناخته‌شده (%s) از این پنل قدیمی‌تر "
+                "است — بررسی‌ای در حال انجام نیست؛ برای تازه‌کردنش "
+                "بررسی را اجرا کنید" % fa_digits(latest, lang))
     elif status.get("check_failed"):
         head = ("⚠ Version check failed — unknown whether an "
                 "update exists" if en else

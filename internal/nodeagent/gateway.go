@@ -671,6 +671,11 @@ func (a *Agent) route(clientIP, hostname string, isTLS bool, listenPort int, con
 			}
 			return routePool.LookupIP(ctx, host)
 		},
+		InvalidateIP: func(host string) {
+			if routePool != nil {
+				routePool.InvalidateIP(host)
+			}
+		},
 		LookupSRV: func(ctx context.Context, service, proto, host string) ([]*net.SRV, error) {
 			if routePool == nil {
 				_, srvs, err := net.DefaultResolver.LookupSRV(ctx, service, proto, host)

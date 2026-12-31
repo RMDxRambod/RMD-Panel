@@ -556,7 +556,10 @@ func varizaVerify(cfg *salesGatewayConfig, amount int64, order *salesBotOrder,
 		headers.Get("x-webhook-signature")) {
 		return false, ""
 	}
-	if params["event"] != "payment.paid" ||
+	// Round 75 parity: an empty stored ref must never match
+	// an empty slug (host: `not order.gateway_ref` refuses).
+	if order.GatewayRef == "" ||
+		params["event"] != "payment.paid" ||
 		gwParamStr(params, "slug") != order.GatewayRef {
 		return false, ""
 	}
@@ -621,6 +624,14 @@ func abanVerify(ctx context.Context, cfg *salesGatewayConfig,
 	})
 	if err != nil || status < 200 || status >= 300 ||
 		!gwTruthy(data["success"]) || gwString(data["order_id"]) != order.ID {
+		return false, ""
+	}
+	// Round 75 parity: when the verify answer echoes an
+	// authority it must be OUR authority (host checks the
+	// echo; a different authority's success must not settle
+	// this order).
+	if echoed, present := data["authority"]; present &&
+		echoed != nil && gwString(echoed) != authority {
 		return false, ""
 	}
 	paid, _ := gwNum(data["amount"])
@@ -901,7 +912,10 @@ func phpSerialize(v any) string {
 
 func plisioVerify(cfg *salesGatewayConfig, amount int64, order *salesBotOrder,
 	params map[string]any) (bool, string) {
-	if gwParamStr(params, "order_number") != order.ID ||
+	// Round 75 parity: an empty stored ref must never match
+	// an empty txn_id (host refuses `not gateway_ref`).
+	if order.GatewayRef == "" ||
+		gwParamStr(params, "order_number") != order.ID ||
 		gwParamStr(params, "txn_id") != order.GatewayRef {
 		return false, ""
 	}
@@ -941,14 +955,27 @@ func plisioVerify(cfg *salesGatewayConfig, amount int64, order *salesBotOrder,
 	// the rate snapshot from creation (round 13; 2% tolerance for
 	// rounding/fees), not today's configured rate.
 	rate, ok := gatewayOrderRate(cfg, order, "plisio")
-	paid, paidOK := gwNum(params["amount"])
+	// Round 75 parity: source_amount first, amount only as
+	// fallback (host order). `amount` can be the fiat-side
+	// figure; judging the TRX cover by it approved short
+	// payments the host panel refused.
+	paid, paidOK := gwNum(params["source_amount"])
 	if !paidOK {
-		paid, paidOK = gwNum(params["source_amount"])
+		paid, paidOK = gwNum(params["amount"])
 	}
 	if !ok || !paidOK || paid*rate < float64(amount)*0.98 {
 		return false, ""
 	}
-	if cur := gwParamStr(params, "currency"); cur != "" && !strings.EqualFold(cur, "TRX") {
+	// Round 75 parity: source_currency first, currency as
+	// fallback, and a present-but-empty currency refuses
+	// exactly like the host (`is not None and != TRX`).
+	cur, curPresent := "", false
+	if gwParamStr(params, "source_currency") != "" {
+		cur, curPresent = gwParamStr(params, "source_currency"), true
+	} else if _, present := params["currency"]; present {
+		cur, curPresent = gwParamStr(params, "currency"), true
+	}
+	if curPresent && !strings.EqualFold(cur, "TRX") {
 		return false, ""
 	}
 	return true, "plisio:" + gwParamStr(params, "txn_id")

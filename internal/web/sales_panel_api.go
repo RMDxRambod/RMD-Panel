@@ -367,6 +367,38 @@ func (ws *WebServer) handleSalesPanel(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteJSONError(w, http.StatusBadRequest, "Invalid request payload")
 			return
 		}
+		// Round 75: whole-bot backup export/restore is a
+		// sensitive action (export carries the full shop
+		// config, restore overwrites plans/shop/coupons), so
+		// it takes the same session reauth as the public
+		// management routes. The React page already prompts
+		// and sends current_password/code in data; the
+		// backend used to ignore them, so a stolen session
+		// alone could export or overwrite the bot. No/wrong
+		// password = 401 before anything runs or changes.
+		if req.Action == "backup_export" ||
+			req.Action == "backup_restore" {
+			var creds struct {
+				CurrentPassword string `json:"current_password"`
+				Code            string `json:"code"`
+			}
+			_ = json.Unmarshal(req.Data, &creds)
+			if creds.CurrentPassword == "" {
+				creds.CurrentPassword = r.Header.Get("X-Current-Password")
+			}
+			if creds.Code == "" {
+				creds.Code = r.Header.Get("X-TOTP-Code")
+			}
+			ident := &pubIdentity{
+				Session:  true,
+				Username: ws.sessionIdentity(r).Username,
+			}
+			if !ws.requireSessionReauth(w, r, ident,
+				creds.CurrentPassword, creds.Code,
+				"export or restore the sales bot backup") {
+				return
+			}
+		}
 		var result any
 		var err error
 		var view map[string]any

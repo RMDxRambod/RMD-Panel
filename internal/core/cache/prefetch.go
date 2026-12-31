@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"whiteprivatedns/internal/core/upstream"
 )
 
 const (
@@ -304,6 +305,17 @@ func (c *Cache) runRefresh(q dns.Question, v Variant, key string, refresh Refres
 
 	resp, err := refresh(q, v)
 	if err != nil || resp == nil {
+		c.refreshFailed.Add(1)
+		return
+	}
+	// Round 75: never cache a suspect refresh answer
+	// (NXDOMAIN / filtered NODATA / sinkhole address from a
+	// filtered resolver). The client path already gates its
+	// Put on SuspectAnswer; prefetch did not, so one suspect
+	// background answer replaced a healthy entry for a full
+	// TTL. Counted as a failed refresh; the stale entry
+	// keeps serving until its window closes.
+	if upstream.SuspectAnswer(resp) {
 		c.refreshFailed.Add(1)
 		return
 	}

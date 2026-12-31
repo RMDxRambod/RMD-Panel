@@ -5,6 +5,7 @@ import (
 	"log"
 	"math"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -97,6 +98,14 @@ type Handler struct {
 	// resolve direct until the SRV TTL-ish window expires.
 	srvMu     sync.Mutex
 	srvDirect map[string]time.Time
+	// cnameDirect is the CNAME twin of srvDirect (round 75):
+	// a forced-direct/downloads name whose answer chains
+	// into a proxied-zone target keeps its verdict inside
+	// that answer (round 74), but the client's follow-up
+	// query for the target alone got the node IP again --
+	// the relay leg the forced-direct plane exists to avoid.
+	// Learned per client IP for the served CNAME TTL.
+	cnameDirect map[string]time.Time
 	// relayPortSet is the node's REAL bound relay ports
 	// (round 67); nil box = the standard set below. Atomic
 	// (round 71): the agent installs the actually-bound set
@@ -124,6 +133,23 @@ func (h *Handler) SetRelayPorts(ports []int) {
 		}
 	}
 	h.relayPortSet.Store(&relayPortSetBox{set: set})
+}
+
+// RelayPorts returns the installed bound relay port set
+// (sorted), or nil when none was installed and the standard
+// set applies. Diagnostics/tests: what DNS believes is
+// relayable must equal what the relay actually bound.
+func (h *Handler) RelayPorts() []int {
+	box := h.relayPortSet.Load()
+	if box == nil {
+		return nil
+	}
+	out := make([]int, 0, len(box.set))
+	for port := range box.set {
+		out = append(out, int(port))
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (h *Handler) relayPortOK(port uint16) bool {
@@ -262,8 +288,14 @@ func (h *Handler) InheritSRVDirectFrom(prev *Handler) {
 			copied[k] = until
 		}
 	}
+	copiedCNAME := make(map[string]time.Time, len(prev.cnameDirect))
+	for k, until := range prev.cnameDirect {
+		if now.Before(until) {
+			copiedCNAME[k] = until
+		}
+	}
 	prev.srvMu.Unlock()
-	if len(copied) == 0 {
+	if len(copied) == 0 && len(copiedCNAME) == 0 {
 		return
 	}
 	h.srvMu.Lock()
@@ -278,7 +310,150 @@ func (h *Handler) InheritSRVDirectFrom(prev *Handler) {
 			h.srvDirect[k] = until
 		}
 	}
+	if h.cnameDirect == nil {
+		h.cnameDirect = map[string]time.Time{}
+	}
+	for k, until := range copiedCNAME {
+		if len(h.cnameDirect) >= 4096 {
+			break
+		}
+		if cur, ok := h.cnameDirect[k]; !ok || until.After(cur) {
+			h.cnameDirect[k] = until
+		}
+	}
 	h.srvMu.Unlock()
+}
+
+// cnameDirectPerIPCap bounds learned CNAME targets per client
+// IP (round 75 anti-poisoning): one client asking a
+// forced-direct name that chains everywhere cannot fill the
+// table or knock more than this many names direct for
+// itself; other clients are keyed separately regardless.
+const cnameDirectPerIPCap = 64
+
+// learnCNAMEDirectTargets remembers the CNAME chain targets
+// of a forced-direct/downloads answer as direct for THIS
+// client IP, for the served TTL capped at srvServedTTLMax
+// (the CNAME TTLs in resp are capped to match, exactly like
+// learnSRVDirectTargets caps SRV). Call on the exact message
+// about to be served, after bailiwick filtering/TTL clamping.
+//
+// Poisoning guards, mirroring the SRV learning: only a
+// qname whose own verdict is forced-direct/downloads
+// teaches; only chain hops reachable from the qname in the
+// served answer; only a target that proxies for THIS client
+// (a blocked target stays blocked, a direct one needs no
+// learning); keyed per client IP; per-IP and global caps.
+// An attacker's answer can at most send his own traffic
+// direct for <=120s.
+func (h *Handler) learnCNAMEDirectTargets(resp *dns.Msg, domain string, client *database.Client, clientIP string) {
+	if resp == nil || clientIP == "" || h.matcher == nil {
+		return
+	}
+	_, qRule := h.matchForClient(domain, client)
+	if !matcher.IsForcedDirectRule(qRule) &&
+		qRule != matcher.RuleDownloads {
+		return
+	}
+	norm := func(s string) string {
+		return strings.TrimSuffix(strings.ToLower(s), ".")
+	}
+	// Walk the chain from the qname through served CNAMEs.
+	type hop struct {
+		target string
+		ttl    uint32
+	}
+	var hops []hop
+	seen := map[string]bool{norm(domain): true}
+	current := norm(domain)
+	for {
+		found := false
+		for _, rr := range resp.Answer {
+			cn, ok := rr.(*dns.CNAME)
+			if !ok || norm(cn.Hdr.Name) != current {
+				continue
+			}
+			if cn.Hdr.Ttl > srvServedTTLMax {
+				cn.Hdr.Ttl = srvServedTTLMax
+			}
+			target := norm(cn.Target)
+			if target == "" || seen[target] ||
+				len(target) > 253 ||
+				strings.Contains(target, "..") ||
+				strings.HasPrefix(target, ".") {
+				continue
+			}
+			seen[target] = true
+			hops = append(hops, hop{target, cn.Hdr.Ttl})
+			current = target
+			found = true
+			break
+		}
+		if !found {
+			break
+		}
+	}
+	if len(hops) == 0 {
+		return
+	}
+	now := time.Now()
+	suffix := "|" + clientIP
+	for _, hp := range hops {
+		if act, _ := h.matchForClient(hp.target, client); act != matcher.ActionProxy {
+			continue
+		}
+		ttl := time.Duration(
+			min(hp.ttl, srvServedTTLMax)) * time.Second
+		if ttl <= 0 {
+			continue
+		}
+		key := hp.target + suffix
+		h.srvMu.Lock()
+		if h.cnameDirect == nil {
+			h.cnameDirect = map[string]time.Time{}
+		}
+		if len(h.cnameDirect) >= 4096 {
+			for k, until := range h.cnameDirect {
+				if now.After(until) {
+					delete(h.cnameDirect, k)
+				}
+			}
+		}
+		if _, exists := h.cnameDirect[key]; !exists {
+			perIP := 0
+			for k, until := range h.cnameDirect {
+				if strings.HasSuffix(k, suffix) &&
+					now.Before(until) {
+					perIP++
+				}
+			}
+			if perIP >= cnameDirectPerIPCap ||
+				len(h.cnameDirect) >= 4096 {
+				h.srvMu.Unlock()
+				continue
+			}
+		}
+		h.cnameDirect[key] = now.Add(ttl)
+		h.srvMu.Unlock()
+	}
+}
+
+func (h *Handler) isCNAMEDirectTarget(domain, clientIP string) bool {
+	if clientIP == "" {
+		return false
+	}
+	key := domain + "|" + clientIP
+	h.srvMu.Lock()
+	defer h.srvMu.Unlock()
+	until, ok := h.cnameDirect[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(h.cnameDirect, key)
+		return false
+	}
+	return true
 }
 
 func (h *Handler) isSRVDirectTarget(domain, clientIP string) bool {
@@ -494,6 +669,16 @@ func NewHandler(
 func (h *Handler) refreshUpstream(q dns.Question, v cache.Variant) (*dns.Msg, error) {
 	query := buildRefreshQuery(q, v)
 	resp, _, _, err := h.upstreams.Exchange(query)
+	if err == nil && resp != nil && upstream.SuspectAnswer(resp) {
+		// Round 75: a suspect refresh answer (NXDOMAIN /
+		// filtered NODATA / sinkhole address) must never
+		// replace the cached entry -- the client path
+		// already refuses to cache it, but prefetch put it
+		// straight in, so one filtered upstream answer
+		// poisoned the name for a full TTL. Report it as a
+		// failed refresh; the stale entry keeps serving.
+		return nil, fmt.Errorf("suspect refresh answer for %s", q.Name)
+	}
 	if err == nil && resp != nil {
 		// Round 21: background refresh must apply the same
 		// bailiwick/CNAME-truncation filter as the client path,
@@ -1066,24 +1251,47 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 		action, ruleName = h.matcher.Match(domain)
 	}
 
+	// directOverride: this name resolves direct even though
+	// the matcher proxies it (learned SRV/CNAME target, or
+	// quota direct-only below). filterBailiwick must know,
+	// or it strips the real A record it just fetched for
+	// being "proxied" and the client gets an empty NOERROR.
+	directOverride := false
 	if action == matcher.ActionProxy && h.isSRVDirectTarget(domain, clientIP) {
 		action = matcher.ActionDirect
 		ruleName = "SRV direct target (unrelayable port)"
+		directOverride = true
+	}
+	if action == matcher.ActionProxy && h.isCNAMEDirectTarget(domain, clientIP) {
+		action = matcher.ActionDirect
+		ruleName = "CNAME direct target (forced-direct chain)"
+		directOverride = true
 	}
 	// Round 74: quota refuses only the A leg. SRV discovery and
 	// AAAA/HTTPS sinks must keep their normal answers; REFUSED
 	// there hard-closed game login and some stubs treat it as
 	// resolver failure.
+	// Round 75: even the A leg is no longer REFUSED. With
+	// Secondary empty by design, REFUSED on proxied names
+	// still killed game login/device checks that only needed
+	// SOME answer; an exhausted allowance degrades to
+	// direct-only -- the real upstream A, no relay (the relay
+	// itself stays quota-closed in the proxy) -- so the
+	// device stays alive on its own line.
+	quotaDirect := false
 	if quotaExceeded && action == matcher.ActionProxy && q.Qtype == dns.TypeA {
-		m := new(dns.Msg)
-		m.SetRcode(r, dns.RcodeRefused)
-		h.logQuery(start, clientIP, accountName, proto, domain, "Traffic quota exceeded", "QUOTA", false)
-		return m
+		action = matcher.ActionDirect
+		ruleName = "Traffic quota exceeded (direct-only)"
+		directOverride = true
+		quotaDirect = true
 	}
 
 	// logAction overrides the action label for the one proxied qtype
 	// that is answered from upstream (SRV, below).
 	logAction := ""
+	if quotaDirect {
+		logAction = "QUOTA_DIRECT"
+	}
 	switch action {
 	case matcher.ActionBlock:
 		m := new(dns.Msg)
@@ -1219,7 +1427,7 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 			// a truncated cached chain still gives a direct-policy
 			// client the CNAME to re-query. Same for a forced-direct
 			// name's additional AAAA cached from upstream.
-			h.filterBailiwick(cachedResp, r, activeClient)
+			h.filterBailiwickFor(cachedResp, r, activeClient, directOverride)
 			// Round 71: every SRV answer teaches its
 			// unrelayable proxied targets, whatever the
 			// qname's verdict (see learnSRVDirectTargets).
@@ -1228,6 +1436,7 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 			if q.Qtype == dns.TypeSRV {
 				h.learnSRVDirectTargets(cachedResp, activeClient, clientIP)
 			}
+			h.learnCNAMEDirectTargets(cachedResp, domain, activeClient, clientIP)
 			rule, act := "Cached", "CACHED"
 			if logAction != "" {
 				act = logAction + "_CACHED"
@@ -1267,7 +1476,7 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 	// a connection transport is a protocol violation. The racer now refuses to
 	// hand one back as a winner; this gate is the second fence.
 	if resp != nil {
-		h.filterBailiwick(resp, r, activeClient)
+		h.filterBailiwickFor(resp, r, activeClient, directOverride)
 	}
 	if !shared && h.cache != nil && resp != nil && !resp.Truncated && !upstream.SuspectAnswer(resp) && (resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
 		// PutRequest keys the entry by this request's DO/CD variant and
@@ -1304,6 +1513,9 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 	// srvServedTTLMax inside).
 	if resp != nil && q.Qtype == dns.TypeSRV {
 		h.learnSRVDirectTargets(resp, activeClient, clientIP)
+	}
+	if resp != nil {
+		h.learnCNAMEDirectTargets(resp, domain, activeClient, clientIP)
 	}
 	normalizeUpstreamReply(resp, r)
 	if logAction == "" {
@@ -1361,13 +1573,22 @@ func svcTarget(rr dns.RR) (string, bool) {
 // (whose stored form was filtered for whoever fetched it, under
 // their policy, not this client's) and on background refreshes.
 func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Client) {
+	h.filterBailiwickFor(resp, req, activeClient, false)
+}
+
+// filterBailiwickFor is filterBailiwick with the round-75
+// directOverride: the qname itself resolves direct for this
+// client despite a proxy verdict (learned SRV/CNAME target,
+// quota direct-only), so its chain/address records are kept
+// like a forced-direct name's. Block verdicts still strip.
+func (h *Handler) filterBailiwickFor(resp, req *dns.Msg, activeClient *database.Client, directOverride bool) {
 	if resp == nil || len(req.Question) != 1 {
 		return
 	}
 	norm := func(s string) string { return strings.ToLower(dns.Fqdn(s)) }
 	_, qRule := h.matchForClient(strings.TrimSuffix(norm(req.Question[0].Name), "."), activeClient)
 	qForcedDirect := matcher.IsForcedDirectRule(qRule) ||
-		qRule == matcher.RuleDownloads
+		qRule == matcher.RuleDownloads || directOverride
 	// addressAllowed reports whether an address-bearing record may
 	// reach this client. Non-address records are not its business.
 	// Verdicts are memoised per owner: a CDN answer carries many

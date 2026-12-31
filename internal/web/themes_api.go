@@ -375,6 +375,20 @@ func (ws *WebServer) themeAllowedForReseller(reseller *database.Reseller, id str
 	if !ws.themeValidForReseller(reseller, id) {
 		return false
 	}
+	// Round 75: a reseller's OWN imported theme is always
+	// allowed for them. The allowlist is the admin's control
+	// over shared (built-in/admin) themes; applying it to own
+	// imports meant a reseller with a non-empty allowlist
+	// imported a theme, saw it in their list, and activating
+	// it 404'd as "theme not found" -- the theme existed, it
+	// was just never on a list they cannot edit.
+	if reseller != nil {
+		for _, t := range ws.loadThemes().Imported {
+			if t.ID == id && t.OwnerResellerID == reseller.ID {
+				return true
+			}
+		}
+	}
 	if reseller == nil || len(reseller.AllowedThemeIDs) == 0 {
 		return true
 	}
@@ -828,6 +842,17 @@ func (ws *WebServer) handleResellerThemes(w http.ResponseWriter, r *http.Request
 		case "activate":
 			// id "" reverts to the panel default / own background.
 			if req.ID != "" && !ws.themeAllowedForReseller(reseller, req.ID) {
+				// Round 75: say which it is. A shared
+				// (built-in/admin) theme outside the
+				// allowlist is a precise 403; an unknown
+				// id -- including another reseller's
+				// theme, whose existence must not leak --
+				// stays the same 404.
+				if ws.themeExists(req.ID) {
+					httpx.WriteJSONError(w, http.StatusForbidden,
+						"این تم برای پنل شما مجاز نشده است؛ از مدیر بخواهید آن را به تم‌های مجاز اضافه کند")
+					return
+				}
 				httpx.WriteJSONError(w, http.StatusNotFound, "theme not found")
 				return
 			}

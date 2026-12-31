@@ -21,7 +21,9 @@ class Round72(unittest.TestCase):
             if not force_proxy:
                 raise OSError("direct timed out")
             return FakeResp(b'{"version":"9.9.9"}')
-        with mock.patch.object(panel, "_curl_update_open",
+        with mock.patch.object(panel, "_ambient_proxy_present",
+                               lambda: True), \
+             mock.patch.object(panel, "_curl_update_open",
                                side_effect=OSError("curl timed out")), \
              mock.patch.object(panel, "_update_urlopen", fake_urlopen):
             out = panel._download_update_bytes(
@@ -35,7 +37,8 @@ class Round72(unittest.TestCase):
                                 "app.py"), encoding="utf-8").read()
         self.assertIn('cached["stale"]', src)
         self.assertIn('cached["check_in_progress"]', src)
-        self.assertIn("attempt >= 4", src)
+        # Round 75: lane sequence, python-proxy last.
+        self.assertIn('"python-proxy"', src)
 
 if __name__ == "__main__":
     unittest.main()

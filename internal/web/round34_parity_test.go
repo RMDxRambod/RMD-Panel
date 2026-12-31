@@ -166,8 +166,9 @@ func TestR34ResellerLogoAndThemesIsolation(t *testing.T) {
 			t.Fatalf("B %s A's theme = %d, want 404", action, w.Code)
 		}
 	}
-	// Allowlist: restrict A to one built-in; own theme and other
-	// built-ins can no longer activate.
+	// Allowlist: restrict A to one built-in. Round 75: A's OWN
+	// imported theme stays activatable (the allowlist governs
+	// shared themes); other built-ins cannot activate.
 	adminTok := mtAdminToken(t, h)
 	w = mtReq(t, h, http.MethodPut, "/api/resellers/"+a.ID,
 		`{"allowed_theme_ids":["gaming-neon"]}`, adminTok)
@@ -176,8 +177,15 @@ func TestR34ResellerLogoAndThemesIsolation(t *testing.T) {
 	}
 	w = mtReq(t, h, http.MethodPost, "/api/reseller/themes",
 		fmt.Sprintf(`{"action":"activate","id":%q}`, themeID), tokA)
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("activate own theme outside allowlist = %d, want 404", w.Code)
+	if w.Code != http.StatusOK {
+		t.Fatalf("activate own theme outside allowlist = %d, want 200 (own import auto-allowed)", w.Code)
+	}
+	// A shared built-in outside the allowlist: precise 403,
+	// not a misleading 404.
+	w = mtReq(t, h, http.MethodPost, "/api/reseller/themes",
+		`{"action":"activate","id":"ocean-wave"}`, tokA)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("activate non-allowlisted built-in = %d, want 403", w.Code)
 	}
 	w = mtReq(t, h, http.MethodPost, "/api/reseller/themes",
 		`{"action":"activate","id":"gaming-neon"}`, tokA)
