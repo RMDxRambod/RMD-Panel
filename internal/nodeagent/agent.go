@@ -1496,7 +1496,7 @@ func (a *Agent) persistDesiredEnabledLockedFor(conn *panelConnection) {
 // Caller holds agent.mu.
 func (a *Agent) reconcileLocked() {
 	a.adoptLegacyLocked()
-	shouldServe := a.table.Load().anyEnabled()
+	shouldServe := a.table.Load().anyListenerWanted()
 	if shouldServe && !a.serving {
 		if err := a.dnsServer.StartStrict(); err != nil {
 			a.markBindFailureLocked(err)

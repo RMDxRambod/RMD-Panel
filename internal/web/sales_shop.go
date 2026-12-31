@@ -1057,12 +1057,10 @@ func (rt *salesBotRuntime) referralStats(userID int64) (invited int, earned int6
 }
 
 // applyReferralCommission credits the buyer's referrer once per
-// approved paid plan order. The basis is the full Price, split or
-// not: commission is on the purchase value, exactly as for a
-// full-wallet purchase, and top-ups earn none, so the wallet share
-// is never commissioned twice. (There is no card cashback on the
-// server; if one is added its basis must be the external card
-// share only, or wallet money would earn cashback in a loop.)
+// approved paid plan order. Round 68: the basis is the EXTERNAL
+// share only (host parity). Full-Price basis plus card cashback
+// made a money loop: wallet-funded buys minted fresh commission
+// that could be transferred back and spent again.
 // Caller saves state.
 func (rt *salesBotRuntime) applyReferralCommission(order *salesBotOrder) {
 	percent := int64(rt.shop().ReferralPercent)
@@ -1074,12 +1072,16 @@ func (rt *salesBotRuntime) applyReferralCommission(order *salesBotOrder) {
 	if !ok || buyer.ReferrerID == 0 || buyer.ReferrerID == order.TelegramUserID {
 		return
 	}
-	amount := order.Price * percent / 100
+	external := orderExternalDue(order)
+	if external <= 0 {
+		return
+	}
+	amount := external * percent / 100
 	if amount <= 0 {
 		return
 	}
-	if amount > order.Price {
-		amount = order.Price
+	if amount > external {
+		amount = external
 	}
 	// Round 31: only mark credited (and notify) when the money
 	// actually moved; a refused credit stays retryable instead

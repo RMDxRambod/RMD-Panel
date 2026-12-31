@@ -511,7 +511,7 @@ class CredentialRotationTest(DnsSalesTest):
         resp = self.client.post_form(
             "/admin/nodes/gateways/gw1/update-directive", {
                 "update_version": "9.9.9",
-                "update_url": "https://example.com/rmd-node",
+                "update_url": "https://github.com/RMDxRambod/RMD-Panel/releases/download/v9.9.9/rmd-panel-linux-amd64",
                 "update_sha256": "a" * 64})
         self.assertEqual(resp["status"], 302, resp["body"][:200])
         payload = {"node_id": "gw1", "instance_id": "inst-1",

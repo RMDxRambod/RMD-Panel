@@ -23087,7 +23087,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.18"
+PANEL_VERSION = "1.2.19"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23447,6 +23447,27 @@ def _official_release_path(url):
         port in (None, 443) and \
         parsed.path.startswith(
             "/%s/releases/" % UPDATE_REPO)
+
+
+def _official_node_update_url(url, version):
+    """Round 68: a stored/manual gateway update_url had no
+    official-repo validation at all -- a stale foreign URL
+    (live report: rambood66/RMD-PANEL) stayed in the DB, was
+    shown in the modal and re-delivered every heartbeat to
+    404 forever, while the panel zip path was already pinned.
+    Only the official repo, the exact tag and a linux binary
+    asset are ever a node update directive."""
+    ver = str(version or "").strip().lstrip("v")
+    if not ver or not re.fullmatch(r"[0-9A-Za-z._-]+", ver):
+        return False
+    if not _official_release_path(url):
+        return False
+    path = urllib.parse.urlparse(url).path
+    return path in (
+        "/%s/releases/download/v%s/rmd-panel-linux-amd64"
+        % (UPDATE_REPO, ver),
+        "/%s/releases/download/v%s/rmd-panel-linux-arm64"
+        % (UPDATE_REPO, ver))
 
 
 def _safe_update_url(url):
@@ -24648,7 +24669,7 @@ def fetch_panel_update(opener=None, error_out=None):
                 type(exc).__name__, exc))
     return None
 
-def _kick_update_check(app):
+def _kick_update_check(app, force=False):
     """Refresh the cached update status on a daemon thread.
 
     The dashboard/update page used to fetch GitHub inline when
@@ -24670,7 +24691,8 @@ def _kick_update_check(app):
         if getattr(app, "_update_check_running", False) and \
                 now - kicked < 600:
             return False
-        if not getattr(app, "_update_check_running", False) and \
+        if not force and \
+                not getattr(app, "_update_check_running", False) and \
                 now - kicked < 300:
             return False
         app._update_check_running = True
@@ -28362,23 +28384,17 @@ def handle_panel_update(app, req, conn):
     if req.method == "POST":
         action = (req.form.get("action") or "").strip()
         if action == "check":
-            _st = panel_update_status(app, conn, force=True)
-            if _st.get("check_failed"):
-                message_ok = False
-                _err = str(_st.get("check_error") or "").strip()
-                message = (
-                    "Version check failed: the release could not "
-                    "be fetched, so it is unknown whether an "
-                    "update exists. Check the connection and "
-                    "retry." + (" Last error: %s" % _err
-                                if _err else "") if en else
-                    "بررسی نسخه ناموفق بود: دریافت نسخه از "
-                    "GitHub انجام نشد و معلوم نیست آپدیتی هست "
-                    "یا نه؛ اتصال را بررسی و دوباره تلاش کنید."
-                    + (" آخرین خطا: %s" % _err if _err else ""))
-            else:
-                message = ("Version check done." if en
-                           else "بررسی نسخه انجام شد.")
+            # Round 68: never fetch GitHub inside the admin
+            # request -- six metadata legs at up to 45s each
+            # held a worker for minutes and LiteSpeed answered
+            # 503 for everyone. Kick the background check and
+            # return the cached status at once.
+            _kick_update_check(app, force=True)
+            message = (
+                "Checking for a new version in the background; "
+                "refresh this page in a few seconds." if en else
+                "بررسی نسخهٔ تازه در پس‌زمینه شروع شد؛ چند "
+                "ثانیه دیگر این صفحه را تازه کنید.")
         elif action == "apply":
             message_ok, message = _kick_panel_update(
                 app, probe_host=getattr(req, "host", ""))
@@ -29049,12 +29065,14 @@ def handle_gateway_action(app, req, conn, gateway_id, action):
                     "changed." if en else
                     "این نود غیرفعال است؛ اول آن را فعال کنید، "
                     "بعد آپدیت بخواهید. چیزی تغییر نکرد.")
-            if not version or not url.startswith("https://") or \
+            if not version or \
+                    not _official_node_update_url(url, version) or \
                     not re.fullmatch(r"[0-9a-f]{64}", sha):
                 return _nodes_error(
-                    req, "Update needs a version, an HTTPS URL "
-                    "and a SHA-256." if en else
-                    "آپدیت به نسخه، آدرس HTTPS و SHA-256 نیاز دارد.")
+                    req, "Update needs a version, the official "
+                    "release binary URL and a SHA-256." if en else
+                    "آپدیت به نسخه، آدرس باینری رسمی ریلیز و "
+                    "SHA-256 نیاز دارد.")
         conn.execute(
             "UPDATE gateways SET update_version=?,update_url=?,"
             "update_sha256=?,update_status='',update_issued_at=? "
@@ -29646,12 +29664,14 @@ def parse_node_user_form(req, existing_registered_ip="",
                 addr in ipaddress.ip_network(net)
                 for net in _doc_nets
                 if ipaddress.ip_network(net).version == addr.version)
-            if not _is_doc and (
+            # Round 68: same validator as the buyer path --
+            # IPv6 can never match the IPv4 node and evicted
+            # the working IPv4; manual CGNAT is accepted.
+            if addr.version != 4 or (not _is_doc and (
                     addr.is_private or addr.is_loopback
                     or addr.is_link_local or addr.is_multicast
-                    or addr.is_unspecified or addr.is_reserved
-                    or (addr.version == 4 and addr in
-                        ipaddress.ip_network("100.64.0.0/10"))):
+                    or addr.is_unspecified or addr.is_reserved)
+                    and addr not in _CGNAT_NET):
                 return None, (
                     "IP must be the public internet IP (not a "
                     "router/LAN address like 192.168.x.x); the "
@@ -44446,7 +44466,9 @@ def handle_api_node_heartbeat(app, req, conn):
         # snapshot is omitted entirely, not resent as a stub.
         body["config"] = config
     if enabled and gateway["update_version"] and \
-            gateway["update_url"] and gateway["update_sha256"]:
+            _official_node_update_url(
+                gateway["update_url"], gateway["update_version"]) \
+            and gateway["update_sha256"]:
         # A directive stored before the node was disabled is
         # not delivered until re-enabled (server round 17).
         body["update"] = {

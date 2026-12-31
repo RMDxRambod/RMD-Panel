@@ -359,7 +359,13 @@ func (t *tenantRuntime) servableState(st *tenantState) bool {
 	if st.remote.ExpiresAt > 0 && time.Now().Unix() >= int64(st.remote.ExpiresAt) {
 		return false
 	}
-	return !t.capExceeded()
+	// Round 68: the tenant traffic cap is NOT a servability
+	// gate. It used to close the shared listeners when the
+	// only tenant hit its cap, blackholing the whole device
+	// (Secondary is empty by design) and the portal with it.
+	// The cap now degrades through QuotaExceeded below:
+	// proxied names refuse, direct names keep resolving.
+	return true
 }
 
 // accepting reports whether the tenant may take portal actions
@@ -1103,7 +1109,7 @@ func (a tenantAccess) IsIPAllowed(ip string) (*database.Client, bool) {
 		return c, true
 	} else if st := a.t.loadState(); st.enabled &&
 		!(st.remote.ExpiresAt > 0 && time.Now().Unix() >= int64(st.remote.ExpiresAt)) &&
-		!a.t.capExceeded() && st.registeredIPMatches(ip) {
+		st.registeredIPMatches(ip) {
 		return a.t.syntheticRegisteredClient(st, ip), true
 	} else {
 		return c, ok
@@ -1113,7 +1119,8 @@ func (a tenantAccess) IsIPAllowed(ip string) (*database.Client, bool) {
 func (a tenantAccess) IsAllowAll() bool { return a.t.clients.IsAllowAll() }
 
 func (a tenantAccess) QuotaExceeded(c *database.Client) bool {
-	return a.t.clients.QuotaExceeded(c)
+	// Round 68: tenant cap degrades like client quota.
+	return a.t.capExceeded() || a.t.clients.QuotaExceeded(c)
 }
 
 func (a tenantAccess) AddTraffic(clientID string, n uint64) {

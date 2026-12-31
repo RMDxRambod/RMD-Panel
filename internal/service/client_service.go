@@ -128,6 +128,12 @@ func normalizeAllowedIP(raw string) (string, error) {
 	if ip == nil {
 		return "", fmt.Errorf("%w: %q", ErrInvalidIP, raw)
 	}
+	// Round 68: the node binds IPv4 only (host parity, round
+	// 67). A stored IPv6 reported success, evicted the working
+	// IPv4 at cap=1 and then never matched a console query.
+	if ip.To4() == nil {
+		return "", fmt.Errorf("%w: %q", ErrInvalidIP, raw)
+	}
 	// Round 17 decision, careful with existing deployments:
 	// private, loopback, CGNAT and link-local addresses stay
 	// valid — a node/panel on a LAN, a local test client, or a
@@ -783,6 +789,12 @@ func (s *ClientService) IsIPAllowed(ip string) (*database.Client, bool) {
 
 	if s.allowAll {
 		client := s.ipMap[ip]
+		// Round 68: an expired/disabled account must not keep
+		// its profile/quota under allow_all; it is anonymous.
+		if client != nil && (!client.Enabled ||
+			(!client.ExpiresAt.IsZero() && time.Now().After(client.ExpiresAt))) {
+			return nil, true
+		}
 		return client, true
 	}
 

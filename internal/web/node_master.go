@@ -2447,7 +2447,7 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 	if !enabled {
 		body["status"], body["code"] = "disabled", "disabled"
 	}
-	if gateway.UpdateVersion != "" && gateway.UpdateURL != "" && gateway.UpdateSHA256 != "" {
+	if gateway.UpdateVersion != "" && officialNodeUpdateURL(gateway.UpdateURL, gateway.UpdateVersion) && gateway.UpdateSHA256 != "" {
 		body["update"] = map[string]any{
 			"version": gateway.UpdateVersion, "url": gateway.UpdateURL,
 			"sha256": gateway.UpdateSHA256, "issued_at": gateway.UpdateIssuedAt,
@@ -2854,6 +2854,23 @@ var latestReleaseOpener = func(url string) ([]byte, error) {
 
 const nodeUpdateRepo = "RMDxRambod/RMD-Panel"
 
+// officialNodeUpdateURL is the Go twin of the host check
+// (round 68): only the official repo, exact tag and a linux
+// binary asset may be a stored/manual node update directive.
+func officialNodeUpdateURL(rawURL, version string) bool {
+	ver := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if ver == "" {
+		return false
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		if rawURL == "https://github.com/"+nodeUpdateRepo+
+			"/releases/download/v"+ver+"/rmd-panel-linux-"+arch {
+			return true
+		}
+	}
+	return false
+}
+
 // fetchLatestReleaseUpdate returns (version,url,sha256) for the
 // latest GitHub release's linux binary for arch, checksum from the
 // release SHA256SUMS.txt — exactly the host panel's contract. The
@@ -3228,9 +3245,9 @@ func (ws *WebServer) gatewayAction(g *database.Gateway, action string, in map[st
 			if !g.Enabled {
 				return nil, fmt.Errorf("این نود غیرفعال است؛ اول آن را فعال کنید، بعد آپدیت بخواهید. چیزی تغییر نکرد")
 			}
-			if version == "" || !strings.HasPrefix(url, "https://") ||
+			if version == "" || !officialNodeUpdateURL(url, version) ||
 				!regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(sha) {
-				return nil, fmt.Errorf("آپدیت به نسخه، آدرس HTTPS و SHA-256 نیاز دارد")
+				return nil, fmt.Errorf("آپدیت به نسخه، آدرس باینری رسمی ریلیز و SHA-256 نیاز دارد")
 			}
 		}
 		g.UpdateVersion, g.UpdateURL, g.UpdateSHA256, g.UpdateStatus = version, url, sha, ""

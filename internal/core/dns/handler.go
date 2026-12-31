@@ -1135,7 +1135,7 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 	if resp != nil {
 		h.filterBailiwick(resp, r, activeClient)
 	}
-	if !shared && h.cache != nil && resp != nil && !resp.Truncated && (resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
+	if !shared && h.cache != nil && resp != nil && !resp.Truncated && !upstream.SuspectAnswer(resp) && (resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
 		// PutRequest keys the entry by this request's DO/CD variant and
 		// strips the OPT record (ECS echo included) from the stored copy.
 		// It runs before normalizeUpstreamReply below, which gates the AD
@@ -1255,11 +1255,15 @@ func (h *Handler) filterBailiwick(resp, req *dns.Msg, activeClient *database.Cli
 		if act == matcher.ActionProxy || act == matcher.ActionBlock {
 			return false
 		}
-		if (qForcedDirect || matcher.IsForcedDirectRule(rule) ||
-			rule == matcher.RuleDownloads) &&
-			rr.Header().Rrtype != dns.TypeA {
+		// Round 68: IPv4 single-DNS product -- AAAA/HTTPS/
+		// SVCB never ride along in Answer/Additional for ANY
+		// direct name. Sinking only the AAAA query (round 64)
+		// left the Additional section handing the console
+		// the broken IPv6/QUIC leg the sink exists to withhold.
+		if rr.Header().Rrtype != dns.TypeA {
 			return false
 		}
+		_ = qForcedDirect
 		// Round 62: an HTTPS/SVCB record is judged by its
 		// TARGET as well as its owner. A direct qname whose
 		// ServiceMode/AliasMode target is proxied for this

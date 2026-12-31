@@ -156,6 +156,27 @@ func (rt *routingTable) anyEnabled() bool {
 	return false
 }
 
+// anyListenerWanted reports whether the shared listeners must
+// stay up (round 68): a tenant that is enabled behind an open
+// panel gate keeps DNS/portal answering REFUSED/status even
+// when expired or over its traffic cap, instead of the whole
+// device timing out on an empty Secondary. Disabling the
+// node or closing the panel gate still frees the ports.
+func (rt *routingTable) anyListenerWanted() bool {
+	if rt == nil {
+		return false
+	}
+	for _, t := range rt.tenants {
+		if t.conn != nil && !t.conn.gateOpen() {
+			continue
+		}
+		if t.loadState().enabled {
+			return true
+		}
+	}
+	return false
+}
+
 type routeOutcome int
 
 const (

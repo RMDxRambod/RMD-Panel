@@ -520,7 +520,11 @@ func (rt *salesBotRuntime) firstBuyPercentFor(userID int64, excludeOrderID strin
 		if o.TelegramUserID != userID || o.ID == excludeOrderID {
 			continue
 		}
-		if o.Status == "approved" && isPlanPurchaseKind(o.Kind) {
+		// Round 68: an approved panel buy consumed the
+		// first-buy discount it was quoted with; renewals
+		// must not re-take it forever.
+		if o.Status == "approved" &&
+			(isPlanPurchaseKind(o.Kind) || o.Kind == "panel") {
 			return 0
 		}
 		if o.FirstBuyReserved &&
@@ -1016,7 +1020,8 @@ func (rt *salesBotRuntime) afterOrderApproved(order *salesBotOrder) {
 	// Cashback is on the external (card-paid) share only, never on
 	// the wallet share, and never on a wallet/panel charge itself.
 	if shop.CardCashbackPercent > 0 && (order.PayMethod == "card" || order.PayMethod == "wallet_card") &&
-		order.Kind != "topup" && order.Kind != "panel_wallet" {
+		order.Kind != "topup" && order.Kind != "panel_wallet" &&
+		order.Kind != "panel" && order.Kind != "panel_trial" {
 		if external := orderExternalDue(order); external > 0 {
 			back := external * int64(shop.CardCashbackPercent) / 100
 			if back > 0 {

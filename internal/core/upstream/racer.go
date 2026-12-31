@@ -285,6 +285,13 @@ func (p *UpstreamPool) recordStat(addr string, latency time.Duration, success bo
 		}
 	} else {
 		stat.errors++
+		// Round 68: a dead upstream kept its seeded 12ms
+		// forever (errors never touched avgLatency) and the
+		// score penalty capped at 2x, so it launched first
+		// on every miss and taxed each one a hedge delay.
+		if latency > stat.avgLatency {
+			stat.avgLatency = (stat.avgLatency*7 + latency*3) / 10
+		}
 	}
 	stat.lastUpdated = time.Now()
 }
@@ -408,6 +415,24 @@ func suspectAnswer(resp *dns.Msg) bool {
 	if resp.Rcode != dns.RcodeSuccess {
 		return false
 	}
+	// Round 68: filtered NODATA -- NOERROR with no address
+	// for an A/AAAA question -- won the race and was cached.
+	if len(resp.Question) == 1 &&
+		(resp.Question[0].Qtype == dns.TypeA ||
+			resp.Question[0].Qtype == dns.TypeAAAA) {
+		hasAddr := false
+		for _, rr := range resp.Answer {
+			if _, ok := rr.(*dns.A); ok {
+				hasAddr = true
+			}
+			if _, ok := rr.(*dns.AAAA); ok {
+				hasAddr = true
+			}
+		}
+		if !hasAddr {
+			return true
+		}
+	}
 	for _, rr := range resp.Answer {
 		var ip net.IP
 		switch t := rr.(type) {
@@ -433,6 +458,10 @@ func suspectAnswer(resp *dns.Msg) bool {
 	return false
 }
 
+// SuspectAnswer is suspectAnswer for the DNS handler's cache
+// gate (round 68: a suspect fallback must never be cached).
+func SuspectAnswer(resp *dns.Msg) bool { return suspectAnswer(resp) }
+
 func (p *UpstreamPool) orderByLatency(upstreams []string) []string {
 	if len(upstreams) < 2 {
 		return upstreams
@@ -450,7 +479,7 @@ func (p *UpstreamPool) orderByLatency(upstreams []string) []string {
 			st.mu.Lock()
 			score = float64(st.avgLatency)
 			if total := st.hits + st.errors; total > 0 {
-				score *= 1 + float64(st.errors)/float64(total)
+				score *= 1 + 9*float64(st.errors)/float64(total)
 			}
 			st.mu.Unlock()
 		}
@@ -625,8 +654,9 @@ func (p *UpstreamPool) exchangeRacing(req *dns.Msg, upstreams []string, timeout 
 	defer hedgeTimer.Stop()
 
 	var (
-		lastErr  error
-		fallback *result
+		lastErr      error
+		fallback     *result
+		suspectVotes int
 	)
 collect:
 	for finished < len(upstreams) {
@@ -643,17 +673,29 @@ collect:
 				cancel()
 				return res.resp, res.duration, res.upstream, nil
 			}
-			if res.err == nil && suspectAnswer(res.resp) &&
-				fallback == nil {
-				held := res
-				fallback = &held
+			if res.err == nil && suspectAnswer(res.resp) {
+				suspectVotes++
+				if fallback == nil {
+					held := res
+					fallback = &held
+				}
+				// Round 68: two independent suspect votes
+				// are consensus; do not wait out a silent
+				// upstream's full timeout for every real
+				// NXDOMAIN / search-domain probe.
+				if suspectVotes >= 2 {
+					cancel()
+					return fallback.resp, fallback.duration,
+						fallback.upstream, nil
+				}
 			}
 			if res.err != nil {
 				lastErr = res.err
-			} else if fallback == nil && res.resp != nil {
-				held := res
-				fallback = &held
 			}
+			// Round 68: REFUSED/FORMERR/NOTIMP from upstream
+			// is not a fallback answer; passing it through
+			// made it indistinguishable from the node's own
+			// not-registered REFUSED. It becomes SERVFAIL.
 			// Everything in flight failed: do not wait out the
 			// hedge delay for the next upstream.
 			if finished >= launched && launched < len(upstreams) {
@@ -720,8 +762,9 @@ func (p *UpstreamPool) exchangeSequential(req *dns.Msg, upstreams []string, time
 			lastErr = err
 			continue
 		}
-		if fallback == nil && resp != nil {
-			fallback, fallbackRTT, fallbackAddr = resp, rtt, u
+		// Round 68: non-usable rcode is not a fallback (above).
+		if lastErr == nil {
+			lastErr = errors.New("upstream refused the query")
 		}
 	}
 	if fallback != nil {
