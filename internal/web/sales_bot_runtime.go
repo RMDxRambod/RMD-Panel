@@ -1966,15 +1966,6 @@ func (rt *salesBotRuntime) showProfiles(chatID int64, lang, mode string) {
 			prefix+profile)})
 	}
 	rows = append(rows, sbBackCancelRow(lang, "menu:main"))
-	backupRow := []map[string]any{
-		kbButton(admText(lang, "⚙️ تنظیمات", "⚙️ Settings"), "adm:settings"),
-	}
-	if rt.ws.salesScope == "" {
-		backupRow = []map[string]any{
-			kbButton(admText(lang, "💾 بکاپ", "💾 Backup"), "adm:backup"),
-			kbButton(admText(lang, "⚙️ تنظیمات", "⚙️ Settings"), "adm:settings"),
-		}
-	}
 	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
 }
 
@@ -4975,6 +4966,15 @@ func (rt *salesBotRuntime) showAdmin(chatID int64, lang string, userID int64) {
 		lines = append(lines, "", admText(lang, "⚠️ <b>خطاهای اخیر:</b>", "⚠️ <b>Recent errors:</b>"))
 		for _, e := range rt.state.RecentErrors {
 			lines = append(lines, "• "+sbEsc(e))
+		}
+	}
+	backupRow := []map[string]any{
+		kbButton(admText(lang, "⚙️ تنظیمات", "⚙️ Settings"), "adm:settings"),
+	}
+	if rt.ws.salesScope == "" {
+		backupRow = []map[string]any{
+			kbButton(admText(lang, "💾 بکاپ", "💾 Backup"), "adm:backup"),
+			kbButton(admText(lang, "⚙️ تنظیمات", "⚙️ Settings"), "adm:settings"),
 		}
 	}
 	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(
