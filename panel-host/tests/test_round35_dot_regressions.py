@@ -93,8 +93,8 @@ class GuideCertProofTest(unittest.TestCase):
 class RegisterMessageTest(unittest.TestCase):
     def test_register_success_names_wait_and_next_step(self):
         src = inspect.getsource(panel.handle_register_ip)
-        self.assertIn("۳۰ ثانیه", src)
-        self.assertIn("30 seconds", src)
+        self.assertIn("تا یک دقیقه صبر کن", src)
+        self.assertIn("Wait up to a minute", src)
         self.assertIn("DNS Changer", src)
 
 
