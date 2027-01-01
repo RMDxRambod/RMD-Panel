@@ -55,6 +55,14 @@ const (
 	// prefetchFraction is the share of an entry's lifetime, at the end, during
 	// which a lookup also starts a refresh: the last tenth.
 	prefetchFraction = 10
+
+	// refreshFailBackoff is how long a key whose background
+	// refresh just failed waits before the next attempt
+	// (round 85). Long enough that a hot name with a dead
+	// upstream costs one background exchange per window
+	// instead of one per client query; short enough that
+	// recovery is picked up inside the serve-stale window.
+	refreshFailBackoff = 5 * time.Second
 )
 
 // globalRefreshSem is the process-wide refresh budget shared by
@@ -259,6 +267,15 @@ func (c *Cache) startRefresh(q dns.Question, v Variant, key string, refresh Refr
 		c.flightMu.Unlock()
 		return false
 	}
+	// Round 85: failure backoff. The entry keeps serving
+	// (fresh or stale) meanwhile; only the background
+	// re-ask waits.
+	if until, failed := c.refreshFailUntil[key]; failed &&
+		time.Now().Before(until) {
+		c.flightMu.Unlock()
+		c.refreshDropped.Add(1)
+		return false
+	}
 	c.inflight[key] = struct{}{}
 	c.flightMu.Unlock()
 
@@ -299,6 +316,7 @@ func (c *Cache) runRefresh(q dns.Question, v Variant, key string, refresh Refres
 		// client their connection.
 		if r := recover(); r != nil {
 			c.refreshFailed.Add(1)
+			c.noteRefreshFailure(key)
 			log.Printf("[Cache] Background refresh for %s panicked: %v", q.Name, r)
 		}
 	}()
@@ -306,6 +324,7 @@ func (c *Cache) runRefresh(q dns.Question, v Variant, key string, refresh Refres
 	resp, err := refresh(q, v)
 	if err != nil || resp == nil {
 		c.refreshFailed.Add(1)
+		c.noteRefreshFailure(key)
 		return
 	}
 	// Round 75: never cache a suspect refresh answer
@@ -317,6 +336,7 @@ func (c *Cache) runRefresh(q dns.Question, v Variant, key string, refresh Refres
 	// keeps serving until its window closes.
 	if upstream.SuspectAnswer(resp) {
 		c.refreshFailed.Add(1)
+		c.noteRefreshFailure(key)
 		return
 	}
 	// A flush that landed between the query and this point must win: putting
@@ -329,6 +349,32 @@ func (c *Cache) runRefresh(q dns.Question, v Variant, key string, refresh Refres
 	// SERVFAIL refresh stores nothing and the stale entry goes on being served
 	// until its window closes — which is the resilience serve-stale exists for.
 	c.PutVariant(q, v, resp)
+	c.flightMu.Lock()
+	delete(c.refreshFailUntil, key)
+	c.flightMu.Unlock()
+}
+
+// noteRefreshFailure arms the per-key failure backoff
+// (round 85), pruning expired entries when the table grows
+// past the cache's own order of magnitude so a flood of
+// failing names cannot grow it without bound.
+func (c *Cache) noteRefreshFailure(key string) {
+	now := time.Now()
+	c.flightMu.Lock()
+	defer c.flightMu.Unlock()
+	if c.refreshFailUntil == nil {
+		c.refreshFailUntil = map[string]time.Time{}
+	}
+	if len(c.refreshFailUntil) >= 4096 {
+		for k, until := range c.refreshFailUntil {
+			if !now.Before(until) {
+				delete(c.refreshFailUntil, k)
+			}
+		}
+	}
+	if len(c.refreshFailUntil) < 8192 {
+		c.refreshFailUntil[key] = now.Add(refreshFailBackoff)
+	}
 }
 
 func (c *Cache) releaseFlight(key string) {

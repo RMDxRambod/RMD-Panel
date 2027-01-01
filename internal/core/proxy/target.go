@@ -224,6 +224,12 @@ type targetGuard struct {
 	// publicAddr returns the operator-configured relay address. On NAT'd clouds
 	// (AWS, GCP) that address is not on any interface, so localAddrs cannot see it.
 	publicAddr func() string
+	// publicAddrs is the multi-address form (round 85): a
+	// gateway answers on several public addresses at once
+	// (primary + secondary, one confirmed address per panel
+	// connection), and every one of them is "self" — dialling
+	// any of them loops the relay into its own listener.
+	publicAddrs func() []string
 }
 
 func newTargetGuard() *targetGuard {
@@ -244,6 +250,13 @@ func (g *targetGuard) isSelf(addr netip.Addr) bool {
 	if g.publicAddr != nil {
 		if pub, err := netip.ParseAddr(strings.TrimSpace(g.publicAddr())); err == nil && pub.Unmap() == addr {
 			return true
+		}
+	}
+	if g.publicAddrs != nil {
+		for _, raw := range g.publicAddrs() {
+			if pub, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && pub.Unmap() == addr {
+				return true
+			}
 		}
 	}
 	g.mu.Lock()

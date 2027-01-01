@@ -23557,7 +23557,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.35"
+PANEL_VERSION = "1.2.36"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -41889,6 +41889,18 @@ def active_theme_id(conn, reseller):
                 not allowed
                 or reseller["active_theme_id"] in allowed):
             return reseller["active_theme_id"]
+        if reseller["active_theme_id"]:
+            # Round 85: the reseller's OWN imported theme is
+            # not governed by the shared-theme allowlist (see
+            # handle_reseller_theme_action); without this the
+            # activation landed but never rendered.
+            own = conn.execute(
+                "SELECT 1 FROM sub_themes WHERE id=? AND "
+                "owner_type='reseller' AND reseller_id=?",
+                (reseller["active_theme_id"],
+                 reseller["id"])).fetchone()
+            if own:
+                return reseller["active_theme_id"]
         # No own choice: panel default applies only when the
         # admin allowlist (if any) permits it; otherwise the
         # first allowed theme is the reseller's default, so an
@@ -43173,11 +43185,12 @@ def handle_reseller_theme_action(app, req, conn, reseller, theme_id,
             req, reseller,
             "Your subscription theme is locked by the admin.")
     if action == "activate":
-        if not reseller_theme_allowed(reseller, theme_id):
-            return _reseller_user_error(
-                req, reseller,
-                "This theme is not in the allowed list set by "
-                "the admin.")
+        # Round 85 (Go round-84 parity): the theme row above
+        # is already verified as this reseller's OWN imported
+        # theme. The admin allowlist governs shared
+        # (built-in/admin) themes; an own theme missing from
+        # it had an Activate button that could only fail.
+        # sub_locked above still blocks activation entirely.
         _commit_idempotent(conn, lambda: conn.execute(
             "UPDATE resellers SET active_theme_id=? WHERE id=?",
             (theme_id, reseller["id"])))

@@ -114,9 +114,15 @@ type Cache struct {
 
 	// inflight is the single-flight set for background refreshes, keyed by cache
 	// key; refreshSem bounds how many run at once.
-	flightMu   sync.Mutex
-	inflight   map[string]struct{}
-	refreshSem chan struct{}
+	// refreshFailUntil is the per-key failure backoff (round
+	// 85): without it every lookup inside the prefetch/stale
+	// window of a name whose refresh keeps failing fired a
+	// fresh background exchange — single-flight coalesces
+	// only concurrent attempts, not sequential ones.
+	flightMu         sync.Mutex
+	inflight         map[string]struct{}
+	refreshFailUntil map[string]time.Time
+	refreshSem       chan struct{}
 
 	// generation is bumped by Flush and checked by runRefresh before it puts a
 	// refreshed answer back (v2.1.0 B-14 remediation): an in-flight refresh that
@@ -514,6 +520,12 @@ const responseUDPSize = 1232
 // the fetching exchange never reaches another client.
 func rebuildForRequest(resp, req *dns.Msg, authenticated bool) {
 	resp.Id = req.Id
+	// Round 85: stamp QR/opcode from the request. A stored
+	// message that arrived QR=0 was served back as a query,
+	// which every stub discards; the rebuilt message is a
+	// response to this request by construction.
+	resp.Response = true
+	resp.Opcode = req.Opcode
 	resp.Question = append([]dns.Question(nil), req.Question...)
 	resp.RecursionDesired = req.RecursionDesired
 	resp.CheckingDisabled = req.CheckingDisabled
@@ -735,6 +747,11 @@ func (c *Cache) Flush() {
 	// still loses, because its Put re-checks and drops. A refresh that started
 	// before the flush cannot resurrect a pre-flush answer.
 	c.generation.Add(1)
+	// A flush is the operator saying "ask again now": the
+	// failure backoff must not hold the next refresh back.
+	c.flightMu.Lock()
+	c.refreshFailUntil = nil
+	c.flightMu.Unlock()
 	for i := range c.shards {
 		c.shards[i].mu.Lock()
 		c.shards[i].entries = make(map[string]*cacheEntry)

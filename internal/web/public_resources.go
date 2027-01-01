@@ -1102,6 +1102,23 @@ func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []st
 		if in.PriceToman != nil {
 			in.Price = *in.PriceToman
 		}
+		// Round 85: the alias fields the views emit
+		// (duration_days/max_users/traffic_cap_gb) bind on
+		// POST/PUT too, not only PATCH. Dropping them
+		// silently minted a lifetime, unlimited-traffic DNS
+		// plan from a body that asked for 30 days / 50 GB.
+		if in.DurationDays != nil {
+			in.Days = *in.DurationDays
+		}
+		if in.MaxUsers != nil {
+			in.MaxClients = *in.MaxUsers
+		}
+		if in.TrafficCapGB != nil {
+			in.TrafficGB = *in.TrafficCapGB
+		}
+		if in.LabelFA == "" && in.TitleFA != "" {
+			in.LabelFA = in.TitleFA
+		}
 		plan := in.SalesPlan
 		bodyPlan = &plan
 	}

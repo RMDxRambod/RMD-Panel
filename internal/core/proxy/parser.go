@@ -271,7 +271,10 @@ func ExtractHTTPHost(data []byte) (string, error) {
 			return "", fmt.Errorf("%w: %q is padded with whitespace", ErrHostAmbiguous, name)
 		}
 		v := stripPort(string(bytes.TrimSpace(value)))
-		if found && v != host {
+		// Round 85: DNS names are case-insensitive, so two
+		// Host headers differing only in case name the same
+		// host, not a conflict.
+		if found && !strings.EqualFold(v, host) {
 			return "", fmt.Errorf("%w: %q and %q", ErrHostAmbiguous, host, v)
 		}
 		host, found = v, true
@@ -318,16 +321,45 @@ func ExtractXMPPHost(data []byte) (string, error) {
 		return "", fmt.Errorf("%w: stream header incomplete", ErrNoXMPPTo)
 	}
 	tag := rest[:end]
-	for _, quote := range []byte{'\'', '"'} {
-		marker := "to=" + string(quote)
-		if i := strings.Index(tag, marker); i >= 0 {
-			value := tag[i+len(marker):]
-			if j := strings.IndexByte(value, quote); j > 0 {
-				host := strings.ToLower(strings.TrimSpace(value[:j]))
-				if host != "" && !strings.ContainsAny(host, " /<>@") {
-					return host, nil
-				}
+	// Round 85: parse attributes properly. A substring
+	// search for "to='" also matched an attribute whose name
+	// merely ends in "to" (proto='...'), reading the wrong
+	// destination, and missed the valid XML shape with
+	// spaces around '=' (to = 'host'), dropping chat.
+	attrs := tag[len("<stream:stream"):]
+	for {
+		attrs = strings.TrimLeft(attrs, " \t\r\n")
+		if attrs == "" {
+			break
+		}
+		// Attribute name: up to whitespace, '=' or the tag end.
+		i := strings.IndexAny(attrs, " \t\r\n=/>")
+		if i <= 0 {
+			break
+		}
+		name := attrs[:i]
+		attrs = strings.TrimLeft(attrs[i:], " \t\r\n")
+		if !strings.HasPrefix(attrs, "=") {
+			break
+		}
+		attrs = strings.TrimLeft(attrs[1:], " \t\r\n")
+		if attrs == "" || (attrs[0] != '\'' && attrs[0] != '"') {
+			break
+		}
+		quote := attrs[0]
+		attrs = attrs[1:]
+		j := strings.IndexByte(attrs, quote)
+		if j < 0 {
+			break
+		}
+		value := attrs[:j]
+		attrs = attrs[j+1:]
+		if name == "to" {
+			host := strings.ToLower(strings.TrimSpace(value))
+			if host != "" && !strings.ContainsAny(host, " /<>@") {
+				return host, nil
 			}
+			return "", ErrNoXMPPTo
 		}
 	}
 	return "", ErrNoXMPPTo

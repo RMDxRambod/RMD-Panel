@@ -416,10 +416,52 @@ func extraTLSBindHosts(cfg *InstanceConfig) []string {
 }
 
 func (a *Agent) publicIPForSelf() string {
-	if a.multiPanel() {
-		return a.cfg.PublicIP
+	if ips := a.publicIPsForSelf(); len(ips) > 0 {
+		return ips[0]
 	}
-	return a.primary().publicIP()
+	return ""
+}
+
+// publicIPsForSelf is every address this node answers on,
+// for the relay's self guard (round 85): the configured
+// primary and secondary public/bind addresses plus each
+// panel connection's confirmed address. The old single
+// value read only the top-level cfg.PublicIP on a
+// multi-panel gateway — a field panel confirmations never
+// update there (each connection carries a cloned config) —
+// and never knew the secondary address at all, so a target
+// resolving to either was relayed into this node's own
+// listener in a loop.
+func (a *Agent) publicIPsForSelf() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || seen[raw] {
+			return
+		}
+		seen[raw] = true
+		out = append(out, raw)
+	}
+	if a.cfg != nil {
+		add(a.cfg.PublicIP)
+		add(a.cfg.SecondaryPublicIP)
+		add(a.cfg.BindIP)
+		add(a.cfg.SecondaryBindIP)
+	}
+	for _, conn := range a.connections {
+		if conn == nil {
+			continue
+		}
+		add(conn.publicIP())
+		if conn.cfg != nil {
+			add(conn.cfg.PublicIP)
+			add(conn.cfg.SecondaryPublicIP)
+			add(conn.cfg.BindIP)
+			add(conn.cfg.SecondaryBindIP)
+		}
+	}
+	return out
 }
 
 // prepare sets up the shared servers and every panel connection
@@ -632,7 +674,7 @@ func (a *Agent) prepare() error {
 	}
 	a.proxyServer = proxy.NewServer(sniSettings, a.cfg.BindIP, a.cfg.Domain, nil)
 	a.proxyServer.SetRouter(a)
-	a.proxyServer.SetSelfAddrProvider(a.publicIPForSelf)
+	a.proxyServer.SetSelfAddrsProvider(a.publicIPsForSelf)
 
 	var errs []error
 	prepared := 0

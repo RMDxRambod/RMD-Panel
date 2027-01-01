@@ -946,10 +946,17 @@ func TestAnswersTheQuestion(t *testing.T) {
 	asked := dns.Question{Name: "auth.riotgames.com.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
 	req := question(asked)
 
+	// Round 85: a reply is a response (QR=1); fixtures that
+	// omit it now correctly fail correlation.
+	answer := func(qs ...dns.Question) *dns.Msg {
+		m := question(qs...)
+		m.Response = true
+		return m
+	}
 	echoed := func(mutate func(*dns.Question)) *dns.Msg {
 		q := asked
 		mutate(&q)
-		return question(q)
+		return answer(q)
 	}
 
 	cases := map[string]struct {
@@ -957,7 +964,8 @@ func TestAnswersTheQuestion(t *testing.T) {
 		resp *dns.Msg
 		want bool
 	}{
-		"the question echoed back": {req, question(asked), true},
+		"the question echoed back": {req, answer(asked), true},
+		"a query, not a response":  {req, question(asked), false},
 
 		// RFC 4343: names compare case-insensitively. A byte comparison would break an
 		// upstream that echoes the name in another case, and would defeat 0x20-encoding
@@ -975,15 +983,15 @@ func TestAnswersTheQuestion(t *testing.T) {
 		// A reply with no question cannot be correlated at all, and one with two
 		// questions is a message this resolver never sent: it forwards a single
 		// question, having already refused anything else at the front door.
-		"no question at all": {req, question(), false},
-		"a second question":  {req, question(asked, asked), false},
+		"no question at all": {req, answer(), false},
+		"a second question":  {req, answer(asked, asked), false},
 		"no reply":           {req, nil, false},
 
 		// Defensive. Every caller passes a single-question request, and these stay
 		// false so that a future one which does not cannot get a reply waved through.
-		"no request at all":     {nil, question(asked), false},
-		"nothing was asked":     {question(), question(asked), false},
-		"two things were asked": {question(asked, asked), question(asked), false},
+		"no request at all":     {nil, answer(asked), false},
+		"nothing was asked":     {question(), answer(asked), false},
+		"two things were asked": {question(asked, asked), answer(asked), false},
 	}
 
 	for name, tc := range cases {

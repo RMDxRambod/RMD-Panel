@@ -834,7 +834,14 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		if req.ProductID != "" {
 			// Panel coupon check (round 84): quote the panel
 			// product exactly as panel_buy charges it, PAYG
-			// floor included.
+			// floor included. Round 85: only where panel
+			// sales are actually on — a reseller bot (never
+			// sells panels) or sell_mode=dns must not quote
+			// the master panel catalogue.
+			if !ws.panelSellEnabled() {
+				fail("plan_unavailable")
+				return
+			}
 			product, ok := ws.panelProductByID(req.ProductID)
 			if !ok {
 				fail("plan_unavailable")

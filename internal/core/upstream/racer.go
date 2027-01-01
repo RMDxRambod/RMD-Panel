@@ -605,16 +605,42 @@ func rrAddress(rr dns.RR) (net.IP, bool) {
 // unspecified, loopback, private, link-local or CGNAT. A
 // public upstream has no business answering a public name
 // with one of these.
+//
+// Round 85: the non-routable IPv4 blocks join the list —
+// 198.18.0.0/15 above all, the benchmarking range that
+// fake-IP resolvers (Clash/sing-box) and some filtered
+// upstreams answer with. The relay's target guard already
+// refused to dial these ranges; the DNS path still let a
+// fast fake-IP answer win the race, enter the cache and
+// send the console to a blackhole. Documentation ranges
+// (192.0.2.0/24 and friends) stay out on purpose: they are
+// this codebase's own test-fixture "public" addresses and
+// no filter answers with them.
 func sinkholeAddr(ip net.IP) bool {
 	addr, ok := netip.AddrFromSlice(ip)
 	if !ok {
 		return false
 	}
 	addr = addr.Unmap()
-	return addr.IsUnspecified() || addr.IsLoopback() ||
+	if addr.IsUnspecified() || addr.IsLoopback() ||
 		addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
-		(addr.Is4() && addr.As4()[0] == 100 &&
-			addr.As4()[1]&0xc0 == 64)
+		addr.IsMulticast() {
+		return true
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		switch {
+		case b[0] == 100 && b[1]&0xc0 == 64: // CGNAT 100.64.0.0/10
+			return true
+		case b[0] == 198 && b[1]&0xfe == 18: // benchmarking/fake-IP 198.18.0.0/15
+			return true
+		case b[0] == 192 && b[1] == 0 && b[2] == 0: // IETF protocol assignments 192.0.0.0/24
+			return true
+		case b[0] >= 240: // reserved 240.0.0.0/4 + broadcast
+			return true
+		}
+	}
+	return false
 }
 
 // SuspectAnswer is suspectAnswer for the DNS handler's cache
@@ -726,6 +752,15 @@ func answersTheQuestion(req, resp *dns.Msg) bool {
 	// resolver only ever forwards a single-question query, so a reply carrying none
 	// or several is not one of ours to match.
 	if len(req.Question) != 1 || len(resp.Question) != 1 {
+		return false
+	}
+	// Round 85: QR and opcode are part of the correlation.
+	// miekg's client checks the transaction ID only, so a
+	// query-shaped packet (QR=0, or a NOTIFY/UPDATE frame)
+	// that guessed ID+port was accepted as the answer,
+	// served to the stub with QR=0 — which every stub
+	// discards — and cached for a full TTL.
+	if !resp.Response || resp.Opcode != req.Opcode {
 		return false
 	}
 	asked, answered := req.Question[0], resp.Question[0]
@@ -1435,9 +1470,47 @@ func (p *UpstreamPool) lookupIPUncached(ctx context.Context, host string) ([]net
 // following a CNAME-only answer to its target (bounded) the
 // way a stub resolver would: a CDN name that answers
 // CNAME-only to the first question must still resolve.
+// answerChain expands the CNAME chain an answer carries for
+// name: the set of owners reachable from name through served
+// CNAMEs (name itself included), and the final target in
+// chain order. Round 85: the relay's target lookups used to
+// collect address/SRV records of ANY owner in the answer, so
+// an upstream (or a spoofed reply that guessed ID+port)
+// could make the relay dial an unrelated address under the
+// game's SNI/Host. Only chain-owned records are the answer
+// to the question that was asked — the same bailiwick rule
+// the DNS handler applies for subscribers.
+func answerChain(resp *dns.Msg, name string) (map[string]bool, string) {
+	norm := func(s string) string {
+		return strings.TrimSuffix(strings.ToLower(s), ".")
+	}
+	chain := map[string]bool{norm(name): true}
+	final := norm(name)
+	for {
+		grew := false
+		for _, rr := range resp.Answer {
+			cn, ok := rr.(*dns.CNAME)
+			if !ok || !chain[norm(cn.Hdr.Name)] {
+				continue
+			}
+			target := norm(cn.Target)
+			if target == "" || chain[target] {
+				continue
+			}
+			chain[target] = true
+			final = target
+			grew = true
+		}
+		if !grew {
+			return chain, final
+		}
+	}
+}
+
 func (p *UpstreamPool) lookupAddrs(ctx context.Context, host string, qtype uint16) ([]netip.Addr, time.Duration, error) {
 	name := host
 	var minTTL time.Duration
+	seen := map[string]bool{strings.ToLower(name): true}
 	for hop := 0; hop < 8; hop++ {
 		msg := new(dns.Msg)
 		msg.SetQuestion(dns.Fqdn(name), qtype)
@@ -1454,9 +1527,14 @@ func (p *UpstreamPool) lookupAddrs(ctx context.Context, host string, qtype uint1
 			}
 			return nil, 0, fmt.Errorf("%s %s: %s", name, dns.Type(qtype), rcode)
 		}
+		chain, final := answerChain(resp, name)
 		var addrs []netip.Addr
-		next := ""
 		for _, rr := range resp.Answer {
+			owner := strings.TrimSuffix(
+				strings.ToLower(rr.Header().Name), ".")
+			if !chain[owner] {
+				continue // unrelated owner: not this answer
+			}
 			if ttl := time.Duration(rr.Header().Ttl) * time.Second; ttl > 0 &&
 				(minTTL == 0 || ttl < minTTL) {
 				minTTL = ttl
@@ -1470,19 +1548,16 @@ func (p *UpstreamPool) lookupAddrs(ctx context.Context, host string, qtype uint1
 				if a, ok := netip.AddrFromSlice(t.AAAA); ok {
 					addrs = append(addrs, a.Unmap())
 				}
-			case *dns.CNAME:
-				if strings.EqualFold(strings.TrimSuffix(t.Hdr.Name, "."), name) {
-					next = strings.TrimSuffix(t.Target, ".")
-				}
 			}
 		}
 		if len(addrs) > 0 {
 			return addrs, minTTL, nil
 		}
-		if next == "" || strings.EqualFold(next, name) {
+		if final == strings.ToLower(name) || seen[final] {
 			return nil, 0, nil // NODATA for this family
 		}
-		name = next
+		seen[final] = true
+		name = final
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
@@ -1507,8 +1582,17 @@ func (p *UpstreamPool) LookupSRV(ctx context.Context, service, proto, host strin
 	if resp == nil || resp.Rcode != dns.RcodeSuccess {
 		return nil, fmt.Errorf("upstream: SRV %s failed", name)
 	}
+	// Round 85: only SRV records owned by the queried name
+	// or its in-answer CNAME chain are this service's
+	// endpoints (see answerChain).
+	chain, _ := answerChain(resp, name)
 	var out []*net.SRV
 	for _, rr := range resp.Answer {
+		owner := strings.TrimSuffix(
+			strings.ToLower(rr.Header().Name), ".")
+		if !chain[owner] {
+			continue
+		}
 		if srv, ok := rr.(*dns.SRV); ok {
 			out = append(out, &net.SRV{Target: srv.Target, Port: srv.Port, Priority: srv.Priority, Weight: srv.Weight})
 		}
@@ -1519,7 +1603,7 @@ func (p *UpstreamPool) LookupSRV(ctx context.Context, service, proto, host strin
 		}
 		return int(b.Weight) - int(a.Weight)
 	})
-	return out, ctx.Err()
+	return out, nil
 }
 
 // LookupCNAMEChain returns the CNAME targets host chains

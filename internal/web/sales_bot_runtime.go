@@ -2312,9 +2312,16 @@ func (rt *salesBotRuntime) handleMessage(msg *tgMessage) {
 			if len(fields) > 2 {
 				holder = strings.Join(fields[2:], " ")
 			}
+			prevCard, prevHolder := rt.bot.CardNumber, rt.bot.CardHolder
 			rt.bot.CardNumber = sbGroupedCard(fields[1])
 			rt.bot.CardHolder = holder
-			rt.saveBot()
+			if err := rt.saveBot(); err != nil {
+				rt.bot.CardNumber, rt.bot.CardHolder = prevCard, prevHolder
+				rt.admShowSettings(chatID, lang, admText(lang,
+					"⚠️ ذخیرهٔ کارت انجام نشد؛ کارت قبلی ماند. دوباره تلاش کنید.",
+					"⚠️ The card could not be saved; the old card stands. Please try again."))
+				return
+			}
 			rt.admShowSettings(chatID, lang, admText(lang,
 				"✅ کارت‌به‌کارت به‌روز شد.", "✅ Card-to-card updated."))
 		}
@@ -4890,11 +4897,15 @@ func (rt *salesBotRuntime) registerManagerChat(chatID int64, username string) bo
 	if chatID == 0 {
 		return false
 	}
+	prevID, prevUsername := rt.bot.AdminID, rt.bot.ManagerUsername
 	rt.bot.AdminID = strconv.FormatInt(chatID, 10)
 	if username != "" {
 		rt.bot.ManagerUsername = "@" + strings.TrimPrefix(username, "@")
 	}
-	rt.saveBot()
+	if err := rt.saveBot(); err != nil {
+		rt.bot.AdminID, rt.bot.ManagerUsername = prevID, prevUsername
+		return false
+	}
 	return true
 }
 
@@ -5831,6 +5842,11 @@ func (rt *salesBotRuntime) handleAdminInput(chatID int64, lang string, u *salesB
 		keep := u.Session
 		rt.admStartInput(chatID, lang, u, kind, target, title, guide, back)
 		u.Session.AdminMsgID = keep.AdminMsgID
+		// Round 85: keep the accumulated multi-step input.
+		// Dropping AdminText here meant one invalid answer
+		// mid-flow (coupon, panel product, …) wiped every
+		// earlier step and the flow could never complete.
+		u.Session.AdminText = keep.AdminText
 		rt.saveState()
 	}
 	switch kind {
@@ -5885,10 +5901,17 @@ func (rt *salesBotRuntime) handleAdminInput(chatID int64, lang string, u *salesB
 					"⚠️ Send the card holder name."))
 			return
 		}
+		prevCard, prevHolder := rt.bot.CardNumber, rt.bot.CardHolder
 		rt.bot.CardNumber = target
 		rt.bot.CardHolder = body
-		rt.saveBot()
 		u.clearSession()
+		if err := rt.saveBot(); err != nil {
+			rt.bot.CardNumber, rt.bot.CardHolder = prevCard, prevHolder
+			rt.admShowSettings(chatID, lang, admText(lang,
+				"⚠️ ذخیرهٔ کارت انجام نشد؛ کارت قبلی ماند. دوباره تلاش کنید.",
+				"⚠️ The card could not be saved; the old card stands. Please try again."))
+			return
+		}
 		rt.admShowSettings(chatID, lang, admText(lang,
 			"✅ کارت‌به‌کارت به‌روز شد.", "✅ Card-to-card updated."))
 	case "price":
@@ -5997,9 +6020,15 @@ func (rt *salesBotRuntime) setPriceValue(planID string, price int64, lang string
 		if rt.bot.Plans[i].ID != planID {
 			continue
 		}
+		prevPrice, prevUpdated := rt.bot.Plans[i].Price, rt.bot.PlansUpdatedAt
 		rt.bot.Plans[i].Price = price
 		rt.bot.PlansUpdatedAt = rt.now
-		rt.saveBot()
+		if err := rt.saveBot(); err != nil {
+			rt.bot.Plans[i].Price, rt.bot.PlansUpdatedAt = prevPrice, prevUpdated
+			return admText(lang,
+				"⚠️ ذخیرهٔ قیمت انجام نشد؛ قیمت قبلی ماند. دوباره تلاش کنید.",
+				"⚠️ The price could not be saved; the old price stands. Please try again.")
+		}
 		label := sbPlanLabel(rt.bot.Plans[i], lang)
 		return admText(lang,
 			fmt.Sprintf("✅ قیمت %s شد %s.", label, sbFormatPrice(price, lang)),
@@ -6019,7 +6048,14 @@ func (rt *salesBotRuntime) setContactValue(value, lang string) (string, bool) {
 			"⚠️ Invalid username; send it like @SupportName."), false
 	}
 	changed := !strings.EqualFold(contact, rt.contactUsername())
+	prevContact := rt.bot.RenewalContact
 	rt.bot.RenewalContact = contact
+	if err := rt.saveBot(); err != nil {
+		rt.bot.RenewalContact = prevContact
+		return admText(lang,
+			"⚠️ ذخیرهٔ تماس پشتیبانی انجام نشد؛ تماس قبلی ماند. دوباره تلاش کنید.",
+			"⚠️ The support contact could not be saved; the old contact stands. Please try again."), true
+	}
 	note := admText(lang, "✅ تماس پشتیبانی شد: "+contact,
 		"✅ Support contact is now "+contact)
 	if changed {
@@ -6028,7 +6064,6 @@ func (rt *salesBotRuntime) setContactValue(value, lang string) (string, bool) {
 			"\nمدیر تلگرام وصل‌شده تغییری نکرد؛ برای عوض‌کردن گیرنده از پنل «اتصال مدیر» را بزنید.",
 			"\nThe connected Telegram manager is unchanged; reconnect from the panel to change the recipient.")
 	}
-	rt.saveBot()
 	return note, true
 }
 
@@ -6091,11 +6126,18 @@ func (rt *salesBotRuntime) adminSetPrice(chatID int64, text, lang string) {
 			}
 			quota = v
 		}
+		prevPlan, prevUpdated := rt.bot.Plans[i], rt.bot.PlansUpdatedAt
 		rt.bot.Plans[i].Price = price
 		rt.bot.Plans[i].Days = days
 		rt.bot.Plans[i].TrafficGB = quota
 		rt.bot.PlansUpdatedAt = rt.now
-		rt.saveBot()
+		if err := rt.saveBot(); err != nil {
+			rt.bot.Plans[i], rt.bot.PlansUpdatedAt = prevPlan, prevUpdated
+			rt.admShowSettings(chatID, lang, admText(lang,
+				"⚠️ ذخیرهٔ پلن انجام نشد؛ مقادیر قبلی ماند. دوباره تلاش کنید.",
+				"⚠️ The plan could not be saved; the old values stand. Please try again."))
+			return
+		}
 		rt.admShowSettings(chatID, lang, admText(lang,
 			fmt.Sprintf("✅ قیمت %s شد %s.", sbPlanLabel(rt.bot.Plans[i], lang),
 				sbFormatPrice(price, lang)),
@@ -6129,7 +6171,11 @@ func (rt *salesBotRuntime) adminSetAlert(chatID int64, tg *tgUser, text, command
 		return
 	}
 	if id, err := strconv.ParseInt(value, 10, 64); err == nil && id != 0 {
-		rt.registerAlertChat(id)
+		if !rt.registerAlertChat(id) {
+			rt.admShowSettings(chatID, lang, admText(lang,
+				"⚠️ ثبت مدیر تلگرام ممکن نشد.", "⚠️ Could not register the Telegram manager."))
+			return
+		}
 		rt.admShowSettings(chatID, lang, admText(lang,
 			"✅ مدیر تلگرام تنظیم شد.", "✅ Telegram manager updated."))
 		return

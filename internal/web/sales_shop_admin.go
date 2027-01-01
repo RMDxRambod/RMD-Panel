@@ -12,6 +12,18 @@ import (
 // write-only here — screens show "set/not set", never the value, and
 // the message carrying a secret is deleted once stored.
 
+// admSaveFailed reports a state-save failure honestly (round
+// 85): the mutation was rolled back in memory by the caller,
+// so nothing changed and no success screen/notification may
+// follow. Leaving the mutation behind let it persist on a
+// later unrelated save — or vanish on restart after the admin
+// (and, for wallet adjustments, the buyer) saw success.
+func (rt *salesBotRuntime) admSaveFailed(chatID int64, lang, back string) {
+	rt.admResult(chatID, lang, admText(lang,
+		"⚠️ ذخیره انجام نشد؛ چیزی تغییر نکرد. دوباره تلاش کنید.",
+		"⚠️ The change could not be saved; nothing changed. Please try again."), back)
+}
+
 func (rt *salesBotRuntime) admShowShop(chatID int64, lang string) {
 	shop := rt.shop()
 	var walletTotal int64
@@ -271,6 +283,12 @@ func (rt *salesBotRuntime) admShowPanelProducts(chatID int64, lang string) {
 	rows = append(rows,
 		[]map[string]any{kbButton("Pay as you go", "adm:panelproduct:payg")},
 		[]map[string]any{kbButton(admText(lang, "دستی", "Manual"), "adm:panelproduct:manual")},
+		// Round 85: the monthly manual model (calendar months +
+		// price per user per month) is creatable here too, not
+		// only from the web panels / public API.
+		[]map[string]any{kbButton(admText(lang,
+			"دستی ماهانه (قیمت هر کاربر در ماه)", "Manual monthly (per user/month)"),
+			"adm:panelproduct:manual-monthly")},
 		rt.admBackRow(lang, "adm:shop"))
 	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
 }
@@ -288,9 +306,14 @@ func (rt *salesBotRuntime) shopAdminAction(chatID int64, lang string, u *salesBo
 	case strings.HasPrefix(data, "adm:ticketclose:"):
 		id, _ := strconv.ParseInt(strings.TrimPrefix(data, "adm:ticketclose:"), 10, 64)
 		if t, ok := rt.state.Tickets[strconv.FormatInt(id, 10)]; ok {
+			prevStatus, prevUpdated := t.Status, t.UpdatedAt
 			t.Status = "closed"
 			t.UpdatedAt = rt.now
-			rt.saveState()
+			if err := rt.saveState(); err != nil {
+				t.Status, t.UpdatedAt = prevStatus, prevUpdated
+				rt.admSaveFailed(chatID, lang, "adm:tickets")
+				return true
+			}
 			buyerLang := rt.langOf(t.TelegramUserID)
 			_ = rt.sendHTML(t.TelegramUserID, fmt.Sprintf(shopText(buyerLang,
 				"🎫 تیکت #%d بسته شد.", "🎫 Ticket #%d was closed."), id),
@@ -313,8 +336,13 @@ func (rt *salesBotRuntime) shopAdminAction(chatID int64, lang string, u *salesBo
 	case strings.HasPrefix(data, "adm:gwtoggle:"):
 		id := strings.TrimPrefix(data, "adm:gwtoggle:")
 		if cfg := rt.shop().Gateways[id]; cfg != nil {
+			prev := *cfg
 			setGatewayEnabled(cfg, !cfg.Enabled, rt.now)
-			rt.saveState()
+			if err := rt.saveState(); err != nil {
+				*cfg = prev
+				rt.admSaveFailed(chatID, lang, "adm:gw:"+id)
+				return true
+			}
 		}
 		rt.admShowGateway(chatID, lang, id)
 	case strings.HasPrefix(data, "adm:gwfield:"):
@@ -367,13 +395,24 @@ func (rt *salesBotRuntime) shopAdminAction(chatID int64, lang string, u *salesBo
 		code := strings.TrimPrefix(data, "adm:coupon:toggle:")
 		if c, ok := rt.state.Coupons[code]; ok {
 			c.Enabled = !c.Enabled
-			rt.saveState()
+			if err := rt.saveState(); err != nil {
+				c.Enabled = !c.Enabled
+				rt.admSaveFailed(chatID, lang, "adm:coupons")
+				return true
+			}
 		}
 		rt.admShowCoupons(chatID, lang)
 	case strings.HasPrefix(data, "adm:coupon:delete:"):
 		code := strings.TrimPrefix(data, "adm:coupon:delete:")
+		prev, existed := rt.state.Coupons[code]
 		delete(rt.state.Coupons, code)
-		rt.saveState()
+		if err := rt.saveState(); err != nil {
+			if existed {
+				rt.state.Coupons[code] = prev
+			}
+			rt.admSaveFailed(chatID, lang, "adm:coupons")
+			return true
+		}
 		rt.admShowCoupons(chatID, lang)
 	case data == "adm:commission":
 		if u == nil {
@@ -393,6 +432,17 @@ func (rt *salesBotRuntime) shopAdminAction(chatID int64, lang string, u *salesBo
 			return true
 		}
 		rt.admShowPanelProducts(chatID, lang)
+	case data == "adm:panelproduct:manual-monthly":
+		if u == nil || rt.ws.salesScope != "" {
+			rt.admShowShop(chatID, lang)
+			return true
+		}
+		rt.admStartInput(chatID, lang, u, "panel_offer_months", "manual-monthly",
+			admText(lang, "🖥 افزودن محصول دستی ماهانه", "🖥 Add monthly Manual product"),
+			admText(lang,
+				"مرحلهٔ ۱ از ۴ — مدت محصول را به ماه تقویمی بفرستید (بیشتر از صفر).",
+				"Step 1 of 4 — send the product term in calendar months (more than zero)."),
+			"adm:paneloffer")
 	case data == "adm:panelproduct:payg" || data == "adm:panelproduct:manual":
 		if u == nil || rt.ws.salesScope != "" {
 			rt.admShowShop(chatID, lang)
@@ -444,7 +494,11 @@ func (rt *salesBotRuntime) shopAdminAction(chatID int64, lang string, u *salesBo
 		rt.admShowPanelProducts(chatID, lang)
 	case data == "adm:wallettoggle":
 		rt.shop().WalletDisabled = !rt.shop().WalletDisabled
-		rt.saveState()
+		if err := rt.saveState(); err != nil {
+			rt.shop().WalletDisabled = !rt.shop().WalletDisabled
+			rt.admSaveFailed(chatID, lang, "adm:shop")
+			return true
+		}
 		rt.admShowShop(chatID, lang)
 	case data == "adm:walletadj":
 		if u == nil {
@@ -543,20 +597,34 @@ func (rt *salesBotRuntime) shopAdminInput(chatID int64, lang string, u *salesBot
 			value = strings.TrimRight(value, "/")
 		}
 		cfg := rt.shop().Gateways[parts[0]]
-		if cfg == nil {
+		created := cfg == nil
+		if created {
 			cfg = &salesGatewayConfig{}
 			rt.shop().Gateways[parts[0]] = cfg
 		}
 		if cfg.Fields == nil {
 			cfg.Fields = map[string]string{}
 		}
+		prevValue, hadValue := cfg.Fields[parts[1]]
 		cfg.Fields[parts[1]] = value
-		rt.saveState()
-		// The typed secret must not sit in the chat history.
+		saveErr := rt.saveState()
+		// The typed secret must not sit in the chat history,
+		// saved or not.
 		if rt.lastMsgID != 0 {
 			rt.deleteMessage(chatID, rt.lastMsgID)
 		}
 		u.clearSession()
+		if saveErr != nil {
+			if created {
+				delete(rt.shop().Gateways, parts[0])
+			} else if hadValue {
+				cfg.Fields[parts[1]] = prevValue
+			} else {
+				delete(cfg.Fields, parts[1])
+			}
+			rt.admSaveFailed(chatID, lang, "adm:gw:"+parts[0])
+			return true
+		}
 		rt.admShowGateway(chatID, lang, parts[0])
 	case "coupon_code":
 		code := normalizeCouponCode(body)
@@ -717,6 +785,70 @@ func (rt *salesBotRuntime) shopAdminInput(chatID int64, lang string, u *salesBot
 			TrafficCapGB: gb, Price: price}
 		u.clearSession()
 		rt.admSavePanelProduct(chatID, lang, product)
+	case "panel_offer_months":
+		months, ok := parseAmountOrZero(body)
+		if rt.ws.salesScope != "" || target != "manual-monthly" || !ok ||
+			months <= 0 || months > maxPanelDurationMonths {
+			retry(admText(lang, "🖥 افزودن محصول دستی ماهانه", "🖥 Add monthly Manual product"),
+				admText(lang, fmt.Sprintf("⚠️ عددی بین ۱ تا %d ماه بفرستید.", maxPanelDurationMonths),
+					fmt.Sprintf("⚠️ Send a number between 1 and %d months.", maxPanelDurationMonths)))
+			return true
+		}
+		next("panel_offer_monthly_users", "manual-monthly",
+			admText(lang, "🖥 افزودن محصول دستی ماهانه", "🖥 Add monthly Manual product"),
+			admText(lang, "مرحلهٔ ۲ از ۴ — حداکثر تعداد کاربر پنل را بفرستید (بیشتر از صفر؛ قیمت ماهانه به‌ازای هر کاربر حساب می‌شود).",
+				"Step 2 of 4 — send the panel user cap (more than zero; the monthly price is per user)."),
+			"adm:paneloffer", strconv.FormatInt(months, 10))
+	case "panel_offer_monthly_users":
+		users, ok := parseAmountOrZero(body)
+		months, merr := strconv.ParseInt(u.Session.AdminText, 10, 64)
+		if rt.ws.salesScope != "" || target != "manual-monthly" || !ok || merr != nil ||
+			months <= 0 || months > maxPanelDurationMonths ||
+			users <= 0 || users > maxPanelMaxUsers {
+			retry(admText(lang, "🖥 افزودن محصول دستی ماهانه", "🖥 Add monthly Manual product"),
+				admText(lang, fmt.Sprintf("⚠️ عددی بین ۱ تا %d بفرستید.", maxPanelMaxUsers),
+					fmt.Sprintf("⚠️ Send a number between 1 and %d.", maxPanelMaxUsers)))
+			return true
+		}
+		next("panel_offer_monthly_traffic", "manual-monthly",
+			admText(lang, "🖥 افزودن محصول دستی ماهانه", "🖥 Add monthly Manual product"),
+			admText(lang, "مرحلهٔ ۳ از ۴ — سقف حجم پنل را به گیگ بفرستید (۰ یعنی نامحدود).",
+				"Step 3 of 4 — send the panel traffic cap in GB (0 = unlimited)."),
+			"adm:paneloffer", u.Session.AdminText+"|"+strconv.FormatInt(users, 10))
+	case "panel_offer_monthly_traffic":
+		gb, ok := parseGBOrZero(body)
+		parts := strings.Split(u.Session.AdminText, "|")
+		if rt.ws.salesScope != "" || target != "manual-monthly" || !ok || len(parts) != 2 {
+			retry(admText(lang, "🖥 افزودن محصول دستی ماهانه", "🖥 Add monthly Manual product"),
+				admText(lang, "⚠️ سقف حجم را به گیگ بفرستید (۰ یعنی نامحدود).",
+					"⚠️ Send the traffic cap in GB (0 = unlimited)."))
+			return true
+		}
+		next("panel_offer_monthly_rate", "manual-monthly",
+			admText(lang, "🖥 افزودن محصول دستی ماهانه", "🖥 Add monthly Manual product"),
+			admText(lang, "مرحلهٔ ۴ از ۴ — قیمت هر کاربر در ماه را به تومان بفرستید.",
+				"Step 4 of 4 — send the price per user per month in Toman."),
+			"adm:paneloffer", u.Session.AdminText+"|"+strconv.FormatFloat(gb, 'f', -1, 64))
+	case "panel_offer_monthly_rate":
+		rate, ok := sbParseAmount(body)
+		parts := strings.Split(u.Session.AdminText, "|")
+		if rt.ws.salesScope != "" || target != "manual-monthly" || !ok || rate <= 0 || len(parts) != 3 {
+			retry(admText(lang, "🖥 افزودن محصول دستی ماهانه", "🖥 Add monthly Manual product"),
+				admText(lang, "⚠️ قیمت هر کاربر در ماه را به تومان بفرستید (بیشتر از صفر).",
+					"⚠️ Send the price per user per month in Toman (more than zero)."))
+			return true
+		}
+		months, _ := strconv.ParseInt(parts[0], 10, 64)
+		users, _ := strconv.ParseInt(parts[1], 10, 64)
+		gb, _ := strconv.ParseFloat(parts[2], 64)
+		// Price stays 0 here: validatePanelProducts derives and
+		// stores rate*users*months on save (and refuses an
+		// over-cap total), exactly like the web/API surfaces.
+		product := panelProduct{BillingMode: "manual", Enabled: true,
+			DurationMonths: int(months), MaxUsers: int(users),
+			TrafficCapGB: gb, PricePerUserMonth: rate}
+		u.clearSession()
+		rt.admSavePanelProduct(chatID, lang, product)
 	case "commission":
 		percent, ok := parseAmountOrZero(body)
 		if !ok || percent < 0 || percent > 100 {
@@ -724,8 +856,14 @@ func (rt *salesBotRuntime) shopAdminInput(chatID int64, lang string, u *salesBot
 				"⚠️ عددی بین ۰ تا ۱۰۰ بفرستید.", "⚠️ Send a number between 0 and 100."))
 			return true
 		}
+		prevPercent := rt.shop().ReferralPercent
 		rt.shop().ReferralPercent = int(percent)
-		rt.saveState()
+		if err := rt.saveState(); err != nil {
+			rt.shop().ReferralPercent = prevPercent
+			u.clearSession()
+			rt.admSaveFailed(chatID, lang, "adm:shop")
+			return true
+		}
 		u.clearSession()
 		rt.admShowShop(chatID, lang)
 	case "wallet_adj_user":
@@ -762,6 +900,13 @@ func (rt *salesBotRuntime) shopAdminInput(chatID int64, lang string, u *salesBot
 				"⚠️ مبلغ معتبر بفرستید.", "⚠️ Send a valid amount."))
 			return true
 		}
+		// Snapshot for save-failure rollback (round 85): the
+		// buyer must not be told their balance changed when
+		// the movement never persisted.
+		buyer := rt.walletUser(userID)
+		prevBalance := buyer.WalletBalance
+		prevTxns := append([]salesWalletTxn{}, rt.state.WalletTxns...)
+		prevEvents := len(rt.pendingPublicEvents)
 		balance, moved := rt.walletMove(userID, amount, "admin_adjust", "")
 		u.clearSession()
 		if !moved {
@@ -770,7 +915,13 @@ func (rt *salesBotRuntime) shopAdminInput(chatID int64, lang string, u *salesBot
 				"⚠️ The buyer's balance does not cover that debit; nothing changed."), "adm:shop")
 			return true
 		}
-		rt.saveState()
+		if err := rt.saveState(); err != nil {
+			buyer.WalletBalance = prevBalance
+			rt.state.WalletTxns = prevTxns
+			rt.pendingPublicEvents = rt.pendingPublicEvents[:prevEvents]
+			rt.admSaveFailed(chatID, lang, "adm:shop")
+			return true
+		}
 		buyerLang := rt.langOf(userID)
 		_ = rt.sendHTML(userID, fmt.Sprintf("%s\n\n%s: <b>%s</b>",
 			shopText(buyerLang, "👛 موجودی کیف پول شما به‌روز شد.", "👛 Your wallet balance was updated."),
@@ -787,13 +938,20 @@ func (rt *salesBotRuntime) shopAdminInput(chatID int64, lang string, u *salesBot
 			rt.admShowTickets(chatID, lang)
 			return true
 		}
+		prevTicket := *t
+		prevTicket.Messages = append([]salesTicketMsg{}, t.Messages...)
 		if err := appendTicketMessage(t, "admin", sbTruncateRunes(strings.TrimSpace(body), 2000), rt.now); err != nil {
 			u.clearSession()
 			rt.admResult(chatID, lang, checkoutErrText(lang, "ticket_message_limit"), "adm:tickets")
 			return true
 		}
 		t.Status = "answered"
-		rt.saveState()
+		if err := rt.saveState(); err != nil {
+			*t = prevTicket
+			u.clearSession()
+			rt.admSaveFailed(chatID, lang, "adm:tickets")
+			return true
+		}
 		rt.ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID})
 		u.clearSession()
 		buyerLang := rt.langOf(t.TelegramUserID)

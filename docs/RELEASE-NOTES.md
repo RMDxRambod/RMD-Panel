@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.36
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.36
+
+- **نود و DNS ساده**: پاسخ خراب یا جعلی دیگر جواب DNS حساب نمی‌شود و کش نمی‌شود؛ آی‌پی‌های fake و غیرقابل‌مسیریابی دیگر برندهٔ پاسخ نمی‌شوند و کنسول به مقصد مرده نمی‌رود؛ رله فقط آدرس‌هایی را dial می‌کند که واقعاً مال همان نام درخواستی‌اند؛ رفرش ناموفق کش دیگر با هر درخواست موج تازه به آپ‌استریم نمی‌سازد؛ چت XMPP و هاست تکراری با حروف بزرگ و کوچک درست خوانده می‌شوند؛ هویت کاربر از هدر فوروارد خراب دیگر به انتخاب خود کاربر درنمی‌آید و گارد خود رله همهٔ آدرس‌های خود نود را می‌شناسد تا حلقه نسازد.
+- **پنل هاست**: تخفیف محصول پنل Pay as you go دیگر پنل صفر یا زیر حداقل موجودی تحویل نمی‌دهد و کد تخفیف در آن حالت مصرف نمی‌شود؛ ادامهٔ پرداخت مینی‌اپ بعد از مهلت سفارش لینک تازه نمی‌سازد و سفارش‌های کهنه واقعاً منقضی می‌شوند؛ تم واردشدهٔ خود نماینده زیر لیست مجاز مدیر هم فعال و نمایش داده می‌شود.
+- **پنل سرور، ربات و مینی‌اپ**: ساخت محصول ماهانه داخل چت ادمین بات آمد؛ یک جواب نامعتبر وسط فلوهای چندمرحله‌ای ادمین دیگر مراحل قبلی را پاک نمی‌کند؛ خطای ذخیره در اکشن‌های ادمین فروشگاه دیگر موفقیت دروغین نمی‌دهد و همه‌چیز برمی‌گردد؛ فیلدهای پلن در API عمومی روی ساخت و جایگزینی هم اعمال می‌شوند و دیگر پلن مادام‌العمر نامحدود بی‌صدا ساخته نمی‌شود؛ بررسی کد تخفیف محصول پنل در مینی‌اپ وقتی فروش پنل خاموش است قیمت نمی‌دهد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید. خانهٔ دوم DNS همیشه خالی می‌ماند.
+
+v1.2.36: on the node, malformed or forged replies are no longer accepted or cached as DNS answers, fake-IP and other non-routable addresses no longer win the upstream race and send consoles to a blackhole, the relay only dials addresses that actually belong to the requested name, a failing cache refresh backs off instead of storming upstreams, XMPP chat targets and case-differing duplicate Host headers parse correctly, client identity can no longer be chosen through a malformed forwarded-for tail, and the relay self-guard knows every address of the node itself so it cannot loop into its own listener. On the host panel, discounts can no longer deliver a zero or below-minimum Pay-as-you-go panel and the coupon is not consumed in that case, mini-app continue-payment no longer mints a fresh link after the order lifetime and stale orders really expire, and a reseller's own imported theme activates and renders under a manager allowlist. On the server panel, monthly panel products can now be created inside the bot admin chat, one invalid answer no longer wipes earlier steps of multi-step admin flows, save failures in shop admin actions roll back instead of reporting false success, plan write aliases apply on public-API create and replace instead of silently making a lifetime unlimited plan, and mini-app panel coupon checks no longer quote prices while panel sales are off. The node install command is unchanged and the second DNS box always stays empty.
+
 # RMD PANEL v1.2.35
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

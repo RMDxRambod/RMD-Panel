@@ -529,6 +529,16 @@ func (s *Server) SetSelfAddrProvider(f func() string) {
 	s.guard.publicAddr = f
 }
 
+// SetSelfAddrsProvider is SetSelfAddrProvider for a gateway
+// that answers on several public addresses at once (round
+// 85): primary, secondary and each panel connection's
+// confirmed address are all self, and relaying to any of
+// them loops into this listener. Wire it before Start; the
+// provider is read per connection.
+func (s *Server) SetSelfAddrsProvider(f func() []string) {
+	s.guard.publicAddrs = f
+}
+
 // SetPublicDomainPolicy restricts anonymous public-mode relays to published
 // DNS proxy rules. A nil policy fails closed for anonymous connections.
 // Wire it before Start; the matcher behind the callback may update live.

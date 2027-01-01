@@ -282,6 +282,8 @@ _EN_MESSAGES = {
     "🧾 رسید جدید ثبت شد.": "🧾 New receipt submitted.",
     "این سفارش قابل ادامه پرداخت نیست.":
         "Payment for this order cannot be continued.",
+    "مهلت پرداخت این سفارش تمام شده و سفارش منقضی شد؛ دوباره خرید کنید.":
+        "This order's payment window has ended and it expired; please buy again.",
     "مبلغ پرداخت آنلاین این سفارش صفر است.":
         "The online amount for this order is zero.",
     "لینک پرداخت تازه ساخته شد؛ لینک قبلی دیگر معتبر نیست.":
@@ -1379,7 +1381,11 @@ class MiniApp:
                 o["status"] in ("pending", "awaiting_payment")
                 and dns_sales.split_base_method(
                     o["payment_method"]).startswith("gateway:")
-                and dns_sales.order_external_amount(o) > 0),
+                and dns_sales.order_external_amount(o) > 0
+                # Round 85: past the gateway-order lifetime
+                # the order expires; no dead continue button.
+                and int(o["created_at"] or 0) >
+                self.app.now() - dns_sales.GATEWAY_ORDER_TTL),
             "reject_reason": (dns_sales.REJECT_REASONS.get(
                 o["reject_reason"], ("", ""))[
                     1 if lang == "en" else 0]
@@ -1853,6 +1859,9 @@ class MiniApp:
         # Round 82: tie goes to first-buy, coupon not consumed.
         if first >= off and first > 0:
             off, used = first, dns_sales.FIRST_BUY_CODE
+        # Round 85: PAYG panel discount floor (bot parity).
+        off, used = dns_sales.cap_panel_discount(
+            conn, offer, base, off, used)
         return max(0, base - off), off, used
 
     def action(self, conn, req, user, name, body):
@@ -2340,6 +2349,21 @@ class MiniApp:
                     not base.startswith("gateway:"):
                 raise MiniAppError(
                     "این سفارش قابل ادامه پرداخت نیست.")
+            if int(order["created_at"] or 0) <= \
+                    self.app.now() - \
+                    dns_sales.GATEWAY_ORDER_TTL:
+                # Round 85: the order lifetime cap. Minting a
+                # fresh link past the TTL promised a product
+                # the expiry sweep was about to reject (the
+                # payment would land as wallet credit, the
+                # discount/stock already released). Expire it
+                # now, releasing reservations exactly once.
+                dns_sales.release_expired_discount_reservations(
+                    conn, now=self.app.now())
+                conn.commit()
+                raise MiniAppError(
+                    "مهلت پرداخت این سفارش تمام شده و سفارش "
+                    "منقضی شد؛ دوباره خرید کنید.")
             gateway_id = base.split(":", 1)[1]
             kind = order["kind"] if order["kind"] in (
                 "dns", "wallet", "panel_wallet") else "dns"

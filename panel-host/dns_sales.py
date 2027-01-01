@@ -3419,6 +3419,31 @@ def panel_min_balance(conn):
         master.payg_prices(conn)["min_charge"], 0, 10 ** 12)
 
 
+def cap_panel_discount(conn, offer, base, off, code):
+    """PAYG discount floor (round 85, Go round-84 parity).
+
+    A PAYG panel product's paid amount becomes its starting
+    wallet balance, so a coupon/campaign/first-buy discount
+    must never bring the due below the minimum starting
+    balance -- that delivered a panel born suspended (or at
+    zero) and still consumed the buyer's coupon. The discount
+    is capped at base-floor; at the floor itself no discount
+    applies and no coupon/first-buy slot is consumed (code
+    cleared). Manual (دستی) and DNS products keep the plain
+    discount: a 100% code may deliver them free."""
+    if offer is None or offer["kind"] != "reseller" or \
+            offer_billing_mode(offer) != "payg":
+        return off, code
+    base = int(base or 0)
+    floor = min(panel_min_balance(conn), base)
+    if floor <= 0 or base - int(off or 0) >= floor:
+        return off, code
+    off = base - floor
+    if off <= 0:
+        return 0, ""
+    return off, code
+
+
 def create_panel_with_min_balance(app, conn, telegram_user_id,
                                   telegram_username=""):
     """Create a PAYG panel, moving the minimum balance from the
@@ -5091,11 +5116,15 @@ def release_expired_discount_reservations(conn, now=None):
     UPDATE is the claim, so the discount use and the wallet
     share are each released exactly once. Caller commits.
     Returns how many orders expired.
-    """
+
+    Round 85: legacy/imported 'awaiting_payment' gateway
+    orders expire on the same lifetime; they used to hold
+    their reservations forever and mini-app continue-payment
+    kept minting fresh links for them past the TTL."""
     now = int(now or time.time())
     rows = conn.execute(
         "SELECT * FROM sales_orders WHERE "
-        "status='pending' AND "
+        "status IN ('pending','awaiting_payment') AND "
         "(payment_method LIKE 'gateway:%' OR "
         "payment_method LIKE 'split:gateway:%') AND "
         "created_at<=? ORDER BY created_at LIMIT 500",
@@ -5107,7 +5136,8 @@ def release_expired_discount_reservations(conn, now=None):
             "reject_reason='other',decided_by='expired',"
             "decided_at=?,updated_at=?,discount_reserved=0,"
             "wallet_reserved=0 "
-            "WHERE id=? AND status='pending'",
+            "WHERE id=? AND status IN "
+            "('pending','awaiting_payment')",
             (now, now, row["id"]))
         if cur.rowcount:
             if row["discount_code"] and int(
@@ -7624,7 +7654,7 @@ class DnsSalesBot:
         first = first_buy_off(conn, settings, user_id, base)
         if first >= best and first > 0:
             best, code = first, FIRST_BUY_CODE
-        return best, code
+        return cap_panel_discount(conn, offer, base, best, code)
 
     def show_payment_methods(self, conn, settings, token, chat_id,
                              lang, user_id, message_id=None):
@@ -12784,15 +12814,28 @@ class DnsSalesBot:
                 "کد تخفیف معتبر نیست." if lang == "fa"
                 else "Invalid discount code."))
             return True
-        off = discount_amount(discount, offer_price(conn, offer))
+        _base = offer_price(conn, offer)
+        off, _code = cap_panel_discount(
+            conn, offer, _base,
+            discount_amount(discount, _base), discount["code"])
         data = dict(data, discount_code=discount["code"],
                     discount_off=off)
         self.set_session(conn, user_id, "choosing_payment", data)
         conn.commit()
-        self.send(token, chat_id, esc(
-            "🏷 تخفیف %s اعمال شد." % fmt_price(off, lang)
-            if lang == "fa" else
-            "🏷 Discount of %s applied." % fmt_price(off, lang)))
+        if off > 0:
+            _msg = ("🏷 تخفیف %s اعمال شد." % fmt_price(off, lang)
+                    if lang == "fa" else
+                    "🏷 Discount of %s applied."
+                    % fmt_price(off, lang))
+        else:
+            # PAYG floor: the code is valid but cannot lower
+            # this product below its minimum starting balance;
+            # it is not consumed.
+            _msg = ("🏷 این کد روی این محصول تخفیفی نمی‌دهد و "
+                    "مصرف هم نمی‌شود." if lang == "fa" else
+                    "🏷 This code gives no discount on this "
+                    "product and is not consumed.")
+        self.send(token, chat_id, esc(_msg))
         self.show_payment_methods(conn, settings, token, chat_id,
                                   lang, user_id)
         return True

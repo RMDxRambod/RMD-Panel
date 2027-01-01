@@ -151,10 +151,16 @@ func ClientIP(r *http.Request) string {
 		// tail is attacker text.
 		parts := strings.Split(xff, ",")
 		for i := len(parts) - 1; i >= 0; i-- {
-			cand := strings.TrimSpace(parts[i])
-			ip := net.ParseIP(cand)
-			if ip == nil {
-				continue
+			cand, ok := parseForwardedEntry(parts[i])
+			if !ok {
+				// Round 85: an unparseable tail stops the
+				// walk. Skipping it kept walking left into
+				// attacker-prepended entries, so a proxy
+				// appending "unknown" or an ip:port handed
+				// the client identity to whatever the
+				// client chose. The X-Real-IP fallback
+				// below still applies, as before.
+				break
 			}
 			if isDeclaredProxy(cand) {
 				continue // our own proxy hop; keep walking left
@@ -162,10 +168,22 @@ func ClientIP(r *http.Request) string {
 			return CanonicalIP(cand)
 		}
 	}
-	if rip := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(rip) != nil && !isDeclaredProxy(rip) {
+	if rip, ok := parseForwardedEntry(r.Header.Get("X-Real-IP")); ok && !isDeclaredProxy(rip) {
 		return CanonicalIP(rip)
 	}
 	return peer
+}
+
+// parseForwardedEntry parses one X-Forwarded-For / X-Real-IP
+// entry: a bare IP only. An ip:port is not an address (the
+// standing decision in clientip_test.go), and anything else
+// is not an identity.
+func parseForwardedEntry(raw string) (string, bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" || net.ParseIP(v) == nil {
+		return "", false
+	}
+	return v, true
 }
 
 // IsTrustedHop is retained for compatibility with existing call sites; the
