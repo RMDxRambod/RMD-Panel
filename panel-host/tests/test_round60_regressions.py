@@ -91,7 +91,11 @@ class SourceGuardsTest(unittest.TestCase):
         sales_src = open(os.path.join(root, "dns_sales.py"),
                          encoding="utf-8").read()
         self.assertIn("reply_text='' WHERE id=?", app_src)
-        self.assertIn("reply_text='' WHERE id=?", sales_src)
+        # Round 78: sales rollback restores the exact previous ticket
+        # state (status/answered_at/answered_by/reply_text) instead of
+        # blanking reply_text, so an answered ticket keeps its earlier
+        # reply record when a follow-up send fails.
+        self.assertIn("reply_text=? WHERE id=?", sales_src)
         self.assertIn("sync_commit_first=not _idem_key", app_src)
 
 

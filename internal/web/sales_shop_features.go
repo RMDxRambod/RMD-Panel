@@ -308,33 +308,11 @@ func (rt *salesBotRuntime) isChannelMember(chat string, userID int64) (bool, str
 
 // testJoinChannel verifies the bot itself can see the channel (it
 // must be an admin there for membership checks to work). The detail
-// is bilingual and actionable for the web panel.
+// is bilingual and actionable for the web panel. Round 78: a thin
+// wrapper over the capped concurrent batch.
 func (rt *salesBotRuntime) testJoinChannel(ch salesJoinChannel) (bool, string) {
-	if strings.TrimSpace(rt.bot.Token) == "" {
-		return false, "توکن ربات تنظیم نشده است؛ اول ربات را وصل کنید. / Bot token is not set; connect the bot first."
-	}
-	if _, err := normalizeJoinChat(ch.Chat); err != nil {
-		return false, "شناسه کانال معتبر نیست: " + err.Error() +
-			" / Invalid channel reference: " + err.Error()
-	}
-	var me struct {
-		ID int64 `json:"id"`
-	}
-	if err := rt.ws.telegramCall(rt.ctx, rt.bot.Token, "getMe", map[string]any{}, &me); err != nil {
-		return false, "ارتباط با تلگرام برقرار نشد: " + err.Error() +
-			" / Telegram unreachable: " + err.Error()
-	}
-	res := rt.checkChannelMember(ch.Chat, me.ID)
-	if res.checkFailed {
-		return false, joinFailureText("fa", res.reason) + " (" + res.detail + ")"
-	}
-	if !res.member {
-		return false, "ربات عضو/ادمین این کانال نیست؛ ربات را در کانال ادمین کنید و دوباره تست بگیرید. / The bot is not a member/admin of this channel; make it an admin and test again. (status: " + res.status + ")"
-	}
-	if res.status != "administrator" && res.status != "creator" {
-		return false, "ربات در کانال عضو است ولی ادمین نیست؛ برای بررسی عضویت خریداران باید ادمین کانال باشد. / The bot is in the channel but not an admin; it must be an admin to check buyers' membership. (status: " + res.status + ")"
-	}
-	return true, "ربات ادمین کانال است و بررسی عضویت کار می‌کند. / Bot is a channel admin; membership checks work. (" + res.status + ")"
+	res := rt.testJoinChannelsBatch([]salesJoinChannel{ch})
+	return res[0].ok, res[0].detail
 }
 
 // joinBypassGrants remembers, server-side, that a buyer's membership

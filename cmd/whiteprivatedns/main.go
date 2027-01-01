@@ -211,12 +211,15 @@ func main() {
 		APIBind:       "127.0.0.1",
 	}
 
+	// Round 78: provider-independent upstream defaults only --
+	// 1.0.0.1 is Cloudflare like 1.1.1.1, and two suspect
+	// votes from one provider must not read as consensus.
 	dnsSettings := &database.DNSSettings{
 		Enabled:       true,
 		Port:          53,
 		DoTPort:       853,
 		DoHPort:       8443,
-		Upstreams:     []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53", "1.0.0.1:53"},
+		Upstreams:     []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"},
 		CacheSize:     20000,
 		CacheMinTTL:   60,
 		CacheMaxTTL:   86400,

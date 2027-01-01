@@ -259,6 +259,9 @@ class CurlLane77Test(unittest.TestCase):
         return tuple(paths)
 
     def test_user_agent_and_accept_forwarded(self):
+        # Round 78: forwarded ONLY to api.github.com; the
+        # asset-host curl lane stays identical to shell
+        # curl (see test_round78_regressions).
         fake = self._fake_curl(
             "with open(hdr, 'w') as fh:\n"
             "    fh.write('HTTP/1.1 200 OK\\r\\n"
@@ -275,7 +278,8 @@ class CurlLane77Test(unittest.TestCase):
                 mock.patch.object(panel, "_curl_temp_paths",
                                   lambda: paths):
             resp = panel._curl_update_open(
-                URL,
+                "https://api.github.com/repos/RMDxRambod/"
+                "RMD-Panel/releases/latest",
                 {"User-Agent": "RMD-PANEL",
                  "Accept": "application/octet-stream"},
                 time.monotonic() + 25, 65536,

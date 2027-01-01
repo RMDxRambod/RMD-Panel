@@ -381,26 +381,43 @@ func (h *Handler) InheritSRVDirectFrom(prev *Handler) {
 const cnameDirectPerIPCap = 64
 
 // learnCNAMEDirectTargets remembers the CNAME chain targets
-// of a forced-direct/downloads answer as direct for THIS
+// of a forced-direct/downloads answer -- or, round 78, of an
+// answer served under directOverride (a learned SRV/CNAME
+// target, or quota direct-only) -- as direct for THIS
 // client IP, for the served TTL capped at srvServedTTLMax
 // (the CNAME TTLs in resp are capped to match, exactly like
 // learnSRVDirectTargets caps SRV). Call on the exact message
 // about to be served, after bailiwick filtering/TTL clamping.
 //
 // Poisoning guards, mirroring the SRV learning: only a
-// qname whose own verdict is forced-direct/downloads
-// teaches; only chain hops reachable from the qname in the
-// served answer; only a target that proxies for THIS client
-// (a blocked target stays blocked, a direct one needs no
-// learning); keyed per client IP; per-IP and global caps.
+// qname whose own verdict is forced-direct/downloads, or
+// one already direct for this client under directOverride
+// (itself learned per-IP or quota-degraded, never a plain
+// direct name), teaches; only chain hops reachable from
+// the qname in the served answer; only a target that
+// proxies for THIS client (a blocked target stays blocked,
+// a direct one needs no learning); keyed per client IP;
+// per-IP and global caps.
 // An attacker's answer can at most send his own traffic
 // direct for <=120s.
-func (h *Handler) learnCNAMEDirectTargets(resp *dns.Msg, domain string, client *database.Client, clientIP string) {
+func (h *Handler) learnCNAMEDirectTargets(resp *dns.Msg, domain string, client *database.Client, clientIP string, directOverride bool) {
 	if resp == nil || clientIP == "" || h.matcher == nil {
 		return
 	}
 	_, qRule := h.matchForClient(domain, client)
-	if !matcher.IsForcedDirectRule(qRule) &&
+	// Round 78: the second hop. A name already direct for
+	// this client under directOverride (learned SRV/CNAME
+	// target, quota direct-only) served its real chain, but
+	// the chain's final target learned nothing -- the
+	// client's follow-up A for that target got the node IP
+	// and the unrelayable/quota-direct leg blackholed one
+	// hop later. The override is per-client-IP state the
+	// handler itself granted, so teaching from it carries
+	// the same guards below (chain-reachable hops only,
+	// proxied-for-this-client targets only, per-IP cap,
+	// TTL capped at srvServedTTLMax).
+	if !directOverride &&
+		!matcher.IsForcedDirectRule(qRule) &&
 		qRule != matcher.RuleDownloads {
 		return
 	}
@@ -1488,7 +1505,7 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 			if q.Qtype == dns.TypeSRV {
 				h.learnSRVDirectTargets(cachedResp, activeClient, clientIP)
 			}
-			h.learnCNAMEDirectTargets(cachedResp, domain, activeClient, clientIP)
+			h.learnCNAMEDirectTargets(cachedResp, domain, activeClient, clientIP, directOverride)
 			rule, act := "Cached", "CACHED"
 			if logAction != "" {
 				act = logAction + "_CACHED"
@@ -1574,7 +1591,7 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 		h.learnSRVDirectTargets(resp, activeClient, clientIP)
 	}
 	if resp != nil {
-		h.learnCNAMEDirectTargets(resp, domain, activeClient, clientIP)
+		h.learnCNAMEDirectTargets(resp, domain, activeClient, clientIP, directOverride)
 	}
 	normalizeUpstreamReply(resp, r)
 	if logAction == "" {

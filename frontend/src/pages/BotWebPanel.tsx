@@ -180,6 +180,50 @@ export default function BotWebPanel() {
         } else {
           void message.warning(L('No recipients were queued; nothing was sent.', 'هیچ گیرنده‌ای در صف قرار نگرفت؛ چیزی ارسال نشد.'))
         }
+      } else if (vars.action === 'broadcast_cancel') {
+        // Round 78: a partially-queued broadcast still delivers to
+        // the queued part; only the pending tail is cancelled.
+        // Report both counts, never a plain "Saved".
+        const queued = Number(r.result?.queued ?? 0)
+        const dropped = Number(r.result?.pending_dropped ?? 0)
+        if (queued > 0) {
+          void message.warning(
+            L(`Cancelled for ${dropped} pending recipients; ${queued} were already queued and will still receive it.`,
+              `${fmt(fa, queued)} نفر در صف بودند و پیام را می‌گیرند؛ ${fmt(fa, dropped)} نفر لغو شدند.`),
+          )
+        } else {
+          void message.success(
+            L(`Scheduled broadcast cancelled; ${dropped} pending recipients will not receive it.`,
+              `پیام زمان‌بندی‌شده لغو شد؛ ${fmt(fa, dropped)} نفر آن را نمی‌گیرند.`),
+          )
+        }
+      } else if (vars.action === 'ticket_reply' || vars.action === 'ticket_close' || vars.action === 'wallet_adjust') {
+        // Round 78: the state change saved, but the Telegram
+        // notice may not have landed — delivered is the truth.
+        if (r.result?.delivered === false) {
+          void message.warning(
+            vars.action === 'ticket_reply'
+              ? L('Reply saved, but the Telegram message to the buyer failed — they have not seen it yet.',
+                  'پاسخ ذخیره شد، ولی ارسال پیام تلگرام به خریدار ناموفق بود؛ هنوز آن را ندیده است.')
+              : vars.action === 'ticket_close'
+                ? L('Ticket closed, but the Telegram notice to the buyer failed.',
+                    'تیکت بسته شد، ولی اطلاع‌رسانی تلگرام به خریدار ناموفق بود.')
+                : L('Wallet adjusted, but the Telegram notice to the user failed.',
+                    'کیف پول تغییر کرد، ولی اطلاع‌رسانی تلگرام به کاربر ناموفق بود.'),
+          )
+        } else {
+          void message.success(L('Saved', 'ذخیره شد'))
+        }
+      } else if (vars.action === 'bulk_price') {
+        // Round 78: changed=0 is not a success — say so plainly.
+        const changed = Number(r.result?.changed ?? 0)
+        if (changed === 0) {
+          void message.warning(L('No plan changed.', 'هیچ پلن تغییر نکرد.'))
+        } else {
+          void message.success(
+            L(`Prices updated for ${changed} plans.`, `قیمت ${fmt(fa, changed)} پلن به‌روز شد.`),
+          )
+        }
       } else if (vars.action === 'order_decide') {
         // The backend answers ok:true even when the decision did
         // not land (a provisioning order cannot be rejected; a
@@ -1031,7 +1075,14 @@ function Broadcast({ ctx }: { ctx: Ctx }) {
               <div key={s.id} style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
                 <span style={{ flex: 1, overflowWrap: 'anywhere' }}>{s.text}</span>
                 <Tag>{audienceOptions.find((o) => o.value === s.audience)?.label ?? s.audience}</Tag>
-                <span>{s.sent_at ? `${L('Sent', 'ارسال شد')} · ${s.sent_count}` : date(ctx.fa, s.send_at)}</span>
+                {/* Round 78: sent/pending counts always visible —
+                    a partially-queued item (sent_count > 0, still
+                    pending) must not look untouched. */}
+                <span>
+                  {s.sent_at ? `${L('Sent', 'ارسال شد')} · ${date(ctx.fa, s.sent_at)}` : date(ctx.fa, s.send_at)}
+                  {` · ${L('sent', 'ارسال‌شده')} ${fmt(ctx.fa, Number(s.sent_count ?? 0))}`}
+                  {` · ${L('pending', 'در انتظار')} ${fmt(ctx.fa, Number(s.pending_ids?.length ?? s.dropped_count ?? 0))}`}
+                </span>
                 {!s.sent_at && (
                   <Button size="small" danger loading={ctx.busy} disabled={ctx.busy} onClick={() => ctx.doAct('broadcast_cancel', { id: s.id })}>
                     {L('Cancel', 'لغو')}

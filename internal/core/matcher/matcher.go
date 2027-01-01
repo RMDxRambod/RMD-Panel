@@ -733,6 +733,17 @@ func (m *Matcher) matchProfile(domain, profilePlan string, policies []string) (A
 	if isNATTraversalName(d) {
 		return ActionDirect, RuleRealtimeDirect
 	}
+	// Round 78: nat/ice/webrtc labels are forced-direct only
+	// where a proxy preset actually claims the name for this
+	// client (realtime.go). Outside a preset zone they are
+	// ordinary relayable hosts and keep their normal verdict
+	// instead of the forced-direct label and everything that
+	// rides it (AAAA sink, chain learning, relay veto).
+	if isWeakNATTraversalName(d) {
+		if _, proxied := m.proxied.lookup(d, f); proxied {
+			return ActionDirect, RuleRealtimeDirect
+		}
+	}
 	if directOK {
 		if _, exempt := m.downloadExempt.lookup(d, acceptAll); !exempt {
 			if name, ok := m.downloads.lookup(d, acceptAll); ok {

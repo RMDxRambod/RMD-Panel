@@ -276,18 +276,59 @@ var forcedDirectGroups = []forcedDirectGroup{
 // The match is deliberately label-exact (plus the numbered/hyphenated
 // shapes above) so ordinary names that merely contain the letters —
 // "stunning.example.com", "return.example.com" — are untouched.
+//
+// Round 78 splits the labels by how unambiguous they are. stun/turn
+// (and every "_"-prefixed SRV form) name a UDP service wherever they
+// appear, so they stay forced-direct in any zone: a publisher's STUN
+// host outside every preset chaining into a proxied zone still has to
+// teach its target direct. nat/ice/webrtc are ordinary words -- an
+// ice.* or webrtc.* HTTPS/WSS signalling or account host in an
+// unrelated zone is relayable traffic, and forcing it direct (with
+// the AAAA sink, CNAME-chain learning and relay-admission veto that
+// ride the forced-direct label) was a false positive. Those three
+// now count only inside a zone a proxy preset actually claims
+// (isWeakNATTraversalName, gated by the caller on the proxied
+// lookup): inside a wildcarded game zone the round-64 reasoning
+// still holds, outside it the name keeps its ordinary verdict.
 func isNATTraversalName(domain string) bool {
 	for _, label := range strings.Split(domain, ".") {
-		if isNATTraversalLabel(label) {
+		if isNATTraversalLabel(label, true) {
 			return true
 		}
 	}
 	return false
 }
 
-func isNATTraversalLabel(label string) bool {
+// isWeakNATTraversalName is the nat/ice/webrtc half of the guard:
+// real NAT-traversal naming inside a proxied preset zone, ordinary
+// words anywhere else. The caller must gate it on the name actually
+// proxying under a preset for this client.
+func isWeakNATTraversalName(domain string) bool {
+	for _, label := range strings.Split(domain, ".") {
+		if isNATTraversalLabel(label, false) {
+			return true
+		}
+	}
+	return false
+}
+
+// isNATTraversalLabel matches one label against the strong bases
+// (stun/turn, plus every SRV "_base" form) when strong is set, and
+// against the weak bases (nat/ice/webrtc in their plain, numbered
+// and hyphenated shapes) when it is not.
+func isNATTraversalLabel(label string, strong bool) bool {
 	for _, base := range []string{"stun", "turn", "nat", "ice", "webrtc"} {
-		if label == base || label == "_"+base {
+		// SRV forms are strong for every base: an owner like
+		// _webrtc._udp.… is a service-discovery name, not a
+		// web host that happens to carry the word.
+		if label == "_"+base {
+			return strong
+		}
+		weak := base == "nat" || base == "ice" || base == "webrtc"
+		if weak == strong {
+			continue
+		}
+		if label == base {
 			return true
 		}
 		if strings.HasPrefix(label, base+"-") || strings.HasSuffix(label, "-"+base) {

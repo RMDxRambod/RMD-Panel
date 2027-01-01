@@ -19,8 +19,15 @@ class Round76Test(unittest.TestCase):
         self.assertGreaterEqual(
             panel._UPDATE_CHECK_LEASE_SECONDS,
             panel._UPDATE_CHECK_DEADLINE_SECONDS + 60)
-        self.assertGreaterEqual(
-            panel._CURL_METADATA_STALL_SECONDS, 30.0)
+        # Round 78: 30s equalled the whole metadata slice
+        # (stall kill could never fire); cap is 12s and
+        # the per-leg budget is min(12, slice/2).
+        self.assertEqual(
+            panel._CURL_METADATA_STALL_SECONDS, 12.0)
+        self.assertEqual(panel._curl_stall_budgets(30.0)[0],
+                         12.0)
+        self.assertEqual(panel._curl_stall_budgets(16.0)[0],
+                         8.0)
 
     def test_transient_tokens_keep_lanes(self):
         for msg in ("DNS resolution busy",

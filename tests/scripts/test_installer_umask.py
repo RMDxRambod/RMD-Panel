@@ -69,6 +69,16 @@ def stub(command, args):
             return 0
         if args == ['is-active', '--quiet', 'whiteprivatedns']:
             return 3
+        # Round 78: report the unit failed so the installer's
+        # health loop (390s deadline) breaks on its first probe
+        # instead of spinning until the test timeout kills the
+        # whole run. The drop-in under test is written long
+        # before the health step. MainPID 0 = no process.
+        if args == ['is-failed', '--quiet', 'whiteprivatedns']:
+            return 0
+        if args == ['show', 'whiteprivatedns', '--property=MainPID', '--value']:
+            print('0')
+            return 0
         if args in (['restart', 'systemd-resolved'],
                     ['daemon-reload'], ['enable', 'whiteprivatedns'],
                     ['restart', 'whiteprivatedns'], ['stop', 'whiteprivatedns']):
@@ -145,9 +155,18 @@ def inside():
         if not path.exists():
             failures.append(f'{name}: {script} was not staged into the container')
             continue
-        result = subprocess.run(['bash', str(path)], cwd=path.parent, env=env,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, timeout=90)
+        try:
+            result = subprocess.run(['bash', str(path)], cwd=path.parent, env=env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, timeout=90)
+        except subprocess.TimeoutExpired as exc:
+            # Round 78: one hanging installer is a recorded
+            # failure for THAT installer, not a crash that hides
+            # the other two results.
+            out = exc.stdout.decode(errors='replace') if isinstance(exc.stdout, bytes) else (exc.stdout or '')
+            tail = '\n'.join(out.splitlines()[-12:])
+            failures.append(f'{name}: installer timed out after 90s\n{tail}')
+            continue
         # The installer may legitimately fail on a stubbed environment; the
         # defect under test is the file's mode, not the installer's exit status.
         # What matters is that the drop-in exists AND is readable by other.

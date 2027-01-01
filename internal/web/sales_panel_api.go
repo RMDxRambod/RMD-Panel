@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -692,7 +693,148 @@ func validateShopConfigForSave(in *salesShopConfig) error {
 		}
 	}
 	in.ExtraAdmins = admins
+	// Round 78: collection caps at host-panel parity
+	// (normalize_bot_config truncates there; here a save that
+	// exceeds them is refused with a clear error instead of
+	// storing an unbounded shop record every bot pass loads).
+	// Join channels 10, ticket departments 10 (name 40),
+	// education 30 (title 80, body 3000), custom texts 8000
+	// each; custom buttons have no host twin, capped at 20
+	// (label 80, url 500, text 3000).
+	if len(in.JoinChannels) > 10 {
+		return fmt.Errorf("too many join channels (max 10)")
+	}
+	for _, ch := range in.JoinChannels {
+		if utf8.RuneCountInString(ch.Chat) > 200 ||
+			utf8.RuneCountInString(ch.Title) > 80 ||
+			utf8.RuneCountInString(ch.Link) > 500 {
+			return fmt.Errorf("join channel fields too long")
+		}
+	}
+	if len(in.TicketDepartments) > 10 {
+		return fmt.Errorf("too many ticket departments (max 10)")
+	}
+	deps := in.TicketDepartments[:0]
+	seenDeps := map[string]bool{}
+	for _, d := range in.TicketDepartments {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+		if utf8.RuneCountInString(d) > 40 {
+			return fmt.Errorf("ticket department name too long (max 40)")
+		}
+		if !seenDeps[d] {
+			seenDeps[d] = true
+			deps = append(deps, d)
+		}
+	}
+	in.TicketDepartments = deps
+	if len(in.Education) > 30 {
+		return fmt.Errorf("too many education items (max 30)")
+	}
+	for _, item := range in.Education {
+		if utf8.RuneCountInString(item.Title) > 80 ||
+			utf8.RuneCountInString(item.Body) > 3000 {
+			return fmt.Errorf("education item too long (title max 80, body max 3000)")
+		}
+	}
+	if len(in.CustomButtons) > 20 {
+		return fmt.Errorf("too many custom buttons (max 20)")
+	}
+	for _, b := range in.CustomButtons {
+		if utf8.RuneCountInString(b.Label) > 80 ||
+			utf8.RuneCountInString(b.URL) > 500 ||
+			utf8.RuneCountInString(b.Text) > 3000 {
+			return fmt.Errorf("custom button fields too long (label max 80, url max 500, text max 3000)")
+		}
+	}
+	if len(in.Texts) > 128 {
+		return fmt.Errorf("too many custom texts (max 128)")
+	}
+	for k, v := range in.Texts {
+		if len(k) > 64 || utf8.RuneCountInString(v) > 8000 {
+			return fmt.Errorf("custom text %q too long (max 8000)", k)
+		}
+	}
 	return validateShopImages(*in)
+}
+
+// maxJoinLiveTestsPerSave bounds the live Telegram tests one
+// save_shop / backup_restore / join_test performs (round 78).
+// The tests run under salesBotMu, so an unbounded sequential
+// fan-out (2 calls x 15s timeout each) froze the whole bot;
+// the channel cap is 10 and the batch below runs concurrently
+// under one shared deadline, so the lock is held for seconds,
+// not minutes.
+const maxJoinLiveTestsPerSave = 10
+
+type joinTestResult struct {
+	chat   string
+	ok     bool
+	detail string
+}
+
+// testJoinChannelsBatch live-tests channels concurrently with a
+// single getMe and one shared 20s deadline.
+func (rt *salesBotRuntime) testJoinChannelsBatch(channels []salesJoinChannel) []joinTestResult {
+	results := make([]joinTestResult, len(channels))
+	if len(channels) == 0 {
+		return results
+	}
+	if strings.TrimSpace(rt.bot.Token) == "" {
+		for i, ch := range channels {
+			results[i] = joinTestResult{ch.Chat, false,
+				"توکن ربات تنظیم نشده است؛ اول ربات را وصل کنید. / Bot token is not set; connect the bot first."}
+		}
+		return results
+	}
+	ctx, cancel := context.WithTimeout(rt.ctx, 20*time.Second)
+	defer cancel()
+	oldCtx := rt.ctx
+	rt.ctx = ctx
+	defer func() { rt.ctx = oldCtx }()
+	var me struct {
+		ID int64 `json:"id"`
+	}
+	if err := rt.ws.telegramCall(ctx, rt.bot.Token, "getMe", map[string]any{}, &me); err != nil {
+		for i, ch := range channels {
+			results[i] = joinTestResult{ch.Chat, false,
+				"ارتباط با تلگرام برقرار نشد: " + err.Error() +
+					" / Telegram unreachable: " + err.Error()}
+		}
+		return results
+	}
+	var wg sync.WaitGroup
+	for i, ch := range channels {
+		wg.Add(1)
+		go func(i int, ch salesJoinChannel) {
+			defer wg.Done()
+			if _, err := normalizeJoinChat(ch.Chat); err != nil {
+				results[i] = joinTestResult{ch.Chat, false,
+					"شناسه کانال معتبر نیست: " + err.Error() +
+						" / Invalid channel reference: " + err.Error()}
+				return
+			}
+			res := rt.checkChannelMember(ch.Chat, me.ID)
+			switch {
+			case res.checkFailed:
+				results[i] = joinTestResult{ch.Chat, false,
+					joinFailureText("fa", res.reason) + " (" + res.detail + ")"}
+			case !res.member:
+				results[i] = joinTestResult{ch.Chat, false,
+					"ربات عضو/ادمین این کانال نیست؛ ربات را در کانال ادمین کنید و دوباره تست بگیرید. / The bot is not a member/admin of this channel; make it an admin and test again. (status: " + res.status + ")"}
+			case res.status != "administrator" && res.status != "creator":
+				results[i] = joinTestResult{ch.Chat, false,
+					"ربات در کانال عضو است ولی ادمین نیست؛ برای بررسی عضویت خریداران باید ادمین کانال باشد. / The bot is in the channel but not an admin; it must be an admin to check buyers' membership. (status: " + res.status + ")"}
+			default:
+				results[i] = joinTestResult{ch.Chat, true,
+					"ربات ادمین کانال است و بررسی عضویت کار می‌کند. / Bot is a channel admin; membership checks work. (" + res.status + ")"}
+			}
+		}(i, ch)
+	}
+	wg.Wait()
+	return results
 }
 
 // validateJoinChannelsForSave canonicalises join channels and
@@ -707,17 +849,34 @@ func validateJoinChannelsForSave(rt *salesBotRuntime, existing []salesJoinChanne
 			existingJoin[strings.ToLower(canonical)] = true
 		}
 	}
+	// Canonicalise + de-duplicate first (host parity), then
+	// live-test only the new ones, capped per save.
+	seen := map[string]bool{}
+	deduped := in.JoinChannels[:0]
+	var toTest []salesJoinChannel
 	for i := range in.JoinChannels {
 		canonical, err := normalizeJoinChat(in.JoinChannels[i].Chat)
 		if err != nil {
 			return fmt.Errorf("کانال اجباری «%s» معتبر نیست: %s — شناسه عددی کانال (مثل -1001234567890) یا یوزرنیم (@name) وارد کنید و ربات را ادمین کانال کنید.", in.JoinChannels[i].Chat, err.Error())
 		}
 		in.JoinChannels[i].Chat = canonical
-		if existingJoin[strings.ToLower(canonical)] {
+		key := strings.ToLower(canonical)
+		if seen[key] {
 			continue
 		}
-		if ok, detail := rt.testJoinChannel(in.JoinChannels[i]); !ok {
-			return fmt.Errorf("کانال اجباری «%s» ذخیره نشد: %s", canonical, detail)
+		seen[key] = true
+		deduped = append(deduped, in.JoinChannels[i])
+		if !existingJoin[key] {
+			toTest = append(toTest, in.JoinChannels[i])
+		}
+	}
+	in.JoinChannels = deduped
+	if len(toTest) > maxJoinLiveTestsPerSave {
+		return fmt.Errorf("در هر ذخیره حداکثر %d کانال اجباری تازه تست می‌شود؛ کانال‌ها را در چند مرحله اضافه کنید.", maxJoinLiveTestsPerSave)
+	}
+	for _, res := range rt.testJoinChannelsBatch(toTest) {
+		if !res.ok {
+			return fmt.Errorf("کانال اجباری «%s» ذخیره نشد: %s", res.chat, res.detail)
 		}
 	}
 	return nil
@@ -734,6 +893,22 @@ const (
 	maxBroadcastTextRunes  = 3000
 	maxPendingScheduled    = 100
 )
+
+// sendHTMLDirect sends NOW, bypassing the deferred send queue
+// (round 78). Panel actions run inside runSalesPass, where
+// sendHTML only queues and a flush failure is logged after the
+// response — so ticket_reply/close and wallet_adjust reported
+// success even when Telegram refused the notice. These three
+// send directly (one call, telegramCall's own timeout) and
+// report delivered honestly; the state change itself is already
+// saved and is not rolled back (host parity for close/wallet;
+// for a reply the saved message stays visible in the panel).
+func (rt *salesBotRuntime) sendHTMLDirect(chatID int64, text string, keyboard any) error {
+	queue := rt.sendQueue
+	rt.sendQueue = nil
+	defer func() { rt.sendQueue = queue }()
+	return rt.sendHTML(chatID, text, keyboard)
+}
 
 // salesPanelDo runs one panel action. Caller holds salesBotMu.
 func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (any, error) {
@@ -778,8 +953,13 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}
 		allowed, _ := ws.allowedPlans()
 		if ws.salesScope != "" {
+			// Round 78: nil = legacy unrestricted, [] = no plan
+			// may be saved; a vanished reseller record must not
+			// fall back to the master set (fail-open).
 			if r, err := ws.db.GetReseller(ws.salesScope); err == nil && r != nil {
 				allowed = r.AllowedPlans
+			} else {
+				allowed = []string{}
 			}
 		}
 		plans, err := service.ValidateSalesPlans(in.Plans, allowed)
@@ -909,8 +1089,22 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			if in.EnabledOnly && !bot.Plans[i].Enabled {
 				continue
 			}
-			bot.Plans[i].Price = bot.Plans[i].Price * int64(100+in.Percent) / 100
-			changed++
+			// Round 78: an enabled plan never drops to price 0
+			// (ValidateSalesPlans refuses enabled+free, and a
+			// zero-price plan is unsellable); floor is 1.
+			// changed counts only real price moves, so a
+			// no-op reports changed=0 honestly.
+			next := bot.Plans[i].Price * int64(100+in.Percent) / 100
+			if bot.Plans[i].Enabled && next < 1 {
+				next = 1
+			}
+			if next < 0 {
+				next = 0
+			}
+			if next != bot.Plans[i].Price {
+				bot.Plans[i].Price = next
+				changed++
+			}
 		}
 		bot.PlansUpdatedAt = rt.now
 		if err := ws.saveSalesBot(bot); err != nil {
@@ -1010,11 +1204,11 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			return nil, err
 		}
 		lang := rt.langOf(in.UserID)
-		_ = rt.sendHTML(in.UserID, fmt.Sprintf(shopText(lang,
+		delivered := rt.sendHTMLDirect(in.UserID, fmt.Sprintf(shopText(lang,
 			"👛 موجودی کیف پول شما توسط مدیریت تغییر کرد.\nموجودی تازه: <b>%s</b>",
 			"👛 Your wallet balance was adjusted by the admin.\nNew balance: <b>%s</b>"),
-			sbFormatPrice(balance, lang)), inlineKeyboard(sbMainRow(lang)))
-		return map[string]any{"balance": balance}, nil
+			sbFormatPrice(balance, lang)), inlineKeyboard(sbMainRow(lang))) == nil
+		return map[string]any{"balance": balance, "delivered": delivered}, nil
 
 	case "user_block":
 		var in struct {
@@ -1338,10 +1532,10 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}
 		ws.emitPublicEvent("ticket.replied", map[string]any{"id": t.ID, "telegram_user_id": t.TelegramUserID})
 		lang := rt.langOf(t.TelegramUserID)
-		_ = rt.sendHTML(t.TelegramUserID, fmt.Sprintf("🎫 <b>%s #%d</b>\n\n%s",
+		delivered := rt.sendHTMLDirect(t.TelegramUserID, fmt.Sprintf("🎫 <b>%s #%d</b>\n\n%s",
 			shopText(lang, "پاسخ پشتیبانی", "Support reply"), t.ID, sbEsc(strings.TrimSpace(in.Text))),
-			inlineKeyboard(sbMainRow(lang)))
-		return map[string]any{"answered": true}, nil
+			inlineKeyboard(sbMainRow(lang))) == nil
+		return map[string]any{"answered": true, "delivered": delivered}, nil
 
 	case "ticket_close":
 		var in struct {
@@ -1363,10 +1557,10 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			return nil, err
 		}
 		lang := rt.langOf(t.TelegramUserID)
-		_ = rt.sendHTML(t.TelegramUserID, fmt.Sprintf(shopText(lang,
+		delivered := rt.sendHTMLDirect(t.TelegramUserID, fmt.Sprintf(shopText(lang,
 			"🎫 تیکت #%d بسته شد.", "🎫 Ticket #%d was closed."), in.ID),
-			inlineKeyboard(sbMainRow(lang)))
-		return map[string]any{"closed": true}, nil
+			inlineKeyboard(sbMainRow(lang))) == nil
+		return map[string]any{"closed": true, "delivered": delivered}, nil
 
 	case "order_decide":
 		var in struct {
@@ -1566,10 +1760,23 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		return map[string]any{"pay_url": payURL, "note": note, "order_id": order.ID, "amount": order.Price}, nil
 
 	case "join_test":
+		// Round 78: capped, concurrent batch under one deadline
+		// (this runs under salesBotMu).
+		channels := shop.JoinChannels
+		truncated := false
+		if len(channels) > maxJoinLiveTestsPerSave {
+			channels = channels[:maxJoinLiveTestsPerSave]
+			truncated = true
+		}
 		results := []map[string]any{}
-		for _, ch := range shop.JoinChannels {
-			ok, detail := rt.testJoinChannel(ch)
-			results = append(results, map[string]any{"chat": ch.Chat, "ok": ok, "detail": detail})
+		for _, res := range rt.testJoinChannelsBatch(channels) {
+			results = append(results, map[string]any{"chat": res.chat, "ok": res.ok, "detail": res.detail})
+		}
+		if truncated {
+			results = append(results, map[string]any{
+				"chat": "…", "ok": false,
+				"detail": fmt.Sprintf("فقط %d کانال اول تست شد (سقف هر تست)؛ بقیه را بعد از کم‌کردن کانال‌ها تست کنید. / Only the first %d channels were tested (per-test cap).", maxJoinLiveTestsPerSave, maxJoinLiveTestsPerSave),
+			})
 		}
 		return map[string]any{"results": results}, nil
 

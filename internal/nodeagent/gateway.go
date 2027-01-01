@@ -607,7 +607,22 @@ type cnameChainLookup interface {
 }
 
 // chainProxied reports whether host or any CNAME hop it chains
-// through proxies for this client. failOpenOnLookupError is
+// through proxies for this client. veto is the host's OWN
+// verdict taking precedence (round 78): a forced-direct or
+// downloads-vetoed SNI/Host name never relays, even when a
+// chain hop proxies -- DNS served that name its real chain
+// address (filterBailiwick keeps it), so a connection
+// presenting it here is not one DNS steered to the node,
+// and admitting it let the downloads veto be walked around
+// through any CNAME into a proxied zone (bulk bytes on the
+// relay the veto exists to keep them off), and forced-direct
+// realtime names onto a TCP relay that cannot carry them.
+// The scenario the chain check exists for is untouched: a
+// PLAIN direct name (no forced/downloads verdict) chaining
+// into a proxied name still admits via the hop. A vetoed
+// host also severs on revalidation: fail-open covers lookup
+// errors, not a policy verdict on the name itself.
+// failOpenOnLookupError is
 // for REVALIDATION of an established relay only: the relay
 // was admitted when the chain resolved, access/quota/client
 // identity are re-checked separately by the sever sweep, and
@@ -618,7 +633,24 @@ type cnameChainLookup interface {
 // Initial admission stays fail-closed: a NEW connection whose
 // chain cannot be verified admits nothing, or any direct name
 // could relay during an upstream outage.
-func chainProxied(match func(string) bool, pool cnameChainLookup, host string, failOpenOnLookupError bool) bool {
+
+// relayAdmissionVeto is the round-78 own-verdict veto: the
+// presented SNI/Host name itself verdicts forced-direct or
+// downloads-vetoed for this client. A downloads name the
+// client may relay (enable_downloads lift) verdicts
+// ActionProxy in the matcher, so it never vetoes here.
+func relayAdmissionVeto(action matcher.Action, rule string) bool {
+	return action == matcher.ActionDirect &&
+		(matcher.IsForcedDirectRule(rule) ||
+			rule == matcher.RuleDownloads)
+}
+
+// chainProxied applies the veto, then the host/hop proxy check
+// described above.
+func chainProxied(match, veto func(string) bool, pool cnameChainLookup, host string, failOpenOnLookupError bool) bool {
+	if veto != nil && veto(host) {
+		return false
+	}
 	if match(host) {
 		return true
 	}
@@ -670,15 +702,24 @@ func (a *Agent) route(clientIP, hostname string, isTLS bool, listenPort int, con
 	// every hop still comes from this client's matcher, so a
 	// chain landing outside the client's plan admits nothing.
 	proxiedFor := func(c *database.Client, host string) bool {
-		match := func(name string) bool {
+		verdict := func(name string) (matcher.Action, string) {
 			if c != nil {
-				action, _ := routeMatcher.MatchForClientProfile(name, c.ProfilePlan, c.CustomPolicies)
-				return action == matcher.ActionProxy
+				return routeMatcher.MatchForClientProfile(name, c.ProfilePlan, c.CustomPolicies)
 			}
-			action, _ := routeMatcher.Match(name)
+			return routeMatcher.Match(name)
+		}
+		match := func(name string) bool {
+			action, _ := verdict(name)
 			return action == matcher.ActionProxy
 		}
-		return chainProxied(match, routePool, host, revalidate)
+		// Round 78: the presented name's own forced-direct /
+		// downloads verdict vetoes admission before the
+		// chain is consulted (see chainProxied).
+		veto := func(name string) bool {
+			action, rule := verdict(name)
+			return relayAdmissionVeto(action, rule)
+		}
+		return chainProxied(match, veto, routePool, host, revalidate)
 	}
 	return &proxy.Route{
 		TenantID: tenant.id,

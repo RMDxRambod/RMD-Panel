@@ -9518,16 +9518,22 @@ class DnsSalesBot:
                     fmt_price(earned)))
         elif section == "tickets":
             lines.append("🎫 تیکت‌های پشتیبانی")
+            # Round 78: answered tickets stay listed (open
+            # first) so they can be replied to again / closed.
             open_rows = conn.execute(
                 "SELECT * FROM sales_tickets WHERE scope=? AND "
-                "status='open' ORDER BY created_at DESC LIMIT 15",
+                "status IN ('open','answered') ORDER BY "
+                "CASE status WHEN 'open' THEN 0 ELSE 1 END,"
+                "created_at DESC LIMIT 15",
                 (self.scope,)).fetchall()
             if not open_rows:
                 lines.append("تیکت بازی نیست.")
             for t in open_rows:
-                lines.append("🎫 %s (%s): %s" % (
+                lines.append("🎫 %s (%s)%s: %s" % (
                     "@" + t["username"] if t["username"] else "—",
                     t["telegram_user_id"],
+                    " · پاسخ‌داده‌شده"
+                    if t["status"] == "answered" else "",
                     (t["text"] or "")[:120]))
                 rows.append([
                     btn("✉️ پاسخ " + str(t["telegram_user_id"]),
@@ -9604,16 +9610,23 @@ class DnsSalesBot:
                              "ds:adm:bcast:all")])
             rows.append([btn("🗓 پیام زمان‌بندی‌شده",
                              "ds:adm:schednew")])
+            # Round 78: every pending item up to the cap is
+            # listed (was LIMIT 10: the rest were invisible and
+            # uncancellable), each cancel button labelled so
+            # the right one can be picked among many.
             for row in conn.execute(
                     "SELECT * FROM sales_scheduled_broadcasts "
                     "WHERE scope=? AND sent_at IS NULL "
-                    "ORDER BY send_at LIMIT 10",
-                    (self.scope,)).fetchall():
+                    "ORDER BY send_at,id LIMIT ?",
+                    (self.scope, MAX_PENDING_SCHEDULED)).fetchall():
                 lines.append("🗓 %s · %s: %s" % (
                     fmt_jalali_ts(row["send_at"], lang), row["audience"],
                     row["text"][:80]))
-                rows.append([btn("🗑 لغو پیام زمان‌بندی‌شده",
-                                 "ds:adm:sched:%s:del" % row["id"])])
+                rows.append([btn(
+                    "🗑 لغو %s · %s" % (
+                        fmt_jalali_ts(row["send_at"], lang),
+                        row["text"][:24]),
+                    "ds:adm:sched:%s:del" % row["id"])])
         elif section == "stats":
             now = self.app.now()
             lines.append("📊 آمار ربات")
@@ -10534,16 +10547,24 @@ class DnsSalesBot:
             return
         if sub == "ticket" and len(parts) > 4 and \
                 parts[4] == "close":
+            # Round 78: answered tickets close too; the error
+            # names the real state.
             cur = conn.execute(
                 "UPDATE sales_tickets SET status='closed',"
                 "answered_at=?,answered_by=? WHERE id=? AND "
-                "scope=? AND status='open'",
+                "scope=? AND status IN ('open','answered')",
                 (self.app.now(), str(user_id),
                  parts[3], self.scope))
             if cur.rowcount == 0:
                 conn.rollback()
+                row = conn.execute(
+                    "SELECT status FROM sales_tickets "
+                    "WHERE id=? AND scope=?",
+                    (parts[3], self.scope)).fetchone()
                 done("tickets",
-                     "این تیکت قبلاً پاسخ داده یا بسته شده است.")
+                     "این تیکت قبلاً بسته شده است."
+                     if row and row[0] == "closed" else
+                     "تیکت پیدا نشد.")
                 return
             self._log(conn, user_id, "ticket_close", parts[3])
             done("tickets", "✔️ تیکت بسته شد.")
@@ -10578,11 +10599,14 @@ class DnsSalesBot:
             return
         if sub == "sched" and len(parts) > 3:
             if len(parts) > 4 and parts[4] == "del":
-                cancel_scheduled_broadcast(
+                # Round 78: honest result; log only a real cancel.
+                result = cancel_scheduled_broadcast(
                     conn, self.scope, parts[3], now=self.app.now())
-                self._log(conn, user_id, "broadcast_cancel",
-                          parts[3])
-                done("bcast", "🗑 پیام زمان‌بندی‌شده لغو شد.")
+                ok, message = broadcast_cancel_message(result)
+                if ok:
+                    self._log(conn, user_id, "broadcast_cancel",
+                              parts[3])
+                done("bcast", message)
             elif parts[3] in ("dns", "panel", "all"):
                 if parts[3] == "panel" and self.scope != MAIN:
                     done("bcast", "این گیرنده فقط در ربات اصلی "
@@ -11139,6 +11163,13 @@ class DnsSalesBot:
                 return finish("bcast",
                               "❌ متن پیام خالی است؛ چیزی "
                               "زمان‌بندی نشد.")
+            if pending_scheduled_count(conn, self.scope) >= \
+                    MAX_PENDING_SCHEDULED:
+                return finish(
+                    "bcast",
+                    "❌ سقف پیام‌های همگانی زمان‌بندی‌شده پر شده "
+                    "است (حداکثر %d پیام در انتظار)؛ اول یکی "
+                    "را لغو کنید." % MAX_PENDING_SCHEDULED)
             conn.execute(
                 "INSERT INTO sales_scheduled_broadcasts(id,scope,"
                 "audience,text,send_at,created_by,created_at) "
@@ -12863,23 +12894,40 @@ class DnsSalesBot:
         raw = message.get("text") or message.get("caption") or ""
         text = raw.strip() if isinstance(raw, str) else ""
         ticket_id = str(data.get("ticket_id") or "")
+        prev_ticket = None
         if ticket_id:
-            # Claim the open ticket first: a double-sent reply
-            # (or two admins) must not deliver twice. Reopened
-            # below if the send fails.
+            # Round 78: replying again to an answered ticket is
+            # allowed. Claim first, pinning the previous state:
+            # a double-sent reply (or two admins) must not
+            # deliver twice. Restored below if the send fails.
+            row = conn.execute(
+                "SELECT status,answered_at,answered_by,"
+                "reply_text FROM sales_tickets WHERE id=? AND "
+                "scope=? AND telegram_user_id=?",
+                (ticket_id, self.scope, str(target))).fetchone()
+            if row is None or row[0] == "closed":
+                self.send(token, chat_id, esc(
+                    "این تیکت قبلاً بسته شده است."
+                    if row else "تیکت پیدا نشد."))
+                return True
+            prev_ticket = (row[0], row[1], row[2] or "",
+                           row[3] or "")
             claim = conn.execute(
                 "UPDATE sales_tickets SET status='answered',"
                 "answered_at=?,answered_by=?,reply_text=? "
                 "WHERE id=? AND "
-                "scope=? AND telegram_user_id=? AND "
-                "status='open'",
+                "scope=? AND telegram_user_id=? AND status=? "
+                "AND COALESCE(answered_at,0)=COALESCE(?,0) "
+                "AND COALESCE(reply_text,'')=?",
                 (self.app.now(), str(user.get("id")),
                  text[:3000], ticket_id,
-                 self.scope, str(target)))
+                 self.scope, str(target), prev_ticket[0],
+                 prev_ticket[1], prev_ticket[3]))
             conn.commit()
             if claim.rowcount == 0:
                 self.send(token, chat_id, esc(
-                    "این تیکت قبلاً پاسخ داده شده است."))
+                    "همین حالا پاسخ دیگری برای این تیکت "
+                    "ثبت شد."))
                 return True
         target_row = conn.execute(
             "SELECT lang FROM sales_bot_users WHERE scope=? AND "
@@ -12925,13 +12973,15 @@ class DnsSalesBot:
                 conn.rollback()
             self.send(token, chat_id, esc("✅ پاسخ ارسال شد."))
         except RuntimeError:
-            if ticket_id:
+            if ticket_id and prev_ticket is not None:
                 conn.execute(
-                    "UPDATE sales_tickets SET status='open',"
-                    "answered_at=NULL,answered_by='',"
-                    "reply_text='' WHERE id=? "
+                    "UPDATE sales_tickets SET status=?,"
+                    "answered_at=?,answered_by=?,"
+                    "reply_text=? WHERE id=? "
                     "AND status='answered'",
-                    (ticket_id,))
+                    (prev_ticket[0], prev_ticket[1],
+                     prev_ticket[2], prev_ticket[3],
+                     ticket_id))
                 conn.commit()
             self.send(token, chat_id,
                       esc("ارسال پاسخ ناموفق بود."))
@@ -14211,10 +14261,58 @@ def _broadcast_budget_seconds(app):
         return 20.0
 
 
+# Round 78: pending scheduled broadcasts per scope are capped,
+# matching the server panel (maxPendingScheduled). Without it the
+# table (and every list rendering it) grew without bound, and a
+# message past the old LIMIT 10 was invisible and uncancellable.
+MAX_PENDING_SCHEDULED = 100
+
+
+def pending_scheduled_count(conn, scope):
+    row = conn.execute(
+        "SELECT COUNT(*) AS c FROM sales_scheduled_broadcasts "
+        "WHERE scope=? AND sent_at IS NULL", (scope,)).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
 def cancel_scheduled_broadcast(conn, scope, broadcast_id, now=None):
-    """Cancel unless a fresh claim is already sending it."""
+    """Cancel unless a fresh claim is already sending it.
+
+    Round 78: returns {"status": ..., "sent": n} instead of a
+    bare bool the callers ignored (they reported "cancelled"
+    even while a send was in flight). Statuses: cancelled
+    (nothing sent), partial (sent>0 already delivered, the rest
+    cancelled), sending (fresh claim, NOT cancelled),
+    already_sent, not_found.
+    """
     now = int(now or time.time())
     _ensure_broadcast_claims(conn)
+
+    def classify():
+        row = conn.execute(
+            "SELECT sent_at,sent_count FROM "
+            "sales_scheduled_broadcasts WHERE id=? AND scope=?",
+            (broadcast_id, scope)).fetchone()
+        if row is None:
+            return {"status": "not_found", "sent": 0}
+        claim = conn.execute(
+            "SELECT claimed_at,lease_until,partial_sent FROM "
+            "sales_broadcast_claims WHERE id=?",
+            (broadcast_id,)).fetchone()
+        sent = int(row[1] or 0)
+        if claim is not None:
+            sent = max(sent, int(claim[2] or 0))
+        if row[0] is not None:
+            return {"status": "already_sent", "sent": sent}
+        if claim is not None:
+            lease = int(claim[1] or 0) or int(claim[0] or 0) + 900
+            if lease > now:
+                return {"status": "sending", "sent": sent}
+        return {"status": "pending", "sent": sent}
+
+    state = classify()
+    if state["status"] != "pending":
+        return state
     cur = conn.execute(
         "DELETE FROM sales_scheduled_broadcasts WHERE id=? AND "
         "scope=? AND sent_at IS NULL AND NOT EXISTS (SELECT 1 FROM "
@@ -14222,11 +14320,39 @@ def cancel_scheduled_broadcast(conn, scope, broadcast_id, now=None):
         "sales_scheduled_broadcasts.id AND "
         "COALESCE(NULLIF(c.lease_until,0),c.claimed_at+900)>?)",
         (broadcast_id, scope, now))
-    if cur.rowcount:
-        conn.execute(
-            "DELETE FROM sales_broadcast_claims WHERE id=?",
-            (broadcast_id,))
-    return cur.rowcount > 0
+    if not cur.rowcount:
+        # Lost a race with the sender: report the real state.
+        state = classify()
+        if state["status"] == "pending":
+            state = {"status": "sending", "sent": state["sent"]}
+        return state
+    conn.execute(
+        "DELETE FROM sales_broadcast_claims WHERE id=?",
+        (broadcast_id,))
+    return {"status": "partial" if state["sent"] else "cancelled",
+            "sent": state["sent"]}
+
+
+def broadcast_cancel_message(result):
+    """(ok, fa message) for a cancel_scheduled_broadcast result."""
+    status = (result or {}).get("status")
+    sent = int((result or {}).get("sent") or 0)
+    if status == "cancelled":
+        return True, "🗑 پیام زمان‌بندی‌شده لغو شد."
+    if status == "partial":
+        return True, (
+            "🗑 پیام زمان‌بندی‌شده لغو شد؛ ولی تا حالا به %d نفر "
+            "ارسال شده بود و آن‌ها پیام را گرفته‌اند." % sent)
+    if status == "sending":
+        return False, (
+            "⏳ این پیام همین حالا در حال ارسال است و لغو نشد"
+            + ("؛ تا حالا به %d نفر رسیده است." % sent
+               if sent else "."))
+    if status == "already_sent":
+        return False, (
+            "این پیام قبلاً ارسال شده است (%d نفر) و قابل لغو "
+            "نیست." % sent)
+    return False, "پیام زمان‌بندی‌شده پیدا نشد؛ شاید قبلاً لغو شده است."
 
 
 def process_scheduled_broadcasts(app, conn, transport=None):
@@ -17552,7 +17678,8 @@ def _tickets_html(conn, lang, owner, base="", csrf="", status=""):
     items = ""
     for r in rows:
         actions = ""
-        if base and csrf and r["status"] == "open":
+        # Round 78: answered tickets keep reply/close actions.
+        if base and csrf and r["status"] in ("open", "answered"):
             actions = (
                 '<form method="post" action="%s">%s'
                 '<input type="hidden" name="section" '
@@ -18569,6 +18696,14 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                 return back("bcast",
                             err="متن پیام همگانی خالی است؛ "
                                 "چیزی زمان‌بندی نشد.")
+            if pending_scheduled_count(conn, scope) >= \
+                    MAX_PENDING_SCHEDULED:
+                return back(
+                    "bcast",
+                    err="سقف پیام‌های همگانی زمان‌بندی‌شده پر "
+                        "شده است (حداکثر %d پیام در انتظار)؛ "
+                        "اول یکی را لغو کنید."
+                        % MAX_PENDING_SCHEDULED)
             conn.execute(
                 "INSERT INTO sales_scheduled_broadcasts(id,"
                 "scope,audience,text,send_at,created_by,"
@@ -18581,13 +18716,18 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             conn.commit()
             return back("bcast", note="پیام زمان‌بندی شد.")
         if action.startswith("cancel:"):
-            cancel_scheduled_broadcast(
+            # Round 78: honest result; log only a real cancel.
+            result = cancel_scheduled_broadcast(
                 conn, scope, action.split(":", 1)[1],
                 now=app.now())
-            log_admin(conn, scope, actor, "broadcast_cancel",
-                      now=app.now())
+            ok, message = broadcast_cancel_message(result)
+            if ok:
+                log_admin(conn, scope, actor, "broadcast_cancel",
+                          now=app.now())
             conn.commit()
-            return back("bcast")
+            return back("bcast",
+                        note=message if ok else None,
+                        err=None if ok else message)
         sent = broadcast(app, conn, scope, audience, text,
                          transport=app.telegram_transport())
         log_admin(conn, scope, actor, "broadcast",
@@ -18620,15 +18760,20 @@ def _handle_sales_section_post(app, req, conn, scope, base,
         if row is None:
             return back("tickets", err="تیکت پیدا نشد.")
         if action == "close":
+            # Round 78: an answered ticket can be closed too;
+            # "already closed" is only said when it really is.
             cur = conn.execute(
                 "UPDATE sales_tickets SET status='closed',"
                 "answered_at=?,answered_by=? WHERE id=? AND scope=? AND "
-                "status='open'",
+                "status IN ('open','answered')",
                 (app.now(), actor, ticket_id, scope))
             if cur.rowcount == 0:
                 conn.rollback()
-                return back("tickets",
-                            err="این تیکت قبلاً بسته شده است.")
+                return back(
+                    "tickets",
+                    err="این تیکت قبلاً بسته شده است."
+                    if row["status"] == "closed" else
+                    "بستن تیکت انجام نشد؛ دوباره تلاش کنید.")
             log_admin(conn, scope, actor, "ticket_close",
                       ticket_id, now=app.now())
             conn.commit()
@@ -18638,17 +18783,29 @@ def _handle_sales_section_post(app, req, conn, scope, base,
             if not text or not settings.get("token"):
                 return back("tickets",
                             err="متن پاسخ یا توکن ربات نیست.")
+            if row["status"] == "closed":
+                return back("tickets",
+                            err="این تیکت قبلاً بسته شده است.")
+            # Round 78: replying again to an answered ticket is
+            # allowed. The claim pins the previous state, so two
+            # admins replying at once still cannot both deliver.
+            prev = (row["status"], row["answered_at"],
+                    row["answered_by"] or "",
+                    row["reply_text"] or "")
             claim = conn.execute(
                 "UPDATE sales_tickets SET status='answered',"
                 "answered_at=?,answered_by=?,reply_text=? "
-                "WHERE id=? AND scope=? AND "
-                "status='open'",
-                (app.now(), actor, text, ticket_id, scope))
+                "WHERE id=? AND scope=? AND status=? AND "
+                "COALESCE(answered_at,0)=COALESCE(?,0) AND "
+                "COALESCE(reply_text,'')=?",
+                (app.now(), actor, text, ticket_id, scope,
+                 prev[0], prev[1], prev[3]))
             conn.commit()
             if claim.rowcount == 0:
                 return back(
                     "tickets",
-                    err="این تیکت قبلاً پاسخ داده شده است.")
+                    err="همین حالا پاسخ دیگری برای این تیکت "
+                        "ثبت شد؛ صفحه را تازه کنید.")
             try:
                 bot.send(
                     settings["token"], row["telegram_user_id"],
@@ -18658,12 +18815,15 @@ def _handle_sales_section_post(app, req, conn, scope, base,
                     + "\n\n" + esc(text),
                     effect_id=effect_id_for(settings, "ticket"))
             except RuntimeError:
+                # Restore the exact previous state (an answered
+                # ticket keeps its earlier reply record).
                 conn.execute(
-                    "UPDATE sales_tickets SET status='open',"
-                    "answered_at=NULL,answered_by='',"
-                    "reply_text='' WHERE id=? "
+                    "UPDATE sales_tickets SET status=?,"
+                    "answered_at=?,answered_by=?,"
+                    "reply_text=? WHERE id=? "
                     "AND scope=? AND status='answered'",
-                    (ticket_id, scope))
+                    (prev[0], prev[1], prev[2], prev[3],
+                     ticket_id, scope))
                 conn.commit()
                 return back("tickets", err="ارسال پاسخ ناموفق بود.")
             log_admin(conn, scope, actor, "ticket_reply",
@@ -18758,18 +18918,30 @@ def _handle_sales_section_post(app, req, conn, scope, base,
 
     if section == "plans":
         percent = _fint(form, "bulk_percent", 0, -90, 500)
-        if percent:
-            sql = ("UPDATE sales_offers SET price=MAX(0, "
-                   "CAST(price*(100+?)/100 AS INTEGER)),updated_at=? "
-                   "WHERE owner=? AND kind='dns'")
-            params = [percent, app.now(), scope]
+        if "bulk_percent" in form:
+            # Round 78: an enabled plan never drops to price 0
+            # (floor 1); rowcount counts only real price moves,
+            # and changed=0 says so instead of fake success.
+            expr = ("CASE WHEN enabled=1 THEN MAX(1, "
+                    "CAST(price*(100+?)/100 AS INTEGER)) "
+                    "ELSE MAX(0, CAST(price*(100+?)/100 "
+                    "AS INTEGER)) END")
+            sql = ("UPDATE sales_offers SET price=" + expr +
+                   ",updated_at=? WHERE owner=? AND kind='dns'")
+            params = [percent, percent, app.now(), scope]
             if form.get("bulk_enabled_only"):
                 sql += " AND enabled=1"
+            sql += " AND price<>" + expr
+            params += [percent, percent]
             cur = conn.execute(sql, params)
-            log_admin(conn, scope, actor, "bulk_price",
-                      "%d%% x%d" % (percent, cur.rowcount),
-                      now=app.now())
+            if cur.rowcount:
+                log_admin(conn, scope, actor, "bulk_price",
+                          "%d%% x%d" % (percent, cur.rowcount),
+                          now=app.now())
             conn.commit()
+            if not cur.rowcount:
+                return back("plans",
+                            err="هیچ پلنی تغییر نکرد.")
             return back("plans", note="قیمت %d پلن به‌روز شد." %
                         cur.rowcount)
         update_bot_config(conn, scope, {
@@ -20599,9 +20771,19 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None,
                      master.csrf_field(csrf), inner,
                      L("🗓 زمان‌بندی", "🗓 Schedule"),
                      L("ارسال الان", "Send now")))
+        # Round 78: pending first, all of them up to the cap
+        # (was a mixed LIMIT 10: a pending message past the
+        # tenth row was invisible and uncancellable), then the
+        # most recent sent ones for history.
         scheduled = conn.execute(
             "SELECT * FROM sales_scheduled_broadcasts WHERE "
-            "scope=? ORDER BY send_at DESC LIMIT 10",
+            "scope=? AND sent_at IS NULL "
+            "ORDER BY send_at,id LIMIT ?",
+            (scope, MAX_PENDING_SCHEDULED)).fetchall()
+        scheduled += conn.execute(
+            "SELECT * FROM sales_scheduled_broadcasts WHERE "
+            "scope=? AND sent_at IS NOT NULL "
+            "ORDER BY send_at DESC LIMIT 10",
             (scope,)).fetchall()
         items = ""
         for row in scheduled:
@@ -20620,6 +20802,11 @@ def _render_sales_page(app, req, conn, scope, base, reseller=None,
                     esc(L("ارسال شد (%d)" % row["sent_count"],
                           "sent (%d)" % row["sent_count"])
                         if row["sent_at"] else
+                        L("در انتظار (تا حالا %d ارسال شده)"
+                          % row["sent_count"],
+                          "pending (%d sent so far)"
+                          % row["sent_count"])
+                        if row["sent_count"] else
                         L("در انتظار", "pending")),
                     ('<form method="post" action="%s">%s'
                      '<input type="hidden" name="section" '

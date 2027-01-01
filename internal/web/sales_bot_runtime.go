@@ -1594,6 +1594,18 @@ func (rt *salesBotRuntime) alertChatID() int64 {
 // inside the profiles this shop is allowed to sell.
 func (rt *salesBotRuntime) enabledPlans() []service.SalesPlan {
 	allowed, _ := rt.ws.allowedPlans()
+	// Round 78: a reseller scope sells only inside ITS allowed
+	// set (nil legacy = gaming, explicit [] = nothing), exactly
+	// like trialTerms. The master set alone let a reseller whose
+	// plans the admin cleared keep selling its own catalogue
+	// until provisioning refused after payment.
+	if rt.ws.salesScope != "" && rt.ws.db != nil {
+		if reseller, err := rt.ws.db.GetReseller(rt.ws.salesScope); err == nil && reseller != nil {
+			allowed = rt.ws.resellerAllowedPlans(reseller)
+		} else {
+			allowed = []string{}
+		}
+	}
 	var out []service.SalesPlan
 	for _, p := range rt.cfg.Plans {
 		// Legacy social/combined catalogue entries sell as gaming;
@@ -1605,16 +1617,14 @@ func (rt *salesBotRuntime) enabledPlans() []service.SalesPlan {
 		if !sbValidPlan(p) {
 			continue
 		}
-		if len(allowed) > 0 {
-			ok := false
-			for _, a := range allowed {
-				if a == p.ProfilePlan {
-					ok = true
-				}
+		ok := false
+		for _, a := range allowed {
+			if a == p.ProfilePlan {
+				ok = true
 			}
-			if !ok {
-				continue
-			}
+		}
+		if !ok {
+			continue
 		}
 		out = append(out, p)
 	}
@@ -2621,14 +2631,19 @@ func (rt *salesBotRuntime) trialTerms() (string, int, float64) {
 	allowed, _ := rt.ws.allowedPlans()
 	// Round 14: a reseller bot's trial profile is bounded by the
 	// reseller's allowed plans, exactly like a paid provision.
+	// Round 78: an explicit [] allowed set (or a vanished
+	// reseller) means NO trial profile — profile "" and the
+	// callers refuse — never a gaming fallback.
 	if rt.ws.salesScope != "" && rt.ws.db != nil {
 		if reseller, err := rt.ws.db.GetReseller(rt.ws.salesScope); err == nil && reseller != nil {
 			allowed = rt.ws.resellerAllowedPlans(reseller)
 		} else {
-			allowed = nil
+			allowed = []string{}
 		}
 	}
-	if len(allowed) > 0 {
+	if len(allowed) == 0 {
+		profile = ""
+	} else {
 		ok := false
 		for _, a := range allowed {
 			if a == profile {
@@ -2639,7 +2654,7 @@ func (rt *salesBotRuntime) trialTerms() (string, int, float64) {
 			profile = allowed[0]
 		}
 	}
-	if profile == "" {
+	if profile == "" && len(allowed) > 0 {
 		profile = matcher.PlanGaming
 	}
 	days := rt.cfg.TrialDays
@@ -2685,10 +2700,15 @@ func (rt *salesBotRuntime) showTrial(chatID int64, lang string, u *salesBotUser)
 			return
 		}
 	}
+	profile, days, quota := rt.trialTerms()
+	if profile == "" {
+		// Round 78: no allowed plan in this scope, no trial.
+		rt.presentHTML(chatID, sbTr(lang, "trial_disabled"), inlineKeyboard(sbMainRow(lang)))
+		return
+	}
 	u.SessionState = "trial_offer"
 	u.Session = salesBotSession{TrialNonce: sbRandomHex(12)}
 	rt.touchSession(u)
-	profile, days, quota := rt.trialTerms()
 	u.Session.TrialProfile, u.Session.TrialDays, u.Session.TrialQuotaGB = profile, days, quota
 	text := rt.introLine("trial_intro") + sbTr(lang, "trial_title") + "\n" + fmt.Sprintf(sbTr(lang, "trial_info"),
 		sbProfileIcon(profile)+" "+sbEsc(sbProfileLabel(profile, lang)), days, sbQuotaText(quota, lang))
@@ -4458,6 +4478,11 @@ func (rt *salesBotRuntime) finishTrial(chatID int64, lang string, tg *tgUser) {
 		}
 	}
 	profile, days, quota := rt.trialTerms()
+	if profile == "" {
+		// Round 78: allowed plans cleared in this scope.
+		rt.presentHTML(chatID, sbTr(lang, "trial_disabled"), inlineKeyboard(sbMainRow(lang)))
+		return
+	}
 	if rt.ws.clients == nil {
 		_ = rt.send(chatID, salesBotUnavailable, nil)
 		return

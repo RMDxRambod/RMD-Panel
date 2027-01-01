@@ -2281,6 +2281,13 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		resetAt    int64
 		ips        []string
 		hasIPs     bool
+		// snapshotIPs is AllowedIPs as read at heartbeat start
+		// (clientByID). Round 78: the write closure compares
+		// the fresh row against it -- a panel-side IP
+		// registration that landed mid-heartbeat must win
+		// over the node's older report, not be overwritten
+		// by it.
+		snapshotIPs []string
 	}
 	var reports []hbClientReport
 	reportSeen := map[string]bool{}
@@ -2321,7 +2328,8 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			}
 			reportSeen[cu.ID] = true
 			rep := hbClientReport{id: cu.ID, nodeID: node.ID,
-				usedBytes: cu.TrafficUsedBytes, resetAt: cu.TrafficResetAt}
+				usedBytes: cu.TrafficUsedBytes, resetAt: cu.TrafficResetAt,
+				snapshotIPs: append([]string(nil), client.AllowedIPs...)}
 			if ips, ok := reportedIPs[cu.ID]; ok && !stale {
 				dup := false
 				for _, ip := range ips {
@@ -2399,10 +2407,20 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 				needReload = true
 			}
 			if rep.hasIPs &&
-				strings.Join(rep.ips, ",") != strings.Join(fresh.AllowedIPs, ",") {
+				heartbeatReportedIPsApply(fresh.AllowedIPs, rep.snapshotIPs, rep.ips) {
 				fresh.AllowedIPs = append([]string(nil), rep.ips...)
 				changed = true
 				needReload = true
+			} else if rep.hasIPs &&
+				strings.Join(rep.ips, ",") != strings.Join(fresh.AllowedIPs, ",") &&
+				strings.Join(fresh.AllowedIPs, ",") != strings.Join(rep.snapshotIPs, ",") {
+				// Round 78: AllowedIPs changed on the panel
+				// while this heartbeat was in flight (a fresh
+				// IP registration). The panel change wins;
+				// the node's older report is dropped and the
+				// new binding rides the next config snapshot
+				// to the node instead of being lost here.
+				log.Printf("[Node] heartbeat IP report for client %s skipped: panel registration landed mid-heartbeat", fresh.ID)
 			}
 			return changed
 		})
@@ -2539,6 +2557,27 @@ func nodeHeartbeatIntervalFor(configChanged, directive bool) int {
 		return nodeHeartbeatFastPollSecond
 	}
 	return nodeHeartbeatIntervalSecond
+}
+
+// heartbeatReportedIPsApply decides whether a node's reported
+// AllowedIPs may overwrite the stored row (round 78). The
+// heartbeat reads the client rows once at its start
+// (snapshot) and writes usage/IPs later inside MutateClients
+// against the freshest row; without this check a panel-side
+// IP registration landing between the two was silently
+// overwritten by the node's older report -- the subscriber
+// registered, the panel said ok, and the binding vanished.
+// The report applies only when the fresh row still carries
+// exactly the snapshot the heartbeat started from (nothing
+// panel-side moved) and the report actually differs. Any
+// mid-heartbeat panel change wins; the node learns the new
+// binding from the next config snapshot and its following
+// report then agrees with the panel.
+func heartbeatReportedIPsApply(fresh, snapshot, reported []string) bool {
+	if strings.Join(fresh, ",") != strings.Join(snapshot, ",") {
+		return false
+	}
+	return strings.Join(reported, ",") != strings.Join(fresh, ",")
 }
 
 // --- reinstall --new-token: node-initiated credential rotation ----------

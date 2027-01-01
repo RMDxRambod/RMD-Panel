@@ -82,13 +82,19 @@ var salesPlanIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,40}$`)
 
 // ValidateSalesPlans checks a catalogue the panel or bot wants to save.
 // Gaming-only: a fresh social/combined profile_plan is rejected (stored
-// catalogues migrate to gaming on load instead). allowed, when
-// non-empty, is normalised the same way and restricts profile_plan.
+// catalogues migrate to gaming on load instead). Round 78: allowed
+// nil means unrestricted (legacy/master); a non-nil allowed list is
+// normalised the same way and restricts profile_plan — an explicit
+// [] (or a list with no known plan) allows NO plan, so saving any
+// catalogue entry is refused instead of silently unrestricted.
 func ValidateSalesPlans(plans []SalesPlan, allowed []string) ([]SalesPlan, error) {
 	if len(plans) > 100 {
 		return nil, fmt.Errorf("at most 100 sales plans")
 	}
-	allowed = matcher.NormalizePlans(allowed)
+	unrestricted := allowed == nil
+	if !unrestricted {
+		allowed = matcher.NormalizePlans(allowed)
+	}
 	out := make([]SalesPlan, 0, len(plans))
 	seen := map[string]bool{}
 	for i, p := range plans {
@@ -114,7 +120,7 @@ func ValidateSalesPlans(plans []SalesPlan, allowed []string) ([]SalesPlan, error
 		if p.ProfilePlan == "" {
 			return nil, fmt.Errorf("sales plan %q profile_plan must be gaming", p.ID)
 		}
-		if len(allowed) > 0 {
+		if !unrestricted {
 			ok := false
 			for _, a := range allowed {
 				if a == p.ProfilePlan {

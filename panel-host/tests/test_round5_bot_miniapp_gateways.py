@@ -424,8 +424,13 @@ class Round5Test(unittest.TestCase):
             "attempts,last_error) VALUES('b-claimed',?,1,'')",
             (self.clock[0],))
         conn.commit()
-        self.assertFalse(dns_sales.cancel_scheduled_broadcast(
-            conn, "main", "b-claimed", now=self.clock[0]))
+        # Round 78: cancel returns a status dict, not a bool —
+        # a fresh claim reports "sending" (not cancelled), which
+        # is what the old assertFalse meant.
+        self.assertEqual(
+            dns_sales.cancel_scheduled_broadcast(
+                conn, "main", "b-claimed", now=self.clock[0]),
+            {"status": "sending", "sent": 0})
         sent = dns_sales.process_scheduled_broadcasts(
             self.panel_app, conn, transport=self.transport)
         self.assertEqual(sent, 0)

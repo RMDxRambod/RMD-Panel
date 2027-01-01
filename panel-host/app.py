@@ -8872,10 +8872,18 @@ _RETENTION = (
 )
 
 
-def prune_retention(conn, now, batch=5000):
-    """Bounded retention deletes; returns {table: deleted}."""
+def prune_retention(conn, now, batch=500):
+    """Bounded retention deletes; returns {table: deleted}.
+
+    Round 78: 500-row batches (was one 5000-row delete per
+    table holding the single write lock through the whole
+    sweep), commit after every batch and a short sleep
+    between batches so foreground writers land in between.
+    At most 10 batches per table per run -- the same
+    5000-row ceiling per table as before."""
     _ensure_live_tables(conn)
     deleted = {}
+    batch = max(1, int(batch or 500))
     for table, where, age in _RETENTION:
         if not _table_exists(conn, table):
             continue
@@ -8884,32 +8892,43 @@ def prune_retention(conn, now, batch=5000):
         sql = ("DELETE FROM %s WHERE rowid IN "
                "(SELECT rowid FROM %s WHERE %s LIMIT ?)"
                % (table, table, where))
-        try:
-            cursor = conn.execute(sql, params + (batch,))
-        except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc).lower():
-                logger.exception(
-                    "retention prune failed for %s", table)
-                continue
-            # Stale snapshot: refresh the transaction and retry
-            # this table once instead of logging a failure.
-            conn.rollback()
-            time.sleep(0.2)
+        for _batch_no in range(max(1, 5000 // batch)):
             try:
                 cursor = conn.execute(sql, params + (batch,))
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower():
+                    logger.exception(
+                        "retention prune failed for %s", table)
+                    break
+                # Stale snapshot: refresh the transaction and
+                # retry this batch once instead of logging a
+                # failure.
+                conn.rollback()
+                time.sleep(0.2)
+                try:
+                    cursor = conn.execute(
+                        sql, params + (batch,))
+                except sqlite3.Error:
+                    logger.exception(
+                        "retention prune failed for %s", table)
+                    break
             except sqlite3.Error:
                 logger.exception(
                     "retention prune failed for %s", table)
-                continue
-        except sqlite3.Error:
-            logger.exception("retention prune failed for %s", table)
-            continue
-        if cursor.rowcount:
-            deleted[table] = deleted.get(table, 0) + cursor.rowcount
-        # Commit per table even when nothing matched: a DELETE
-        # takes the write lock whether or not rows matched, and
-        # empty tables used to keep it across the whole sweep.
-        conn.commit()
+                break
+            rowcount = cursor.rowcount or 0
+            if rowcount:
+                deleted[table] = deleted.get(table, 0) + rowcount
+            # Commit per batch even when nothing matched: a
+            # DELETE takes the write lock whether or not
+            # rows matched, and empty tables used to keep
+            # it across the whole sweep.
+            conn.commit()
+            if rowcount < batch:
+                break
+            # Full batch: more may remain. Yield the writer
+            # queue briefly before the next batch.
+            time.sleep(0.05)
     return deleted
 
 
@@ -10175,7 +10194,7 @@ if(new URLSearchParams(location.search).get('edit')==='1'){
 """
 
 
-def live_refresh_html(seconds=15, lang="fa"):
+def live_refresh_html(seconds=15, lang="fa", target=None):
     """Auto-refresh that never reloads over the user.
 
     Replaces the old <meta http-equiv="refresh">, which fired
@@ -10215,7 +10234,9 @@ def live_refresh_html(seconds=15, lang="fa"):
             'if(a&&a.isContentEditable)return true;'
             'return false;}'
             'function tick(){if(busy()){setTimeout(tick,5000);}'
-            'else{location.reload();}}'
+            'else{' + ("location.href=" + json.dumps(target)
+                       if target else "location.reload()")
+            + ';}}'
             'setTimeout(tick,delay);})();</script>')
 
 
@@ -11716,7 +11737,13 @@ _RESOLVE_FLIGHT_LOCK = threading.Lock()
 
 def _webhook_resolve_leader(_lookup, slots, timeout, label,
                             flight):
-    if not slots.acquire(timeout=min(5.0, float(timeout))):
+    # Round 78: ONE budget for slot wait + lookup join. The
+    # slot wait (up to 5s) used to sit OUTSIDE the join
+    # timeout, so a resolve could overshoot its caller's
+    # slice by the whole slot wait.
+    _resolve_deadline = time.monotonic() + float(timeout)
+    if not slots.acquire(timeout=max(0.0, min(
+            5.0, _resolve_deadline - time.monotonic()))):
         exc = TimeoutError("%s DNS resolution busy" % label)
         flight["error"] = exc
         raise exc
@@ -11732,7 +11759,8 @@ def _webhook_resolve_leader(_lookup, slots, timeout, label,
 
     worker = threading.Thread(target=_run, daemon=True)
     worker.start()
-    worker.join(timeout)
+    worker.join(max(
+        0.0, _resolve_deadline - time.monotonic()))
     if worker.is_alive():
         # Followers still get the eventual answer via the
         # flight when the lookup thread lands.
@@ -11855,14 +11883,78 @@ def create_webhook(app, conn, name, url, events, secret=None,
     return row, raw_secret
 
 
-def webhook_json(conn, row):
+def _redact_webhook_url(raw):
+    """Stored webhook URL with any userinfo stripped (round
+    78, Go redactWebhookURL parity): records written before
+    userinfo was refused at create/update must not hand the
+    embedded credentials back to every API reader."""
+    text = str(raw or "").strip()
+    try:
+        parsed = urllib.parse.urlparse(text)
+    except Exception:
+        return text
+    if not parsed.username and not parsed.password:
+        return text
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = "[%s]" % host
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = host + (":%d" % port if port else "")
+    return urllib.parse.urlunparse(parsed._replace(
+        netloc=netloc))
+
+
+def _redact_webhook_error(raw_url, text):
+    """Delivery error with the stored URL/userinfo removed
+    (round 78, Go redactWebhookError parity): transport
+    errors embed the full request URL."""
+    out = str(text or "")
+    url = str(raw_url or "")
+    if url and url in out:
+        out = out.replace(url, _redact_webhook_url(url))
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        parsed = None
+    if parsed is not None:
+        if parsed.password:
+            out = out.replace(
+                urllib.parse.unquote(parsed.password), "***")
+            out = out.replace(parsed.password, "***")
+        if parsed.username:
+            out = out.replace(parsed.username + "@", "***@")
+    # Any other URL embedded in the error loses its
+    # userinfo too, not just this hook's stored URL.
+    out = re.sub(
+        r"(\b[a-z][a-z0-9+.-]*://)[^/@\s:]+"
+        r"(?::[^/@\s]*)?@", r"\1", out, flags=re.I)
+    return out
+
+
+def _identity_is_admin(identity):
+    return bool(identity and (
+        identity.get("master")
+        or "admin" in (identity.get("scopes") or [])))
+
+
+def webhook_json(conn, row, viewer_admin=True):
     last = conn.execute(
         "SELECT status,last_status_code,last_error,created_at "
         "FROM webhook_deliveries WHERE webhook_id=? "
         "ORDER BY created_at DESC,rowid DESC LIMIT 1",
         (row["id"],)).fetchone()
+    url = _redact_webhook_url(row["url"])
+    # Round 78: a loopback webhook is the admin's local
+    # receiver; a non-admin identity listing/reading it gets
+    # no URL at all (its deliveries are admin-only too).
+    if not viewer_admin and _webhook_is_loopback_host(
+            urllib.parse.urlparse(url).hostname or ""):
+        url = "***"
     return {
-        "id": row["id"], "name": row["name"], "url": row["url"],
+        "id": row["id"], "name": row["name"], "url": url,
         "events": webhook_events_of(row),
         "enabled": bool(row["enabled"]),
         "created_at": int(row["created_at"]),
@@ -11870,7 +11962,8 @@ def webhook_json(conn, row):
         "last_delivery": ({
             "status": last["status"],
             "status_code": last["last_status_code"],
-            "error": last["last_error"],
+            "error": _redact_webhook_error(
+                row["url"], last["last_error"]),
             "created_at": int(last["created_at"]),
         } if last else None),
     }
@@ -23103,7 +23196,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.28"
+PANEL_VERSION = "1.2.29"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23150,6 +23243,19 @@ class _UpdateHTTPSConnection(http.client.HTTPSConnection):
             _touch_update_lock()
         except Exception:
             pass
+        # Round 78: the socket timeout is per-recv and was
+        # set once at connect; refresh it capped at the
+        # absolute deadline before the header read (the
+        # _bounded_open slice budget around the whole open
+        # is what bounds a header trickle end to end).
+        if self.sock is not None:
+            try:
+                self.sock.settimeout(_deadline_capped(
+                    min(25.0, float(self.read_timeout)
+                        if self.read_timeout else 25.0),
+                    self.deadline_at))
+            except Exception:
+                pass
         resp = super().getresponse()
         try:
             _touch_update_lock()
@@ -23455,13 +23561,35 @@ def _update_urlopen(req, timeout=10, read_timeout=None,
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _UpdateRedirectHandler(), _UpdateHTTPSHandler())
+    # Round 78: the DIRECT lane now runs inside
+    # _bounded_open with the slice budget, like the proxy
+    # lane. Socket timeouts are per-recv: a header trickle
+    # (one line just under the timeout, repeatedly) used to
+    # walk straight past the attempt deadline because the
+    # open itself was unbounded.
+    if deadline_at:
+        # The slice budget itself: connect+TLS+headers
+        # across redirect legs must end by the slice end.
+        _open_budget = max(
+            0.1, float(deadline_at) - time.monotonic())
+    else:
+        _open_budget = max(
+            float(timeout),
+            min(float(read_timeout or timeout), 25.0))
     try:
-        return opener.open(req, timeout=timeout)
+        return _bounded_open(
+            lambda: opener.open(req, timeout=timeout),
+            _open_budget)
     except Exception as exc:
         import urllib.error as _urlerr
         if isinstance(exc, _urlerr.HTTPError) or not isinstance(
                 exc, (_urlerr.URLError, ConnectionError,
                       TimeoutError, OSError)):
+            raise
+        if deadline_at and \
+                time.monotonic() >= float(deadline_at):
+            # Slice spent: a proxy leg now would only
+            # overshoot the attempt deadline.
             raise
         try:
             proxies = urllib.request.getproxies() or {}
@@ -23584,8 +23712,28 @@ _CURL_CANDIDATE_PATHS = ("/usr/bin/curl", "/usr/local/bin/curl",
 # whole attempt slice. The zip is judged on throughput: a
 # 20s window under the floor kills the leg (the partial body
 # is salvaged for Range resume exactly like a deadline kill).
-_CURL_METADATA_STALL_SECONDS = 30.0  # round 76: asset host stalls >15s routinely
+# Round 78: 30s equalled the whole metadata slice, so the
+# stall kill could never fire before the deadline; the
+# per-leg budget is min(this cap, slice/2).
+_CURL_METADATA_STALL_SECONDS = 12.0
 _CURL_ZIP_STALL_WINDOW_SECONDS = 20.0
+
+
+def _curl_stall_budgets(slice_seconds):
+    """(metadata stall, zip first-byte grace) for one leg.
+
+    Round 78: metadata stall is min(12, slice/2) -- the
+    old fixed 30s equalled the whole metadata slice and
+    could never fire. Zip first-byte grace is slice-aware:
+    the asset host stalls up to ~60s pre-body, so a fixed
+    45s kill shot legs the shell curl completes, while a
+    short slice must not wait the grace out."""
+    slice_s = max(0.0, float(slice_seconds or 0))
+    metadata = min(_CURL_METADATA_STALL_SECONDS,
+                   max(0.5, slice_s / 2.0))
+    zip_grace = min(60.0, slice_s,
+                    max(15.0, slice_s - 10.0))
+    return metadata, zip_grace
 
 
 def _ambient_proxy_present():
@@ -23772,8 +23920,11 @@ def _curl_update_open(url, req_headers, deadline_at,
                 range_value = str(value).strip()
         argv = [
             curl, "-q", "-sS",
+            # Round 78: 15s per leg killed connects the
+            # shell curl (no cap) completes; 25s, never
+            # past the remaining slice.
             "--connect-timeout",
-            str(max(1, min(15, int(remaining)))),
+            str(max(1, min(25, int(remaining)))),
             "--max-time", str(max(1, int(remaining))),
             "--max-filesize", str(int(max_bytes) + 65536),
             "-D", hdr_path, "-o", body_path,
@@ -23791,7 +23942,16 @@ def _curl_update_open(url, req_headers, deadline_at,
         # secondary rate limit sooner). Forward the two
         # safe identity headers; values are ours, never
         # user input, and CR/LF can never ride along.
-        for _hname in ("User-Agent", "Accept"):
+        # Round 78: ONLY to api.github.com. On the asset
+        # hosts the curl lane must stay byte-identical to
+        # the shell curl that succeeds there (bare UA, no
+        # Accept) -- the forwarded identity was one more
+        # difference on exactly the failing path.
+        _leg_host = (urllib.parse.urlparse(current).hostname
+                     or "").lower()
+        for _hname in (("User-Agent", "Accept")
+                       if _leg_host == "api.github.com"
+                       else ()):
             _hval = ""
             for _k, _v in (req_headers or {}).items():
                 if str(_k).lower() == _hname.lower():
@@ -23824,6 +23984,17 @@ def _curl_update_open(url, req_headers, deadline_at,
                 # attempt slice at received=0 while the next
                 # lane (which would have answered) waited.
                 _leg_start = time.monotonic()
+                _leg_slice = max(
+                    0.0, deadline_at - _leg_start)
+                # Round 78: metadata stall = min(12, slice/2)
+                # (30s was the whole slice: dead code). Zip
+                # first-byte grace is slice-aware: the asset
+                # host stalls up to ~60s pre-body, so a fixed
+                # 45s kill shot legs the shell curl completes,
+                # while a short slice must not wait it out.
+                (_metadata_stall,
+                 _zip_first_byte_grace) = \
+                    _curl_stall_budgets(_leg_slice)
                 _last_size = 0
                 _last_hdr_size = 0
                 _last_growth = _leg_start
@@ -23878,26 +24049,30 @@ def _curl_update_open(url, req_headers, deadline_at,
                         _last_growth = _now
                     if _profile == "metadata":
                         if _now - _last_growth >= \
-                                _CURL_METADATA_STALL_SECONDS:
+                                _metadata_stall:
                             stalled = (
                                 "metadata stall: no body "
                                 "growth for %.0fs (received=%d), "
                                 "killed" % (
-                                    _CURL_METADATA_STALL_SECONDS,
+                                    _metadata_stall,
                                     _size))
                     else:
                         # Round 76: stall window starts at the
-                        # FIRST body byte (45s grace before it:
+                        # FIRST body byte (grace before it:
                         # asset host routinely stalls 15-60s
                         # pre-body) and needs two consecutive
                         # low windows like the Python lane --
                         # one low window killed stall-then-flood.
+                        # Round 78: grace is slice-aware (see
+                        # _zip_first_byte_grace), not fixed 45s.
                         if _first_byte_at is None:
-                            if _now - _leg_start >= 45.0:
+                            if _now - _leg_start >= \
+                                    _zip_first_byte_grace:
                                 stalled = (
                                     "zip stall: no first byte "
-                                    "for 45s (received=0), "
-                                    "killed")
+                                    "for %.0fs (received=0), "
+                                    "killed"
+                                    % _zip_first_byte_grace)
                         else:
                             _win = _now - _win_start
                             if _win >= \
@@ -24132,7 +24307,9 @@ class _UpdateDownloadError(OSError):
                  attempts=0, url="", sha_mismatch=False,
                  download_deadline=False, partial=b"",
                  too_slow=False, restarted_from_zero=False,
-                 rate_limited=False, retry_after=0):
+                 rate_limited=False, retry_after=0,
+                 network_dead=False, http_answered=False,
+                 lane_summary=""):
         super().__init__(message)
         self.cause = cause
         self.received = int(received or 0)
@@ -24167,6 +24344,17 @@ class _UpdateDownloadError(OSError):
         # same secondary rate limit on shared egress).
         self.rate_limited = bool(rate_limited)
         self.retry_after = int(retry_after or 0)
+        # Round 78: EVERY lane died on the network
+        # (stall/timeout/connect) vs at least one lane got a
+        # real HTTP answer that was merely unusable. The
+        # final error used to carry neither flag when the
+        # lanes timed out, so the API fallback ran over the
+        # same dead egress and stretched the check to its
+        # whole deadline. lane_summary is the per-lane
+        # exit/stderr digest for the stored result + log.
+        self.network_dead = bool(network_dead)
+        self.http_answered = bool(http_answered)
+        self.lane_summary = str(lane_summary or "")
 
 
 def _is_transient_download_error(exc):
@@ -24223,6 +24411,60 @@ def _is_transient_download_error(exc):
             "resolution busy", "certificate verify",
             "proxy unavailable", "ssl", "tls"))
     return False
+
+
+def _download_error_kind(exc):
+    """'network' | 'http' | 'other' for one lane failure.
+
+    Round 78: the check's API fallback may only run when
+    the direct leg actually got an HTTP answer (publish
+    window 404, bad body, sha mismatch); a lane that died
+    on the network proves the egress is dead and the API
+    leg over it only burns the remaining check budget."""
+    import http.client as _http
+    import urllib.error as _urlerr
+    if exc is None:
+        return "other"
+    if isinstance(exc, _UpdateDownloadError):
+        if exc.network_dead or exc.download_deadline \
+                or exc.too_slow:
+            return "network"
+        if exc.http_answered or exc.sha_mismatch \
+                or exc.rate_limited:
+            return "http"
+        if exc.cause is not None and exc.cause is not exc:
+            return _download_error_kind(exc.cause)
+        text = str(exc).lower()
+        if any(tok in text for tok in (
+                "timed out", "timeout", "stall", "deadline",
+                "too slow", "no response headers",
+                "connection", "eof", "reset", "refused",
+                "unreachable", "name resolution")):
+            return "network"
+        if "exceeds max size" in text:
+            return "http"
+        return "other"
+    if isinstance(exc, _urlerr.HTTPError):
+        # 407 is the proxy refusing, not GitHub answering.
+        return "network" if exc.code == 407 else "http"
+    if isinstance(exc, (TimeoutError, ConnectionError,
+                        EOFError, _http.IncompleteRead,
+                        _http.RemoteDisconnected,
+                        _http.BadStatusLine)):
+        return "network"
+    if isinstance(exc, _urlerr.URLError):
+        reason = getattr(exc, "reason", None)
+        if reason is not None and reason is not exc:
+            kind = _download_error_kind(reason)
+            return kind if kind != "other" else "network"
+        return "network"
+    if isinstance(exc, OSError):
+        return "network" if _is_transient_download_error(
+            exc) else "other"
+    if isinstance(exc, (ValueError, UnicodeDecodeError)):
+        # A body arrived and did not parse: HTTP answered.
+        return "http"
+    return "other"
 
 
 def _parse_content_range(value):
@@ -24361,6 +24603,35 @@ _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 20.0
 _UPDATE_DOWNLOAD_READ_TIMEOUT_SECONDS = 60.0
 
 
+def _refresh_resp_timeout(resp, read_timeout, deadline_at):
+    """Re-cap the response socket timeout at the deadline
+    before a body read (round 78).
+
+    The timeout set after the headers is per-recv: a body
+    trickling one chunk just under it could block a whole
+    extra read_timeout past the slice. Refreshing before
+    every read makes each blocking recv end by the
+    deadline. File-backed (curl) and injected responses
+    have no socket and are skipped."""
+    sock = None
+    for candidate in (
+            getattr(resp, "_sock", None),
+            getattr(getattr(resp, "fp", None), "_sock", None),
+            getattr(getattr(getattr(resp, "fp", None),
+                            "raw", None), "_sock", None)):
+        if candidate is not None and hasattr(
+                candidate, "settimeout"):
+            sock = candidate
+            break
+    if sock is None:
+        return
+    try:
+        sock.settimeout(_deadline_capped(
+            float(read_timeout or 20.0), deadline_at))
+    except Exception:
+        pass
+
+
 def _read_resp_chunk(resp, size):
     """One network chunk, returned as soon as bytes arrive.
 
@@ -24427,7 +24698,8 @@ def _download_update_bytes(url, max_bytes, opener=None,
     expected_sha = str(expected_sha256 or "").strip().lower()
     if expected_sha and not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
         raise _UpdateDownloadError(
-            "invalid expected sha256", url=url, sha_mismatch=True)
+            "invalid expected sha256", url=url, sha_mismatch=True,
+            http_answered=True)
     import http.client as _http
     import urllib.error as _urlerr
     _started = time.monotonic()
@@ -24492,10 +24764,16 @@ def _download_update_bytes(url, max_bytes, opener=None,
         _effective_attempts = max(_effective_attempts,
                                   len(_lanes))
     _lane_errors = []
+    _lane_outcomes = []
     _current_lane = ["opener" if opener is not None else "curl"]
     _attempt_deadline = [deadline_at]
 
     def _record_lane_error(lane, exc):
+        # Round 78: outcomes are tracked even for an
+        # injected opener (its attempts ARE the lanes for
+        # flag propagation); only the text summary is
+        # real-lane-only.
+        _lane_outcomes.append(_download_error_kind(exc))
         if opener is not None:
             return  # injected test opener: no real lanes
         entry = "%s lane: %s: %s" % (
@@ -24519,7 +24797,12 @@ def _download_update_bytes(url, max_bytes, opener=None,
             partial=exc.partial, too_slow=exc.too_slow,
             restarted_from_zero=exc.restarted_from_zero,
             rate_limited=exc.rate_limited,
-            retry_after=exc.retry_after)
+            retry_after=exc.retry_after,
+            network_dead=exc.network_dead or
+            _download_error_kind(exc) == "network",
+            http_answered=exc.http_answered or
+            _download_error_kind(exc) == "http",
+            lane_summary=" | ".join(_lane_errors))
 
     def _check_progress(attempt, received, total):
         # Round 64: a COMPLETE body is never killed by the
@@ -24542,6 +24825,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 received=received, total=total,
                 attempts=attempt, url=url,
                 download_deadline=True, too_slow=True,
+                network_dead=True,
                 partial=bytes(buf))
         if now > deadline_at:
             raise _UpdateDownloadError(
@@ -24554,7 +24838,8 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 % (max(0.0, deadline_at - _started), received),
                 received=received, total=total,
                 attempts=attempt, url=url,
-                download_deadline=True, partial=bytes(buf))
+                download_deadline=True, network_dead=True,
+                partial=bytes(buf))
         if _epoch[0] is None:
             return
         window = now - _epoch[0]
@@ -24586,6 +24871,7 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 received=received, total=total,
                 attempts=attempt, url=url,
                 download_deadline=True, too_slow=True,
+                network_dead=True,
                 partial=bytes(buf))
 
     def _open_with_range(offset):
@@ -24776,6 +25062,13 @@ def _download_update_bytes(url, max_bytes, opener=None,
                             attempts=attempt, url=url)
                     read_size = remaining if single_shot else min(
                         chunk_size, remaining)
+                    _refresh_resp_timeout(
+                        resp,
+                        float(read_timeout
+                              if read_timeout is not None
+                              else timeout),
+                        _attempt_deadline[0]
+                        if opener is None else deadline_at)
                     try:
                         chunk = _read_resp_chunk(resp, read_size)
                     except _http.IncompleteRead as inc:
@@ -24889,7 +25182,8 @@ def _download_update_bytes(url, max_bytes, opener=None,
                         total=total_size, attempts=attempt,
                         url=url, partial=bytes(buf),
                         restarted_from_zero=_restarted[0],
-                        rate_limited=True, retry_after=_ra_s))
+                        rate_limited=True, retry_after=_ra_s,
+                        http_answered=True))
             if exc.code == 416 and offset > 0:
                 _cr416 = re.match(
                     r"^\s*bytes\s+\*/(\d+)\s*$",
@@ -24940,15 +25234,43 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 sleep_fn(delay)
     err_name = type(last_exc).__name__ if last_exc else "DownloadError"
     err_detail = str(last_exc) if last_exc else "unknown error"
+    # Round 78: propagate the lane verdict. All lanes dead
+    # on the network (stall/timeout/connect) is a network
+    # death with deadline/too-slow semantics, even though
+    # no single lane raised the flagged error type -- the
+    # unflagged final error is what let the API fallback
+    # and the mirror candidate burn budget on dead egress.
+    _all_network = bool(_lane_outcomes) and all(
+        kind == "network" for kind in _lane_outcomes)
+    _any_http = any(
+        kind == "http" for kind in _lane_outcomes)
+    _last = last_exc if isinstance(
+        last_exc, _UpdateDownloadError) else None
+    _lane_summary = " | ".join(_lane_errors)
+    if _lane_summary:
+        logger.warning(
+            "update download failed for %s; lanes: %s",
+            url, _lane_summary)
     raise _UpdateDownloadError(
         "%s: %s (attempts=%d, received=%d, total=%s)%s"
         % (err_name, err_detail, attempts, len(buf),
            total_size if total_size is not None else "?",
-           ("; lanes: " + " | ".join(_lane_errors))
-           if _lane_errors else ""),
+           ("; lanes: " + _lane_summary)
+           if _lane_summary else ""),
         cause=last_exc, received=len(buf), total=total_size,
         attempts=attempts, url=url, partial=bytes(buf),
-        restarted_from_zero=_restarted[0])
+        restarted_from_zero=_restarted[0],
+        sha_mismatch=bool(_last and _last.sha_mismatch),
+        download_deadline=bool(
+            _all_network
+            or (_last and _last.download_deadline)),
+        too_slow=bool(
+            _all_network or (_last and _last.too_slow)),
+        rate_limited=bool(_last and _last.rate_limited),
+        retry_after=_last.retry_after if _last else 0,
+        network_dead=_all_network,
+        http_answered=_any_http,
+        lane_summary=_lane_summary)
 
 
 
@@ -24989,7 +25311,13 @@ def _download_update_zip(status, opener=None, initial=b""):
     _deadline_at = time.monotonic() + \
         _UPDATE_DOWNLOAD_DEADLINE_SECONDS
     _candidates = _update_zip_candidate_urls(status)
+    _mirror_url = ("https://github.com/%s/releases/latest/"
+                   "download/%s" % (UPDATE_REPO,
+                                     PANEL_ZIP_ASSET))
+    _mirror_skipped = False
     for _cand_idx, url in enumerate(_candidates):
+        if _mirror_skipped and url == _mirror_url:
+            continue
         # Round 65: each candidate gets its own budget slice
         # of the overall deadline. The first candidate used to
         # burn all 300s stalling received=0 and the tagged /
@@ -25019,6 +25347,22 @@ def _download_update_zip(status, opener=None, initial=b""):
                 # candidate (proxy/WAF/clean cut) must not
                 # kill the canonical/mirror candidates.
                 partial = b""
+                continue
+            if exc.network_dead and exc.received == 0 \
+                    and not partial:
+                # Round 78: every lane died on the network
+                # with zero bytes -- the mirror is the same
+                # host/egress and would only repeat the
+                # stall. The mirror exists for HTTP/sha
+                # failures of the tagged candidate, not for
+                # a dead egress. Non-mirror candidates
+                # (canonical tagged) still get their try.
+                _mirror_skipped = True
+                _remaining = [
+                    u for u in _candidates[_cand_idx + 1:]
+                    if u != _mirror_url]
+                if not _remaining:
+                    raise
                 continue
             if exc.too_slow:
                 # Round 53: one trickling candidate must not
@@ -25405,6 +25749,9 @@ def fetch_panel_update(opener=None, error_out=None):
         return ""
 
     _direct_network_dead = False
+    _direct_http_answered = False
+    _direct_rate_limited = False
+    _sums_network_dead = False
     try:
         # Round 64: sequential, single-connection metadata.
         # Version + SHA256SUMS used to race in parallel on the
@@ -25418,6 +25765,9 @@ def fetch_panel_update(opener=None, error_out=None):
             base + "panel-version.json", 64 * 1024,
             opener,
             deadline_at=_pre_sums_deadline()).decode("utf-8"))
+        if not isinstance(info, dict):
+            raise ValueError(
+                "direct release answer is not an object")
         _v0 = str(info.get("version") or "").strip()
         sums = ""
         _sums_tried = False
@@ -25434,8 +25784,20 @@ def fetch_panel_update(opener=None, error_out=None):
                     "v%s/SHA256SUMS.txt" % (UPDATE_REPO, _v0),
                     256 * 1024, opener,
                     deadline_at=_check_deadline).decode("utf-8", "replace")
-            except Exception:
+            except Exception as _sums_exc:
                 sums = ""
+                # Round 78: a SHA256SUMS network death is a
+                # network death, not an unusable answer --
+                # it must not fall through to the API leg.
+                if _download_error_kind(_sums_exc) == "network":
+                    _sums_network_dead = True
+                elif _download_error_kind(_sums_exc) == "http":
+                    _direct_http_answered = True
+                if error_out is not None:
+                    error_out.append(
+                        "SHA256SUMS fetch failed: %s: %s" % (
+                            type(_sums_exc).__name__,
+                            _sums_exc))
         _touch_update_lock()
         version = str(info.get("version") or "").strip()
         sha = _sha_from_sums(sums)
@@ -25451,8 +25813,17 @@ def fetch_panel_update(opener=None, error_out=None):
                         deadline_at=_check_deadline).decode(
                         "utf-8", "replace")
                 sha = _sha_from_sums(sums)
-            except Exception:
+            except Exception as _sums_exc:
                 sha = ""
+                if _download_error_kind(_sums_exc) == "network":
+                    _sums_network_dead = True
+                elif _download_error_kind(_sums_exc) == "http":
+                    _direct_http_answered = True
+                if error_out is not None:
+                    error_out.append(
+                        "SHA256SUMS fetch failed: %s: %s" % (
+                            type(_sums_exc).__name__,
+                            _sums_exc))
         # Round 52: a newer version WITHOUT its checksum is a
         # FAILED check, never a success -- it used to overwrite
         # a healthy DB cache with sha256="" and every update
@@ -25472,6 +25843,12 @@ def fetch_panel_update(opener=None, error_out=None):
                     "https://github.com/%s/releases/latest"
                     % UPDATE_REPO,
                     "published_at": ""}
+        # Bytes arrived but were unusable (bad version /
+        # missing checksum): the one case the API fallback
+        # exists for -- unless SHA256SUMS died on the
+        # network, which is an egress death, not an answer.
+        _direct_http_answered = True
+        _direct_network_dead = _sums_network_dead
         if error_out is not None:
             error_out.append(
                 "direct release answer had no usable "
@@ -25489,12 +25866,24 @@ def fetch_panel_update(opener=None, error_out=None):
         # direct-leg error. The API fallback is for a direct
         # answer that arrived but was unusable (publish
         # window 404, bad JSON, missing checksum).
-        _direct_network_dead = bool(
-            isinstance(exc, TimeoutError) or (
-                isinstance(exc, _UpdateDownloadError) and (
-                    exc.download_deadline or exc.too_slow
-                    or exc.rate_limited)))
-    if _direct_network_dead:
+        _kind = _download_error_kind(exc)
+        _direct_network_dead = _kind == "network" or \
+            _sums_network_dead
+        _direct_http_answered = _kind == "http" or (
+            isinstance(exc, _UpdateDownloadError)
+            and exc.http_answered)
+        _direct_rate_limited = bool(
+            isinstance(exc, _UpdateDownloadError)
+            and exc.rate_limited)
+    # Round 78 gate: API fallback ONLY when the direct leg
+    # got an HTTP answer that was unusable, was not rate
+    # limited, did not die on the network (version or
+    # SHA256SUMS leg), and little time has elapsed (<20s).
+    # Anything else over the same egress just stretches a
+    # failed check toward its 120s deadline.
+    _elapsed = time.monotonic() - _check_started
+    if _direct_network_dead or _direct_rate_limited \
+            or not _direct_http_answered or _elapsed >= 20.0:
         return None
     try:
         release = json.loads(_fetch_update_bytes(
@@ -28694,14 +29083,25 @@ def _update_download_error_message(exc):
             if _host else "")
     resumed = ("؛ بخش دریافت‌شده نگه داشته شد و تلاش بعدی "
                "از همان‌جا ادامه می‌دهد" if exc.partial else "")
+    # Round 78: the per-lane exit/stderr summary rides the
+    # stored result (and the log) -- "download failed" with
+    # no lane digest is what burned whole debug rounds.
+    _lanes = str(getattr(exc, "lane_summary", "") or "")
+    if not _lanes and "lanes: " in str(exc):
+        _lanes = str(exc).split("lanes: ", 1)[1]
+    if _lanes:
+        logger.warning(
+            "update zip download failed; lanes: %s", _lanes)
     return (
         "دانلود زیپ رسمی بعد از %d تلاش ناموفق بود "
         "(علت: %s، دریافت‌شده: %d از %s بایت)؛ چیزی "
         "تغییر نکرد%s. کمی بعد دوباره تلاش کنید؛ نیازی "
-        "به آپلود دستی در cPanel نیست."
+        "به آپلود دستی در cPanel نیست.%s"
         % (exc.attempts, cause, exc.received,
            exc.total if exc.total is not None else "نامشخص",
-           resumed))
+           resumed,
+           (" [lanes: %s]" % _lanes[:600]) if _lanes
+           else ""))
 
 
 def _prepare_panel_update(app, conn, opener=None,
@@ -29486,7 +29886,9 @@ def _store_update_result(app, conn, ok, message):
             try:
                 set_setting(conn, "panel_update_last_result",
                             ("ok: " if ok else "failed: ")
-                            + str(message)[:500])
+                            # Round 78: fit the lane summary
+                            # too (500 truncated it out).
+                            + str(message)[:1200])
                 set_setting(conn, "panel_update_last_result_at",
                             app.now())
                 set_setting(
@@ -29507,11 +29909,52 @@ def _store_update_result(app, conn, ok, message):
         _swap_busy_timeout(conn, _prev_busy)
 
 
+def _update_check_lease_age(conn, now):
+    """Age of the cross-worker check lease, or None."""
+    try:
+        lease_at = int(str(get_setting(
+            conn, "panel_update_check_lease_at", "")
+        ).split(":")[0] or 0)
+    except (TypeError, ValueError):
+        return None
+    if not lease_at:
+        return None
+    age = now - lease_at
+    return age if 0 <= age < _UPDATE_CHECK_LEASE_SECONDS \
+        else None
+
+
+def _recent_positive_update_check_age(conn, now):
+    """Age of a successful <90s-old check that found the
+    running version is latest, or None (round 78).
+
+    A repeat click inside that window returns the same
+    verdict with its age instead of starting another
+    GitHub check on the filtered egress."""
+    try:
+        checked = int(get_setting(
+            conn, "panel_update_checked_at", "0") or 0)
+        cached = json.loads(get_setting(
+            conn, "panel_update_latest", "") or "{}")
+    except Exception:
+        return None
+    if not isinstance(cached, dict):
+        return None
+    if get_setting(conn, "panel_update_check_failed",
+                   "") == "1":
+        return None
+    if str(cached.get("version") or "") != PANEL_VERSION:
+        return None
+    age = now - checked
+    return age if 0 <= age < 90 else None
+
+
 def handle_panel_update(app, req, conn):
     lang = getattr(req, "lang", "fa")
     en = lang == "en"
     message = ""
     message_ok = True
+    _check_refresh = False
     _remember_probe_host(app, conn, getattr(req, "host", ""))
     if req.method == "POST":
         action = (req.form.get("action") or "").strip()
@@ -29521,28 +29964,64 @@ def handle_panel_update(app, req, conn):
             # held a worker for minutes and LiteSpeed answered
             # 503 for everyone. Kick the background check and
             # return the cached status at once.
-            _kicked = _kick_update_check(app, force=True)
-            if _kicked:
+            # Round 78: a repeat click inside 90s of a
+            # successful "up to date" check returns that
+            # verdict with its age; a fresh lease from
+            # another worker is joined honestly instead of
+            # claiming a new check started.
+            _now = app.now()
+            _positive_age = \
+                _recent_positive_update_check_age(conn, _now)
+            _lease_age = _update_check_lease_age(conn, _now)
+            if _positive_age is not None:
                 message = (
-                    "Checking for a new version in the "
-                    "background; refresh this page in a few "
-                    "seconds." if en else
-                    "بررسی نسخهٔ تازه در پس‌زمینه شروع شد؛ چند "
-                    "ثانیه دیگر این صفحه را تازه کنید.")
+                    "Panel is up to date; a successful check "
+                    "%d seconds ago already confirmed version "
+                    "%s is the latest."
+                    % (_positive_age, PANEL_VERSION) if en
+                    else
+                    "پنل به‌روز است؛ بررسی موفق %s ثانیه پیش "
+                    "تأیید کرده نسخهٔ %s آخرین نسخه است."
+                    % (fa_digits(str(_positive_age), lang),
+                       fa_digits(PANEL_VERSION, lang)))
+            elif _lease_age is not None:
+                _check_refresh = True
+                message = (
+                    "A version check is already running; "
+                    "this click joined that check. This page "
+                    "refreshes itself." if en else
+                    "یک بررسی نسخه در حال انجام است و این "
+                    "کلیک به همان بررسی وصل شد؛ این صفحه "
+                    "خودش تازه می‌شود.")
             else:
-                # Round 71: the click did NOT start a check
-                # (one is already running, or the thread could
-                # not start) -- say so instead of claiming a
-                # fresh check began.
-                message_ok = False
-                message = (
-                    "No new check was started: a check is "
-                    "already running (or could not start). "
-                    "Refresh this page in a few seconds."
-                    if en else
-                    "بررسی تازه‌ای شروع نشد: یک بررسی در حال "
-                    "انجام است (یا شروع نشد). چند ثانیه دیگر "
-                    "این صفحه را تازه کنید.")
+                _kicked = _kick_update_check(app, force=True)
+                if _kicked:
+                    _check_refresh = True
+                    message = (
+                        "Checking for a new version in the "
+                        "background; this page refreshes "
+                        "itself in a few seconds." if en else
+                        "بررسی نسخهٔ تازه در پس‌زمینه شروع شد؛ "
+                        "این صفحه چند ثانیه دیگر خودش تازه "
+                        "می‌شود.")
+                elif getattr(app, "_update_check_running",
+                             False):
+                    _check_refresh = True
+                    message = (
+                        "A version check is already running; "
+                        "this click joined that check. This "
+                        "page refreshes itself." if en else
+                        "یک بررسی نسخه در حال انجام است و این "
+                        "کلیک به همان بررسی وصل شد؛ این صفحه "
+                        "خودش تازه می‌شود.")
+                else:
+                    message_ok = False
+                    message = (
+                        "The version check could not start; "
+                        "try again in a few seconds." if en
+                        else
+                        "بررسی نسخه شروع نشد؛ چند ثانیه دیگر "
+                        "دوباره تلاش کنید.")
         elif action == "apply":
             message_ok, message = _kick_panel_update(
                 app, probe_host=getattr(req, "host", ""))
@@ -29783,7 +30262,14 @@ def handle_panel_update(app, req, conn):
                 (" (%s)" % _age) if _age else "",
                 esc(status["check_error"])))
     body = (
-        '<div class="page-head"><h1>⬆ %s</h1></div>'
+        # Round 78: while a check runs the page refreshes
+        # itself every 5s (live_refresh_html defers over
+        # modals/forms); the admin no longer has to guess
+        # when to reload or re-click check.
+        (live_refresh_html(5, lang, target="/admin/update")
+         if status.get("check_in_progress")
+         or _check_refresh else "")
+        + '<div class="page-head"><h1>⬆ %s</h1></div>'
         % ("Master panel update" if en else "آپدیت پنل مستر")
         + (alert_html("ok" if message_ok else "err", message)
            if message else "")
@@ -47978,18 +48464,24 @@ def _rest_plan_json(offer):
     }
 
 
-def _rest_delivery_json(row):
-    try:
-        payload = json.loads(row["payload_json"] or "{}")
-    except Exception:
-        payload = {}
+def _rest_delivery_json(row, include_payload=False):
+    # Round 78: the delivery payload (order/user data) is
+    # admin-only; a scoped webhooks key gets the log shape
+    # without the payload body.
+    payload = None
+    if include_payload:
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except Exception:
+            payload = {}
     return {
         "id": row["id"], "webhook_id": row["webhook_id"],
         "event": row["event"], "status": row["status"],
         "attempts": int(row["attempts"] or 0),
         "next_attempt_at": int(row["next_attempt_at"] or 0),
         "last_status_code": row["last_status_code"],
-        "last_error": row["last_error"],
+        "last_error": _redact_webhook_error(
+            "", row["last_error"]),
         "payload": payload,
         "created_at": int(row["created_at"]),
         "updated_at": int(row["updated_at"]),
@@ -49733,7 +50225,10 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 conn, "webhooks", "", [],
                 "created_at,rowid", limit, offset)
             return _rest_ok(req, 200, {
-                "webhooks": [webhook_json(conn, r) for r in rows],
+                "webhooks": [webhook_json(
+                    conn, r,
+                    viewer_admin=_identity_is_admin(identity))
+                    for r in rows],
                 "total": total, "limit": limit,
                 "offset": offset,
                 "events": list(WEBHOOK_EVENTS)})
@@ -49765,7 +50260,9 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                                   "webhook limit reached")
             conn.commit()
             return _rest_ok(req, 201, {
-                "webhook": webhook_json(conn, row),
+                "webhook": webhook_json(
+                    conn, row,
+                    viewer_admin=_identity_is_admin(identity)),
                 "secret": raw_secret,
                 "note": "shown once; store it now"})
         return _rest_fail(req, 405, "method_not_allowed",
@@ -49778,11 +50275,26 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             if value:
                 sql += " AND %s=?" % field
                 args.append(value)
+        _admin = _identity_is_admin(identity)
+        if not _admin:
+            # Round 78: loopback-hook deliveries are
+            # admin-only, including in the global log.
+            _loopback_ids = [
+                r["id"] for r in conn.execute(
+                    "SELECT id,url FROM webhooks").fetchall()
+                if _webhook_is_loopback_host(
+                    urllib.parse.urlparse(
+                        r["url"] or "").hostname or "")]
+            if _loopback_ids:
+                sql += " AND webhook_id NOT IN (%s)" % ",".join(
+                    "?" for _ in _loopback_ids)
+                args.extend(_loopback_ids)
         rows, total = _rest_sql_page(
             conn, "webhook_deliveries",
             "WHERE" + sql.split("WHERE", 1)[1], args,
             "created_at DESC,rowid DESC", limit, offset)
-        items = [_rest_delivery_json(r) for r in rows]
+        items = [_rest_delivery_json(
+            r, include_payload=_admin) for r in rows]
         return _rest_ok(req, 200, _rest_page(req, items, total))
     match = re.match(
         r"^webhooks/([A-Za-z0-9-]+)"
@@ -49811,14 +50323,28 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                     req, 403, "forbidden",
                     "loopback webhook urls are admin-only")
         if method == "GET" and not action:
-            return _rest_ok(req, 200,
-                            {"webhook": webhook_json(conn, hook)})
+            return _rest_ok(req, 200, {"webhook": webhook_json(
+                conn, hook,
+                viewer_admin=_identity_is_admin(identity))})
         if method == "GET" and action == "deliveries":
+            # Round 78: a loopback hook's deliveries are
+            # admin-only (the URL is redacted for non-admin
+            # reads; the log must not leak around it).
+            if _webhook_is_loopback_host(
+                    urllib.parse.urlparse(
+                        hook["url"] or "").hostname or "") \
+                    and not _identity_is_admin(identity):
+                return _rest_fail(
+                    req, 403, "forbidden",
+                    "loopback webhook deliveries are "
+                    "admin-only")
             rows, total = _rest_sql_page(
                 conn, "webhook_deliveries", "WHERE webhook_id=?",
                 [hook["id"]], "created_at DESC,rowid DESC",
                 limit, offset)
-            items = [_rest_delivery_json(r) for r in rows]
+            items = [_rest_delivery_json(
+                r, include_payload=_identity_is_admin(
+                    identity)) for r in rows]
             return _rest_ok(req, 200, _rest_page(
                 req, items, total))
         if method == "POST" and action == "test":
@@ -49844,8 +50370,10 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             row = conn.execute(
                 "SELECT * FROM webhook_deliveries WHERE id=?",
                 (payload["id"],)).fetchone()
-            return _rest_ok(req, 202,
-                            {"delivery": _rest_delivery_json(row)})
+            return _rest_ok(req, 202, {"delivery":
+                _rest_delivery_json(
+                    row, include_payload=_identity_is_admin(
+                        identity))})
         if method == "POST" and action == "rotate-secret":
             raw_secret = "whsec_" + secrets.token_urlsafe(32)
             conn.execute(
@@ -49857,7 +50385,9 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 "SELECT * FROM webhooks WHERE id=?",
                 (hook["id"],)).fetchone()
             return _rest_ok(req, 200, {
-                "webhook": webhook_json(conn, hook),
+                "webhook": webhook_json(
+                    conn, hook,
+                    viewer_admin=_identity_is_admin(identity)),
                 "secret": raw_secret,
                 "note": "shown once; store it now"})
         if method in ("PUT", "PATCH") and not action:
@@ -49908,7 +50438,9 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 "SELECT * FROM webhooks WHERE id=?",
                 (hook["id"],)).fetchone()
             return _rest_ok(req, 200,
-                            {"webhook": webhook_json(conn, hook)})
+                            {"webhook": webhook_json(
+                                conn, hook,
+                                viewer_admin=_identity_is_admin(identity))})
         if method == "DELETE" and not action:
             conn.execute(
                 "DELETE FROM webhook_deliveries WHERE webhook_id=?",
@@ -51057,6 +51589,22 @@ def _dispatch_inner(app, req):
             conn.execute(
                 "PRAGMA busy_timeout=%d"
                 % min(3000, DB_BUSY_TIMEOUT_MS))
+        elif req.method == "POST" and (
+                req.path == "/telegram/webhook"
+                or re.fullmatch(
+                    r"/telegram/webhook/reseller/[A-Za-z0-9-]+",
+                    req.path or "")
+                or (req.path or "").startswith(
+                    "/pay/callback/")):
+            # Round 78: Telegram webhook and payment
+            # callback POSTs are idempotent (update dedupe /
+            # order callback claim), so the sender's retry
+            # is safe -- cap queueing at 2.5s instead of
+            # holding a worker the full 10s behind a writer
+            # and answering a late 503 anyway.
+            conn.execute(
+                "PRAGMA busy_timeout=%d"
+                % min(2500, DB_BUSY_TIMEOUT_MS))
         # An installed update proves health from the first
         # request the new code serves (incl. the watcher's own
         # /healthz probe); the old code keeps the watcher alive.

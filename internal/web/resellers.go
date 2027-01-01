@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"whiteprivatedns/internal/core/matcher"
 	"whiteprivatedns/internal/crypto"
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/httpx"
@@ -370,17 +371,19 @@ func ownNodeWarningText(lang string) string {
 		"⚠️ This shop has no node yet, so subscriptions cannot be sold; add a node first (shop owner: connect your server from the panel's Nodes section), then buy. No money was taken.")
 }
 
+// resellerAllowedPlans is the effective profile-plan set a
+// reseller may sell (round 78, host parity): nil AllowedPlans is
+// a legacy record and means unrestricted (gaming, the only plan);
+// an explicit empty list means NO plan — the admin cleared every
+// plan and the reseller must stop selling, never fall back to
+// gaming (the old len==0 check was fail-open). Legacy
+// social/combined entries migrate to gaming, unknown entries
+// drop (so ["junk"] is also no plan, not gaming).
 func (ws *WebServer) resellerAllowedPlans(reseller *database.Reseller) []string {
-	if len(reseller.AllowedPlans) == 0 {
+	if reseller.AllowedPlans == nil {
 		return []string{"gaming"}
 	}
-	var out []string
-	for _, p := range reseller.AllowedPlans {
-		if p == "gaming" {
-			out = append(out, p)
-		}
-	}
-	return out
+	return matcher.NormalizePlans(reseller.AllowedPlans)
 }
 
 // --- admin: reseller CRUD ------------------------------------------------------
@@ -579,9 +582,16 @@ func (ws *WebServer) createReseller(in resellerInput, now int64) (*database.Rese
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
+	// Round 78: only an ABSENT allowed_plans (nil) defaults to
+	// gaming on create. An explicit [] is the admin saying "no
+	// plan may be sold" and must persist as [] — forcing gaming
+	// here was fail-open. A non-empty list is canonicalised
+	// (legacy social/combined -> gaming, unknowns drop).
 	plans := in.AllowedPlans
-	if len(plans) == 0 {
+	if plans == nil {
 		plans = []string{"gaming"}
+	} else {
+		plans = matcher.NormalizePlans(plans)
 	}
 	// The panel model is chosen explicitly at creation — Pay as
 	// you go or دستی (manual); there is no default. A missing or
@@ -1021,7 +1031,13 @@ func (ws *WebServer) updateReseller(reseller *database.Reseller, in resellerInpu
 		}
 	}
 	if has("allowed_plans") {
-		reseller.AllowedPlans = in.AllowedPlans
+		// Round 78: [] clears every plan (selling stops); null
+		// restores legacy unrestricted; a list is canonicalised.
+		if in.AllowedPlans == nil {
+			reseller.AllowedPlans = nil
+		} else {
+			reseller.AllowedPlans = matcher.NormalizePlans(in.AllowedPlans)
+		}
 	}
 	if in.NodeMode != "" {
 		reseller.NodeMode = in.NodeMode

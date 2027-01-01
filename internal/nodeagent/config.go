@@ -641,7 +641,13 @@ func (c *InstanceConfig) applyDefaultsAndValidate() error {
 	}
 
 	if len(c.Upstreams) == 0 {
-		c.Upstreams = []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53", "1.0.0.1:53"}
+		// Round 78: three provider-independent resolvers.
+		// The old default carried both Cloudflare addresses
+		// (1.1.1.1 and 1.0.0.1); the racer treats two suspect
+		// votes as consensus (upstream/racer.go), so one
+		// provider answering suspect twice settled the query
+		// as if two independent resolvers had agreed.
+		c.Upstreams = []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"}
 	}
 	for _, u := range c.Upstreams {
 		host, port, err := net.SplitHostPort(strings.TrimSpace(u))

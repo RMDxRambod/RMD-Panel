@@ -28,17 +28,17 @@ func TestRound77ChainProxiedFailOpenOnlyOnRevalidate(t *testing.T) {
 	// Direct SNI name, lookup error, no chain: admission
 	// refuses, revalidation keeps the established relay.
 	pool := fakeChainLookup{err: boom}
-	if chainProxied(match, pool, "game.example.net", false) {
+	if chainProxied(match, nil, pool, "game.example.net", false) {
 		t.Fatal("initial admission must fail closed on lookup error")
 	}
-	if !chainProxied(match, pool, "game.example.net", true) {
+	if !chainProxied(match, nil, pool, "game.example.net", true) {
 		t.Fatal("revalidation must fail open on lookup error")
 	}
 
 	// A chain that resolves without a proxied hop severs on
 	// revalidation too: fail-open is for errors, not policy.
 	pool = fakeChainLookup{chain: []string{"cdn.example.net"}}
-	if chainProxied(match, pool, "game.example.net", true) {
+	if chainProxied(match, nil, pool, "game.example.net", true) {
 		t.Fatal("resolved non-proxied chain must not fail open")
 	}
 
@@ -46,16 +46,16 @@ func TestRound77ChainProxiedFailOpenOnlyOnRevalidate(t *testing.T) {
 	// way, error or not.
 	pool = fakeChainLookup{
 		chain: []string{"auth.np.ac.playstation.net"}, err: boom}
-	if !chainProxied(match, pool, "game.example.net", false) {
+	if !chainProxied(match, nil, pool, "game.example.net", false) {
 		t.Fatal("partial chain with proxied hop must admit")
 	}
 
 	// The host itself proxied: no lookup needed.
-	if !chainProxied(match, nil,
+	if !chainProxied(match, nil, nil,
 		"auth.np.ac.playstation.net", false) {
 		t.Fatal("proxied host must admit without a pool")
 	}
-	if chainProxied(match, nil, "game.example.net", true) {
+	if chainProxied(match, nil, nil, "game.example.net", true) {
 		t.Fatal("no pool must not fail open")
 	}
 }

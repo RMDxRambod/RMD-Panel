@@ -135,6 +135,21 @@ func webhookView(wh database.PublicWebhook) map[string]any {
 	}
 }
 
+// webhookViewFor is webhookView for a reader identity (round 78,
+// host parity): a loopback webhook is the admin's local
+// receiver, so a non-admin (scoped-key) identity listing or
+// reading it gets no URL at all — the internal host:port/path
+// is not theirs to learn. Its deliveries are admin-only too
+// (see pubWebhooks). Create/edit/test/rotate/delete guards are
+// unchanged.
+func webhookViewFor(ident *pubIdentity, wh database.PublicWebhook) map[string]any {
+	v := webhookView(wh)
+	if webhookLoopbackForbidden(ident, wh) {
+		v["url"] = "***"
+	}
+	return v
+}
+
 const maxPublicWebhooks = 50
 
 // webhookLoopbackURL reports a loopback target (http or https).
@@ -183,7 +198,7 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 			st := ws.db.LoadPublicAPIState()
 			items := make([]map[string]any, 0, len(st.Webhooks))
 			for _, wh := range st.Webhooks {
-				items = append(items, webhookView(wh))
+				items = append(items, webhookViewFor(ident, wh))
 			}
 			pubOK(w, http.StatusOK, map[string]any{"items": items, "events": PublicWebhookEvents})
 		case http.MethodPost:
@@ -266,8 +281,22 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 			return
 		}
 		st := ws.db.LoadPublicAPIState()
+		// Round 78: deliveries of a loopback webhook are
+		// admin-only — a scoped key must not learn the local
+		// receiver's existence, timing or errors from here.
+		loopbackIDs := map[string]bool{}
+		if !identIsAdmin(ident) {
+			for _, wh := range st.Webhooks {
+				if webhookLoopbackURL(wh.URL) {
+					loopbackIDs[wh.ID] = true
+				}
+			}
+		}
 		items := make([]database.PublicWebhookDelivery, 0, len(st.Deliveries))
 		for i := len(st.Deliveries) - 1; i >= 0; i-- {
+			if loopbackIDs[st.Deliveries[i].WebhookID] {
+				continue
+			}
 			items = append(items, st.Deliveries[i])
 		}
 		limit, offset := pubPagination(r)
@@ -369,6 +398,15 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 			return
 		}
 		st := ws.db.LoadPublicAPIState()
+		// Round 78: a loopback webhook's deliveries are
+		// admin-only, like every other touch of it.
+		for _, wh := range st.Webhooks {
+			if wh.ID == id && webhookLoopbackForbidden(ident, wh) {
+				pubErr(w, http.StatusForbidden, "insufficient_scope",
+					errWebhookLoopbackForbidden.Error())
+				return
+			}
+		}
 		items := []database.PublicWebhookDelivery{}
 		for i := len(st.Deliveries) - 1; i >= 0; i-- {
 			if st.Deliveries[i].WebhookID == id {
@@ -383,7 +421,7 @@ func (ws *WebServer) pubWebhooks(w http.ResponseWriter, r *http.Request, ident *
 		st := ws.db.LoadPublicAPIState()
 		for _, wh := range st.Webhooks {
 			if wh.ID == id {
-				pubOK(w, http.StatusOK, webhookView(wh))
+				pubOK(w, http.StatusOK, webhookViewFor(ident, wh))
 				return
 			}
 		}

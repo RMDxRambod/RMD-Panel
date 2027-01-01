@@ -36,7 +36,7 @@ func TestRound75CNAMEDirectLearning(t *testing.T) {
 	m := mk("x.stun.playstation.net. 3600 IN CNAME auth.np.ac.playstation.net.",
 		"auth.np.ac.playstation.net. 3600 IN A 203.0.113.9")
 	h.learnCNAMEDirectTargets(m, "x.stun.playstation.net",
-		client, "198.51.100.1")
+		client, "198.51.100.1", false)
 	if !h.isCNAMEDirectTarget(
 		"auth.np.ac.playstation.net", "198.51.100.1") {
 		t.Fatal("forced-direct CNAME target not learned")
@@ -52,7 +52,7 @@ func TestRound75CNAMEDirectLearning(t *testing.T) {
 	// A non-forced qname teaches nothing (poisoning guard).
 	h.learnCNAMEDirectTargets(
 		mk("alias.example.test. 300 IN CNAME auth.np.ac.playstation.net."),
-		"alias.example.test", client, "198.51.100.3")
+		"alias.example.test", client, "198.51.100.3", false)
 	if h.isCNAMEDirectTarget(
 		"auth.np.ac.playstation.net", "198.51.100.3") {
 		t.Fatal("plain direct qname taught a CNAME target")
@@ -60,7 +60,7 @@ func TestRound75CNAMEDirectLearning(t *testing.T) {
 	// Empty client IP never learns (no shared bucket).
 	h.learnCNAMEDirectTargets(
 		mk("x.stun.playstation.net. 300 IN CNAME auth.np.ac.playstation.net."),
-		"x.stun.playstation.net", client, "")
+		"x.stun.playstation.net", client, "", false)
 	if h.isCNAMEDirectTarget("auth.np.ac.playstation.net", "") {
 		t.Fatal("empty client IP learned a CNAME target")
 	}
@@ -76,7 +76,7 @@ func TestRound75CNAMEDirectLearning(t *testing.T) {
 	h.srvMu.Unlock()
 	h.learnCNAMEDirectTargets(
 		mk("x.stun.playstation.net. 300 IN CNAME auth.np.ac.playstation.net."),
-		"x.stun.playstation.net", client, "198.51.100.9")
+		"x.stun.playstation.net", client, "198.51.100.9", false)
 	if h.isCNAMEDirectTarget(
 		"auth.np.ac.playstation.net", "198.51.100.9") {
 		t.Fatal("per-IP CNAME cap not enforced")

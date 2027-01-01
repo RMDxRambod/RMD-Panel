@@ -80,9 +80,14 @@ type Reseller struct {
 	// PanelOfferOrderID is the last panel order whose offer caps
 	// were applied; it makes offer application idempotent across
 	// settle retries (a retry must not extend the duration twice).
-	PanelOfferOrderID string   `json:"panel_offer_order_id,omitempty"`
-	AllowedPlans      []string `json:"allowed_plans,omitempty"`
-	NodeMode          string   `json:"node_mode"`
+	PanelOfferOrderID string `json:"panel_offer_order_id,omitempty"`
+	// AllowedPlans: nil (JSON null / absent in a legacy record)
+	// means unrestricted legacy; an explicit [] means NO plan may
+	// be sold (round 78). No omitempty: it dropped [] on save, so
+	// an admin clearing every plan silently reverted to legacy
+	// all-plans on the next load (fail-open).
+	AllowedPlans []string `json:"allowed_plans"`
+	NodeMode     string   `json:"node_mode"`
 	// AllowedNodeIDs is the reseller_nodes assignment (master mode).
 	AllowedNodeIDs []string `json:"allowed_node_ids,omitempty"`
 

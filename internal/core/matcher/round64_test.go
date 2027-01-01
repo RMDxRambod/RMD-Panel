@@ -4,7 +4,10 @@ import "testing"
 
 // Round 64: nat/ice/webrtc labels inside a proxied zone are
 // UDP NAT traversal with no relay path; they resolve direct
-// like stun/turn.
+// like stun/turn. (Round 78 scoped these weak labels to
+// proxied preset zones -- every name below is inside one, so
+// the expectations stand; see round78_test.go for the
+// outside-a-preset verdict.)
 func TestRound64NATTraversalLabelsDirect(t *testing.T) {
 	m := NewMatcher()
 	for _, d := range []string{

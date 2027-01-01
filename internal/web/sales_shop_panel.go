@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"whiteprivatedns/internal/core/matcher"
 	"whiteprivatedns/internal/crypto"
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/service"
@@ -172,11 +173,18 @@ func (ws *WebServer) resellerBotSettings(r *database.Reseller) salesBotSettings 
 
 // inheritedResellerPlans is the master plan set a reseller bot sells
 // when it has no plans of its own. AllowedPlans names profile plans
-// (e.g. "gaming"), not plan IDs.
+// (e.g. "gaming"), not plan IDs. Round 78: nil AllowedPlans is
+// legacy/unrestricted (inherit everything); an explicit [] means
+// no plan may be sold, so nothing is inherited — the old len==0
+// check let a cleared reseller keep selling the master's plans.
 func inheritedResellerPlans(r *database.Reseller, masterPlans []service.SalesPlan) []service.SalesPlan {
+	allowed := r.AllowedPlans
+	if allowed != nil {
+		allowed = matcher.NormalizePlans(allowed)
+	}
 	var out []service.SalesPlan
 	for _, plan := range masterPlans {
-		if len(r.AllowedPlans) == 0 || containsStr(r.AllowedPlans, plan.ProfilePlan) {
+		if allowed == nil || containsStr(allowed, plan.ProfilePlan) {
 			out = append(out, plan)
 		}
 	}

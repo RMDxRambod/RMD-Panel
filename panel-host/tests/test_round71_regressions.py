@@ -115,10 +115,10 @@ class CurlLane71Test(unittest.TestCase):
             self.assertNotIn(banned, argv)
         headers = [argv[i + 1] for i, a in enumerate(argv)
                    if a == "-H"]
-        # Round 77: identity headers ride along too.
-        self.assertEqual(headers, [
-            "Range: bytes=10-", "User-Agent: RMD-PANEL",
-            "Accept: application/octet-stream"])
+        # Round 78: identity headers ride ONLY to
+        # api.github.com; this asset-host lane stays
+        # identical to shell curl (Range only).
+        self.assertEqual(headers, ["Range: bytes=10-"])
         # Every temp output was cleaned up.
         for flag in ("-D", "-o"):
             self.assertFalse(os.path.exists(
@@ -490,7 +490,11 @@ class KickHonest71Test(unittest.TestCase):
         finally:
             app._update_check_running = False
         self.assertEqual(resp["status"], 200)
-        self.assertIn("No new check was started", resp["body"])
+        # Round 78: honest join wording (a check IS
+        # running; this click joined it) instead of the
+        # old rejected-kick error.
+        self.assertIn(
+            "this click joined that check", resp["body"])
         self.assertNotIn(
             "Checking for a new version in the background",
             resp["body"])
