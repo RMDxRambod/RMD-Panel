@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.30
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.30
+
+- **آپدیت داخل پنل**: بکاپ قبل از آپدیت دیگر کل درخت نصب را زیپ نمی‌کند؛ فقط فایل‌های runtime مدیریت‌شده بکاپ می‌شوند و لاگ، کش و پوشهٔ داده وارد بکاپ نمی‌شوند. سقف حجم و مهلت داخل هر فایل اعمال می‌شود و اگر بکاپ شکست بخورد علت دقیق در پیام و لاگ می‌آید. اتصال ربات فروش سقف صف دیتابیس گرفت و لاگ قفل دیتابیس نمونه‌برداری شد تا ثبت IP و heartbeat زیر موج پیام خفه نشوند.
+- **بازی و DNS ساده**: دو پاسخ مشکوک فیلترینگی دیگر upstream سالم سوم را کنار نمی‌زنند؛ با اولین پاسخ مشکوک بقیه همان لحظه شروع می‌شوند و پاسخ واقعی در مهلت کوتاه می‌تواند برنده شود. اگر UDP به upstream خطا بدهد، همان کوئری داخل همان بودجه روی TCP دوباره تلاش می‌شود. آدرس خصوصی داخل پاسخ مخلوط عمومی/خصوصی به کنسول و گوشی نمی‌رسد، ولی نام مستقیم داخلی عمدی دست نخورده می‌ماند. handler جایگزین نود IP عمومی، پورت‌های رله و محدودکننده را ارث می‌برد و هنگام توقف اول DNS بسته می‌شود بعد رله.
+- **پنل سرور و API**: وضعیت آنلاین نود در همهٔ سطح‌های API و نمای اصلی یکی شد و نود در انتظار، ردشده یا degraded دیگر آنلاین خوانده نمی‌شود. تأیید دستی سفارش آنلاین پرداخت‌نشده فقط با مدیر اصلی ممکن است و ادمین اضافه و نماینده فقط رسید کارت را تأیید می‌کنند. خطای ذخیرهٔ نشست مینی‌اپ دیگر موفقیت دروغین نمی‌دهد. مثال‌های مستندات API با پورت و مسیر مخفی پنل یکدست شدند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.30: the pre-update backup now archives only managed runtime files instead of the whole install tree, so logs, caches and the data directory can no longer stall or break an in-panel update; size and per-file deadlines are enforced inside large files and backup failures report their real cause. The sales bot database connection is queue-bounded and database-lock logging is sampled. Two suspect filtering answers no longer outvote a healthy third upstream, UDP upstream errors retry over TCP inside the same budget, private addresses are stripped from mixed public/private suspect answers while intentional custom-direct names stay untouched, replacement node handlers inherit the confirmed public IP, bound relay ports and rate limiter, and shutdown closes DNS before the relay. Node online status is one verdict across the public API and main view, manual approval of an unpaid online order is primary-admin only, mini-app session save failures return an honest error, and API examples match the random port and hidden admin path. The node install command is unchanged.
+
 # RMD PANEL v1.2.29
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

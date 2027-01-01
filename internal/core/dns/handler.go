@@ -373,6 +373,55 @@ func (h *Handler) InheritSRVDirectFrom(prev *Handler) {
 	h.srvMu.Unlock()
 }
 
+// InheritRuntimeFrom carries the live runtime state a handler
+// rebuild must not reset (round 79): the confirmed public IP
+// (a panel-confirmed address lives on the handler, and the
+// replacement built from config could resurrect the stale
+// one), the installed bound relay-port set, and the
+// per-source rate limiter itself -- buckets included -- when
+// the configured rate is unchanged, so a pool swap no longer
+// briefly lifts every pressure cap. A changed rate installs
+// a fresh limiter at the new rate, as an explicit config
+// change should. Relay ports are inherited only when prev
+// had a set installed; the caller may still override with a
+// newer bound set.
+func (h *Handler) InheritRuntimeFrom(prev *Handler, rateLimitQPS int) {
+	if prev == nil || prev == h {
+		h.SetRateLimit(rateLimitQPS)
+		return
+	}
+	if ip := prev.PublicIP(); ip != "" {
+		h.SetPublicIP(ip)
+	}
+	if ports := prev.RelayPorts(); ports != nil {
+		h.SetRelayPorts(ports)
+	}
+	if prev.RateLimitQPS() == rateLimitQPS {
+		h.limiter.Store(prev.limiter.Load())
+	} else {
+		h.SetRateLimit(rateLimitQPS)
+	}
+	if budget, cap := prev.InFlightBudgetOf(); budget != nil {
+		h.SetInFlightBudget(budget, cap)
+	}
+}
+
+// stripSuspectSinkholes drops private/sinkhole addresses from
+// a mixed public+private suspect fallback before it reaches
+// the client (round 79, upstream.StripSinkholeAddresses).
+// Custom Direct names are exempt: the operator pointed them
+// direct precisely because they legitimately resolve to a
+// private address (an intranet name), and that answer is
+// theirs to serve untouched.
+func stripSuspectSinkholes(resp *dns.Msg, ruleName string) {
+	if resp == nil || ruleName == matcher.RuleCustomDirect {
+		return
+	}
+	if upstream.SuspectAnswer(resp) {
+		upstream.StripSinkholeAddresses(resp)
+	}
+}
+
 // cnameDirectPerIPCap bounds learned CNAME targets per client
 // IP (round 75 anti-poisoning): one client asking a
 // forced-direct name that chains everywhere cannot fill the
@@ -1497,6 +1546,7 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 			// client the CNAME to re-query. Same for a forced-direct
 			// name's additional AAAA cached from upstream.
 			h.filterBailiwickFor(cachedResp, r, activeClient, directOverride)
+			stripSuspectSinkholes(cachedResp, ruleName)
 			// Round 71: every SRV answer teaches its
 			// unrelayable proxied targets, whatever the
 			// qname's verdict (see learnSRVDirectTargets).
@@ -1553,6 +1603,7 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 	// hand one back as a winner; this gate is the second fence.
 	if resp != nil {
 		h.filterBailiwickFor(resp, r, activeClient, directOverride)
+		stripSuspectSinkholes(resp, ruleName)
 	}
 	if !shared && h.cache != nil && resp != nil && !resp.Truncated && !upstream.SuspectAnswer(resp) && (resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
 		// PutRequest keys the entry by this request's DO/CD variant and

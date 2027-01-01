@@ -319,20 +319,27 @@ func (t *tenantRuntime) setBoundRelayPorts(ports []int) {
 
 func (t *tenantRuntime) newHandler(m *matcher.Matcher, pool *upstream.UpstreamPool, rateLimitQPS int, prev *dns.Handler) *dns.Handler {
 	h := dns.NewHandler(tenantAccess{t}, t.cache, m, pool, t.stats, t.cfg.PublicIP)
-	if box := t.boundRelayPorts.Load(); box != nil {
-		h.SetRelayPorts(box.ports)
-	} else {
-		h.SetRelayPorts(t.cfg.relayPorts())
-	}
 	h.SetPlainActivityTracker(&t.plainActivity)
-	h.SetRateLimit(rateLimitQPS)
-	// Handler replacement (pool/rate-limit/matcher swap) inherits
-	// the global in-flight budget and this tenant's slice of it.
+	// Handler replacement (pool/rate-limit/matcher swap)
+	// inherits the live runtime state (round 79): confirmed
+	// public IP, bound relay ports, the rate limiter's
+	// buckets at an unchanged rate, the in-flight budget and
+	// SRV/CNAME direct learning. Building the replacement
+	// from config alone resurrected the stale public IP,
+	// reset every rate-limit bucket, and could fall back to
+	// configured (unbound) relay ports.
 	if prev != nil {
 		h.InheritSRVDirectFrom(prev)
-		if budget, cap := prev.InFlightBudgetOf(); budget != nil {
-			h.SetInFlightBudget(budget, cap)
-		}
+		h.InheritRuntimeFrom(prev, rateLimitQPS)
+	} else {
+		h.SetRateLimit(rateLimitQPS)
+	}
+	// The tenant's newest bound set wins over the inherited
+	// one; with neither, the configured set applies.
+	if box := t.boundRelayPorts.Load(); box != nil {
+		h.SetRelayPorts(box.ports)
+	} else if h.RelayPorts() == nil {
+		h.SetRelayPorts(t.cfg.relayPorts())
 	}
 	return h
 }

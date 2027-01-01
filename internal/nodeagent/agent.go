@@ -1559,8 +1559,14 @@ func (a *Agent) reconcileLocked() {
 		}
 		log.Printf("[Node] serving on %s (DNS %d, HTTP %d, HTTPS %d)", a.cfg.BindIP, a.cfg.DNSPort, a.cfg.HTTPPort, a.cfg.HTTPSPort)
 	} else if !shouldServe && a.serving {
-		a.proxyServer.Stop()
+		// Round 79: stop in the reverse of start order --
+		// DNS first, relay second. Closing the relay while
+		// DNS still steered proxied names at the node IP
+		// blackholed every fresh lookup in the window;
+		// existing relay connections now outlive the DNS
+		// drain instead.
 		a.dnsServer.Stop()
+		a.proxyServer.Stop()
 		a.serving = false
 		a.relayBoundPorts = nil
 		a.relayBindErr = ""
@@ -2868,8 +2874,11 @@ func (a *Agent) closeLog() {
 func (a *Agent) shutdown() {
 	a.mu.Lock()
 	if a.serving {
-		a.proxyServer.Stop()
+		// DNS first, relay second (round 79, see
+		// reconcileLocked): never steer a fresh lookup at a
+		// relay that is already gone.
 		a.dnsServer.Stop()
+		a.proxyServer.Stop()
 		a.serving = false
 	}
 	for _, conn := range a.connections {

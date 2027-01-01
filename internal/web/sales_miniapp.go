@@ -425,6 +425,13 @@ type miniAppRequest struct {
 	IPAction            string `json:"ip_action"`
 }
 
+// saveMiniAppExchangeState persists a freshly issued mini-app
+// session (seen initData key + session + buyer record). A var so
+// tests can inject the save failure the handler must surface.
+var saveMiniAppExchangeState = func(rt *salesBotRuntime) error {
+	return rt.saveState()
+}
+
 // handleMiniAppAPI is the mini app's JSON API. Caller (the webhook
 // handler) holds salesBotMu, so every action is serialised with bot
 // updates and money moves stay atomic.
@@ -615,15 +622,27 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		tgUser = user
 	}
-	attempts.RecordSuccess(clientIP, credKey, miniAppRateScope)
 	shim := tgUserShim(tgUser)
 	u := rt.user(&shim)
 	if issuedSession != "" {
 		// Persist the exchange (seen-key, session) together with
 		// the buyer record rt.user just created/updated, so a
 		// read-only first request still leaves both behind.
-		rt.saveState()
+		// Round 79: a failed save must not hand out a session
+		// token (or burn the one-time initData) that was never
+		// stored -- the next request would reject it as unknown
+		// while this one claimed success. Fail honestly and let
+		// the buyer reopen from the bot.
+		if err := saveMiniAppExchangeState(rt); err != nil {
+			writeJSON(http.StatusServiceUnavailable, map[string]any{
+				"ok": false, "error": "state_unavailable",
+				"message_fa": "ثبت نشست ممکن نشد؛ کمی بعد مینی‌اپ را از داخل ربات دوباره باز کنید.",
+				"message_en": "The session could not be saved; reopen the mini app from inside the bot shortly.",
+			})
+			return
+		}
 	}
+	attempts.RecordSuccess(clientIP, credKey, miniAppRateScope)
 	lang := u.Lang
 	if rt.isBlocked(u.ID) && !rt.isAdmin(u.ID) {
 		writeJSON(http.StatusForbidden, map[string]any{"ok": false, "error": "blocked"})

@@ -352,6 +352,13 @@ func max64(a, b int64) int64 {
 type salesPanelAction struct {
 	Action string          `json:"action"`
 	Data   json.RawMessage `json:"data"`
+	// primaryAdmin is set by the HTTP entry point from the
+	// caller's real identity (primary panel session / master
+	// API key), never from the request body. Extra panel
+	// admins, resellers and scoped API keys leave it false
+	// (round 79): order_decide below must not borrow the
+	// synthetic main-admin identity decideOrder runs under.
+	primaryAdmin bool
 }
 
 func (ws *WebServer) handleSalesPanel(w http.ResponseWriter, r *http.Request) {
@@ -400,6 +407,7 @@ func (ws *WebServer) handleSalesPanel(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		req.primaryAdmin = ws.sessionIdentity(r).Primary
 		var result any
 		var err error
 		var view map[string]any
@@ -1584,6 +1592,22 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}
 		if order.Status != "pending" && order.Status != "provisioning" && order.Status != "awaiting_payment" {
 			return nil, panelErr(http.StatusConflict, "order already decided")
+		}
+		// Round 79 (host parity with decideOrder's extra-admin
+		// guard): the panel path runs decideOrder under a
+		// synthetic main-admin identity, so without this gate an
+		// extra panel admin, a reseller in their own scope, or a
+		// scoped orders:write key could manually approve an
+		// unpaid online / non-card order and mint the balance,
+		// subscription or panel credit with no payment. Only
+		// the primary admin keeps that manual-settle rescue;
+		// card / wallet_card receipt review stays open to every
+		// panel operator, and rejecting is unchanged.
+		if in.Action == "approve" && !req.primaryAdmin &&
+			(order.Status == "awaiting_payment" ||
+				(order.PayMethod != "card" && order.PayMethod != "wallet_card")) {
+			return nil, panelErr(http.StatusForbidden,
+				"تأیید دستی سفارش آنلاین پرداخت‌نشده فقط با مدیر اصلی است؛ سفارش کارت‌به‌کارت را می‌توانید تأیید کنید")
 		}
 		reason := in.Reason
 		if reason == "" {

@@ -533,6 +533,58 @@ func (ws *WebServer) viewGateway(g *database.Gateway, now int64) gatewayView {
 	return ws.viewGatewayNodes(g, now, nil)
 }
 
+// gatewayOnlineStatus is the ONE online/status verdict for a
+// gateway (round 79): the main panel view and every public-API
+// node/gateway view read it, so a pending/rejected/degraded node
+// heartbeating can never read "online" in one surface and
+// "offline/degraded" in another. Online means really serving:
+// approved, enabled, fresh heartbeat, and the node itself
+// reporting serving (round 20: health=serving on the heartbeat
+// that proves recovery wins over the stale state=offline report;
+// round 47: a stale pending_approval report on an approved node
+// is not ill health). The internal engine has no heartbeat:
+// online is the real listener state (with no engine wired, an
+// enabled default node reads online).
+func (ws *WebServer) gatewayOnlineStatus(g *database.Gateway, now int64) (bool, string) {
+	if g == nil {
+		return false, "offline"
+	}
+	if isInternalGateway(g) {
+		online := g.Enabled && (ws.defaultEngine == nil || ws.defaultNodeRunning())
+		switch {
+		case !g.Enabled:
+			return false, "disabled"
+		case online:
+			return true, "online"
+		default:
+			return false, "offline"
+		}
+	}
+	servingReport := g.LastReportedStatus == "serving" ||
+		g.LastHealthStatus == "serving" ||
+		(g.ApprovalStatus == database.GatewayApproved &&
+			(g.LastReportedStatus == "pending_approval" ||
+				g.LastHealthStatus == "pending_approval"))
+	online := g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
+		gatewayHeartbeatFresh(g, now) &&
+		(servingReport || g.LastReportedStatus == "")
+	degraded := !servingReport && (g.LastReportedStatus == "degraded" ||
+		g.LastReportedStatus == "error" ||
+		g.LastHealthStatus == "degraded" || g.LastHealthStatus == "error")
+	switch {
+	case degraded && g.Enabled:
+		return online, "degraded"
+	case !g.Enabled:
+		return false, "disabled"
+	case online:
+		return true, "online"
+	case g.LastHeartbeatAt > 0:
+		return false, "offline"
+	default:
+		return false, "pending_join"
+	}
+}
+
 func (ws *WebServer) viewGatewayNodes(g *database.Gateway, now int64, preloaded []database.LogicalNode) gatewayView {
 	if g == nil {
 		return gatewayView{Nodes: []database.LogicalNode{}}
@@ -549,59 +601,13 @@ func (ws *WebServer) viewGatewayNodes(g *database.Gateway, now int64, preloaded 
 	v := gatewayView{Gateway: gc}
 	v.CredentialHash, v.PrevCredentialHash, v.ProvisionalCredentialHash = "", "", ""
 	v.ProvisionalCredential, v.PendingCredential = "", ""
+	v.Online, v.Status = ws.gatewayOnlineStatus(g, now)
 	if isInternalGateway(g) {
-		// The internal engine has no heartbeat: online is the real
-		// listener state. With no engine wired (test harness) an
-		// enabled default node reads online.
 		v.EngineRunning = ws.defaultNodeRunning()
-		v.Online = g.Enabled && (ws.defaultEngine == nil || v.EngineRunning)
 		v.ActiveUsers = ws.defaultNodeActiveUsers(now)
 		v.Stats = ws.defaultNodeStats()
-	} else {
-		// Online means really serving: approved, enabled, fresh
-		// heartbeat, and the node itself reporting serving (a
-		// pending/rejected/degraded node heartbeating is not
-		// online for buyers).
-		// Round 20: the report's state is the state BEFORE
-		// that heartbeat was sent, so a node recovering from
-		// one heartbeat timeout reports state=offline with
-		// health=serving on the very heartbeat that proves it
-		// is back. Health serving wins: online + healthy, not
-		// "unhealthy but online" for a whole cycle.
-		// Round 47: the heartbeat collecting the final
-		// credential still reports pending_approval (state
-		// before that heartbeat) while the panel approved
-		// it; that stale report is not ill health.
-		servingReport := g.LastReportedStatus == "serving" ||
-			g.LastHealthStatus == "serving" ||
-			(g.ApprovalStatus == database.GatewayApproved &&
-				(g.LastReportedStatus == "pending_approval" ||
-					g.LastHealthStatus == "pending_approval"))
-		v.Online = g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
-			gatewayHeartbeatFresh(g, now) &&
-			(servingReport || g.LastReportedStatus == "")
-		if !servingReport && (g.LastReportedStatus == "degraded" ||
-			g.LastReportedStatus == "error" ||
-			g.LastHealthStatus == "degraded" || g.LastHealthStatus == "error") {
-			v.Status = "degraded"
-		}
-		if g.RecentQueriesJSON != "" {
-			_ = json.Unmarshal([]byte(g.RecentQueriesJSON), &v.RecentQueries)
-		}
-	}
-	switch {
-	case v.Status == "degraded" && g.Enabled:
-		// keep degraded
-	case !g.Enabled:
-		v.Status = "disabled"
-	case v.Online:
-		v.Status = "online"
-	case isInternalGateway(g):
-		v.Status = "offline"
-	case g.LastHeartbeatAt > 0:
-		v.Status = "offline"
-	default:
-		v.Status = "pending_join"
+	} else if g.RecentQueriesJSON != "" {
+		_ = json.Unmarshal([]byte(g.RecentQueriesJSON), &v.RecentQueries)
 	}
 	nodes := preloaded
 	if nodes == nil {

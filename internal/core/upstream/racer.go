@@ -480,33 +480,86 @@ func suspectAnswer(resp *dns.Msg) bool {
 		return true
 	}
 	for _, rr := range resp.Answer {
-		var ip net.IP
-		switch t := rr.(type) {
-		case *dns.A:
-			ip = t.A
-		case *dns.AAAA:
-			ip = t.AAAA
-		default:
-			continue
-		}
-		addr, ok := netip.AddrFromSlice(ip)
-		if !ok {
-			continue
-		}
-		addr = addr.Unmap()
-		if addr.IsUnspecified() || addr.IsLoopback() ||
-			addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
-			(addr.Is4() && addr.As4()[0] == 100 &&
-				addr.As4()[1]&0xc0 == 64) {
+		if ip, ok := rrAddress(rr); ok && sinkholeAddr(ip) {
 			return true
 		}
 	}
 	return false
 }
 
+// rrAddress is the address an A/AAAA record carries.
+func rrAddress(rr dns.RR) (net.IP, bool) {
+	switch t := rr.(type) {
+	case *dns.A:
+		return t.A, true
+	case *dns.AAAA:
+		return t.AAAA, true
+	default:
+		return nil, false
+	}
+}
+
+// sinkholeAddr is the filtered-resolver address shape:
+// unspecified, loopback, private, link-local or CGNAT. A
+// public upstream has no business answering a public name
+// with one of these.
+func sinkholeAddr(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsUnspecified() || addr.IsLoopback() ||
+		addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		(addr.Is4() && addr.As4()[0] == 100 &&
+			addr.As4()[1]&0xc0 == 64)
+}
+
 // SuspectAnswer is suspectAnswer for the DNS handler's cache
 // gate (round 68: a suspect fallback must never be cached).
 func SuspectAnswer(resp *dns.Msg) bool { return suspectAnswer(resp) }
+
+// StripSinkholeAddresses removes sinkhole A/AAAA records
+// (round 79) from a suspect fallback that also carries a
+// real public address: the mixed public+private answer was
+// served verbatim on the direct path, so the client was
+// handed a private address to dial beside the real one and
+// happy-eyeballs could pick the blackhole. Only the mixed
+// shape is touched -- a pure-sinkhole fallback keeps serving
+// as the consensus answer it is, and an answer with no
+// public address in the answer section is left alone.
+// Reports whether anything was stripped.
+func StripSinkholeAddresses(resp *dns.Msg) bool {
+	if resp == nil {
+		return false
+	}
+	hasPublic := false
+	for _, rr := range resp.Answer {
+		if ip, ok := rrAddress(rr); ok && !sinkholeAddr(ip) {
+			hasPublic = true
+			break
+		}
+	}
+	if !hasPublic {
+		return false
+	}
+	strip := func(rrs []dns.RR) ([]dns.RR, bool) {
+		out := rrs[:0]
+		removed := false
+		for _, rr := range rrs {
+			if ip, ok := rrAddress(rr); ok && sinkholeAddr(ip) {
+				removed = true
+				continue
+			}
+			out = append(out, rr)
+		}
+		return out, removed
+	}
+	var removedAnswer, removedExtra bool
+	resp.Answer, removedAnswer = strip(resp.Answer)
+	resp.Extra, removedExtra = strip(resp.Extra)
+	return removedAnswer || removedExtra
+}
 
 func (p *UpstreamPool) orderByLatency(upstreams []string) []string {
 	if len(upstreams) < 2 {
@@ -628,7 +681,17 @@ func (p *UpstreamPool) queryOne(ctx context.Context, req *dns.Msg, addr string) 
 	}
 	resp, rtt, err := p.udpClient.ExchangeContext(ctx, req, addr)
 	release()
-	if err == nil && resp != nil && resp.Truncated {
+	// Round 79: a UDP *error* (ICMP refused, malformed reply,
+	// UDP/53 filtered on the path to this upstream) retries
+	// over TCP inside the same ctx budget, exactly like the
+	// truncated case. Before, only TC=1 earned the retry, so
+	// an upstream reachable over TCP but not UDP counted as
+	// dead. A cancelled/expired ctx (a racing winner landed,
+	// or the budget is spent) skips it: the retry must never
+	// outlive the exchange deadline. A failed TCP retry
+	// leaves the original UDP result in place.
+	if (err != nil && ctx.Err() == nil) ||
+		(err == nil && resp != nil && resp.Truncated) {
 		// The TCP retry is a second socket: its own slot.
 		if releaseTCP, aerr := p.acquireAttempt(ctx); aerr == nil {
 			tcpResp, tcpRTT, tcpErr := p.tcpClient.ExchangeContext(ctx, req, addr)
@@ -704,9 +767,36 @@ func (p *UpstreamPool) exchangeRacing(req *dns.Msg, upstreams []string, timeout 
 		fallback     *result
 		suspectVotes int
 	)
+	// Round 79: suspect consensus is declared only once every
+	// upstream has been launched AND the attempts still in
+	// flight have had a short grace to answer for real. Two
+	// fast filtered votes used to return at once, sidelining
+	// a healthy third upstream that had not even launched yet
+	// (hedge) or was mid-flight.
+	var consensusTimer *time.Timer
+	var consensusC <-chan time.Time
+	defer func() {
+		if consensusTimer != nil {
+			consensusTimer.Stop()
+		}
+	}()
+	armConsensus := func() {
+		if consensusTimer == nil && suspectVotes >= 2 &&
+			launched >= len(upstreams) && finished < launched {
+			consensusTimer = time.NewTimer(hedge)
+			consensusC = consensusTimer.C
+		}
+	}
 collect:
 	for finished < len(upstreams) {
 		select {
+		case <-consensusC:
+			// Grace spent, still no real answer: the suspect
+			// consensus stands without waiting out a silent
+			// upstream's full timeout.
+			cancel()
+			return fallback.resp, fallback.duration,
+				fallback.upstream, nil
 		case <-hedgeTimer.C:
 			if launched < len(upstreams) {
 				launchNext()
@@ -725,15 +815,23 @@ collect:
 					held := res
 					fallback = &held
 				}
-				// Round 68: two independent suspect votes
-				// are consensus; do not wait out a silent
-				// upstream's full timeout for every real
-				// NXDOMAIN / search-domain probe.
-				if suspectVotes >= 2 {
-					cancel()
-					return fallback.resp, fallback.duration,
-						fallback.upstream, nil
+				// Round 79: the first suspect launches every
+				// remaining upstream at once -- a filtered
+				// answer is exactly when the healthy resolver
+				// behind the hedge is needed now, not a hedge
+				// delay from now. Consensus (two votes, round
+				// 68) then waits for the in-flight grace above
+				// instead of returning over a live attempt.
+				for launched < len(upstreams) {
+					launchNext()
 				}
+				if !hedgeTimer.Stop() {
+					select {
+					case <-hedgeTimer.C:
+					default:
+					}
+				}
+				armConsensus()
 			}
 			if res.err != nil {
 				lastErr = res.err

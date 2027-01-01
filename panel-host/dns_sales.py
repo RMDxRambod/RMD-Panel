@@ -12152,7 +12152,15 @@ class DnsSalesBot:
 
     # -- update handling -------------------------------------------------
     def process_update(self, update):
-        conn = self.app.db()
+        # Round 79: cap the bot connection's writer-queue
+        # budget like the mini-app/background paths. Uncapped
+        # it queued for the full foreground 10s, and with
+        # Telegram sends inside the handler transaction a
+        # busy bot became a standing writer in front of the
+        # admin/buyer writes. Past the cap the claim below is
+        # released and Telegram's retry reprocesses cleanly.
+        conn = self.app.db(
+            busy_timeout_ms=master.BACKGROUND_BUSY_TIMEOUT_MS)
         try:
             settings = settings_for(self.app, conn, self.scope)
             if not settings or not settings["enabled"] or \

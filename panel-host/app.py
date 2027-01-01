@@ -23196,7 +23196,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.29"
+PANEL_VERSION = "1.2.30"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -26438,9 +26438,49 @@ def panel_update_status(app, conn, force=False, opener=None,
 
 _UPDATE_CORE_MODULES = ("app.py", "dns_sales.py", "miniapp.py",
                         "gateways.py")
+# Round 79: error_log/logs/update-cache joined the skip list --
+# on the live host they sat inside the install tree, were not
+# protected, and the pre-update backup zipped them whole
+# (a multi-GB error_log alone could eat the backup deadline
+# and the disk the update needed).
 _UPDATE_SKIP_DIRS = ("__pycache__", "panel-data", "tmp",
                      "venv", "virtualenv", "uploads",
-                     "node_modules", "screenshots")
+                     "node_modules", "screenshots",
+                     "error_log", "logs", "update-cache")
+# Round 79: the pre-update backup is an ALLOWLIST of exactly
+# the managed runtime files the sync phase can overwrite or
+# delete (root modules, the shipped docs/requirements and
+# assets/) -- the same set _sync_staged_panel's delete phase
+# treats as managed. Everything else in the install tree
+# (host files, logs, caches, the data directory, manual junk)
+# is never touched by an update, so it never belongs in the
+# rollback zip either; the old denylist walk kept discovering
+# new junk the hard way, one wedged backup at a time.
+_UPDATE_MANAGED_ROOT_FILES = ("requirements.txt",
+                              "README.fa.md",
+                              "BOT-README.fa.md")
+# Uncompressed ceiling for one backup: the release zip itself
+# expands to at most 100MB and restore extraction caps at
+# 200MB, so a managed tree past this is junk in assets/, not
+# code -- fail fast with the reason instead of zipping for
+# minutes and dying on the deadline/disk.
+_UPDATE_BACKUP_MAX_BYTES = 100 * 1024 * 1024
+_UPDATE_BACKUP_DEADLINE_SECONDS = 180
+
+
+def _is_update_managed_rel(rel):
+    """True when install-relative ``rel`` is a managed runtime
+    file (see _UPDATE_MANAGED_ROOT_FILES): a root module, a
+    shipped root file, or anything under assets/. Log files
+    are never managed, even dropped inside assets/."""
+    parts = rel.split(os.sep)
+    name = parts[-1]
+    if name == "error_log" or name.lower().endswith(".log"):
+        return False
+    if len(parts) == 1:
+        return name.endswith(".py") or \
+            name in _UPDATE_MANAGED_ROOT_FILES
+    return parts[0] == "assets"
 
 
 def _compile_staged_panel(staging):
@@ -27013,7 +27053,15 @@ def _rel_inside(full, install_dir):
 def _update_protected_paths(app, install_dir):
     """Install-relative paths the updater must never touch: the
     database (+ WAL/SHM/journal), the backups directory and the
-    bot secret key, wherever they live inside the install tree."""
+    bot secret key, wherever they live inside the install tree.
+
+    Round 79: the WHOLE data directory is protected, not just
+    the named files inside it -- update-cache, journals and
+    any future data file beside the DB used to be fair game
+    for the backup walk (and a staged tree) whenever the data
+    dir had a name other than panel-data. When the DB sits
+    directly in the install root the data dir IS the install
+    dir (rel "."), so only the named children below protect."""
     protect = []
     db_path = app.cfg.get("db_path") or ""
     candidates = []
@@ -27022,7 +27070,9 @@ def _update_protected_paths(app, install_dir):
         candidates += [db_path + suffix for suffix in
                        ("-wal", "-shm", "-journal")]
         data_dir = os.path.dirname(os.path.abspath(db_path))
+        candidates.append(data_dir)
         candidates.append(os.path.join(data_dir, "backups"))
+        candidates.append(os.path.join(data_dir, "update-cache"))
         candidates.append(os.path.join(data_dir, "bot-secret.key"))
     secret_file = (app.cfg.get("bot_secret_key_file") or "").strip()
     if secret_file:
@@ -28157,13 +28207,24 @@ def _prune_update_backups(app, keep_path=""):
 
 
 def _create_update_backup(app, install_dir):
-    """Snapshot the current code tree into a uniquely named zip.
+    """Snapshot the managed runtime files into a uniquely
+    named zip.
 
-    The backup never contains itself, older backups, the
-    database/secrets or skip dirs, even when the data directory
-    lives inside the install tree. On any failure the partial
-    zip is deleted, so an incomplete backup is never left behind
-    to be selected later. Returns the backup path."""
+    Round 79: ALLOWLIST, not denylist -- only the managed
+    files an update can overwrite/delete (_is_update_managed_
+    rel) are zipped. The old whole-tree walk kept swallowing
+    whatever the host left in the install dir (error_log,
+    *.log, logs/, update-cache, the whole data directory when
+    it was not named panel-data, manual archives), so the
+    backup could run for minutes, fill the disk and die on
+    its deadline with the update wedged behind it. Protected
+    paths (data dir, DB, secrets, older backups) and skip
+    dirs stay excluded even inside the allowlist, the total
+    uncompressed size is capped, and the deadline is checked
+    inside the chunk loop so one huge file cannot overrun it.
+    On any failure the partial zip is deleted, so an
+    incomplete backup is never left behind to be selected
+    later. Returns the backup path."""
     import zipfile
     _assert_update_fence()
     backup_dir = _update_backup_dir(app)
@@ -28183,66 +28244,99 @@ def _create_update_backup(app, install_dir):
         break
     if not backup_path:
         raise OSError("could not allocate a unique backup name")
-    _backup_deadline = time.monotonic() + 180
+    _backup_deadline = time.monotonic() + \
+        _UPDATE_BACKUP_DEADLINE_SECONDS
     protected = _update_protected_paths(app, install_dir)
     backup_rel = _rel_inside(backup_dir, install_dir)
     try:
+        # Collect first: the size cap then fails BEFORE any
+        # bytes are zipped, with the real total in the reason.
+        entries = []
+        total_bytes = 0
+        for base, dirs, files in os.walk(install_dir):
+            rel_base = os.path.relpath(base, install_dir)
+            if rel_base == ".":
+                # Only assets/ is walked below the root; every
+                # other directory (data, logs, caches, host
+                # junk) is not managed runtime.
+                dirs[:] = [d for d in dirs if d == "assets"]
+            dirs[:] = [
+                d for d in dirs
+                if d not in _UPDATE_SKIP_DIRS
+                and not os.path.islink(os.path.join(base, d))
+                and not _is_protected_rel(
+                    os.path.relpath(os.path.join(base, d),
+                                    install_dir), protected)
+                and (not backup_rel or os.path.relpath(
+                    os.path.join(base, d), install_dir)
+                    != backup_rel)]
+            for name in files:
+                full = os.path.join(base, name)
+                rel = os.path.relpath(full, install_dir)
+                if not _is_update_managed_rel(rel):
+                    continue
+                if ".rmd-tmp-" in name:
+                    continue
+                if os.path.islink(full):
+                    continue
+                if os.path.abspath(full) == \
+                        os.path.abspath(backup_path):
+                    continue  # never back up the backup itself
+                if backup_rel and _is_protected_rel(
+                        rel, [backup_rel]):
+                    continue
+                if _is_protected_rel(rel, protected):
+                    continue
+                try:
+                    total_bytes += os.path.getsize(full)
+                except OSError:
+                    pass
+                entries.append((full, rel))
+        if total_bytes > _UPDATE_BACKUP_MAX_BYTES:
+            raise ValueError(
+                "managed runtime files total %d bytes, over "
+                "the %d-byte backup cap (junk inside assets/?)"
+                % (total_bytes, _UPDATE_BACKUP_MAX_BYTES))
+        # compresslevel=1: rollback only needs the bytes back,
+        # and level 6 on a slow shared host burned most of the
+        # backup deadline for a few percent of zip size.
         with zipfile.ZipFile(backup_path, "w",
-                             zipfile.ZIP_DEFLATED) as zf:
-            for base, dirs, files in os.walk(install_dir):
-                dirs[:] = [
-                    d for d in dirs
-                    if d not in _UPDATE_SKIP_DIRS
-                    and not os.path.islink(os.path.join(base, d))
-                    and not _is_protected_rel(
-                        os.path.relpath(os.path.join(base, d),
-                                        install_dir), protected)
-                    and (not backup_rel or os.path.relpath(
-                        os.path.join(base, d), install_dir)
-                        != backup_rel)]
-                for name in files:
-                    full = os.path.join(base, name)
-                    rel = os.path.relpath(full, install_dir)
-                    if name == ".rmd-sync-journal.json" or \
-                            ".rmd-tmp-" in name:
-                        continue
-                    # Round 50: manual archives/screenshots left
-                    # in the install tree bloated the pre-update
-                    # backup (live panel-host carried manual
-                    # .tgz backups); rollback needs code, not
-                    # nested archives.
-                    if name.lower().endswith(
-                            (".zip", ".tgz", ".tar.gz", ".tar",
-                             ".gz", ".7z", ".rar")):
-                        continue
-                    if rel.split(os.sep)[0] == "screenshots":
-                        continue
-                    if os.path.islink(full):
-                        continue
-                    if os.path.abspath(full) == \
-                            os.path.abspath(backup_path):
-                        continue  # never back up the backup itself
-                    if backup_rel and _is_protected_rel(
-                            rel, [backup_rel]):
-                        continue
-                    if _is_protected_rel(rel, protected):
-                        continue
-                    if time.monotonic() > _backup_deadline:
-                        raise TimeoutError(
-                            "pre-update backup exceeded 180s")
-                    _assert_update_fence()
-                    _touch_update_lock()
-                    # Stream large files so the lease heartbeat
-                    # keeps moving inside one big file (zf.write
-                    # touched nothing until the file finished).
-                    with open(full, "rb") as _src, \
-                            zf.open(rel, "w") as _dst:
-                        while True:
-                            _chunk = _src.read(256 * 1024)
-                            if not _chunk:
-                                break
-                            _dst.write(_chunk)
-                            _touch_update_lock()
+                             zipfile.ZIP_DEFLATED,
+                             compresslevel=1) as zf:
+            written = 0
+            for full, rel in entries:
+                if time.monotonic() > _backup_deadline:
+                    raise TimeoutError(
+                        "pre-update backup exceeded %ds"
+                        % _UPDATE_BACKUP_DEADLINE_SECONDS)
+                _assert_update_fence()
+                _touch_update_lock()
+                # Stream large files so the lease heartbeat
+                # keeps moving inside one big file (zf.write
+                # touched nothing until the file finished).
+                # Round 79: deadline + size cap are re-checked
+                # per chunk -- a file that grows (or a disk
+                # that crawls) mid-write must not overrun
+                # either budget just because it started in time.
+                with open(full, "rb") as _src, \
+                        zf.open(rel, "w") as _dst:
+                    while True:
+                        _chunk = _src.read(256 * 1024)
+                        if not _chunk:
+                            break
+                        written += len(_chunk)
+                        if written > _UPDATE_BACKUP_MAX_BYTES:
+                            raise ValueError(
+                                "managed runtime files grew "
+                                "past the %d-byte backup cap "
+                                "while zipping"
+                                % _UPDATE_BACKUP_MAX_BYTES)
+                        if time.monotonic() > _backup_deadline:
+                            raise TimeoutError(
+                                "pre-update backup exceeded %ds"
+                                % _UPDATE_BACKUP_DEADLINE_SECONDS)
+                        _dst.write(_chunk)
+                        _touch_update_lock()
         if not _valid_update_backup(backup_path,
                                     require_core=False):
             raise ValueError("backup validation failed")
@@ -28975,11 +29069,19 @@ def _service_pending_update_health(app, conn):
 
 
 def _tree_size_bytes(root, app=None, install_dir=None):
-    """Total size of the code tree a backup would snapshot."""
+    """Total size of the managed files a backup would snapshot.
+
+    Round 79: same allowlist as _create_update_backup -- the
+    disk-shortfall estimate used to charge the update for
+    every log/cache/data byte in the install tree, refusing
+    updates on disks that held the real (managed-only) backup
+    many times over."""
     protected = (_update_protected_paths(app, install_dir)
                  if app is not None and install_dir else [])
     total = 0
     for base, dirs, files in os.walk(root):
+        if os.path.relpath(base, root) == ".":
+            dirs[:] = [d for d in dirs if d == "assets"]
         dirs[:] = [d for d in dirs
                    if d not in _UPDATE_SKIP_DIRS
                    and not os.path.islink(os.path.join(base, d))
@@ -28988,8 +29090,11 @@ def _tree_size_bytes(root, app=None, install_dir=None):
                                        root), protected)]
         for name in files:
             full = os.path.join(base, name)
+            rel = os.path.relpath(full, root)
+            if not _is_update_managed_rel(rel):
+                continue
             if os.path.islink(full) or _is_protected_rel(
-                    os.path.relpath(full, root), protected):
+                    rel, protected):
                 continue
             try:
                 total += os.path.getsize(full)
@@ -29377,8 +29482,16 @@ def _apply_panel_update_locked(app, conn, opener=None,
         backup_path = _create_update_backup(app, install_dir)
     except _UpdateFenced:
         return False, _UPDATE_FENCED_MESSAGE
-    except Exception:
-        return False, "بکاپ قبل از آپدیت ساخته نشد؛ آپدیت متوقف شد."
+    except Exception as exc:
+        # Round 79: the cause used to vanish into a bare
+        # "backup failed" -- a full disk, an over-cap assets/
+        # and a deadline overrun all read identically and the
+        # admin had nothing to act on. Log the traceback and
+        # name the cause in the result message.
+        logger.exception("pre-update backup failed")
+        return False, (
+            "بکاپ قبل از آپدیت ساخته نشد (%s)؛ آپدیت متوقف شد "
+            "و چیزی تغییر نکرد." % str(exc)[:300])
     _touch_update_lock()
     staging = tempfile.mkdtemp(prefix="rmd-update-")
     sync_started = False
@@ -29561,8 +29674,10 @@ def _rollback_panel_update_locked(app, conn, install_dir=None):
     except _UpdateFenced:
         return False, _UPDATE_FENCED_MESSAGE
     except Exception as exc:
+        logger.exception("pre-rollback snapshot failed")
         return False, ("اسنپ‌شات وضعیت فعلی ساخته نشد (%s)؛ "
-                       "برگشت انجام نشد و چیزی تغییر نکرد." % exc)
+                       "برگشت انجام نشد و چیزی تغییر نکرد."
+                       % str(exc)[:300])
     _touch_update_lock()
     _update_phase("restore", action="rollback")
     try:
@@ -52459,6 +52574,30 @@ def _dispatch_inner(app, req):
         conn.close()
 
 
+# Round 79: the locked-DB replay warning fired once per
+# ATTEMPT (up to 7 lines per request, heartbeat every 30s
+# under writer load) and inflated the host error_log it was
+# meant to diagnose -- on a host whose error_log already
+# wedged the update backup. Sample it like the webhook-error
+# write above: first sighting per (method, path) logs, repeats
+# inside the window are counted silently.
+_REPLAY_LOG_SAMPLED = {}
+_REPLAY_LOG_SAMPLE_SECONDS = 60
+
+
+def _replay_log_due(method, path, now=None):
+    now = int(now if now is not None else time.time())
+    key = (str(method or ""), str(path or ""))
+    last = _REPLAY_LOG_SAMPLED.get(key, 0)
+    if now - last < _REPLAY_LOG_SAMPLE_SECONDS:
+        return False
+    _REPLAY_LOG_SAMPLED[key] = now
+    if len(_REPLAY_LOG_SAMPLED) > 1000:
+        _REPLAY_LOG_SAMPLED.clear()
+        _REPLAY_LOG_SAMPLED[key] = now
+    return True
+
+
 def dispatch(app, req):
     # Safe methods retry internally on a locked DB: the common
     # cause is a stale read snapshot (SQLITE_BUSY_SNAPSHOT fails
@@ -52535,9 +52674,11 @@ def dispatch(app, req):
                     time.monotonic() - _dispatch_started > 14:
                 attempts = attempt + 1
             if attempt + 1 < attempts:
-                logger.warning(
-                    "db locked on %s %s; retrying (%d/%d)",
-                    req.method, req.path, attempt + 1, attempts)
+                if _replay_log_due(req.method, req.path):
+                    logger.warning(
+                        "db locked on %s %s; retrying (%d/%d)",
+                        req.method, req.path, attempt + 1,
+                        attempts)
                 # Session-touch bookkeeping must re-run on the
                 # fresh attempt, not stay marked done.
                 req._session_refreshed = False

@@ -28,17 +28,14 @@ func methodNotAllowed(w http.ResponseWriter, allow string) {
 // --- nodes ------------------------------------------------------------------
 
 func (ws *WebServer) nodeView(n database.LogicalNode, gw *database.Gateway, now int64) map[string]any {
-	online := false
-	if gw != nil && isInternalGateway(gw) {
-		online = gw.Enabled && (ws.defaultEngine == nil || ws.defaultNodeRunning())
-	} else if gw != nil {
-		online = gw.Enabled && gw.ApprovalStatus == database.GatewayApproved &&
-			gw.LastHeartbeatAt > 0 && now-gw.LastHeartbeatAt <= nodeOnlineWindowSeconds
-	}
+	// Round 79: the same verdict as the main gateway view
+	// (approval + serving/degraded included), never a local
+	// heartbeat-only approximation.
+	online, status := ws.gatewayOnlineStatus(gw, now)
 	v := map[string]any{
 		"id": n.ID, "name": n.Name, "tenant_id": n.TenantID, "enabled": n.Enabled,
 		"plan": n.Plan, "gateway_id": n.GatewayID, "online": online,
-		"status":  map[bool]string{true: "online", false: "offline"}[online],
+		"status":  status,
 		"clients": n.LastClientCount, "usage_bytes": n.UsageBytes,
 		"is_internal": isInternalNode(&n),
 		"sni_domains": n.SNIDomains, "created_at": n.CreatedAt, "updated_at": n.UpdatedAt,
@@ -88,10 +85,10 @@ func (ws *WebServer) pubNodes(w http.ResponseWriter, r *http.Request, parts []st
 		}
 		// A gateway id resolves to the physical node itself.
 		if g := byID[parts[1]]; g != nil {
-			online := g.Enabled && g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
+			online, status := ws.gatewayOnlineStatus(g, now)
 			pubOK(w, http.StatusOK, map[string]any{
 				"id": g.ID, "name": g.Name, "kind": "gateway", "enabled": g.Enabled,
-				"online": online, "status": map[bool]string{true: "online", false: "offline"}[online],
+				"online": online, "status": status,
 				"owner_reseller_id": g.OwnerResellerID, "domain": g.Domain,
 				"server_ip": g.ServerIP, "version": g.Version,
 				"approval_status": g.ApprovalStatus, "last_heartbeat_at": g.LastHeartbeatAt,
@@ -646,7 +643,8 @@ func (ws *WebServer) pubOrders(w http.ResponseWriter, r *http.Request, ident *pu
 		ws.runSalesPass(r.Context(), func() {
 			run := func() {
 				result, doErr = ws.salesPanelDo(r.Context(),
-					salesPanelAction{Action: "order_decide", Data: data})
+					salesPanelAction{Action: "order_decide", Data: data,
+						primaryAdmin: ident != nil && ident.Primary})
 			}
 			if owner == nil {
 				run()
@@ -1614,13 +1612,7 @@ func (ws *WebServer) pubGateways(w http.ResponseWriter, r *http.Request, parts [
 		nodeCount[n.GatewayID]++
 	}
 	view := func(g *database.Gateway) map[string]any {
-		online := false
-		if isInternalGateway(g) {
-			online = g.Enabled && (ws.defaultEngine == nil || ws.defaultNodeRunning())
-		} else {
-			online = g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
-				g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
-		}
+		online, status := ws.gatewayOnlineStatus(g, now)
 		serverIP := g.ServerIP
 		if serverIP == "" {
 			serverIP = g.LastReportedIP
@@ -1629,7 +1621,7 @@ func (ws *WebServer) pubGateways(w http.ResponseWriter, r *http.Request, parts [
 			"id": g.ID, "name": g.Name, "kind": "gateway",
 			"owner_reseller_id": g.OwnerResellerID, "enabled": g.Enabled,
 			"online": online,
-			"status": map[bool]string{true: "online", false: "offline"}[online],
+			"status": status,
 			"domain": g.Domain, "server_ip": serverIP, "version": g.Version,
 			"approval_status":   g.ApprovalStatus,
 			"last_heartbeat_at": g.LastHeartbeatAt,

@@ -31,21 +31,21 @@ WhitePrivateDns provides a high-performance, developer-first **REST API v1** des
 
 ## 🔐 Authentication & Security
 
-All requests to `/api/v1/*` (except `/api/v1/version` and `/api/v1/docs`) require authentication via either a Master **API Key** or a **Bearer Admin Session Token**.
+All requests to `/<admin-path>/api/v1/*` (except `/<admin-path>/api/v1/version` and `/<admin-path>/api/v1/docs`; `<admin-path>` and `<panel-port>` are defined under [Base URL](#-base-url--interactive-docs) below) require authentication via either a Master **API Key** or a **Bearer Admin Session Token**.
 
 ### Method 1: Master API Key (Recommended for Bots & Scripts)
 Pass the API Key in the `X-API-Key` HTTP header:
 ```http
-GET /api/v1/status HTTP/1.1
-Host: YOUR_SERVER_IP:8080
+GET /<admin-path>/api/v1/status HTTP/1.1
+Host: <SERVER_IP>:<panel-port>
 X-API-Key: wpdns_live_your_secret_api_key_here
 ```
 
 ### Method 2: Bearer Token (For Web Panels)
 Pass the admin session token in the `Authorization` header:
 ```http
-GET /api/v1/status HTTP/1.1
-Host: YOUR_SERVER_IP:8080
+GET /<admin-path>/api/v1/status HTTP/1.1
+Host: <SERVER_IP>:<panel-port>
 Authorization: Bearer wpdns_session_your_token_here
 ```
 
@@ -77,8 +77,8 @@ Authorization: Bearer wpdns_session_your_token_here
 
 - **Base URL (v2, current):** `http://<SERVER_IP>:<panel-port>/<admin-path>/api/v2` (or `https://<YOUR_DOMAIN>:<panel-port>/<admin-path>/api/v2` when TLS is active)
 - **Base URL (v1, deprecated):** the same with `/api/v1`. Every v1 route answers with `Deprecation: true`, a `Sunset` header and a `Link` to its v2 successor. v1 keeps working — with the same security fixes — until its sunset; new integrations should start on v2.
-- **Admin path:** since v2.1 the panel and its API live below a random 16-hex-character path generated once at first install (printed to the log on first run). It is a locator, not a credential — every URL below shows the un-prefixed form, and you must insert your own `<admin-path>` before it.
-- **Panel port:** fresh installs draw a random management port (20000–60000) instead of the old fixed 8080; the installer prints and opens it. Read it from the install banner or the service log.
+- **Admin path:** since v2.1 the panel and its API live below a random 16-hex-character path generated once at first install (printed to the log on first run). It is a locator, not a credential. Every runnable example below shows the full form with `<admin-path>` and `<panel-port>` placeholders — replace both with your own values before running it. (Section headings name the route inside the namespace; the subscriber `/sub/` and `/ip/` links are the exception and live at the root, with no admin path.)
+- **Panel port:** fresh installs draw a random management port (20000–60000) instead of a fixed well-known port; the installer prints and opens it. Read it from the install banner or the service log.
 - **Interactive Swagger Documentation:** Open `http://<SERVER_IP>:<panel-port>/<admin-path>/api/v1/docs` in your browser. Press **Authorize**, paste the Master API Key from Settings, and every endpoint on the page becomes runnable from the browser — `Try it out` sends the key with each request.
 
 ---
@@ -118,7 +118,7 @@ v2 exists because v1's field names grew asymmetric (`ip` on create, `allowed_ip`
 
 ### `POST /api/v2/clients` → `201 Created`
 ```bash
-curl -s -X POST "https://dns.example.com/<admin-path>/api/v2/clients" \
+curl -s -X POST "https://<YOUR_DOMAIN>:<panel-port>/<admin-path>/api/v2/clients" \
   -H "X-API-Key: wpdns_live_…" \
   -H "Content-Type: application/json" \
   -d '{"display_name":"Gamer-VIP","validity_days":30,"quota_limit_gb":50,"quota_reset_cycle":"monthly"}'
@@ -145,7 +145,7 @@ Returns the build version, channel, release codename, and semantic sync hash.
 
 #### Request
 ```bash
-curl -s http://127.0.0.1:8080/<admin-path>/api/v1/version
+curl -s http://127.0.0.1:<panel-port>/<admin-path>/api/v1/version
 ```
 
 #### Response (`200 OK`)
@@ -170,7 +170,7 @@ Returns real-time server health, QPS rate, CPU/Memory telemetry, cache performan
 
 #### Request
 ```bash
-curl -s http://127.0.0.1:8080/api/v1/status \
+curl -s http://127.0.0.1:<panel-port>/<admin-path>/api/v1/status \
   -H "X-API-Key: wpdns_live_your_key_here"
 ```
 
@@ -354,7 +354,7 @@ Creates a new subscriber account, generates an RFC 4122 v4 UUID, and creates the
 
 #### Request
 ```bash
-curl -s -X POST http://127.0.0.1:8080/api/v1/clients \
+curl -s -X POST http://127.0.0.1:<panel-port>/<admin-path>/api/v1/clients \
   -H "X-API-Key: wpdns_live_your_key_here" \
   -H "Content-Type: application/json" \
   -d '{
@@ -418,7 +418,7 @@ Returns all registered clients.
 
 #### Request
 ```bash
-curl -s http://127.0.0.1:8080/api/v1/clients \
+curl -s http://127.0.0.1:<panel-port>/<admin-path>/api/v1/clients \
   -H "X-API-Key: wpdns_live_your_key_here"
 ```
 
@@ -440,7 +440,7 @@ Returns details of a single subscriber.
 
 #### Request
 ```bash
-curl -s http://127.0.0.1:8080/api/v1/clients/c4b8e219 \
+curl -s http://127.0.0.1:<panel-port>/<admin-path>/api/v1/clients/c4b8e219 \
   -H "X-API-Key: wpdns_live_your_key_here"
 ```
 
@@ -457,7 +457,7 @@ Update client name, UUID, IP address, traffic limit, reset cycle, duration, poli
 
 #### Request
 ```bash
-curl -s -X PUT http://127.0.0.1:8080/api/v1/clients/c4b8e219 \
+curl -s -X PUT http://127.0.0.1:<panel-port>/<admin-path>/api/v1/clients/c4b8e219 \
   -H "X-API-Key: wpdns_live_your_key_here" \
   -H "Content-Type: application/json" \
   -d '{
@@ -485,7 +485,7 @@ Two mutually compatible ways to move the expiry date, plus the field that releas
 
 ```bash
 # Renew for another 30 days, whether or not the account already lapsed.
-curl -s -X PUT http://127.0.0.1:8080/api/v1/clients/c4b8e219 \
+curl -s -X PUT http://127.0.0.1:<panel-port>/<admin-path>/api/v1/clients/c4b8e219 \
   -H "X-API-Key: wpdns_live_your_key_here" \
   -H "Content-Type: application/json" \
   -d '{"days_to_add": 30}'
@@ -504,7 +504,7 @@ It clears the in-memory ledger too, so bytes counted but not yet written cannot 
 
 #### Request
 ```bash
-curl -s -X POST http://127.0.0.1:8080/api/v1/clients/c4b8e219/reset-traffic \
+curl -s -X POST http://127.0.0.1:<panel-port>/<admin-path>/api/v1/clients/c4b8e219/reset-traffic \
   -H "X-API-Key: wpdns_live_your_key_here"
 ```
 
@@ -522,7 +522,7 @@ Generates a new RFC 4122 v4 UUID for the specified client.
 
 #### Request
 ```bash
-curl -s -X POST http://127.0.0.1:8080/api/v1/clients/c4b8e219/regenerate-uuid \
+curl -s -X POST http://127.0.0.1:<panel-port>/<admin-path>/api/v1/clients/c4b8e219/regenerate-uuid \
   -H "X-API-Key: wpdns_live_your_key_here"
 ```
 
@@ -540,7 +540,7 @@ Deletes the client account immediately from BoltDB and memory.
 
 #### Request
 ```bash
-curl -s -X DELETE http://127.0.0.1:8080/api/v1/clients/c4b8e219 \
+curl -s -X DELETE http://127.0.0.1:<panel-port>/<admin-path>/api/v1/clients/c4b8e219 \
   -H "X-API-Key: wpdns_live_your_key_here"
 ```
 
@@ -557,7 +557,7 @@ There is no undo and no soft-delete: the record, its token, its UUID and its usa
 
 ### `GET /api/v1/api-key` — Master Key Status (masked)
 ```bash
-curl -s http://127.0.0.1:8080/api/v1/api-key \
+curl -s http://127.0.0.1:<panel-port>/<admin-path>/api/v1/api-key \
   -H "X-API-Key: wpdns_live_your_key_here"
 ```
 
@@ -586,7 +586,7 @@ below (or in Settings). `data` is a duplicate of the fields beside it and exists
 Generates a new administrative Master API Key.
 
 ```bash
-curl -s -X POST http://127.0.0.1:8080/api/v1/api-key \
+curl -s -X POST http://127.0.0.1:<panel-port>/<admin-path>/api/v1/api-key \
   -H "X-API-Key: wpdns_live_your_key_here"
 ```
 
@@ -609,7 +609,7 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/api-key \
 Returns two lists: the full catalogue of selectable presets, and the ones whose global state has been changed from the default.
 
 ```bash
-curl -s http://127.0.0.1:8080/api/v1/policies \
+curl -s http://127.0.0.1:<panel-port>/<admin-path>/api/v1/policies \
   -H "X-API-Key: wpdns_live_your_key_here"
 ```
 
@@ -644,7 +644,7 @@ curl -s http://127.0.0.1:8080/api/v1/policies \
 Enables or disables a specific gaming policy rule globally.
 
 ```bash
-curl -s -X POST http://127.0.0.1:8080/api/v1/policies \
+curl -s -X POST http://127.0.0.1:<panel-port>/<admin-path>/api/v1/policies \
   -H "X-API-Key: wpdns_live_your_key_here" \
   -H "Content-Type: application/json" \
   -d '{"key": "enable_riot", "enabled": true}'
@@ -679,7 +679,7 @@ Read the bandwidth warnings in the README before turning this on for a paying su
 Immediately purges all entries from the 64-shard LRU DNS cache.
 
 ```bash
-curl -s -X POST http://127.0.0.1:8080/api/v1/cache/flush \
+curl -s -X POST http://127.0.0.1:<panel-port>/<admin-path>/api/v1/cache/flush \
   -H "X-API-Key: wpdns_live_your_key_here"
 ```
 
@@ -696,7 +696,7 @@ Every subscriber's next query for every name then goes upstream, so on a busy re
 
 ## 🔗 7. Subscriber Portal Links (`/sub/`, `/ip/`)
 
-These three routes are **unauthenticated by design** — the token in the path *is* the credential — and they are the only ones a subscriber ever touches. They take `GET` and nothing else (not even `HEAD`), because opening one is a write.
+These three routes live at the **root of the panel port** — `http://<SERVER_IP>:<panel-port>/sub/{token}` — with **no `<admin-path>` prefix**, unlike every admin/API example above. They are **unauthenticated by design** — the token in the path *is* the credential — and they are the only ones a subscriber ever touches. They take `GET` and nothing else (not even `HEAD`), because opening one is a write.
 
 | Route | What it does |
 | :--- | :--- |
@@ -722,17 +722,17 @@ All of these live **inside the admin namespace** (`/<admin-path>/api/...` below 
 
 | Route | What it does |
 | :--- | :--- |
-| `POST /api/auth/login` | Session login. Body: `username`, `password`, and `code` (required when 2FA is enabled). Directory logins follow the configured LDAP mode (`local`, `ldap`, `both`). |
-| `GET /api/auth/2fa/status` | Display-safe 2FA state: `totp_enabled`, `totp_enrolling`, `otpauth_uri` (present **only** while an enrollment is open). Never carries the secret. |
-| `POST /api/auth/2fa/setup` | Opens an enrollment. Body: `username`, `current_password`. Returns `secret` + `otpauth_uri` **once**. Refused while 2FA is already active. |
-| `POST /api/auth/2fa/enable` | Confirms the enrollment. Body: `username`, `current_password`, `code`. On success every session is invalidated. |
-| `POST /api/auth/2fa/disable` | Turns 2FA off. Body: `username`, `current_password`, `code` — both factors are required one last time. |
-| `GET /api/auth/ldap` | LDAP settings snapshot. The bind password is structurally absent from the response. |
-| `POST /api/auth/ldap` | Saves the directory settings (`enabled`, `ldap_server_url` — must start with `ldap://`/`ldaps://` — `ldap_bind_dn`, `ldap_bind_password` (empty keeps the stored one), `ldap_base_dn`, `ldap_user_attr`, `ldap_login_mode`). Invalidates sessions. |
-| `POST /api/settings/regenerate-admin-path` | Replaces the hidden namespace. Body **must** be `{"confirm":true}`; every session and bookmark under the old path dies immediately. |
-| `GET/POST /api/settings/subscription` | The subscriber-surface record (enabled, domain, port, title, certificate paths, `use_panel_certificate`). A different domain is refused without a valid certificate naming it; `restart_required` is always stated. |
+| `POST /<admin-path>/api/auth/login` | Session login. Body: `username`, `password`, and `code` (required when 2FA is enabled). Directory logins follow the configured LDAP mode (`local`, `ldap`, `both`). |
+| `GET /<admin-path>/api/auth/2fa/status` | Display-safe 2FA state: `totp_enabled`, `totp_enrolling`, `otpauth_uri` (present **only** while an enrollment is open). Never carries the secret. |
+| `POST /<admin-path>/api/auth/2fa/setup` | Opens an enrollment. Body: `username`, `current_password`. Returns `secret` + `otpauth_uri` **once**. Refused while 2FA is already active. |
+| `POST /<admin-path>/api/auth/2fa/enable` | Confirms the enrollment. Body: `username`, `current_password`, `code`. On success every session is invalidated. |
+| `POST /<admin-path>/api/auth/2fa/disable` | Turns 2FA off. Body: `username`, `current_password`, `code` — both factors are required one last time. |
+| `GET /<admin-path>/api/auth/ldap` | LDAP settings snapshot. The bind password is structurally absent from the response. |
+| `POST /<admin-path>/api/auth/ldap` | Saves the directory settings (`enabled`, `ldap_server_url` — must start with `ldap://`/`ldaps://` — `ldap_bind_dn`, `ldap_bind_password` (empty keeps the stored one), `ldap_base_dn`, `ldap_user_attr`, `ldap_login_mode`). Invalidates sessions. |
+| `POST /<admin-path>/api/settings/regenerate-admin-path` | Replaces the hidden namespace. Body **must** be `{"confirm":true}`; every session and bookmark under the old path dies immediately. |
+| `GET/POST /<admin-path>/api/settings/subscription` | The subscriber-surface record (enabled, domain, port, title, certificate paths, `use_panel_certificate`). A different domain is refused without a valid certificate naming it; `restart_required` is always stated. |
 
-The password-change endpoint (`POST /api/config/server`) accepts a `code` field and enforces the same second-factor gate. Session invalidation after 2FA, LDAP-mode, admin-path and credential changes is deliberate and documented in the v2.1 plan.
+The password-change endpoint (`POST /<admin-path>/api/config/server`) accepts a `code` field and enforces the same second-factor gate. Session invalidation after 2FA, LDAP-mode, admin-path and credential changes is deliberate and documented in the v2.1 plan.
 
 ---
 
@@ -742,7 +742,8 @@ The password-change endpoint (`POST /api/config/server`) accepts a `code` field 
 ```python
 import requests
 
-WHITEPRIVATEDNS_API = "http://127.0.0.1:8080/api/v1"
+# Replace <panel-port> and <admin-path> with your install's values
+WHITEPRIVATEDNS_API = "http://127.0.0.1:<panel-port>/<admin-path>/api/v1"
 API_KEY = "wpdns_live_your_key_here"
 HEADERS = {"X-API-Key": API_KEY, "Content-Type": "application/json"}
 
@@ -762,7 +763,7 @@ def create_gamer_account(telegram_user_id: str, days: int = 30, traffic_gb: floa
     client = res.json()
 
     # Return 1-click registration URL for user
-    return f"http://YOUR_SERVER_IP:8080/ip/{client['token']}"
+    return f"http://<SERVER_IP>:<panel-port>/ip/{client['token']}"  # subscriber link: root, no admin path
 ```
 
 That URL binds whoever opens it, so posting it as a clickable message is safe only because unfurlers are detected and served read-only — see [Subscriber Portal Links](#-7-subscriber-portal-links-sub-ip) for what is and is not guaranteed.
@@ -789,10 +790,10 @@ The shape a checkout page or a payment webhook wants. No dependencies beyond Exp
 ```js
 import express from "express";
 
-const API = "http://127.0.0.1:8080/api/v1";
+const API = "http://127.0.0.1:<panel-port>/<admin-path>/api/v1"; // replace both placeholders
 const KEY = process.env.WHITEPRIVATEDNS_API_KEY;          // never hardcode it
 const HOOK_SECRET = process.env.PROVISION_SECRET;  // your own shared secret
-const PORTAL = process.env.PORTAL_BASE ?? "http://YOUR_SERVER_IP:8080";
+const PORTAL = process.env.PORTAL_BASE ?? "http://<SERVER_IP>:<panel-port>"; // subscriber links: root, no admin path
 
 async function wpdns(path, method = "GET", body) {
   const res = await fetch(`${API}${path}`, {
@@ -842,7 +843,7 @@ app.post("/renew/:id", async (req, res) => {
 app.listen(3000);
 ```
 
-This service runs **on the WhitePrivateDns host**, which is what lets it reach `127.0.0.1:8080` with nothing exposed: the `403` gate is decided by the address that opened the connection, so a same-host caller passes it without **Public API** ever being turned on. Keep it that way if you can — a provisioning key is an admin key.
+This service runs **on the WhitePrivateDns host**, which is what lets it reach `127.0.0.1:<panel-port>/<admin-path>` with nothing exposed: the `403` gate is decided by the address that opened the connection, so a same-host caller passes it without **Public API** ever being turned on. Keep it that way if you can — a provisioning key is an admin key.
 
 The renewal route returns `quota_exceeded` because the two ledgers are independent, and on a plan with no `traffic_reset_cycle` a paid renewal can come back with it still `true`. If that is your product, call `reset-traffic` in the same handler.
 
@@ -852,54 +853,54 @@ Run these on the server itself. Each assumes `KEY=wpdns_live_your_key_here` is e
 
 ```bash
 # Is it alive, and is it actually resolving? (`/version` needs no key at all.)
-curl -s "http://127.0.0.1:8080/api/v1/status" -H "X-API-Key: $KEY" \
+curl -s "http://127.0.0.1:<panel-port>/<admin-path>/api/v1/status" -H "X-API-Key: $KEY" \
   | jq '{status, qps: .telemetry.qps, hit_rate: .telemetry.cache_hit_rate,
          uncached_p95: .telemetry.latency_uncached.p95_ms}'
 ```
 
 ```bash
 # Who is out of volume right now — the resolver's own verdict, not a percentage.
-curl -s "http://127.0.0.1:8080/api/v1/clients" -H "X-API-Key: $KEY" \
+curl -s "http://127.0.0.1:<panel-port>/<admin-path>/api/v1/clients" -H "X-API-Key: $KEY" \
   | jq -r '.clients[] | select(.quota_exceeded) | "\(.id)\t\(.name)"'
 ```
 
 ```bash
 # The ten accounts closest to expiring, soonest first.
-curl -s "http://127.0.0.1:8080/api/v1/clients" -H "X-API-Key: $KEY" \
+curl -s "http://127.0.0.1:<panel-port>/<admin-path>/api/v1/clients" -H "X-API-Key: $KEY" \
   | jq -r '.clients | sort_by(.expires_at) | .[:10][] | "\(.expires_at)\t\(.id)\t\(.name)"'
 ```
 
 ```bash
 # Sell 30 days / 50 GB and print the link to hand over.
-curl -s -X POST "http://127.0.0.1:8080/api/v1/clients" -H "X-API-Key: $KEY" \
+curl -s -X POST "http://127.0.0.1:<panel-port>/<admin-path>/api/v1/clients" -H "X-API-Key: $KEY" \
   -H "Content-Type: application/json" \
   -d '{"name":"Reza","days":30,"traffic_limit_gb":50,"traffic_reset_cycle":"monthly"}' \
-  | jq -r '"http://YOUR_SERVER_IP:8080/sub/" + .token'
+  | jq -r '"http://<SERVER_IP>:<panel-port>/sub/" + .token'
 ```
 
 ```bash
 # Renew and un-suspend in one call.
-curl -s -X PUT "http://127.0.0.1:8080/api/v1/clients/c4b8e219" -H "X-API-Key: $KEY" \
+curl -s -X PUT "http://127.0.0.1:<panel-port>/<admin-path>/api/v1/clients/c4b8e219" -H "X-API-Key: $KEY" \
   -H "Content-Type: application/json" -d '{"days_to_add":30,"enabled":true}' \
   | jq '{name, expires_at, quota_exceeded}'
 ```
 
 ```bash
 # Suspend without deleting; the plan and the remaining volume are kept.
-curl -s -X PUT "http://127.0.0.1:8080/api/v1/clients/c4b8e219" -H "X-API-Key: $KEY" \
+curl -s -X PUT "http://127.0.0.1:<panel-port>/<admin-path>/api/v1/clients/c4b8e219" -H "X-API-Key: $KEY" \
   -H "Content-Type: application/json" -d '{"enabled":false}' | jq '.enabled'
 ```
 
 ```bash
 # Turn a preset on globally, then drop the cache so the change is visible at once.
-curl -s -X POST "http://127.0.0.1:8080/api/v1/policies" -H "X-API-Key: $KEY" \
+curl -s -X POST "http://127.0.0.1:<panel-port>/<admin-path>/api/v1/policies" -H "X-API-Key: $KEY" \
   -H "Content-Type: application/json" -d '{"key":"enable_riot","enabled":true}'
-curl -s -X POST "http://127.0.0.1:8080/api/v1/cache/flush" -H "X-API-Key: $KEY"
+curl -s -X POST "http://127.0.0.1:<panel-port>/<admin-path>/api/v1/cache/flush" -H "X-API-Key: $KEY"
 ```
 
 Sorting on `expires_at` as text is exact while the server's clock is UTC, which a VPS almost always is; the field is serialized with whatever offset the host runs in, so on a machine set to a local zone treat that ordering as approximate and compare the parsed dates instead. Do not try to spot a spent account by dividing `traffic_used_bytes` by `traffic_limit_gb` — `quota_exceeded` is the same test the resolver refuses queries with, and a rounded 100% is not the cut-off.
 
-### `POST /api/auth/unlock` — Clear Login Lockouts (v2.1.0-beta3+)
+### `POST /<admin-path>/api/auth/unlock` — Clear Login Lockouts (v2.1.0-beta3+)
 
 Clears the per-address login lockouts the panel's brute-force guard recorded. The
 tracker lives in the daemon's memory, so this endpoint is the only way to lift a

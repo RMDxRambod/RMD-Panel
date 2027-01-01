@@ -35,6 +35,10 @@ type pubIdentity struct {
 	// master/admin key already IS the full credential.
 	Session  bool
 	Username string
+	// Primary marks the primary admin (their session, or the
+	// master key, which is the full credential). Extra admins
+	// and scoped keys are not primary (round 79 order guard).
+	Primary bool
 }
 
 // readOnlyFor reports a scoped identity without the resource's
@@ -129,7 +133,7 @@ func (ws *WebServer) pubAuth(w http.ResponseWriter, r *http.Request, panel bool)
 			// the same Idempotency-Key replay each other's money
 			// response instead of running their own operation.
 			return &pubIdentity{KeyID: "session:" + id.Username, Scopes: []string{publicapi.ScopeAdmin},
-				Session: true, Username: id.Username}, true
+				Session: true, Username: id.Username, Primary: id.Primary}, true
 		}
 	}
 	if panel {
@@ -141,7 +145,7 @@ func (ws *WebServer) pubAuth(w http.ResponseWriter, r *http.Request, panel bool)
 	if token != "" && ws.settings != nil {
 		if master := ws.settings.GetAPIKey(); master != "" &&
 			subtle.ConstantTimeCompare([]byte(token), []byte(master)) == 1 {
-			ident = &pubIdentity{KeyID: "master", Scopes: []string{publicapi.ScopeAdmin}}
+			ident = &pubIdentity{KeyID: "master", Scopes: []string{publicapi.ScopeAdmin}, Primary: true}
 			rateLimit = publicapi.MasterRatePerMin
 		}
 	}

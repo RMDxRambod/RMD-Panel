@@ -35,13 +35,8 @@ var pubGatewayActions = map[string]bool{
 }
 
 func pubGatewayView(ws *WebServer, g *database.Gateway, now int64, nodeCount int) map[string]any {
-	online := false
-	if isInternalGateway(g) {
-		online = g.Enabled && (ws.defaultEngine == nil || ws.defaultNodeRunning())
-	} else {
-		online = g.Enabled && g.ApprovalStatus == database.GatewayApproved &&
-			g.LastHeartbeatAt > 0 && now-g.LastHeartbeatAt <= nodeOnlineWindowSeconds
-	}
+	// Round 79: one verdict with the main view / read surface.
+	online, status := ws.gatewayOnlineStatus(g, now)
 	serverIP := g.ServerIP
 	if serverIP == "" {
 		serverIP = g.LastReportedIP
@@ -50,7 +45,7 @@ func pubGatewayView(ws *WebServer, g *database.Gateway, now int64, nodeCount int
 		"id": g.ID, "name": g.Name, "kind": "gateway",
 		"owner_reseller_id": g.OwnerResellerID, "enabled": g.Enabled,
 		"online": online,
-		"status": map[bool]string{true: "online", false: "offline"}[online],
+		"status": status,
 		"domain": g.Domain, "server_ip": serverIP, "version": g.Version,
 		"approval_status":   g.ApprovalStatus,
 		"last_heartbeat_at": g.LastHeartbeatAt,
