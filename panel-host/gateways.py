@@ -667,6 +667,26 @@ def _order_rate(gateway_id, config, order):
     return configured_rate(gateway_id, config)
 
 
+def _amount_toman(value):
+    """Exact Toman amount or None (round 77).
+
+    int() silently truncated 999.9 to 999, turned True into a
+    1-Toman invoice, and raised a bare ValueError on NaN --
+    an invoice/verify amount is exact money, never coerced.
+    Integral floats and decimal strings keep working."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and \
+            value.is_integer() else None
+    if isinstance(value, str):
+        text = value.strip()
+        return int(text) if text.isdecimal() else None
+    return None
+
+
 def create_payment(gateway_id, config, amount_toman, order_id,
                    callback_url, http=None, lang="fa"):
     """Return (redirect_url, gateway_ref[, note])."""
@@ -683,8 +703,8 @@ def create_payment(gateway_id, config, amount_toman, order_id,
     if not _configured(gateway_id, config):
         raise GatewayError(_error_text(
             "تنظیمات درگاه پرداخت کامل نیست.", lang))
-    amount = int(amount_toman)
-    if amount <= 0 or not str(order_id or ""):
+    amount = _amount_toman(amount_toman)
+    if amount is None or amount <= 0 or not str(order_id or ""):
         raise GatewayError(_error_text(
             "سفارش پرداخت نامعتبر است.", lang))
     try:
@@ -703,8 +723,8 @@ def verify_payment(gateway_id, config, amount_toman, order,
     config = config or {}
     if not _configured(gateway_id, config):
         return False, ""
-    amount = int(amount_toman)
-    if amount <= 0:
+    amount = _amount_toman(amount_toman)
+    if amount is None or amount <= 0:
         return False, ""
     return fn(config, amount, order or {},
               params or {}, _http(http))

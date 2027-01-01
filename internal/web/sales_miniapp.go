@@ -297,7 +297,10 @@ func verifyInitData(initData, botToken string, now time.Time) (*miniAppUser, err
 		return nil, fmt.Errorf("stale init data")
 	}
 	var user miniAppUser
-	if err := json.Unmarshal([]byte(values.Get("user")), &user); err != nil || user.ID == 0 {
+	// Round 77: a negative id is not a Telegram user (the host
+	// panel's isdigit check refuses it too); only a positive
+	// id may mint a session.
+	if err := json.Unmarshal([]byte(values.Get("user")), &user); err != nil || user.ID <= 0 {
 		return nil, fmt.Errorf("bad user")
 	}
 	return &user, nil

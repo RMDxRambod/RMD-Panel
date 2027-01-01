@@ -114,7 +114,7 @@ class LaneDedup75Test(unittest.TestCase):
             raise TimeoutError("curl down")
 
         def fake_python(req, timeout=10, read_timeout=None,
-                        force_proxy=False):
+                        force_proxy=False, deadline_at=None):
             py_forces.append(force_proxy)
             raise OSError("python connection reset")
 
@@ -198,10 +198,10 @@ class CheckBudgetLease75Test(unittest.TestCase):
         self.assertIsNotNone(found)
         version_dl = deadlines["panel-version.json"] - started
         sums_dl = deadlines["SHA256SUMS.txt"] - started
-        self.assertLessEqual(version_dl, 68.0)   # round76: 45% of 150s
+        self.assertLessEqual(version_dl, 61.0)   # round77: 50% of 120s
         self.assertGreater(sums_dl, version_dl)  # reserved
-        self.assertLessEqual(sums_dl, 150.5)     # round76 total
-        self.assertEqual(panel._UPDATE_CHECK_LEASE_SECONDS, 240)
+        self.assertLessEqual(sums_dl, 120.5)     # round77 total
+        self.assertEqual(panel._UPDATE_CHECK_LEASE_SECONDS, 180)
 
     def test_lease_cleared_in_finally_on_fetch_exception(self):
         def boom(opener=None, error_out=None):
@@ -258,7 +258,7 @@ class CheckBudgetLease75Test(unittest.TestCase):
             conn.close()
         self.assertTrue(status["check_in_progress"])
         self.assertTrue(status["stale"])
-        # 260s-old lease: stale (round76 lease 240), fetch runs.
+        # 260s-old lease: stale (round77 lease 180), fetch runs.
         self.seed(panel_update_check_lease_at="%d:x" % (NOW - 260))
         conn = self.conn()
         try:

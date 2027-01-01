@@ -5331,6 +5331,29 @@ def _best_effort_write(conn, sql, params=()):
         return False
 
 
+def _swap_busy_timeout(conn, busy_ms):
+    """Set busy_timeout, return the previous value (round 77).
+
+    Update-check bookkeeping (lease claim, status persist,
+    result store) used to queue in SQLite's writer queue
+    for its full budget: a standing background writer in
+    front of foreground buyer writes (register-ip 503s
+    while a check ran). Those writes now run with
+    busy_timeout=0 and retry OUTSIDE the queue with sleep,
+    so they never hold a queue slot ahead of a buyer."""
+    try:
+        previous = conn.execute(
+            "PRAGMA busy_timeout").fetchone()[0]
+    except Exception:
+        previous = DB_BUSY_TIMEOUT_MS
+    try:
+        conn.execute(
+            "PRAGMA busy_timeout=%d" % max(0, int(busy_ms)))
+    except Exception:
+        pass
+    return previous
+
+
 def _commit_idempotent(conn, apply_fn, attempts=6):
     """Theme activation is idempotent; a busy writer (heartbeat/
     bot on a fresh host) must not 503 it. Roll back and re-apply
@@ -23080,7 +23103,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.27"
+PANEL_VERSION = "1.2.28"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -23110,6 +23133,13 @@ class _UpdateHTTPSConnection(http.client.HTTPSConnection):
     deadline + throughput floor still bound a trickle."""
 
     read_timeout = None
+    # Round 77: absolute deadline for this leg. The body
+    # inactivity timeout used to be applied fresh after the
+    # headers, so a leg whose headers arrived at the slice
+    # boundary could block a whole extra read_timeout past
+    # the attempt/check deadline (live: check >2min, error
+    # only after a chunk landed past the deadline).
+    deadline_at = None
 
     def getresponse(self):
         # Round 56: heartbeat at the header phase too; a
@@ -23127,14 +23157,30 @@ class _UpdateHTTPSConnection(http.client.HTTPSConnection):
             pass
         if self.sock is not None and self.read_timeout:
             try:
-                self.sock.settimeout(self.read_timeout)
+                self.sock.settimeout(_deadline_capped(
+                    self.read_timeout, self.deadline_at))
             except Exception:
                 pass
         return resp
 
 
+def _deadline_capped(value, deadline_at):
+    """``value`` seconds, never past ``deadline_at`` (round 77).
+
+    Every blocking phase of an update leg (connect, TLS,
+    headers, body, proxy open) must end by the attempt's
+    absolute deadline; fresh per-phase timeouts stacked
+    past it and the check outlived its own budget."""
+    value = max(0.1, float(value or 0.1))
+    if deadline_at:
+        value = min(value, max(
+            0.1, float(deadline_at) - time.monotonic()))
+    return value
+
+
 def _update_https_connection(host, port=443, timeout=10,
-                             read_timeout=None):
+                             read_timeout=None,
+                             deadline_at=None):
     """HTTPS connection for update downloads (round 52).
 
     urllib's default connect tries getaddrinfo answers serially
@@ -23152,6 +23198,10 @@ def _update_https_connection(host, port=443, timeout=10,
     import socket
     import ssl
     deadline = time.monotonic() + max(1.0, float(timeout or 10))
+    if deadline_at:
+        # Round 77: the attempt deadline caps the whole leg,
+        # not just the caller's arithmetic at open time.
+        deadline = min(deadline, float(deadline_at))
     ips = _webhook_resolve(
         host, port,
         timeout=max(0.1, deadline - time.monotonic()),
@@ -23245,11 +23295,17 @@ def _update_https_connection(host, port=443, timeout=10,
             _hdr_timeout = min(
                 25.0,
                 float(read_timeout) if read_timeout else 25.0)
+            # Round 77: headers get what is LEFT of the leg
+            # deadline, not a fresh 25s after connect+TLS
+            # already spent the slice.
+            _hdr_timeout = _deadline_capped(
+                _hdr_timeout, deadline_at)
             sock.settimeout(max(0.1, _hdr_timeout))
             conn = _UpdateHTTPSConnection(
                 host, port,
                 timeout=max(0.1, _hdr_timeout))
             conn.read_timeout = read_timeout
+            conn.deadline_at = deadline_at
             conn.sock = sock
             return conn
         except Exception as exc:
@@ -23293,6 +23349,11 @@ class _UpdateRedirectHandler(
             # connect budget and dies ~15s in again.
             new._rmd_read_timeout = getattr(
                 req, "_rmd_read_timeout", None)
+            # Round 77: the absolute attempt deadline rides
+            # the redirect too -- leg 2 (release-assets)
+            # used to restart every timeout from scratch.
+            new._rmd_deadline_at = getattr(
+                req, "_rmd_deadline_at", None)
         return new
 
 
@@ -23306,11 +23367,14 @@ class _UpdateHTTPSHandler(urllib.request.HTTPSHandler):
         timeout = getattr(req, "timeout", None) or 10
         read_timeout = getattr(
             req, "_rmd_read_timeout", None)
+        deadline_at = getattr(req, "_rmd_deadline_at", None)
         return self.do_open(
             lambda h, timeout=timeout, **kw:
             _update_https_connection(
-                host, port, timeout,
-                read_timeout=read_timeout),
+                host, port,
+                _deadline_capped(timeout, deadline_at),
+                read_timeout=read_timeout,
+                deadline_at=deadline_at),
             req)
 
 
@@ -23335,7 +23399,10 @@ def _bounded_open(open_fn, timeout):
 
     worker = threading.Thread(target=_run, daemon=True)
     worker.start()
-    worker.join(max(1.0, float(timeout or 10)) + 10)
+    # Round 77: no +10s grace past the caller's budget --
+    # that grace alone pushed every proxy leg past its
+    # attempt slice and the check past its deadline.
+    worker.join(max(0.1, float(timeout or 10)))
     if worker.is_alive():
         result["abandoned"] = True
         raise TimeoutError("update connect timed out")
@@ -23345,7 +23412,7 @@ def _bounded_open(open_fn, timeout):
 
 
 def _update_urlopen(req, timeout=10, read_timeout=None,
-                    force_proxy=False):
+                    force_proxy=False, deadline_at=None):
     # ProxyHandler({}) first: a broken ambient https_proxy on
     # shared hosting must not silently swallow update
     # downloads. Round 57: but some shared hosts ONLY egress
@@ -23356,6 +23423,8 @@ def _update_urlopen(req, timeout=10, read_timeout=None,
     # redirect allowlist and the caller's SHA256 pin still
     # guard the payload, and the proxy resolves the host.
     req._rmd_read_timeout = read_timeout
+    req._rmd_deadline_at = deadline_at
+    timeout = _deadline_capped(timeout, deadline_at)
     if force_proxy:
         # Round 61: the direct lane delivered headers but a
         # zero-byte/stalled body; go straight to the ambient
@@ -23377,8 +23446,9 @@ def _update_urlopen(req, timeout=10, read_timeout=None,
             proxy_opener = urllib.request.build_opener(
                 urllib.request.ProxyHandler(proxies),
                 _UpdateRedirectHandler())
-            _t = max(float(timeout),
-                     float(read_timeout or 0))
+            _t = _deadline_capped(
+                max(float(timeout),
+                    float(read_timeout or 0)), deadline_at)
             return _bounded_open(
                 lambda: proxy_opener.open(req, timeout=_t),
                 _t)
@@ -23410,8 +23480,9 @@ def _update_urlopen(req, timeout=10, read_timeout=None,
         # Round 60: proxy leg must keep the body/header read
         # timeout, not die at the short connect budget (zero
         # bytes on proxy-only hosts while curl succeeds).
-        _t = max(float(timeout),
-                 float(read_timeout or 0))
+        _t = _deadline_capped(
+            max(float(timeout),
+                float(read_timeout or 0)), deadline_at)
         return _bounded_open(
             lambda: proxy_opener.open(req, timeout=_t), _t)
 
@@ -23713,6 +23784,21 @@ def _curl_update_open(url, req_headers, deadline_at,
             argv += ["--noproxy", "*"]
         if range_value:
             argv += ["-H", "Range: %s" % range_value]
+        # Round 77: only Range used to be forwarded -- the
+        # curl lane silently dropped User-Agent/Accept, one
+        # more way it differed from every other lane (and
+        # api.github.com answers a bare curl UA with its
+        # secondary rate limit sooner). Forward the two
+        # safe identity headers; values are ours, never
+        # user input, and CR/LF can never ride along.
+        for _hname in ("User-Agent", "Accept"):
+            _hval = ""
+            for _k, _v in (req_headers or {}).items():
+                if str(_k).lower() == _hname.lower():
+                    _hval = str(_v or "").strip()
+            if _hval and "\r" not in _hval and \
+                    "\n" not in _hval and len(_hval) <= 200:
+                argv += ["-H", "%s: %s" % (_hname, _hval)]
         argv += ["--", current]
         proc = None
         timed_out = False
@@ -23739,6 +23825,7 @@ def _curl_update_open(url, req_headers, deadline_at,
                 # lane (which would have answered) waited.
                 _leg_start = time.monotonic()
                 _last_size = 0
+                _last_hdr_size = 0
                 _last_growth = _leg_start
                 _win_start = _leg_start
                 _win_bytes = 0
@@ -23776,6 +23863,19 @@ def _curl_update_open(url, req_headers, deadline_at,
                             _first_byte_at = _now
                             _win_start = _now
                             _win_bytes = _size
+                    # Round 77: header growth is progress too.
+                    # A redirect leg delivers headers and a
+                    # zero-byte body; judging only the body
+                    # killed legs that were answering (headers
+                    # trickling from the asset host) as
+                    # "no growth" stalls.
+                    try:
+                        _hdr_size = os.path.getsize(hdr_path)
+                    except OSError:
+                        _hdr_size = _last_hdr_size
+                    if _hdr_size > _last_hdr_size:
+                        _last_hdr_size = _hdr_size
+                        _last_growth = _now
                     if _profile == "metadata":
                         if _now - _last_growth >= \
                                 _CURL_METADATA_STALL_SECONDS:
@@ -24236,9 +24336,18 @@ _UPDATE_FETCH_DEADLINE_SECONDS = 90.0  # round 74: per-fetch floor kept; the sha
 # ~180s (3x the check cap: a live check never looks stale,
 # a dead one stops blocking other workers sooner), cleared
 # in a finally with our own token.
-_UPDATE_CHECK_DEADLINE_SECONDS = 150.0  # round 76: 60s starved every lane (9-18s slices)
-_UPDATE_CHECK_VERSION_FRACTION = 0.45
-_UPDATE_CHECK_LEASE_SECONDS = 240
+# Round 77: 150s guaranteed the live complaint (check
+# >2min on the running version, latest-known stale) --
+# the version leg alone held 67.5s and a failed direct
+# leg then burned the rest on the 2MiB API fallback over
+# the same egress. With per-lane deadline enforcement,
+# reserved lane slices and no API fallback after a
+# network stall, 120s total (60s version leg: curl ~30s
+# + python ~30s, sums keeps the other 60s) is a real
+# budget, and a stalled check ends at the version leg.
+_UPDATE_CHECK_DEADLINE_SECONDS = 120.0
+_UPDATE_CHECK_VERSION_FRACTION = 0.5
+_UPDATE_CHECK_LEASE_SECONDS = 180
 _UPDATE_DOWNLOAD_MIN_BPS = 16384.0
 _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 20.0
 # Round 53: body inactivity limit for the zip, separate from
@@ -24270,6 +24379,24 @@ def _read_resp_chunk(resp, size):
         except TypeError:
             pass
     return resp.read(size)
+
+
+def _lane_slice_seconds(left, attempts_left, max_bytes):
+    """One lane's slice of the remaining download budget.
+
+    Round 76 floor (metadata 25s / zip 60s) so a lane can
+    survive two redirect legs; round 77 reserve so the
+    floor cannot starve the remaining lanes to ~0s."""
+    left = max(0.0, float(left))
+    attempts_left = max(1, int(attempts_left))
+    metadata = int(max_bytes) <= 2 * 1024 * 1024
+    floor = 25.0 if metadata else 60.0
+    reserve = 8.0 if metadata else 20.0
+    equal = left / attempts_left
+    cap = left - reserve * (attempts_left - 1)
+    slice_s = max(equal, min(floor, cap)) if cap > equal \
+        else equal
+    return min(slice_s, left)
 
 
 def _download_update_bytes(url, max_bytes, opener=None,
@@ -24420,7 +24547,11 @@ def _download_update_bytes(url, max_bytes, opener=None,
             raise _UpdateDownloadError(
                 "update download deadline exceeded "
                 "(%.0fs overall budget, received=%d)"
-                % (float(overall_deadline_seconds), received),
+                # Round 77: report the budget this call
+                # actually had (deadline_at - start), not
+                # the 90s fetch default -- a 37s check slice
+                # used to banner as "deadline 90s".
+                % (max(0.0, deadline_at - _started), received),
                 received=received, total=total,
                 attempts=attempt, url=url,
                 download_deadline=True, partial=bytes(buf))
@@ -24511,7 +24642,8 @@ def _download_update_bytes(url, max_bytes, opener=None,
                 read_timeout=max(1.0, min(
                     _read_timeout,
                     _attempt_deadline[0] - time.monotonic())),
-                force_proxy=_force)
+                force_proxy=_force,
+                deadline_at=_attempt_deadline[0])
         try:
             return opener(url, req_headers)
         except TypeError:
@@ -24547,11 +24679,14 @@ def _download_update_bytes(url, max_bytes, opener=None,
             # died before first byte while shell curl (no caps)
             # succeeded. A lane gets a real floor; later lanes
             # shrink if the overall deadline approaches.
-            _floor = 25.0 if int(max_bytes) <= 2 * 1024 * 1024 else 60.0
+            # Round 77: the floor starved the LAST lanes --
+            # 4 lanes in a 67.5s version leg sliced 25+25+17+~0,
+            # so python-proxy never really ran. Reserve a
+            # minimum slice for every remaining lane before
+            # granting this lane its floor.
             _attempt_deadline[0] = min(
-                deadline_at,
-                _now + max(_left / max(1, _attempts_left),
-                           min(_floor, _left)))
+                deadline_at, _now + _lane_slice_seconds(
+                    _left, _attempts_left, max_bytes))
         _touch_update_lock()
         _check_progress(attempt, len(buf), total_size)
         offset = len(buf)
@@ -25269,6 +25404,7 @@ def fetch_panel_update(opener=None, error_out=None):
                 return bits[0].lower()
         return ""
 
+    _direct_network_dead = False
     try:
         # Round 64: sequential, single-connection metadata.
         # Version + SHA256SUMS used to race in parallel on the
@@ -25344,6 +25480,22 @@ def fetch_panel_update(opener=None, error_out=None):
         if error_out is not None:
             error_out.append("%s: %s" % (
                 type(exc).__name__, exc))
+        # Round 77: a direct leg that died on the NETWORK
+        # (deadline / too-slow / rate-limit / timeout) must
+        # not fall through to the API fallback: same egress,
+        # a 2MiB payload, and live it delivered exactly one
+        # 64KiB chunk then stalled to the check deadline --
+        # the >2min check whose banner masked the real
+        # direct-leg error. The API fallback is for a direct
+        # answer that arrived but was unusable (publish
+        # window 404, bad JSON, missing checksum).
+        _direct_network_dead = bool(
+            isinstance(exc, TimeoutError) or (
+                isinstance(exc, _UpdateDownloadError) and (
+                    exc.download_deadline or exc.too_slow
+                    or exc.rate_limited)))
+    if _direct_network_dead:
+        return None
     try:
         release = json.loads(_fetch_update_bytes(
             "https://api.github.com/repos/%s/releases/latest"
@@ -25456,6 +25608,16 @@ def _kick_update_check(app, force=False):
                 if getattr(app, "_update_check_token",
                            None) is _check_token:
                     app._update_check_running = False
+            # Round 77: the check's DB connection closes
+            # before the (minutes-long) prefetch -- an idle
+            # connection held across the download kept a
+            # WAL reader registered and leaked outright if
+            # the prefetch wedged.
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
             # Round 47 prefetch: while GitHub happens to
             # answer, pull the verified zip into the
             # persistent cache (outside any lock, partial
@@ -25621,23 +25783,41 @@ def panel_update_status(app, conn, force=False, opener=None,
             due = False
             _cur = None
         else:
+            # Round 77: claim without queueing in the writer
+            # queue (busy_timeout=0, retry outside it) -- a
+            # background check must never sit ahead of a
+            # buyer's register-ip write.
+            _cur = None
+            _prev_busy = _swap_busy_timeout(conn, 0)
             try:
-                _cur = conn.execute(
-                    "INSERT INTO settings(key,value) VALUES(?,?) "
-                    "ON CONFLICT(key) DO UPDATE SET "
-                    "value=excluded.value "
-                    "WHERE settings.value=?",
-                    ("panel_update_check_lease_at",
-                     _lease_value, _old_lease))
-                conn.commit()
-                _lease_owned = _cur is not None and \
-                    _cur.rowcount == 1
-            except Exception:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                _cur = None
+                for _claim_try in range(5):
+                    try:
+                        _cur = conn.execute(
+                            "INSERT INTO settings(key,value) "
+                            "VALUES(?,?) "
+                            "ON CONFLICT(key) DO UPDATE SET "
+                            "value=excluded.value "
+                            "WHERE settings.value=?",
+                            ("panel_update_check_lease_at",
+                             _lease_value, _old_lease))
+                        conn.commit()
+                        break
+                    except Exception as _claim_exc:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        _cur = None
+                        if not _is_db_locked(_claim_exc) or \
+                                _claim_try == 4:
+                            break
+                        time.sleep(0.15 * (_claim_try + 1)
+                                   + secrets.randbelow(100)
+                                   / 1000.0)
+            finally:
+                _swap_busy_timeout(conn, _prev_busy)
+            _lease_owned = _cur is not None and \
+                _cur.rowcount == 1
             # Round 69: fail-closed. A locked DB during claim
             # used to leave due=True, fetch without a lease in
             # parallel, then die on database is locked at
@@ -25651,6 +25831,13 @@ def panel_update_status(app, conn, force=False, opener=None,
             try:
                 _errors = []
                 found = fetch_panel_update(opener, error_out=_errors)
+                # Round 77: stamps belong to when the check
+                # FINISHED, not when it started -- a 2-minute
+                # check used to record attempt/error ages
+                # 2 minutes young and the retry interval ran
+                # from the start of a check that had only
+                # just failed.
+                now = app.now()
                 attempt = now
                 if found:
                     # Round 39: a discovery-only answer for the same
@@ -25714,40 +25901,47 @@ def panel_update_status(app, conn, force=False, opener=None,
                 # worker took over mid-fetch, its verdict wins
                 # and ours must not overwrite it.
                 _lease_lost = False
-                for _try in range(5):
-                    try:
-                        if _lease_owned and get_setting(
-                                conn,
-                                "panel_update_check_lease_at",
-                                "") != _lease_value:
-                            _lease_lost = True
+                # Round 77: persist without queueing either
+                # (see claim); retries sleep outside the
+                # writer queue.
+                _prev_busy = _swap_busy_timeout(conn, 0)
+                try:
+                    for _try in range(8):
+                        try:
+                            if _lease_owned and get_setting(
+                                    conn,
+                                    "panel_update_check_lease_at",
+                                    "") != _lease_value:
+                                _lease_lost = True
+                                try:
+                                    conn.rollback()
+                                except Exception:
+                                    pass
+                                break
+                            for _key, _value in _writes:
+                                set_setting(conn, _key, _value)
+                            if _lease_owned:
+                                # Round 65: clear only OUR lease.
+                                conn.execute(
+                                    "UPDATE settings SET value='0' "
+                                    "WHERE key=? AND value=?",
+                                    ("panel_update_check_lease_at",
+                                     _lease_value))
+                            conn.commit()
+                            break
+                        except Exception:
                             try:
                                 conn.rollback()
                             except Exception:
                                 pass
-                            break
-                        for _key, _value in _writes:
-                            set_setting(conn, _key, _value)
-                        if _lease_owned:
-                            # Round 65: clear only OUR lease.
-                            conn.execute(
-                                "UPDATE settings SET value='0' "
-                                "WHERE key=? AND value=?",
-                                ("panel_update_check_lease_at",
-                                 _lease_value))
-                        conn.commit()
-                        break
-                    except Exception:
-                        try:
-                            conn.rollback()
-                        except Exception:
-                            pass
-                        if _try == 4:
-                            logger.warning(
-                                "update check persist locked; "
-                                "cache kept")
-                            break
-                        time.sleep(0.2 * (_try + 1))
+                            if _try == 7:
+                                logger.warning(
+                                    "update check persist locked; "
+                                    "cache kept")
+                                break
+                            time.sleep(0.2 * (_try + 1))
+                finally:
+                    _swap_busy_timeout(conn, _prev_busy)
                 if _lease_lost:
                     logger.warning(
                         "update check lease lost mid-fetch; "
@@ -25775,6 +25969,10 @@ def panel_update_status(app, conn, force=False, opener=None,
                 # Token-scoped: a lease another worker took
                 # over meanwhile is never cleared by us.
                 if _lease_owned:
+                    # Round 77: never queue for this either;
+                    # a locked clear leaves the lease to
+                    # expire on its own window.
+                    _prev_busy = _swap_busy_timeout(conn, 0)
                     try:
                         conn.execute(
                             "UPDATE settings SET value='0' "
@@ -25787,6 +25985,8 @@ def panel_update_status(app, conn, force=False, opener=None,
                             conn.rollback()
                         except Exception:
                             pass
+                    finally:
+                        _swap_busy_timeout(conn, _prev_busy)
     if not cached:
         cached = {"version": PANEL_VERSION,
                   "current": PANEL_VERSION, "available": False,
@@ -29278,21 +29478,33 @@ def _update_last_result_visible(result, stored_version):
 
 
 def _store_update_result(app, conn, ok, message):
+    # Round 77: no writer-queue slot for bookkeeping (see
+    # _swap_busy_timeout); retry outside the queue.
+    _prev_busy = _swap_busy_timeout(conn, 0)
     try:
-        set_setting(conn, "panel_update_last_result",
-                    ("ok: " if ok else "failed: ")
-                    + str(message)[:500])
-        set_setting(conn, "panel_update_last_result_at",
-                    app.now())
-        set_setting(conn, "panel_update_last_result_version",
+        for _try in range(8):
+            try:
+                set_setting(conn, "panel_update_last_result",
+                            ("ok: " if ok else "failed: ")
+                            + str(message)[:500])
+                set_setting(conn, "panel_update_last_result_at",
+                            app.now())
+                set_setting(
+                    conn, "panel_update_last_result_version",
                     PANEL_VERSION)
-        conn.commit()
-    except Exception:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-        raise
+                conn.commit()
+                return
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                if not _is_db_locked(exc) or _try == 7:
+                    raise
+                time.sleep(0.15 * (_try + 1)
+                           + secrets.randbelow(100) / 1000.0)
+    finally:
+        _swap_busy_timeout(conn, _prev_busy)
 
 
 def handle_panel_update(app, req, conn):
@@ -29382,6 +29594,15 @@ def handle_panel_update(app, req, conn):
                 "version may be stale" if en else
                 "⏳ بررسی نسخه در حال انجام است — نسخهٔ شناخته‌شده "
                 "ممکن است قدیمی باشد")
+    elif status.get("check_failed"):
+        # Round 77: failure outranks stale. Running 1.2.27
+        # with cached latest 1.2.26 and a just-failed check
+        # bannered "latest known is older, run a check" --
+        # hiding that the check had run and failed.
+        head = ("⚠ Version check failed — unknown whether an "
+                "update exists" if en else
+                "⚠ بررسی نسخه ناموفق بود — معلوم نیست آپدیتی "
+                "هست یا نه")
     elif status.get("stale"):
         head = ("ℹ Latest known version (%s) is older than "
                 "this panel — no check is running; run a check "
@@ -29390,11 +29611,6 @@ def handle_panel_update(app, req, conn):
                 "ℹ آخرین نسخهٔ شناخته‌شده (%s) از این پنل قدیمی‌تر "
                 "است — بررسی‌ای در حال انجام نیست؛ برای تازه‌کردنش "
                 "بررسی را اجرا کنید" % fa_digits(latest, lang))
-    elif status.get("check_failed"):
-        head = ("⚠ Version check failed — unknown whether an "
-                "update exists" if en else
-                "⚠ بررسی نسخه ناموفق بود — معلوم نیست آپدیتی "
-                "هست یا نه")
     else:
         head = "✅ Panel is up to date" if en else "✅ پنل به‌روز است"
     apply_button = ""
@@ -49297,6 +49513,10 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
         r"^wallets/([A-Za-z0-9-]+)/([0-9]+)(?:/(adjust))?$", rest)
     if match:
         scope, telegram_id = match.group(1), match.group(2)
+        # Round 77: "master" is the server panel's name for
+        # this central scope; both panels accept both names.
+        if scope == "master":
+            scope = "main"
         if scope != "main" and get_reseller(conn, scope) is None:
             return _rest_fail(req, 404, "not_found",
                               "scope not found")
@@ -49349,6 +49569,11 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
         for field in ("owner", "status", "kind",
                       "telegram_user_id"):
             value = (req.query.get(field) or "").strip()
+            # Round 77: owner=master (server-panel name)
+            # filters the central bot, stored as "main" here;
+            # without this it silently matched zero orders.
+            if field == "owner" and value == "master":
+                value = "main"
             if value:
                 sql += " AND %s=?" % field
                 args.append(value)
@@ -50813,16 +51038,25 @@ def _dispatch_inner(app, req):
                 re.fullmatch(r"/sub/[^/]+/(register-ip|dns-test)",
                              req.path or "")
                 or req.path == "/miniapp/api/sub/register-ip"):
-            # Round 33: dispatch replays this idempotent POST
-            # up to 4 times; cap each attempt's queueing so the
-            # total budget stays ~the old single 10s wait while
-            # landing between writers far more often.
+            # Round 33: dispatch replays this idempotent POST;
+            # cap each attempt's queueing so the total budget
+            # stays bounded while landing between writers.
             # Round 49: dns-test joins register-ip -- live
             # both gave one transient 503; dns-test queued
             # the full 10s once and was never replayed.
+            # Round 77: 4 attempts x 2s queue + sleeps kept
+            # re-queueing BEHIND fresh background writers
+            # (SQLite's busy handler has no fairness for a
+            # caller that left the queue) -- live register-ip
+            # 503'd twice while a check ran, then succeeded
+            # at once after a Restart killed the queue.
+            # Buyer foreground now queues continuously for
+            # 3s per attempt (background bookkeeping no
+            # longer queues at all, round 77 above) and
+            # dispatch caps the total replay budget.
             conn.execute(
                 "PRAGMA busy_timeout=%d"
-                % min(2000, DB_BUSY_TIMEOUT_MS))
+                % min(3000, DB_BUSY_TIMEOUT_MS))
         # An installed update proves health from the first
         # request the new code serves (incl. the watcher's own
         # /healthz probe); the old code keeps the watcher alive.
@@ -51742,6 +51976,15 @@ def dispatch(app, req):
             if req.path in ("/api/node/heartbeat",
                             "/api/node/join") and \
                     time.monotonic() - _dispatch_started > 8:
+                attempts = attempt + 1
+            # Round 77: register-ip replay had no total
+            # budget either -- attempts x (queue + shell +
+            # render) could outlive the backend timeout and
+            # the zombie replay kept the writer queue hot
+            # for the buyer's next tap. Past ~14s, honest
+            # 503 + Retry-After; the tap retries clean.
+            if _register_ip_post and \
+                    time.monotonic() - _dispatch_started > 14:
                 attempts = attempt + 1
             if attempt + 1 < attempts:
                 logger.warning(

@@ -194,7 +194,7 @@ botPanel:'پنل ربات فروش',plans:'پلن‌های فروش',planName:'�
 paySettings:'تنظیمات پرداخت ربات',payCard:'پرداخت کارت‌به‌کارت',payWallet:'پرداخت از کیف پول خریدار',minChargeBot:'حداقل شارژ کیف پول خریدار (تومان)',gateways:'درگاه‌های پرداخت',gwSave:'ذخیرهٔ درگاه',gwConfigured:'تنظیم‌شده',gwNotConfigured:'تنظیم‌نشده',webhookUrl:'آدرس کال‌بک درگاه',
 approveOrder:'تأیید سفارش',rejectOrder:'رد سفارش',receipt:'مشاهدهٔ رسید',exportCsv:'خروجی CSV سفارش‌ها',pendingOrders:'سفارش‌های در انتظار',
 tickets:'تیکت‌ها',noTickets:'تیکتی نیست.',ticketReply:'پاسخ',ticketClose:'بستن تیکت',ticketOpen:'باز',ticketAnswered:'پاسخ‌داده‌شده',ticketClosed:'بسته',
-broadcast:'پیام همگانی',broadcastText:'متن پیام',broadcastSend:'ارسال همگانی',broadcastDelay:'زمان‌بندی (ساعت بعد؛ خالی یعنی ارسال فوری)',broadcastCancel:'لغو زمان‌بندی',broadcastQueued:'پیام همگانی در صف ارسال قرار گرفت.',scheduled:'زمان‌بندی‌شده‌ها',recipients:'گیرنده',
+broadcast:'پیام همگانی',broadcastText:'متن پیام',broadcastSend:'ارسال همگانی',broadcastDelay:'زمان‌بندی (ساعت بعد؛ خالی یعنی ارسال فوری)',broadcastCancel:'لغو زمان‌بندی',broadcastQueued:'پیام همگانی در صف ارسال قرار گرفت.',broadcastNone:'هیچ گیرنده‌ای در صف قرار نگرفت؛ چیزی ارسال نشد.',broadcastDropped:'بخشی از گیرندگان به‌خاطر پر بودن صف جا ماندند و پیام را نگرفتند.',orderNotDone:'انجام نشد؛ وضعیت سفارش عوض نشد. بررسی کنید و دوباره تلاش کنید.',scheduled:'زمان‌بندی‌شده‌ها',recipients:'گیرنده',
 coupons:'کوپن‌ها',couponCode:'کد کوپن',couponKind:'نوع',couponPercent:'درصدی',couponFixed:'مبلغ ثابت',couponGift:'هدیه (شارژ کیف پول)',couponValue:'مقدار',couponMaxUses:'حداکثر استفاده (۰ یعنی نامحدود)',couponSave:'ذخیرهٔ کوپن',noCoupons:'کوپنی نیست.',usedCount:'استفاده‌شده',
 botUsers:'کاربران ربات',block:'مسدود',unblock:'رفع مسدودی',blockedTag:'مسدود',walletAdjust:'تعدیل کیف پول خریدار (تومان؛ منفی یعنی کسر)',apply:'اعمال',spent:'خرید',subs:'اشتراک',
 stats:'آمار فروش',revenue:'درآمد',openTickets:'تیکت باز',
@@ -253,7 +253,7 @@ botPanel:'Sales bot panel',plans:'Sales plans',planName:'Plan name',planDays:'Da
 paySettings:'Bot payment settings',payCard:'Card-to-card payment',payWallet:'Pay from buyer wallet',minChargeBot:'Buyer wallet minimum charge (Toman)',gateways:'Payment gateways',gwSave:'Save gateway',gwConfigured:'Configured',gwNotConfigured:'Not configured',webhookUrl:'Gateway callback URL',
 approveOrder:'Approve order',rejectOrder:'Reject order',receipt:'View receipt',exportCsv:'Export orders CSV',pendingOrders:'Pending orders',
 tickets:'Tickets',noTickets:'No tickets.',ticketReply:'Reply',ticketClose:'Close ticket',ticketOpen:'Open',ticketAnswered:'Answered',ticketClosed:'Closed',
-broadcast:'Broadcast message',broadcastText:'Message text',broadcastSend:'Send broadcast',broadcastDelay:'Schedule (hours later; empty = send now)',broadcastCancel:'Cancel schedule',broadcastQueued:'Broadcast queued for delivery.',scheduled:'Scheduled',recipients:'recipients',
+broadcast:'Broadcast message',broadcastText:'Message text',broadcastSend:'Send broadcast',broadcastDelay:'Schedule (hours later; empty = send now)',broadcastCancel:'Cancel schedule',broadcastQueued:'Broadcast queued for delivery.',broadcastNone:'No recipients were queued; nothing was sent.',broadcastDropped:'Some recipients were dropped (queue full) and did not get it.',orderNotDone:'Not done — the order status did not change. Check it and try again.',scheduled:'Scheduled',recipients:'recipients',
 coupons:'Coupons',couponCode:'Coupon code',couponKind:'Kind',couponPercent:'Percent',couponFixed:'Fixed amount',couponGift:'Gift (wallet credit)',couponValue:'Value',couponMaxUses:'Max uses (0 = unlimited)',couponSave:'Save coupon',noCoupons:'No coupons.',usedCount:'used',
 botUsers:'Bot users',block:'Block',unblock:'Unblock',blockedTag:'Blocked',walletAdjust:'Adjust buyer wallet (Toman; negative deducts)',apply:'Apply',spent:'Spent',subs:'Subscriptions',
 stats:'Sales stats',revenue:'Revenue',openTickets:'Open tickets',
@@ -275,7 +275,21 @@ function api(path,opts){opts=opts||{};opts.headers={'Content-Type':'application/
   return fetch('/reseller/api/'+path,opts).then(function(r){return r.json().catch(function(){return {};}).then(function(d){return {ok:r.ok,status:r.status,data:d};});});}
 function errText(r){return (r&&r.data&&(r.data.error||r.data.message))||t('failed');}
 function panelAction(action,data,msg){return api('sales-panel',{method:'POST',body:JSON.stringify({action:action,data:data})}).then(function(r){
-  if(r.ok){if(r.data.panel)S.panel=r.data.panel;say(msg||t('done'));return loadAll().then(function(){return r;});}
+  if(r.ok){if(r.data.panel)S.panel=r.data.panel;
+    /* Round 77: ok:true is not always done. order_decide answers
+       ok even when the decision did not land (provisioning order
+       cannot be rejected; failed provision/settle stays pending)
+       and broadcast_send can queue nobody / drop recipients.
+       The returned result is the truth, like the main panel. */
+    var res=(r.data&&r.data.result)||{};
+    if(action==='order_decide'){
+      var want=data&&data.action==='reject'?'rejected':'approved';
+      if(res.status!==want){say(t('orderNotDone'),true);return loadAll().then(function(){return r;});}}
+    if(action==='broadcast_send'){
+      var queued=Number(res.queued!=null?res.queued:(res.sent||0)),dropped=Number(res.dropped||0);
+      if(queued<=0){say(t('broadcastNone'),true);return loadAll().then(function(){return r;});}
+      if(dropped>0){say(t('broadcastDropped'),true);return loadAll().then(function(){return r;});}}
+    say(msg||t('done'));return loadAll().then(function(){return r;});}
   say(errText(r),true);render(true);return r;});}
 function readFileDataURL(file){return new Promise(function(res,rej){var fr=new FileReader();fr.onload=function(){res(fr.result);};fr.onerror=rej;fr.readAsDataURL(file);});}
 function downloadAuthed(path,filename){fetch('/reseller/api/'+path,{headers:{'Authorization':'Bearer '+S.token}}).then(function(r){

@@ -599,32 +599,48 @@ func main() {
 	// Round 75: a dead cached relay target is invalidated
 	// and re-resolved once on dial failure (proxy retry).
 	sniServer.SetInvalidateIP(u.InvalidateIP)
-	proxiedViaChain := func(match func(string) bool, host string) bool {
+	// failOpenOnLookupError is revalidation-only (round 77,
+	// same contract as the node gateway): an established
+	// relay survives a transient chain-lookup error; a new
+	// connection whose chain cannot be verified admits
+	// nothing.
+	proxiedViaChain := func(match func(string) bool, host string, failOpenOnLookupError bool) bool {
 		if match(host) {
 			return true
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		chain, _ := u.LookupCNAMEChain(ctx, host)
+		chain, err := u.LookupCNAMEChain(ctx, host)
 		cancel()
 		for _, hop := range chain {
 			if match(hop) {
 				return true
 			}
 		}
-		return false
+		return err != nil && failOpenOnLookupError
 	}
-	sniServer.SetPublicDomainPolicy(func(host string) bool {
-		return proxiedViaChain(func(name string) bool {
-			action, _ := m.Match(name)
-			return action == matcher.ActionProxy
-		}, host)
-	})
-	sniServer.SetClientDomainPolicy(func(client *database.Client, host string) bool {
-		return proxiedViaChain(func(name string) bool {
+	publicMatch := func(name string) bool {
+		action, _ := m.Match(name)
+		return action == matcher.ActionProxy
+	}
+	clientMatch := func(client *database.Client) func(string) bool {
+		return func(name string) bool {
 			action, _ := m.MatchForClientProfile(name, client.ProfilePlan, client.CustomPolicies)
 			return action == matcher.ActionProxy
-		}, host)
+		}
+	}
+	sniServer.SetPublicDomainPolicy(func(host string) bool {
+		return proxiedViaChain(publicMatch, host, false)
 	})
+	sniServer.SetClientDomainPolicy(func(client *database.Client, host string) bool {
+		return proxiedViaChain(clientMatch(client), host, false)
+	})
+	sniServer.SetDomainRevalidatePolicies(
+		func(host string) bool {
+			return proxiedViaChain(publicMatch, host, true)
+		},
+		func(client *database.Client, host string) bool {
+			return proxiedViaChain(clientMatch(client), host, true)
+		})
 
 	statsService := service.NewStatsService(db, sniServer.GetStats, c.GetStats)
 

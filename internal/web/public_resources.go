@@ -547,10 +547,13 @@ func orderViewFor(o *salesBotOrder, ident *pubIdentity) map[string]any {
 
 // resolvePubScope maps an owner/scope name to a reseller
 // (nil = master). "" and "master" are the master scope; a
-// reseller id or username names that tenant.
+// reseller id or username names that tenant. "main" is the
+// host panel's name for the same central scope (round 77):
+// an integration written against either panel must resolve
+// the central bot on both, never 404 on one of them.
 func (ws *WebServer) resolvePubScope(owner string) (*database.Reseller, error) {
 	owner = strings.TrimSpace(owner)
-	if owner == "" || owner == "master" {
+	if owner == "" || owner == "master" || owner == "main" {
 		return nil, nil
 	}
 	if ws.db == nil {
@@ -1760,6 +1763,15 @@ func (ws *WebServer) pubWallets(w http.ResponseWriter, r *http.Request, ident *p
 			if !pubDecode(w, r, &in) {
 				return
 			}
+			// Round 77: same contradictory-field refusal as
+			// pubWalletAdjust (round 19) -- this alias ignored
+			// action when amount was absent, so
+			// {delta:-100, action:"credit"} DEBITED and an
+			// unknown action rode along silently.
+			if in.Action != "" && in.Action != "credit" && in.Action != "debit" {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "action must be credit or debit")
+				return
+			}
 			delta := in.Delta
 			if in.Amount != 0 {
 				if in.Amount < 0 || (in.Action != "credit" && in.Action != "debit") {
@@ -1775,6 +1787,10 @@ func (ws *WebServer) pubWallets(w http.ResponseWriter, r *http.Request, ident *p
 					return
 				}
 				delta = signed
+			} else if in.Action != "" && delta != 0 &&
+				((in.Action == "credit" && delta < 0) || (in.Action == "debit" && delta > 0)) {
+				pubErr(w, http.StatusBadRequest, "invalid_request", "delta sign disagrees with action")
+				return
 			}
 			if delta == 0 || delta > 1_000_000_000_000 || delta < -1_000_000_000_000 {
 				pubErr(w, http.StatusBadRequest, "invalid_request", "a non-zero delta/amount is required")

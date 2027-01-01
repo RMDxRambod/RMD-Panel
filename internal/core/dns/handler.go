@@ -202,8 +202,20 @@ func (h *Handler) learnSRVDirectTargets(resp *dns.Msg, client *database.Client, 
 	h.rememberSRVDirectTargets(resp, client, clientIP)
 }
 
+// srvDirectPerIPCap bounds learned SRV targets per client IP
+// (round 77, mirroring cnameDirectPerIPCap): the table had
+// only the global 4096 cap, so one client asking SRV names
+// that chain everywhere filled it with unexpired entries and
+// every other client's unrelayable target stopped learning
+// -- its A went back to the node IP on a port nothing binds.
+const srvDirectPerIPCap = 64
+
 func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Client, clientIP string) {
-	if resp == nil {
+	if resp == nil || clientIP == "" {
+		// No client IP = no per-client key: learning under a
+		// shared empty suffix would knock the target direct
+		// for every other address-less caller (the CNAME
+		// learning already refuses this shape).
 		return
 	}
 	now := time.Now()
@@ -230,7 +242,10 @@ func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Clien
 		}
 		target := strings.TrimSuffix(
 			strings.ToLower(srv.Target), ".")
-		if target == "" || target == "." {
+		if target == "" || target == "." ||
+			len(target) > 253 ||
+			strings.Contains(target, "..") ||
+			strings.HasPrefix(target, ".") {
 			continue
 		}
 		if client != nil {
@@ -252,7 +267,11 @@ func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Clien
 		// the client was told to trust. Per-client (round 67).
 		ttl := time.Duration(
 			min(srv.Hdr.Ttl, srvServedTTLMax)) * time.Second
+		if ttl <= 0 {
+			continue // a zero-TTL answer teaches nothing
+		}
 		key := target + "|" + clientIP
+		suffix := "|" + clientIP
 		h.srvMu.Lock()
 		if h.srvDirect == nil {
 			h.srvDirect = map[string]time.Time{}
@@ -264,9 +283,21 @@ func (h *Handler) rememberSRVDirectTargets(resp *dns.Msg, client *database.Clien
 				}
 			}
 		}
-		if len(h.srvDirect) < 4096 {
-			h.srvDirect[key] = now.Add(ttl)
+		if _, exists := h.srvDirect[key]; !exists {
+			perIP := 0
+			for k, until := range h.srvDirect {
+				if strings.HasSuffix(k, suffix) &&
+					now.Before(until) {
+					perIP++
+				}
+			}
+			if perIP >= srvDirectPerIPCap ||
+				len(h.srvDirect) >= 4096 {
+				h.srvMu.Unlock()
+				continue
+			}
 		}
+		h.srvDirect[key] = now.Add(ttl)
 		h.srvMu.Unlock()
 	}
 }
@@ -299,28 +330,46 @@ func (h *Handler) InheritSRVDirectFrom(prev *Handler) {
 		return
 	}
 	h.srvMu.Lock()
-	if h.srvDirect == nil {
-		h.srvDirect = map[string]time.Time{}
-	}
-	for k, until := range copied {
-		if len(h.srvDirect) >= 4096 {
-			break
+	// Round 77: inheritance enforces the same per-IP caps as
+	// learning. A table built before the cap existed (or two
+	// tables merged) must not re-import one client's flood
+	// past srvDirectPerIPCap/cnameDirectPerIPCap.
+	inherit := func(dst, src map[string]time.Time, perIPCap int) map[string]time.Time {
+		if dst == nil {
+			dst = map[string]time.Time{}
 		}
-		if cur, ok := h.srvDirect[k]; !ok || until.After(cur) {
-			h.srvDirect[k] = until
+		perIP := map[string]int{}
+		for k, until := range dst {
+			if now.Before(until) {
+				if i := strings.LastIndex(k, "|"); i >= 0 {
+					perIP[k[i:]]++
+				}
+			}
 		}
-	}
-	if h.cnameDirect == nil {
-		h.cnameDirect = map[string]time.Time{}
-	}
-	for k, until := range copiedCNAME {
-		if len(h.cnameDirect) >= 4096 {
-			break
+		for k, until := range src {
+			if len(dst) >= 4096 {
+				break
+			}
+			if cur, ok := dst[k]; ok {
+				if until.After(cur) {
+					dst[k] = until
+				}
+				continue
+			}
+			suffix := ""
+			if i := strings.LastIndex(k, "|"); i >= 0 {
+				suffix = k[i:]
+			}
+			if suffix == "|" || perIP[suffix] >= perIPCap {
+				continue // address-less or over the per-IP cap
+			}
+			perIP[suffix]++
+			dst[k] = until
 		}
-		if cur, ok := h.cnameDirect[k]; !ok || until.After(cur) {
-			h.cnameDirect[k] = until
-		}
+		return dst
 	}
+	h.srvDirect = inherit(h.srvDirect, copied, srvDirectPerIPCap)
+	h.cnameDirect = inherit(h.cnameDirect, copiedCNAME, cnameDirectPerIPCap)
 	h.srvMu.Unlock()
 }
 
@@ -457,6 +506,9 @@ func (h *Handler) isCNAMEDirectTarget(domain, clientIP string) bool {
 }
 
 func (h *Handler) isSRVDirectTarget(domain, clientIP string) bool {
+	if clientIP == "" {
+		return false
+	}
 	key := domain + "|" + clientIP
 	h.srvMu.Lock()
 	defer h.srvMu.Unlock()

@@ -119,7 +119,8 @@ class BodyTimeoutTest(unittest.TestCase):
         captured = {}
 
         def fake_connection(host, port, timeout,
-                            read_timeout=None):
+                            read_timeout=None,
+                            deadline_at=None):
             captured.update(host=host, port=port,
                             timeout=timeout,
                             read_timeout=read_timeout)

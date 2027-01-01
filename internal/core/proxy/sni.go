@@ -63,7 +63,6 @@ const (
 	// parseable ClientHello or Host header.
 	handshakeTimeout = 5 * time.Second
 
-
 	// minIdleTimeout is the shortest inactivity window a relay may be
 	// reaped on, and the default when settings.Timeout is unset. Round 48:
 	// the old 120 s killed long-lived game presence/chat sessions that are
@@ -217,7 +216,15 @@ type Server struct {
 	// clientDomainAllowed, when set, narrows a recognised subscriber to
 	// the destinations their profile_plan may proxy (matcher decision).
 	clientDomainAllowed func(*database.Client, string) bool
-	meter               TrafficMeter
+	// Revalidation twins (round 77, single-tenant path): the
+	// sever sweep's policy may differ from admission's -- a
+	// CNAME-chain lookup error fail-opens an ESTABLISHED relay
+	// but must fail-close a new connection. Nil = reuse the
+	// admission policy, as before. Gateway mode does this
+	// through RevalidateRoute instead.
+	publicDomainRevalidate func(string) bool
+	clientDomainRevalidate func(*database.Client, string) bool
+	meter                  TrafficMeter
 	// router, when set, replaces the single-tenant access/meter/policy
 	// fields per connection (shared gateway mode). Set before Start.
 	router Router
@@ -324,6 +331,18 @@ func (s *Server) stillAllowed(e *relayEntry) bool {
 	// exactly what this sweep exists to prevent.
 	clientDomainAllowed := e.clientDomainAllowed
 	publicDomainAllowed := e.publicDomainAllowed
+	if s.router == nil {
+		// Single-tenant revalidation policies (round 77):
+		// fresher than the admission closures the entry
+		// captured, and allowed to fail-open a chain lookup
+		// error admission must fail-close.
+		if s.clientDomainRevalidate != nil {
+			clientDomainAllowed = s.clientDomainRevalidate
+		}
+		if s.publicDomainRevalidate != nil {
+			publicDomainAllowed = s.publicDomainRevalidate
+		}
+	}
 	if s.router != nil {
 		routeFn := s.router.Route
 		if rv, ok := s.router.(RevalidatingRouter); ok {
@@ -467,6 +486,15 @@ func (s *Server) SetPublicDomainPolicy(allowed func(string) bool) {
 // directly cannot walk around the DNS profile decision. Wire before Start.
 func (s *Server) SetClientDomainPolicy(allowed func(*database.Client, string) bool) {
 	s.clientDomainAllowed = allowed
+}
+
+// SetDomainRevalidatePolicies installs the sever sweep's
+// domain policies for the single-tenant path (round 77).
+// Either may be nil to reuse its admission twin. Wire before
+// Start, like the admission policies.
+func (s *Server) SetDomainRevalidatePolicies(public func(string) bool, client func(*database.Client, string) bool) {
+	s.publicDomainRevalidate = public
+	s.clientDomainRevalidate = client
 }
 
 // SetLookupIP installs the target resolver for the

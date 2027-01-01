@@ -2485,11 +2485,17 @@ def transfer_wallet(conn, scope, from_id, to_id, amount, now=None):
     if str(from_id) == str(to_id):
         raise ProvisionError("به خودتان نمی‌توانید انتقال دهید.")
     target = conn.execute(
-        "SELECT 1 FROM sales_bot_users WHERE scope=? AND "
+        "SELECT blocked FROM sales_bot_users WHERE scope=? AND "
         "telegram_user_id=?", (scope, str(to_id))).fetchone()
     if target is None:
         raise ProvisionError(
             "گیرنده در این ربات پیدا نشد؛ اول باید ربات را استارت کند.")
+    # Round 77 (server parity): a blocked recipient cannot use
+    # the bot, so balance sent to them would be stranded --
+    # refuse before debiting the sender.
+    if target["blocked"]:
+        raise ProvisionError(
+            "گیرنده در این ربات مسدود است و انتقال به او ممکن نیست.")
     transfer_id = "transfer:" + uuid.uuid4().hex
     wallet_move(conn, scope, from_id, -amount, "transfer_out",
                 transfer_id, now=now)

@@ -57,7 +57,8 @@ def _fake_curl(directory, body_code):
         "for i, a in enumerate(argv):\n"
         "    if a == '-D': hdr = argv[i + 1]\n"
         "    if a == '-o': body = argv[i + 1]\n"
-        "    if a == '-H': range_value = argv[i + 1]\n"
+        "    if a == '-H' and argv[i + 1].startswith('Range:'):\n"
+        "        range_value = argv[i + 1][6:].strip()\n"
         "log = os.environ.get('FAKE_LOG')\n"
         "if log:\n"
         "    with open(log, 'a') as fh:\n"
@@ -114,7 +115,10 @@ class CurlLane71Test(unittest.TestCase):
             self.assertNotIn(banned, argv)
         headers = [argv[i + 1] for i, a in enumerate(argv)
                    if a == "-H"]
-        self.assertEqual(headers, ["Range: bytes=10-"])
+        # Round 77: identity headers ride along too.
+        self.assertEqual(headers, [
+            "Range: bytes=10-", "User-Agent: RMD-PANEL",
+            "Accept: application/octet-stream"])
         # Every temp output was cleaned up.
         for flag in ("-D", "-o"):
             self.assertFalse(os.path.exists(
@@ -279,7 +283,10 @@ class CurlLane71Test(unittest.TestCase):
         self.assertEqual(got, payload)
         ranges = []
         for argv in self._logged_argv():
-            ranges.append(argv[argv.index("-H") + 1])
+            ranges.append(next(
+                argv[i + 1] for i, a in enumerate(argv)
+                if a == "-H"
+                and argv[i + 1].startswith("Range:")))
         self.assertEqual(
             ranges, ["Range: bytes=100-", "Range: bytes=110-"])
 
@@ -291,7 +298,7 @@ class CurlLane71Test(unittest.TestCase):
         python_calls = []
 
         def fake_python(req, timeout=10, read_timeout=None,
-                        force_proxy=False):
+                        force_proxy=False, deadline_at=None):
             python_calls.append(req)
             raise OSError("python boom connection reset")
 

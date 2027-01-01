@@ -16,7 +16,7 @@ class FakeResp(io.BytesIO):
 class Round72(unittest.TestCase):
     def test_python_direct_before_proxy(self):
         forces = []
-        def fake_urlopen(req, timeout=10, read_timeout=None, force_proxy=False):
+        def fake_urlopen(req, timeout=10, read_timeout=None, force_proxy=False, deadline_at=None):
             forces.append(force_proxy)
             if not force_proxy:
                 raise OSError("direct timed out")

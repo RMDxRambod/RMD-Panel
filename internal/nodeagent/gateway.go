@@ -585,18 +585,61 @@ func (h *dohHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Route implements proxy.Router for the shared SNI/HTTP entry point.
 func (a *Agent) Route(clientIP, hostname string, isTLS bool, listenPort int) (*proxy.Route, bool) {
-	return a.route(clientIP, hostname, isTLS, listenPort, true)
+	return a.route(clientIP, hostname, isTLS, listenPort, true, false)
 }
 
 // RevalidateRoute re-runs admission for an established relay
 // without consuming the pre-route budget: a flood draining that
 // budget must refuse NEW work, never sever healthy relays
-// (round 52).
+// (round 52). Round 77: it also fail-opens the CNAME-chain
+// check (see chainProxied) -- an upstream hiccup during the
+// 30s sever sweep severed healthy game relays whose SNI name
+// is direct but chains into a proxied name.
 func (a *Agent) RevalidateRoute(clientIP, hostname string, isTLS bool, listenPort int) (*proxy.Route, bool) {
-	return a.route(clientIP, hostname, isTLS, listenPort, false)
+	return a.route(clientIP, hostname, isTLS, listenPort, false, true)
 }
 
-func (a *Agent) route(clientIP, hostname string, isTLS bool, listenPort int, consumePreRoute bool) (*proxy.Route, bool) {
+// cnameChainLookup is the slice of the upstream pool relay
+// admission needs, as an interface so the fail-open rule is
+// testable without a live upstream.
+type cnameChainLookup interface {
+	LookupCNAMEChain(ctx context.Context, host string) ([]string, error)
+}
+
+// chainProxied reports whether host or any CNAME hop it chains
+// through proxies for this client. failOpenOnLookupError is
+// for REVALIDATION of an established relay only: the relay
+// was admitted when the chain resolved, access/quota/client
+// identity are re-checked separately by the sever sweep, and
+// a transient lookup error is not evidence the policy
+// changed -- severing on it dropped live game sessions every
+// upstream hiccup. The next sweep (30s) re-checks; a chain
+// that then resolves without a proxied hop severs as before.
+// Initial admission stays fail-closed: a NEW connection whose
+// chain cannot be verified admits nothing, or any direct name
+// could relay during an upstream outage.
+func chainProxied(match func(string) bool, pool cnameChainLookup, host string, failOpenOnLookupError bool) bool {
+	if match(host) {
+		return true
+	}
+	if pool == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	chain, err := pool.LookupCNAMEChain(ctx, host)
+	cancel()
+	for _, hop := range chain {
+		if match(hop) {
+			return true
+		}
+	}
+	if err != nil && failOpenOnLookupError {
+		return true
+	}
+	return false
+}
+
+func (a *Agent) route(clientIP, hostname string, isTLS bool, listenPort int, consumePreRoute, revalidate bool) (*proxy.Route, bool) {
 	if consumePreRoute && !a.allowPreRoute() {
 		return nil, false
 	}
@@ -635,21 +678,7 @@ func (a *Agent) route(clientIP, hostname string, isTLS bool, listenPort int, con
 			action, _ := routeMatcher.Match(name)
 			return action == matcher.ActionProxy
 		}
-		if match(host) {
-			return true
-		}
-		if routePool == nil {
-			return false
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		chain, _ := routePool.LookupCNAMEChain(ctx, host)
-		cancel()
-		for _, hop := range chain {
-			if match(hop) {
-				return true
-			}
-		}
-		return false
+		return chainProxied(match, routePool, host, revalidate)
 	}
 	return &proxy.Route{
 		TenantID: tenant.id,

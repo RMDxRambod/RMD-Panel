@@ -330,7 +330,27 @@ func (p *UpstreamPool) BenchmarkAll() {
 	wg.Wait()
 }
 
+// Exchange is the client-facing exchange: the operator's
+// ecs_client_ip (the subscriber subnet) may ride along, so a
+// direct name's CDN answer is placed near the subscriber who
+// will connect to it directly.
 func (p *UpstreamPool) Exchange(req *dns.Msg) (*dns.Msg, time.Duration, string, error) {
+	return p.exchange(req, true)
+}
+
+// exchangeWithoutECS is for the relay's own target lookups
+// (round 77): the node dials that target itself, so
+// advertising the subscriber subnet placed the CDN edge near
+// the subscriber and the relay then dialled across the
+// continent to it. No ECS = placement by the resolver's own
+// location, the leg the bytes actually travel. (On the node
+// the pool is built with no ECS at all; this binds the
+// standalone shape where an operator configured one.)
+func (p *UpstreamPool) exchangeWithoutECS(req *dns.Msg) (*dns.Msg, time.Duration, string, error) {
+	return p.exchange(req, false)
+}
+
+func (p *UpstreamPool) exchange(req *dns.Msg, withECS bool) (*dns.Msg, time.Duration, string, error) {
 	if req == nil {
 		return nil, 0, "", errors.New("nil dns request")
 	}
@@ -342,6 +362,9 @@ func (p *UpstreamPool) Exchange(req *dns.Msg) (*dns.Msg, time.Duration, string, 
 	timeout := p.timeout
 	ecs := p.ecsClientIP
 	p.mu.RUnlock()
+	if !withECS {
+		ecs = nil
+	}
 
 	if len(upstreams) == 0 {
 		return nil, 0, "", errors.New("no upstream resolvers configured")
@@ -436,6 +459,25 @@ func suspectAnswer(resp *dns.Msg) bool {
 		if !hasAddr {
 			return true
 		}
+	}
+	// Round 77: the same filtered-NODATA shape for SRV.
+	// Game chat/presence discovery (_xmpp-client._tcp, PS
+	// service SRV) answered empty by a filtered upstream won
+	// the race and was cached, so the client never learned
+	// the endpoint while every HTTPS name beside it worked.
+	// A CNAME-only SRV answer is real (the target's SRV is a
+	// separate lookup), exactly as for A above. Genuine SRV
+	// NODATA still serves as fallback/consensus -- it just
+	// cannot beat a real answer or enter the cache.
+	if len(resp.Question) == 1 &&
+		resp.Question[0].Qtype == dns.TypeSRV {
+		for _, rr := range resp.Answer {
+			switch rr.(type) {
+			case *dns.SRV, *dns.CNAME:
+				return false
+			}
+		}
+		return true
 	}
 	for _, rr := range resp.Answer {
 		var ip net.IP
@@ -1179,7 +1221,7 @@ func (p *UpstreamPool) lookupAddrs(ctx context.Context, host string, qtype uint1
 		msg.SetQuestion(dns.Fqdn(name), qtype)
 		msg.RecursionDesired = true
 		msg.SetEdns0(1232, false)
-		resp, _, _, err := p.Exchange(msg)
+		resp, _, _, err := p.exchangeWithoutECS(msg)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -1236,7 +1278,7 @@ func (p *UpstreamPool) LookupSRV(ctx context.Context, service, proto, host strin
 	msg.SetQuestion(dns.Fqdn(name), dns.TypeSRV)
 	msg.RecursionDesired = true
 	msg.SetEdns0(1232, false)
-	resp, _, _, err := p.Exchange(msg)
+	resp, _, _, err := p.exchangeWithoutECS(msg)
 	if err != nil {
 		return nil, err
 	}
@@ -1299,7 +1341,7 @@ func (p *UpstreamPool) lookupCNAMEChain(ctx context.Context, name string) ([]str
 		msg.SetQuestion(dns.Fqdn(name), dns.TypeA)
 		msg.RecursionDesired = true
 		msg.SetEdns0(1232, false)
-		resp, _, _, err := p.Exchange(msg)
+		resp, _, _, err := p.exchangeWithoutECS(msg)
 		if err != nil {
 			return chain, err
 		}

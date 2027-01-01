@@ -293,6 +293,19 @@ var (
 		"*.seaofthieves.com",
 		"halowaypoint.com",
 		"*.halowaypoint.com",
+		// Microsoft account sign-in (round 77): Xbox/Minecraft
+		// login starts at these hosts -- legacy OAuth on
+		// login.live.com, device-code/Entra on
+		// login.microsoftonline.com -- before user.auth /
+		// xsts.auth.xboxlive.com above ever see a token. They
+		// sat outside every zone in this preset, so sign-in
+		// went direct (region-blocked) while the Xbox plane
+		// beside it relayed. Named hosts only: *.live.com /
+		// *.microsoft.com / *.microsoftonline.com would proxy
+		// mail, Office and every work tenant's login.
+		"login.live.com",
+		"login.microsoftonline.com",
+		"login.microsoft.com",
 	}
 
 	// PlayStation: PSN, PlayStation Store, Sony Network, PS5, SIE.

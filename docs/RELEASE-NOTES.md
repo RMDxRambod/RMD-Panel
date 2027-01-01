@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.28
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.28
+
+- **آپدیت داخل پنل و ثبت IP**: چک آپدیت دیگر با fallback بی‌موقع به API گیت‌هاب کش نمی‌شود و deadline مطلق در همهٔ فازهای دانلود و ریدایرکت اعمال می‌شود؛ بودجهٔ چک ۱۲۰ ثانیه شد و هر لاین سهم واقعی با رزرو برای لاین‌های بعدی می‌گیرد. بوک‌کیپینگ چک دیگر جلوتر از ثبت IP خریدار در صف نویسندهٔ دیتابیس نمی‌ایستد و ثبت IP صف پیوسته با سقف کلی دارد تا وسط آپدیت 503 نگیرد. بنر شکست چک بر بنر کهنه مقدم شد.
+- **بازی و سرویس با DNS ساده**: بازبینی رلهٔ برقرار هنگام خطای موقت lookup زنجیرهٔ CNAME دیگر رلهٔ سالم بازی را قطع نمی‌کند (پذیرش اتصال تازه همچنان fail-closed است)؛ سقف یادگیری SRV به‌ازای هر IP شد تا یک مشتری جدول را پر نکند؛ پاسخ خالی SRV از upstream فیلترشده دیگر کش نمی‌شود؛ هاست‌های دقیق لاگین Xbox/Minecraft به پریست اضافه شدند؛ ECS از lookup خود رله حذف شد.
+- **امنیت و پول**: تناقض delta/action در API عمومی کیف‌پول رد می‌شود؛ اسکوپ مرکزی main/master در هر دو پنل یکی شد؛ پورتال نماینده دیگر موفقیت دروغین نمی‌دهد؛ آیدی منفی مینی‌اپ رد می‌شود؛ انتقال کیف‌پول به گیرندهٔ مسدود و مبلغ غیرصحیح درگاه رد می‌شوند.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.28: update check no longer drags through a doomed GitHub API fallback after a network stall, the absolute attempt deadline now caps every download phase and redirect leg, check budget is 120s with per-lane slices reserving room for later lanes, update bookkeeping no longer queues ahead of buyer IP registration in the SQLite writer queue, IP registration gets a continuous queue with an overall replay cap so it stops taking 503 mid-update, and the check-failure banner outranks the stale banner. Established relay review is fail-open on transient CNAME-chain lookup errors (new admission stays fail-closed), SRV learning is capped per client IP, empty SRV answers from filtered upstreams are suspect and uncached, exact Xbox/Minecraft login hosts joined the preset, and ECS is dropped from the relay's own lookups. Public wallet API rejects delta/action contradictions, main/master scope aliases match on both panels, the reseller portal stops claiming false success, negative mini-app ids are rejected, and wallet transfers to blocked recipients plus non-integer gateway amounts are refused. The node install command is unchanged.
+
 # RMD PANEL v1.2.27
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
