@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.29
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.29
+
+- **آپدیت داخل پنل**: علت کندی چک تکراری پیدا و اصلاح شد؛ خطای مرگ شبکه‌ای لاین‌ها حالا به خطای نهایی می‌رسد و fallback بی‌موقع به API گیت‌هاب بعد از stall اجرا نمی‌شود؛ deadline لاین مستقیم پایتون دیگر با trickle هدر/بدنه رد نمی‌شود؛ دانلود زیپ مهلت اتصال و grace بایت اول واقعی گرفت، mirror روی مرگ شبکه‌ای رد می‌شود و خلاصهٔ خطای لاین‌ها در پیام نتیجه می‌آید؛ چک موفق تازه کش کوتاه دارد، پیام join صادقانه شد و صفحهٔ آپدیت هنگام چک خودش را تازه می‌کند. وبهوک و callback پرداخت سقف صف دیتابیس گرفتند تا ثبت IP وسط موج پیام 503 نگیرد.
+- **بازی و DNS ساده**: ثبت IP تازه دیگر وسط heartbeat با گزارش قدیمی نود بازنویسی و گم نمی‌شود؛ resolver تکراری هم‌خانواده از پیش‌فرض upstream حذف شد تا اجماع پاسخ suspect مستقل باشد؛ hop دوم زنجیرهٔ CNAME برای نام‌های direct هم یاد گرفته می‌شود؛ admission رله دیگر veto دانلود و نام forced-direct را از مسیر CNAME دور نمی‌زند؛ guard نام‌های NAT فقط داخل پریست پروکسی اعمال می‌شود.
+- **نماینده و فروش**: در پنل سرور برداشتن تیک پلن نماینده واقعاً فروش را قطع می‌کند (خالی صریح یعنی هیچ‌کدام، مثل پنل هاست)؛ لغو پیام زمان‌بندی‌شده دیگر موفقیت دروغین نمی‌دهد و تعداد ارسال‌شده/در صف را می‌گوید؛ سقف پیام زمان‌بندی‌شده و سقف‌های ذخیرهٔ فروشگاه آمد؛ پاسخ تیکت وضعیت تحویل واقعی را گزارش می‌کند و تیکت answered هم پاسخ و بستن می‌گیرد؛ قیمت پلن فعال با تغییر گروهی صفر نمی‌شود؛ URL وبهوک داخلی و payload تحویل برای کلید scoped لو نمی‌رود.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.29: the slow repeat update check is fixed at the root -- lane network-death flags now reach the final error so the doomed GitHub API fallback no longer runs after a stall, the direct Python lane deadline can no longer be trickled past, zip download gets a real connect timeout and slice-aware first-byte grace, the mirror candidate is skipped on network death, lane diagnostics land in the stored result, a fresh successful check is briefly cached, the join message is honest and the update page auto-refreshes while checking. Telegram webhook and payment callback posts get a bounded database queue so IP registration stops taking 503 under message bursts. A fresh IP registration can no longer be overwritten and lost by an in-flight node heartbeat, the duplicate same-provider upstream resolver is dropped so suspect consensus is independent, second CNAME hops are learned for direct names too, relay admission no longer bypasses the download/forced-direct veto through a CNAME chain, and the NAT-name guard only applies inside proxied presets. On the server panel, unticking a reseller's plan really cuts sales (explicit empty means none, host parity); scheduled-broadcast cancel stops claiming false success and reports sent/queued counts; scheduled-message and shop-save caps landed; ticket replies report real delivery and answered tickets can be replied to and closed; bulk price changes cannot zero an active plan; loopback webhook URLs and delivery payloads no longer leak to scoped keys. The node install command is unchanged.
+
 # RMD PANEL v1.2.28
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
