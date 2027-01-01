@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.33
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.33
+
+- **بازی و DNS ساده**: ثبت IP از پورتال خود نود دیگر بی‌صدا برنمی‌گردد؛ اگر پنل هنوز ثبت تازه را ندیده باشد یا نود تازه ری‌استارت شده باشد، نود ثبت موفق را تا تأیید پنل نگه می‌دارد و دوباره اعمالش می‌کند تا خریدار پیام موفقیت نگیرد ولی DNS از IP جدید جواب ندهد. پاک‌سازی بعد از تأیید پنل، انقضا، حذف یا غیرفعال‌شدن حساب و واگذاری IP به حساب زندهٔ دیگر امن است.
+- **پنل هاست**: درآمد و سفارش‌های اخیر دیگر به نقش operator نشان داده نمی‌شود. در تساوی تخفیف کمپین و خرید اول، کد تخفیف خریدار بی‌مورد مصرف نمی‌شود. تمدید دیگر انقضای پرداختی اشتراک را کوتاه نمی‌کند و موفقیت دروغین نمی‌دهد. ارسال دوبارهٔ رسید سفارش ردشده سقف موجودی را دور نمی‌زند.
+- **پنل سرور، ربات و مینی‌اپ**: سقف موجودی در ارسال دوبارهٔ رسید و هنگام تأیید هم چک می‌شود و تمدید مستثناست. تغییر رمز نماینده قفل تلاش گرفت تا حدس نامحدود رمز فعلی با نشست دزدیده‌شده ممکن نباشد. خطای ذخیره در ارسال دوبارهٔ رسید ربات دیگر سفارش یتیم با پول کم‌شده نمی‌سازد. مالک فعلی پنل دستی هنگام توقف فروش می‌تواند تمدید کند، ولی فروش تازه و تست همچنان بسته است. تنظیمات LDAP دیگر از مسیر وضعیت تأیید دومرحله‌ای به viewer و operator لو نمی‌رود.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.33: an IP registration made on the node's own portal can no longer silently revert — the node keeps the successful registration pending and reapplies it on every sync until the panel echoes it back, so a buyer no longer gets a success message while DNS refuses the new IP; cleanup on panel echo, expiry, account deletion/disable, IP handover to another live account and cap trim is safe. On the host panel, revenue and recent orders no longer leak to the operator role, a campaign/first-buy discount tie no longer consumes the buyer's coupon in the bot or mini-app, renewal never shortens a paid expiry or reports false success, and resending a rejected order's receipt cannot bypass the stock cap. On the server panel, stock is checked on receipt resend in the bot and mini-app and again at approval (renewals exempt), reseller password change gained the shared lockout, a save failure on bot receipt resend rolls back instead of leaving an orphan pending order with wallet money taken, an existing manual-panel owner can renew while panel sales are paused (new sales and trials stay closed), and LDAP configuration no longer leaks to viewer/operator through the 2FA status route. The node install command is unchanged.
+
 # RMD PANEL v1.2.32
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

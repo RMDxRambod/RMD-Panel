@@ -136,6 +136,13 @@ func (rt *salesBotRuntime) resendReceiptMini(u *salesBotUser, orderID, receipt s
 			return "coupon:" + reason
 		}
 	}
+	// Round 82: re-entering pending re-acquires the plan's stock
+	// slot (rejection freed it; another order may hold the last
+	// one now). Renewals exempt, the order itself not counted,
+	// refused before any money/coupon moves.
+	if rt.orderStockExhausted(order) {
+		return "plan_unavailable"
+	}
 	// Round 66: snapshot for save-failure rollback below.
 	snapshot := *order
 	couponWasCounted := order.CouponCounted

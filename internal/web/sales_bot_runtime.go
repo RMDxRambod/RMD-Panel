@@ -522,9 +522,9 @@ type salesBotOrder struct {
 	TrafficReset   string  `json:"traffic_reset,omitempty"`
 	// MaxClients snapshots the plan device cap at order time
 	// (round 81) so a later plan edit cannot change a paid order.
-	MaxClients int `json:"max_clients,omitempty"`
-	ReceiptText    string  `json:"receipt_text,omitempty"`
-	ReceiptFileID  string  `json:"receipt_file_id,omitempty"`
+	MaxClients    int    `json:"max_clients,omitempty"`
+	ReceiptText   string `json:"receipt_text,omitempty"`
+	ReceiptFileID string `json:"receipt_file_id,omitempty"`
 	// ReceiptData is a web-uploaded receipt image (data URL,
 	// round 34 reseller wallet self-charge). Never returned in
 	// order views; the admin receipt endpoint streams it.
@@ -2873,6 +2873,26 @@ func (rt *salesBotRuntime) finishResendReceipt(chatID int64, lang string, u *sal
 			return
 		}
 	}
+	// Round 82: rejection freed this order's stock slot and
+	// another order may have taken the last one meanwhile;
+	// re-entering pending must re-acquire stock like checkout
+	// does, never bypass the cap. Renewals are exempt and the
+	// order itself is not counted. Refused before any money or
+	// coupon moves, so the order stays rejected and resendable
+	// if a slot frees up.
+	if rt.orderStockExhausted(order) {
+		u.clearSession()
+		rt.presentHTML(chatID, sbTr(lang, "plan_unavailable"), inlineKeyboard(sbMainRow(lang)))
+		return
+	}
+	// Round 82: snapshot for save-failure rollback below (mini-app
+	// parity). Without it a failed save left the order pending in
+	// memory with the wallet share already debited and the coupon
+	// counted, and the next unrelated save persisted that orphan.
+	snapshot := *order
+	couponWasCounted := order.CouponCounted
+	walletWasRefunded := order.WalletRefunded
+	sessionState, session := u.SessionState, u.Session
 	sum := sha256.Sum256([]byte(fileKind + "|" + fileID + "|" + strings.TrimSpace(receipt)))
 	hash := hex.EncodeToString(sum[:])
 	for _, o := range rt.state.Orders {
@@ -2905,6 +2925,21 @@ func (rt *salesBotRuntime) finishResendReceipt(chatID int64, lang string, u *sal
 	order.UpdatedAt = rt.now
 	u.clearSession()
 	if err := rt.saveState(); err != nil {
+		// Round 82: roll back in memory (status, coupon, wallet
+		// share, session) exactly like the mini-app resend, so a
+		// later save cannot persist a pending order the admin was
+		// never notified of with the buyer's money already taken.
+		if order.CouponCounted && !couponWasCounted {
+			rt.releaseCouponUse(order)
+		}
+		walletMoved := order.WalletUsed > 0 &&
+			walletWasRefunded && !order.WalletRefunded
+		*order = snapshot
+		if walletMoved {
+			rt.walletMove(u.ID, order.WalletUsed,
+				"refund", order.ID+":resend-rollback")
+		}
+		u.SessionState, u.Session = sessionState, session
 		rt.noteError("resent receipt save failed: %v", err)
 		rt.presentHTML(chatID, checkoutErrText(lang, "receipt_save_failed"),
 			inlineKeyboard(sbMainRow(lang)))
@@ -3644,7 +3679,7 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 		FirstBuyReserved: quote.FirstBuyReserved,
 		PayMethod:        payMethod,
 		Days:             plan.Days, Months: plan.Months, QuotaGB: plan.TrafficGB, TrafficReset: plan.TrafficReset,
-		MaxClients:       plan.EffectiveMaxClients(rt.ws.salesScope != ""),
+		MaxClients:    plan.EffectiveMaxClients(rt.ws.salesScope != ""),
 		ReceiptText:   sess.ReceiptText,
 		ReceiptFileID: sess.ReceiptFileID, ReceiptKind: sess.ReceiptKind,
 		Status: "pending", PanelClientID: sess.PanelClientID,
@@ -3957,6 +3992,20 @@ func (rt *salesBotRuntime) decideOrder(chatID int64, cb *tgCallback, data string
 			notify("❌ اشتراک تمدیدی پیدا نشد؛ سفارش رد شد و به خریدار اطلاع داده شد.")
 			return
 		}
+	}
+	// Round 82: approval is the last gate before provisioning, so
+	// a new order that reached pending without holding a stock
+	// slot (resend after rejection took the last slot, a lowered
+	// cap, legacy rows) must not provision past the plan's stock
+	// limit. The order itself is not counted and renewals are
+	// exempt; a provisioning retry already holds its slot (and
+	// may have created the client), so it always finishes. The
+	// order stays pending — the admin can reject/refund it or
+	// raise the cap and approve again.
+	if action == "approve" && order.Status != "provisioning" &&
+		rt.orderStockExhausted(order) {
+		notify("ℹ️ موجودی این پلن تمام شده است؛ سفارش همچنان در انتظار بررسی است و اشتراکی ساخته نشد. برای رد و برگرداندن مبلغ، «رد سفارش» را بزنید یا سقف موجودی پلن را بیشتر کنید.")
+		return
 	}
 	buyerLang := rt.langOf(order.TelegramUserID)
 	if action == "reject" && reason == "" {
@@ -6277,12 +6326,23 @@ func orderEffectiveMaxClients(order *salesBotOrder, resellerScope bool) int {
 // orders reserve too, so stock cannot be bypassed through an
 // unpaid checkout; rejected/expired orders free their slot.
 func (rt *salesBotRuntime) planStockExhausted(plan service.SalesPlan) bool {
+	return rt.planStockExhaustedExcluding(plan, "")
+}
+
+// planStockExhaustedExcluding is planStockExhausted without
+// counting excludeID (round 82): a resend/approve re-check of an
+// order that already holds (or held) a slot must not count the
+// order against itself. Renewal orders never consume stock —
+// checkout exempts them, so counting them would let renewals
+// exhaust the cap for new buyers.
+func (rt *salesBotRuntime) planStockExhaustedExcluding(plan service.SalesPlan, excludeID string) bool {
 	if plan.StockLimit <= 0 {
 		return false
 	}
 	used := 0
 	for _, o := range rt.state.Orders {
-		if o.PlanID != plan.ID {
+		if o == nil || o.ID == excludeID || o.PlanID != plan.ID ||
+			o.Kind == "renewal" {
 			continue
 		}
 		switch o.Status {
@@ -6291,4 +6351,25 @@ func (rt *salesBotRuntime) planStockExhausted(plan service.SalesPlan) bool {
 		}
 	}
 	return used >= plan.StockLimit
+}
+
+// orderStockExhausted reports whether re-entering/approving this
+// order would exceed its plan's stock cap (round 82). Only new
+// subscription orders consume stock; renewal, top-up and panel
+// orders are exempt. The plan is looked up in the raw catalogue
+// (not enabledPlans) so a plan disabled after the order was
+// placed still enforces its cap; an unknown plan has no cap to
+// enforce. The order itself is never counted.
+func (rt *salesBotRuntime) orderStockExhausted(order *salesBotOrder) bool {
+	if order == nil || order.Kind != "new" || order.PlanID == "" {
+		return false
+	}
+	for _, plans := range [][]service.SalesPlan{rt.cfg.Plans, rt.bot.Plans} {
+		for _, plan := range plans {
+			if plan.ID == order.PlanID {
+				return rt.planStockExhaustedExcluding(plan, order.ID)
+			}
+		}
+	}
+	return false
 }

@@ -48,6 +48,15 @@ func (ws *WebServer) handleResellerPassword(w http.ResponseWriter, r *http.Reque
 		httpx.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Round 82: the current-password guess rides the shared
+	// reauth tracker (same budget as every other reauth surface),
+	// keyed by client IP + this reseller, checked BEFORE the KDF
+	// runs. Without it a stolen reseller session could guess the
+	// current password without limit and lock the owner out.
+	reauthKey := "reseller:" + reseller.ID
+	if ws.reauthBlocked(w, r, reauthKey) {
+		return
+	}
 	release, acquired := ws.acquireKDF(r.Context())
 	if !acquired {
 		httpx.WriteJSONError(w, http.StatusServiceUnavailable, "Too many authentication attempts; try again shortly")
@@ -56,9 +65,11 @@ func (ws *WebServer) handleResellerPassword(w http.ResponseWriter, r *http.Reque
 	ok := crypto.VerifyPassword(reseller.PasswordHash, in.CurrentPassword)
 	release()
 	if !ok {
+		ws.recordReauthFailure(r, reauthKey, in.CurrentPassword)
 		httpx.WriteJSONError(w, http.StatusForbidden, "رمز فعلی درست نیست")
 		return
 	}
+	ws.recordReauthSuccess(r, reauthKey)
 	if in.NewPassword == in.CurrentPassword {
 		httpx.WriteJSONError(w, http.StatusBadRequest, "رمز جدید نباید همان رمز فعلی باشد")
 		return

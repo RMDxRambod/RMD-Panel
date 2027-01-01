@@ -339,6 +339,12 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 	}
+	// Round 82: serialise the bind itself against
+	// syncClients, and record the pending registration
+	// under the same lock, so a snapshot apply can neither
+	// overwrite this bind with a batch built before it nor
+	// slip between the bind and its pending record.
+	unlockRegistration := tenant.beginPortalIPRegistration()
 	var client *database.Client
 	var already bool
 	var err error
@@ -370,12 +376,14 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 		case errors.Is(err, database.ErrDuplicateIPConflict):
 			status, reason, msg = http.StatusConflict, "conflict", "This IP address is already registered to another subscription. Contact your provider."
 		}
+		unlockRegistration()
 		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg, "reason": reason})
 		return
 	}
 	p.agent.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRegister)
-	tenant.noteRegisteredIP(client)
+	tenant.noteRegisteredIPLocked(client)
+	unlockRegistration()
 	// The routing IP index must learn the new binding now,
 	// not at the next config apply (round 12).
 	p.agent.refreshRoutingTable()

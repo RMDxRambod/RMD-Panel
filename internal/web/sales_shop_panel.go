@@ -1769,8 +1769,14 @@ func (rt *salesBotRuntime) createPanelOrderProductCoupon(u *salesBotUser, kind, 
 	// Round 81: enforce pause_panel at creation (stale buttons /
 	// mini-app), keeping the display rule's exemptions: bot
 	// admins, and an existing panel owner charging/renewing.
+	// Round 82: a manual owner's renewal IS a panel-product
+	// purchase (kind "panel" on their existing panel), which
+	// showPanel offers them during a pause — exempt that too,
+	// or the UI promises a renewal creation then refuses. A
+	// brand-new sale (no panel yet) and trials stay paused.
 	if rt.salesPaused(true) && !rt.isAdmin(u.ID) &&
-		!(kind == "panel_wallet" && ws.resellerByTelegramID(u.ID) != nil) {
+		!((kind == "panel_wallet" || kind == "panel") &&
+			ws.resellerByTelegramID(u.ID) != nil) {
 		return nil, "", "", &checkoutError{"paused"}
 	}
 	if payMethod == "free" && !(kind == "panel_trial" && amount == 0) {

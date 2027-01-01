@@ -2714,6 +2714,10 @@ def bulk_extend_dns(conn, scope, days, now=None, batch_id=None):
             new_expiry = base + days * 86400
             if cap is not None:
                 new_expiry = min(new_expiry, cap)
+            # Round 82: an extend never shortens a paid expiry
+            # (panel term cut below it) nor counts as success.
+            if new_expiry <= int(row["expires_at"]):
+                continue
         conn.execute(
             "UPDATE node_users SET expires_at=?,updated_at=? "
             "WHERE id=?", (new_expiry, now, row["id"]))
@@ -5972,6 +5976,21 @@ def resubmit_receipt(conn, order_id, telegram_user_id,
     # turned into a manually approvable receipt order.
     if split_base_method(order["payment_method"]) != "card":
         return False
+    # Round 82: a rejected order freed its stock slot; if the
+    # plan has since filled, resubmitting must not oversell it
+    # (renewals of an existing subscription are exempt).
+    _renew = ("renew_user_id" in order.keys() and
+              order["renew_user_id"]) or (
+              "renew_reseller_id" in order.keys() and
+              order["renew_reseller_id"])
+    if not _renew and order["kind"] in ("dns", "reseller"):
+        _offer = get_offer(conn, order["offer_id"])
+        if _offer is not None:
+            _stock = int(_offer["stock_limit"] or 0) \
+                if "stock_limit" in _offer.keys() else 0
+            if _stock and offer_sold_count(
+                    conn, _offer["id"]) >= _stock:
+                return False
     if (receipt_file_id or receipt_text) and receipt_in_use(
             conn, order["owner"], receipt_file_id,
             exclude_order_id=order_id,
@@ -7597,10 +7616,13 @@ class DnsSalesBot:
                 best = discount_amount(discount, base)
                 code = discount["code"] if best else ""
         camp = campaign_off(settings, base, now=self.app.now())
-        if camp > best:
+        # Round 82: on a tie the campaign / first-buy discount
+        # wins, so the buyer's coupon is not consumed for the
+        # same discount (miniapp parity).
+        if camp >= best and camp > 0:
             best, code = camp, ""
         first = first_buy_off(conn, settings, user_id, base)
-        if first > best:
+        if first >= best and first > 0:
             best, code = first, FIRST_BUY_CODE
         return best, code
 
@@ -11273,6 +11295,8 @@ class DnsSalesBot:
                     new_expiry = base + days * 86400
                     if cap is not None:
                         new_expiry = min(new_expiry, cap)
+                    if new_expiry <= int(x["expires_at"]):
+                        continue
                 conn.execute(
                     "UPDATE node_users SET expires_at=?,"
                     "updated_at=? WHERE id=?",

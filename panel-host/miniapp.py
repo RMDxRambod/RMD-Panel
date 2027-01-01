@@ -1850,7 +1850,8 @@ class MiniApp:
             off, used = camp, ""
         first = dns_sales.first_buy_off(conn, settings,
                                         user["id"], base)
-        if first > off:
+        # Round 82: tie goes to first-buy, coupon not consumed.
+        if first >= off and first > 0:
             off, used = first, dns_sales.FIRST_BUY_CODE
         return max(0, base - off), off, used
 

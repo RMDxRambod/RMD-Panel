@@ -18377,45 +18377,53 @@ def handle_dashboard(app, req, conn):
                 '<div class="card"><h2>%s</h2>%s</div>' % (
                     "Two-factor login (TOTP)" if en else
                     "ورود دومرحله‌ای (TOTP)", _frag))
+    # Round 82: operator must not see revenue / order money at
+    # all -- render-side omission, not regex masking of HTML
+    # (the label regex missed "Subscription revenue" etc.).
+    money_visible = getattr(req, "admin_role", "admin") != "operator"
+    main_stats = [("Gateways online" if en else "سرور نود آنلاین", "%d/%d" % (gateways_online,gateways_total)),
+                  ("Active users" if en else "کاربر فعال", users_active),
+                  ("Pending sales" if en else "فروش در انتظار", sales_pending)]
+    if money_visible:
+        main_stats.append(("Revenue (Toman)" if en else "درآمد (تومان)", format(int(revenue or 0),",")))
+    more_stats = [("Logical nodes" if en else "نود", nodes_total),
+                  ("Resellers" if en else "نماینده‌ها", "%d/%d" % (resellers_active,resellers_total)),
+                  ("Expiring users" if en else "کاربر نزدیک انقضا", users_expiring),
+                  ("Approved sales" if en else "فروش تأییدشده", sales_approved)]
+    if money_visible:
+        more_stats += [("Subscription revenue" if en else "درآمد اشتراک", format(int(revenue_dns or 0),",")),
+                       ("Panel revenue" if en else "درآمد پنل", format(int(revenue_panel or 0),",")),
+                       ("Revenue today" if en else "درآمد امروز", format(int(revenue_today or 0),",")),
+                       ("Revenue 30 days" if en else "درآمد ۳۰ روز", format(int(revenue_month or 0),","))]
+    more_stats += [("Expiring in 7 days" if en else "انقضا تا ۷ روز", expiring_7),
+                   ("Top node usage" if en else "پرمصرف‌ترین نود",
+                    "%s · %s" % (top_node["name"], human_bytes(top_node["u"]))
+                    if top_node else "—")]
+    if money_visible:
+        more_stats.append(("Top seller" if en else "پرفروش‌ترین فروشنده",
+                           "%s · %s" % (top_reseller["owner"],
+                                        format(int(top_reseller["s"] or 0), ","))
+                           if top_reseller else "—"))
+    more_stats += [("Total usage" if en else "مصرف کل", human_bytes(gateways_usage)),
+                   ("Offline nodes" if en else "نود آفلاین", gateways_offline),
+                   ("Backup status" if en else "وضعیت بکاپ", backup["last_status"] or "—")]
+    orders_card = ""
+    if money_visible:
+        orders_card = '<div class="card"><div class="page-head"><h2>%s</h2><a href="/admin/sales">%s</a></div><div class="table-wrap"><table class="responsive"><thead><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th></tr></thead><tbody>%s</tbody></table></div>%s</div>' % (
+            "Recent sales orders" if en else "سفارش‌های فروش اخیر", "View all" if en else "مشاهده همه", "Order" if en else "سفارش", "Buyer" if en else "خریدار", t(lang,"status"), "Price" if en else "قیمت", order_rows,
+            "" if recent_orders else '<div class="empty">%s</div>' % ("No sales orders yet." if en else "هنوز سفارش فروشی نیست."))
     body = ((alert_html("ok", msg_text(req,msg)) if msg in MSG_FA else "") + warnings + update_banner + totp_card
         + '<div class="page-head"><h1>%s</h1><a class="btn" href="/admin/nodes">+ %s</a></div>' % (t(lang,"dashboard"), t(lang,"nodes"))
-        + stat_cards([("Gateways online" if en else "سرور نود آنلاین", "%d/%d" % (gateways_online,gateways_total)),
-                      ("Active users" if en else "کاربر فعال", users_active),
-                      ("Pending sales" if en else "فروش در انتظار", sales_pending),
-                      ("Revenue (Toman)" if en else "درآمد (تومان)", format(int(revenue or 0),","))])
+        + stat_cards(main_stats)
         + '<details class="advanced"><summary>%s</summary>%s</details>' % (
-            "More stats" if en else "آمار بیشتر",
-            stat_cards([("Logical nodes" if en else "نود", nodes_total),
-                      ("Resellers" if en else "نماینده‌ها", "%d/%d" % (resellers_active,resellers_total)),
-                      ("Expiring users" if en else "کاربر نزدیک انقضا", users_expiring),
-                      ("Approved sales" if en else "فروش تأییدشده", sales_approved),
-                      ("Subscription revenue" if en else "درآمد اشتراک", format(int(revenue_dns or 0),",")),
-                      ("Panel revenue" if en else "درآمد پنل", format(int(revenue_panel or 0),",")),
-                      ("Revenue today" if en else "درآمد امروز", format(int(revenue_today or 0),",")),
-                      ("Revenue 30 days" if en else "درآمد ۳۰ روز", format(int(revenue_month or 0),",")),
-                      ("Expiring in 7 days" if en else "انقضا تا ۷ روز", expiring_7),
-                      ("Top node usage" if en else "پرمصرف‌ترین نود",
-                       "%s · %s" % (top_node["name"], human_bytes(top_node["u"]))
-                       if top_node else "—"),
-                      ("Top seller" if en else "پرفروش‌ترین فروشنده",
-                       "%s · %s" % (top_reseller["owner"],
-                                     format(int(top_reseller["s"] or 0), ","))
-                       if top_reseller else "—"),
-                      ("Total usage" if en else "مصرف کل",
-                       human_bytes(gateways_usage)),
-                      ("Offline nodes" if en else "نود آفلاین",
-                       gateways_offline),
-                      ("Backup status" if en else "وضعیت بکاپ",
-                       backup["last_status"] or "—")]))
+            "More stats" if en else "آمار بیشتر", stat_cards(more_stats))
         + '<div class="card"><div class="bot-strip"><span class="status-dot %s"></span><div><b>%s</b><div class="muted small">%s · <span class="mono">%s</span></div></div><a style="margin-inline-start:auto" href="/admin/sales">%s</a></div></div>' % (
             "ok" if bot_connected else "err" if bot["enabled"] else "", "Sales bot" if en else "ربات فروش", bot_label,
             esc("@" + bot["username"] if bot.get("username") else "—"), t(lang,"sales"))
         + '<div class="card"><div class="page-head"><h2>%s</h2><a href="/admin/users">%s</a></div><div class="table-wrap"><table class="responsive"><thead><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th></tr></thead><tbody>%s</tbody></table></div>%s</div>' % (
             "Recent users" if en else "کاربران اخیر", "View all" if en else "مشاهده همه", "User" if en else "کاربر", t(lang,"plan"), t(lang,"status"), t(lang,"expires"), user_rows,
             "" if recent_users else '<div class="empty">%s</div>' % ("No users yet." if en else "هنوز کاربری نیست."))
-        + '<div class="card"><div class="page-head"><h2>%s</h2><a href="/admin/sales">%s</a></div><div class="table-wrap"><table class="responsive"><thead><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th></tr></thead><tbody>%s</tbody></table></div>%s</div>' % (
-            "Recent sales orders" if en else "سفارش‌های فروش اخیر", "View all" if en else "مشاهده همه", "Order" if en else "سفارش", "Buyer" if en else "خریدار", t(lang,"status"), "Price" if en else "قیمت", order_rows,
-            "" if recent_orders else '<div class="empty">%s</div>' % ("No sales orders yet." if en else "هنوز سفارش فروشی نیست."))
+        + orders_card
 )
     return respond(req,200,page(req,t(lang,"dashboard"),body,authed=True,csrf=csrf))
 
@@ -23338,7 +23346,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.32"
+PANEL_VERSION = "1.2.33"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -37033,6 +37041,16 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
                     "مدت پنل تمام شده است؛ اول پنل را تمدید کنید.")
             new_expiry = _term_end if new_expiry is None else \
                 min(new_expiry, _term_end)
+        # Round 82: never shorten a paid expiry via extend.
+        if user["expires_at"] and new_expiry is not None and \
+                new_expiry <= int(user["expires_at"]):
+            conn.rollback()
+            return _reseller_user_error(
+                req, reseller,
+                "Panel term does not allow extending this "
+                "user further." if en else
+                "مدت پنل اجازهٔ تمدید بیشتر این کاربر را "
+                "نمی‌دهد.")
         conflict = _revive_ip_conflict(
             conn, user, gateway_id, bool(user["enabled"]))
         if conflict:
@@ -50429,6 +50447,13 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                             "panel first")
                     expires = _cap if expires is None else \
                         min(expires, _cap)
+            if expires is not None and \
+                    expires <= int(user["expires_at"]):
+                conn.rollback()
+                return _rest_fail(
+                    req, 400, "bad_request",
+                    "panel term does not allow renewing this "
+                    "client further")
             # Renew extends expiry only: it must not lift an
             # operator suspension (enabled=0) as a side effect.
             # Re-enabling is the explicit toggle action.

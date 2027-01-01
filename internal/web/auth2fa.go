@@ -421,6 +421,26 @@ func (ws *WebServer) handleAuth2FAStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	snap := ws.authSettings.Snapshot()
+	// Round 82: the snapshot also carries the LDAP directory
+	// configuration (server URL, bind/base DN, user attribute,
+	// login mode), but /api/auth/ldap is admin-only
+	// (secretReadPath) while this status route is a plain GET
+	// viewer/operator may read — so non-admins leaked the whole
+	// directory layout here. They only need their TOTP state:
+	// answer with the TOTP fields alone, LDAP fields absent
+	// (not merely emptied).
+	if ws.sessionIdentity(r).Role != roleAdmin {
+		if snap.OTPAuthURI != "" && snap.OTPAuthURI != "present" {
+			snap.OTPAuthURI = "present"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"totp_enabled":    snap.TOTPEnabled,
+			"totp_configured": snap.TOTPConfigured,
+			"totp_enrolling":  snap.TOTPEnrolling,
+			"otpauth_uri":     snap.OTPAuthURI,
+		})
+		return
+	}
 	// The pending enrollment's otpauth URI embeds the shared secret, and this
 	// endpoint is reachable with any live session — no password, no code. The
 	// URI therefore never leaves the setup response, which IS password-gated:

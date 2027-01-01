@@ -84,6 +84,25 @@ type tenantRuntime struct {
 	// record reported to its own panel only.
 	plainActivity dns.PlainActivityTracker
 
+	// portalIPMu serialises node-portal IP registrations
+	// against syncClients (round 82) and guards
+	// pendingPortalIPs. A registration the panel has not
+	// echoed back yet is pending: the panel rightly refuses
+	// the node's IP report while its applied config version
+	// is stale (or the usage window has not reached the
+	// account yet), so the next snapshot still carries the
+	// old address list and used to silently undo a
+	// registration the portal had just confirmed. Pending
+	// registrations are re-applied over each snapshot until
+	// the panel echoes them or they expire. The lock is
+	// held across RegisterIP + recording the pending entry,
+	// and across syncClients' read-merge-replace, so a
+	// registration landing mid-apply cannot be overwritten
+	// by a batch built before it. The DNS query path never
+	// takes it.
+	portalIPMu       sync.Mutex
+	pendingPortalIPs map[string]pendingPortalIP
+
 	// boundRelayPorts is the proxy's REAL bound port set
 	// (round 71), installed by the agent after each proxy
 	// start and inherited by every handler rebuild. Nil until
@@ -634,6 +653,15 @@ func (st *stagedClientSync) publish(t *tenantRuntime) {
 }
 
 func (t *tenantRuntime) syncClients(remote RemoteTenant, nextMatcher *matcher.Matcher) (*stagedClientSync, error) {
+	// Round 82: hold portalIPMu across the whole
+	// read-merge-replace. A portal registration either
+	// completes (and records its pending entry) before this
+	// sync reads anything, or waits and binds on top of the
+	// committed snapshot; it can no longer land between the
+	// batch being built and ReplaceClients committing and
+	// be silently overwritten by the older list.
+	t.portalIPMu.Lock()
+	defer t.portalIPMu.Unlock()
 	// Flush pending metered bytes first so the stored totals we merge
 	// against are current.
 	if err := t.clients.FlushTraffic(); err != nil {
@@ -649,6 +677,27 @@ func (t *tenantRuntime) syncClients(remote RemoteTenant, nextMatcher *matcher.Ma
 	}
 	now := time.Now()
 	keep := make(map[string]bool, len(remote.Clients))
+	// Snapshot address claims (round 82): which live account
+	// the panel says holds each address. A pending portal
+	// registration must not re-claim an address the panel
+	// has since given to another live account — that would
+	// fence both accounts off as ambiguous. An address two
+	// live snapshot accounts claim maps to "" (ambiguous):
+	// pending never wins it either.
+	claimed := make(map[string]string)
+	for _, rc := range remote.Clients {
+		if !rc.IsEnabled() || (rc.ExpiresAt > 0 &&
+			now.After(time.Unix(int64(rc.ExpiresAt), 0))) {
+			continue
+		}
+		for _, ip := range rc.AllowedIPs {
+			if owner, seen := claimed[ip]; seen && owner != rc.ID {
+				claimed[ip] = ""
+			} else if !seen {
+				claimed[ip] = rc.ID
+			}
+		}
+	}
 	var batch []database.Client
 	var all []database.Client
 	var resetIDs []string
@@ -667,6 +716,15 @@ func (t *tenantRuntime) syncClients(remote RemoteTenant, nextMatcher *matcher.Ma
 			TrafficResetCycle: rc.TrafficResetCycle,
 			Note:              rc.Note,
 		}
+		// Round 82: a portal registration the panel has not
+		// echoed yet wins over this snapshot's address list
+		// (see pendingPortalIPsForLocked). The staged record
+		// is what the DB, the live index, the routing
+		// snapshot and the next heartbeat's IP report all
+		// read, so re-applying here keeps every surface —
+		// and the report that eventually convinces the
+		// panel — on the registered address.
+		c.AllowedIPs = t.pendingPortalIPsForLocked(rc, c.AllowedIPs, claimed, now)
 		if c.Name == "" {
 			c.Name = rc.ID
 		}
@@ -763,6 +821,15 @@ func (t *tenantRuntime) syncClients(remote RemoteTenant, nextMatcher *matcher.Ma
 	for id := range byID {
 		if !keep[id] {
 			deleteIDs = append(deleteIDs, id)
+		}
+	}
+	// Round 82: pending registrations of accounts this
+	// snapshot no longer carries die with the account; a
+	// later re-added account with the same id must not
+	// inherit the old bind.
+	for id := range t.pendingPortalIPs {
+		if !keep[id] {
+			delete(t.pendingPortalIPs, id)
 		}
 	}
 	if len(batch) > 0 || len(deleteIDs) > 0 {
@@ -989,12 +1056,182 @@ func (t *tenantRuntime) registeredClient(ip string) *database.Client {
 	return registeredClientInState(t.loadState(), ip)
 }
 
+// pendingPortalIP is one node-portal IP registration the
+// panel has not echoed back in a snapshot yet (round 82):
+// the account's full address list as the registration left
+// it, and when the node stops defending it against
+// snapshots. The full list, not just the new address, so
+// cap displacement (a new bind evicting the oldest) is
+// preserved exactly instead of resurrecting the evicted
+// address or overflowing the cap.
+type pendingPortalIP struct {
+	ips      []string
+	deadline time.Time
+}
+
+// pendingPortalIPTTL bounds how long a registration is
+// defended. Convergence normally takes one or two
+// heartbeats: the snapshot that lacked the address applies
+// (applied version catches up), the next heartbeat's report
+// is accepted, the panel bumps and echoes the address, and
+// the pending entry clears. Ten minutes also covers a
+// usage window that has not rotated to the account yet on
+// a large gateway, while keeping the window in which a
+// pending bind can win over a concurrent panel-side
+// address change to minutes, never indefinitely.
+const pendingPortalIPTTL = 10 * time.Minute
+
+// maxPendingPortalIPs caps pending entries per tenant (var
+// for tests). Registrations are rate-limited, but a tenant
+// with very many buyers registering inside one TTL window
+// must not grow this map without bound; the oldest entry
+// is evicted first.
+var maxPendingPortalIPs = 4096
+
+// beginPortalIPRegistration serialises one portal
+// registration against syncClients (round 82). The caller
+// holds the returned unlock across RegisterIP and
+// noteRegisteredIPLocked.
+func (t *tenantRuntime) beginPortalIPRegistration() func() {
+	t.portalIPMu.Lock()
+	return t.portalIPMu.Unlock
+}
+
+// recordPendingPortalIPLocked remembers a successful
+// portal registration until the panel echoes it. Caller
+// holds portalIPMu.
+func (t *tenantRuntime) recordPendingPortalIPLocked(client *database.Client, now time.Time) {
+	if client == nil || client.ID == "" || len(client.AllowedIPs) == 0 {
+		return
+	}
+	if t.pendingPortalIPs == nil {
+		t.pendingPortalIPs = map[string]pendingPortalIP{}
+	}
+	for id, p := range t.pendingPortalIPs {
+		if !now.Before(p.deadline) {
+			delete(t.pendingPortalIPs, id)
+		}
+	}
+	if _, exists := t.pendingPortalIPs[client.ID]; !exists {
+		for len(t.pendingPortalIPs) >= maxPendingPortalIPs {
+			oldestID, oldest := "", time.Time{}
+			for id, p := range t.pendingPortalIPs {
+				if oldestID == "" || p.deadline.Before(oldest) {
+					oldestID, oldest = id, p.deadline
+				}
+			}
+			if oldestID == "" {
+				break
+			}
+			delete(t.pendingPortalIPs, oldestID)
+		}
+	}
+	t.pendingPortalIPs[client.ID] = pendingPortalIP{
+		ips:      slices.Clone(client.AllowedIPs),
+		deadline: now.Add(pendingPortalIPTTL),
+	}
+}
+
+// pendingPortalIPsForLocked decides one snapshot record's
+// address list against a pending portal registration
+// (round 82). Caller holds portalIPMu. The panel's stale
+// guard is untouched: this only stops the node undoing its
+// own confirmed registration locally before the panel has
+// had a report it is allowed to accept.
+func (t *tenantRuntime) pendingPortalIPsForLocked(rc RemoteClient, snapshotIPs []string, claimed map[string]string, now time.Time) []string {
+	p, ok := t.pendingPortalIPs[rc.ID]
+	if !ok {
+		return snapshotIPs
+	}
+	if !now.Before(p.deadline) {
+		delete(t.pendingPortalIPs, rc.ID)
+		return snapshotIPs
+	}
+	// A snapshot that disables or expires the account is a
+	// deliberate panel-side state, not a stale address
+	// list: the pending bind dies with it instead of being
+	// reported back onto a suspended account.
+	if !rc.IsEnabled() || (rc.ExpiresAt > 0 &&
+		now.After(time.Unix(int64(rc.ExpiresAt), 0))) {
+		delete(t.pendingPortalIPs, rc.ID)
+		return snapshotIPs
+	}
+	ips := p.ips
+	// The snapshot's cap governs now: if the panel lowered
+	// it after the registration, keep the newest addresses
+	// (registration appends, so the tail) within the cap.
+	if rc.MaxClients > 0 && len(ips) > rc.MaxClients {
+		ips = ips[len(ips)-rc.MaxClients:]
+	}
+	if len(ips) > maxIPsPerClient {
+		ips = ips[len(ips)-maxIPsPerClient:]
+	}
+	kept := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if owner, taken := claimed[ip]; taken && owner != rc.ID {
+			continue
+		}
+		kept = append(kept, ip)
+	}
+	if len(kept) == 0 {
+		// Every pending address now belongs to another
+		// live account on the panel: nothing left to
+		// defend, and keeping any of it would fence the
+		// other account off as ambiguous.
+		delete(t.pendingPortalIPs, rc.ID)
+		return snapshotIPs
+	}
+	if sameIPSet(kept, snapshotIPs) {
+		// The panel echoed the registration: it is the
+		// panel's own state now, no defence needed.
+		delete(t.pendingPortalIPs, rc.ID)
+		return snapshotIPs
+	}
+	if len(kept) != len(p.ips) {
+		p.ips = slices.Clone(kept)
+		t.pendingPortalIPs[rc.ID] = p
+	}
+	return kept
+}
+
+// sameIPSet reports whether two address lists hold the
+// same addresses, order aside (the panel may echo them in
+// its own order).
+func sameIPSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	counts := make(map[string]int, len(a))
+	for _, ip := range a {
+		counts[ip]++
+	}
+	for _, ip := range b {
+		if counts[ip] == 0 {
+			return false
+		}
+		counts[ip]--
+	}
+	return true
+}
+
 // noteRegisteredIP folds a portal IP registration into the
 // routing snapshot (round 11): routing no longer reads the
 // live client index, so a just-bound address must appear in
 // the snapshot or DNS from it would refuse until the next
 // panel snapshot. The ambiguous-IP fence still applies.
+// Round 82: it also records the pending registration that
+// syncClients re-applies until the panel echoes it.
 func (t *tenantRuntime) noteRegisteredIP(client *database.Client) {
+	t.portalIPMu.Lock()
+	defer t.portalIPMu.Unlock()
+	t.noteRegisteredIPLocked(client)
+}
+
+// noteRegisteredIPLocked is noteRegisteredIP for a caller
+// already holding portalIPMu (the portal handler, across
+// RegisterIP itself).
+func (t *tenantRuntime) noteRegisteredIPLocked(client *database.Client) {
+	t.recordPendingPortalIPLocked(client, time.Now())
 	if client == nil {
 		return
 	}
