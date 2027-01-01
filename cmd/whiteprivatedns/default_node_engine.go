@@ -17,9 +17,9 @@ import (
 // Stop closes every listener, freeing the ports for a separate node
 // while the web panel keeps serving.
 type defaultNodeEngine struct {
-	mu       sync.Mutex
-	sni      *proxy.Server
-	dns      *dns.Server
+	mu  sync.Mutex
+	sni *proxy.Server
+	dns *dns.Server
 	// handler is the single-tenant DNS handler (round 75):
 	// it must learn the relay's REAL bound ports after every
 	// start/stop, like a node tenant does -- the standard
