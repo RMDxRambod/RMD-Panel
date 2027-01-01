@@ -5881,6 +5881,24 @@ def retry_admin_notifications(app, conn, transport=None, limit=20):
     return sent
 
 
+def _claim_monitor_state(conn, key, old_state, wanted):
+    """Atomically move a monitor_state_* setting old -> wanted.
+
+    Returns True only for the runner that actually performed the
+    transition; a concurrent runner holding the same stale read
+    gets False and must not alert again.
+    """
+    if old_state:
+        cur = conn.execute(
+            "UPDATE settings SET value=? WHERE key=? AND value=?",
+            (wanted, key, old_state))
+    else:
+        cur = conn.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO NOTHING", (key, wanted))
+    return cur.rowcount == 1
+
+
 def process_node_monitoring(app, conn, transport=None):
     """Offline/degraded/recovery/high-usage alerts, per-node state.
 
@@ -5945,12 +5963,17 @@ def process_node_monitoring(app, conn, transport=None):
         elif state in ("offline", "high_usage", "degraded"):
             text = "✅ نود «%s» دوباره سالم و آنلاین است." % name
         else:
-            set_setting(conn, key, wanted)
+            _claim_monitor_state(conn, key, state, wanted)
+            conn.commit()
             continue
-        # Claim the monitor state + commit before the send so
-        # periodic monitoring holds no write lock across
-        # Telegram.
-        set_setting(conn, key, wanted)
+        # Claim the monitor state atomically + commit before the
+        # send so periodic monitoring holds no write lock across
+        # Telegram, and a concurrent runner that read the same
+        # stale state cannot alert a second time for the same
+        # transition.
+        if not _claim_monitor_state(conn, key, state, wanted):
+            conn.commit()
+            continue
         conn.commit()
         notify_admin(app, conn, "node_" + wanted, text,
                      subject_id=str(gw["id"]), transport=transport,

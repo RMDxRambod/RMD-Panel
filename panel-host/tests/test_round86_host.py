@@ -313,5 +313,44 @@ class PatchMaxClientsCapTest(Round86Base):
         self.assertEqual(row["max_clients"], 16)
 
 
+class NodeMonitorClaimTest(Round86Base):
+    def test_stale_state_read_cannot_alert_twice(self):
+        # A concurrent periodic runner and a manual run both read
+        # state=online while the gateway is already stale: only
+        # the runner that atomically claims the transition may
+        # emit node.offline.
+        conn = self.conn()
+        conn.execute(
+            "INSERT INTO webhooks(id,name,url,events,enabled,"
+            "created_at,updated_at) VALUES('wh1','nodes',"
+            "'https://example.com/hook',?,1,?,?)",
+            (json.dumps(["node.offline", "node.online"]),
+             self.clock[0], self.clock[0]))
+        conn.execute(
+            "UPDATE gateways SET last_heartbeat_at=? WHERE id='gw1'",
+            (self.clock[0] - 100000,))
+        master.set_setting(conn, "monitor_state_gw1", "online")
+        conn.commit()
+        conn.close()
+        real_prefix = master.get_settings_prefix
+        master.get_settings_prefix = (
+            lambda c, p: {"monitor_state_gw1": "online"})
+        try:
+            for _ in range(2):
+                conn = self.panel_app.db()
+                master.process_node_monitoring(self.panel_app, conn)
+                conn.commit()
+                conn.close()
+        finally:
+            master.get_settings_prefix = real_prefix
+        rows = self.db(
+            "SELECT event FROM webhook_deliveries ORDER BY rowid")
+        self.assertEqual([r["event"] for r in rows], ["node.offline"])
+        state = self.db(
+            "SELECT value FROM settings "
+            "WHERE key='monitor_state_gw1'")[0]
+        self.assertEqual(state["value"], "offline")
+
+
 if __name__ == "__main__":
     unittest.main()
