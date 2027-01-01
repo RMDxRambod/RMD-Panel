@@ -40,6 +40,18 @@ import gateways as _gateways
 MAIN = "main"
 GB = 1024 ** 3
 
+
+def max_clients_cap(owner):
+    """Device cap by offer owner (round 80): main plans up
+    to 16 devices, a reseller's own offers up to 5."""
+    return 16 if owner == MAIN else 5
+
+
+def effective_max_clients(owner, value):
+    """The device count a stored value effectively grants."""
+    return max(1, min(max_clients_cap(owner),
+                      int(value or 1)))
+
 # Buyer-copy scrubber (server parity, sbScrubBuyerText): no
 # outgoing sales-bot message may name the upstream
 # arrangement behind the shop, even when an operator-
@@ -4118,6 +4130,10 @@ def parse_offer_form(form, owner, kind, conn=None):
     max_clients = int(raw_clients)
     if max_clients < 1 or max_clients > 10 ** 6:
         return None, "max_clients"
+    # Round 80: over the owner cap is an explicit error
+    # naming the cap, never a silent clamp to another plan.
+    if max_clients > max_clients_cap(owner):
+        return None, "max_clients_cap:%d" % max_clients_cap(owner)
     # User cap (reseller plans): hard numeric validation.
     # Empty means 0 = unlimited; anything non-numeric,
     # fractional, negative or over the panel range is an
@@ -4321,9 +4337,13 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
                 if _wallet is not None and
                 _wallet["billing_mode"] == "manual" else
                 "موجودی کیف پول پنل تمام شده است.")
-        max_clients = max(1, min(5, int(max_clients or 1)))
+        max_clients = effective_max_clients(owner, max_clients)
         if plan not in master.reseller_allowed_plans(reseller):
             raise ProvisionError("این پلن برای این پنل مجاز نیست.")
+    else:
+        # Legacy main offers above the cap provision at the
+        # effective count the delivery text shows.
+        max_clients = effective_max_clients(owner, max_clients)
 
     if renew_user_id:
         user = master.get_node_user(conn, renew_user_id)
@@ -4701,8 +4721,8 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
             lines.append(
                 "رمز ثبت IP: <code>%s</code>" % esc(password))
         lines.append(
-            "تعداد IP قابل ثبت: %d" % max(
-                1, int(user["max_clients"] or 1)))
+            "تعداد IP قابل ثبت: %d" % effective_max_clients(
+                owner, user["max_clients"]))
         if dns_addr:
             lines += ["", "Primary DNS: <code>%s</code>"
                       % esc(dns_addr)]
@@ -4738,8 +4758,8 @@ def dns_delivery_text(app, conn, user, owner, lang="fa"):
                 "IP registration password: <code>%s</code>"
                 % esc(password))
         lines.append(
-            "IPs you can register: %d" % max(
-                1, int(user["max_clients"] or 1)))
+            "IPs you can register: %d" % effective_max_clients(
+                owner, user["max_clients"]))
         if dns_addr:
             lines += ["", "Primary DNS: <code>%s</code>"
                       % esc(dns_addr)]
@@ -8361,8 +8381,8 @@ class DnsSalesBot:
                     esc(master.human_bytes(usage)),
                     esc(master.human_bytes(cap)) if cap
                     else "نامحدود"),
-                "دستگاه: %d" % max(1, min(5, int(
-                    user["max_clients"] or 1))),
+                "دستگاه: %d" % effective_max_clients(
+                    self.scope, user["max_clients"]),
                 "لینک اشتراک:\n<code>%s</code>" % esc(url),
             ]
         else:
@@ -8377,8 +8397,8 @@ class DnsSalesBot:
                     esc(master.human_bytes(usage)),
                     esc(master.human_bytes(cap)) if cap
                     else "unlimited"),
-                "Devices: %d" % max(1, min(5, int(
-                    user["max_clients"] or 1))),
+                "Devices: %d" % effective_max_clients(
+                    self.scope, user["max_clients"]),
                 "Subscription link:\n<code>%s</code>" % esc(url),
             ]
         auto = bool(user["auto_renew"]) if \
@@ -15643,7 +15663,8 @@ def _stat(label, value):
             '<div class="value">%s</div></div>' % (esc(label), value))
 
 
-def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
+def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None,
+                  owner=MAIN):
     en = lang == "en"
     v = dict(offer) if offer else {}
     creating = offer is None or bool(v.get("_creating"))
@@ -15776,7 +15797,7 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
         '<div><label>%s</label>%s</div></div>'
         '<div class="grid2"><div><label>%s</label>'
         '<input type="number" name="max_clients" min="1" '
-        'max="1000000" step="1" required dir="ltr" '
+        'max="%d" step="1" required dir="ltr" '
         'value="%s"></div></div>'
         '<div class="grid2"><div><label>%s</label>'
         '<input type="number" name="sort" min="0" dir="ltr" '
@@ -15805,6 +15826,7 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None):
                max_value=1000000),
            "Number of clients (number of IPs that can be registered)" if en else
            "تعداد کلاینت (تعداد IP های قابل ثبت)",
+           max_clients_cap(owner),
            val("max_clients", 1)
            if str(v.get("max_clients") or "").strip() else 1,
            "Sort" if en else "ترتیب", val("sort", 0),
@@ -15891,7 +15913,8 @@ def _offers_html(conn, lang, owner, base, csrf, form_values=None,
                        form_values
                        if form_target == "edit-offer-%s" % oid
                        else offer,
-                       kind, allowed_plans=allowed_plans),
+                       kind, allowed_plans=allowed_plans,
+                       owner=owner),
                    "Cancel" if en else "لغو",
                    "Save" if en else "ذخیره"),
                 lang=lang,
@@ -15923,7 +15946,8 @@ def _offers_html(conn, lang, owner, base, csrf, form_values=None,
                    form_values
                    if form_target == "add-offer-%s" % kind
                    else None,
-                   kind, allowed_plans=allowed_plans),
+                   kind, allowed_plans=allowed_plans,
+                   owner=owner),
                "Cancel" if en else "لغو",
                "Add" if en else "افزودن"),
             lang=lang,
@@ -16165,6 +16189,13 @@ def _offer_form_submitted(req, creating):
 
 
 def _offer_form_error_text(error, en):
+    if isinstance(error, str) and \
+            error.startswith("max_clients_cap:"):
+        _cap = error.split(":", 1)[1]
+        return ("Devices (registered IPs) are capped at %s "
+                "for this shop." % _cap if en else
+                "تعداد دستگاه (IP قابل ثبت) برای این فروشگاه "
+                "حداکثر %s است." % _cap)
     if error == "billing_mode":
         return ("Choose the panel product type first: "
                 "Pay as you go or Manual." if en else

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -868,7 +869,13 @@ func (ws *WebServer) handleResellerThemes(w http.ResponseWriter, r *http.Request
 		case "delete":
 			// Only an own import can be deleted here; a built-in,
 			// an admin theme and another reseller's theme are all
-			// the same 404.
+			// the same 404. Round 80: delete is idempotent -- if
+			// the theme row is already gone but this reseller
+			// still references the id (an earlier delete saved
+			// the themes but failed the reference cleanup), the
+			// retry cleans the reference and succeeds instead of
+			// 404ing forever. No theme and no reference stays
+			// the neutral 404.
 			found := false
 			out := make([]importedTheme, 0, len(st.Imported))
 			for _, t := range st.Imported {
@@ -878,16 +885,21 @@ func (ws *WebServer) handleResellerThemes(w http.ResponseWriter, r *http.Request
 				}
 				out = append(out, t)
 			}
-			if !found {
+			referenced := req.ID != "" &&
+				(reseller.SubThemeID == req.ID ||
+					slices.Contains(reseller.AllowedThemeIDs, req.ID))
+			if !found && !referenced {
 				httpx.WriteJSONError(w, http.StatusNotFound, "theme not found")
 				return
 			}
-			st.Imported = out
-			if err := ws.saveThemes(st); err != nil {
-				httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
-				return
+			if found {
+				st.Imported = out
+				if err := ws.saveThemes(st); err != nil {
+					httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
 			}
-			_ = ws.db.MutateReseller(reseller.ID, func(fresh *database.Reseller) error {
+			if err := ws.db.MutateReseller(reseller.ID, func(fresh *database.Reseller) error {
 				if fresh.SubThemeID == req.ID {
 					fresh.SubThemeID = ""
 					fresh.SubThemeAssigned = false
@@ -895,7 +907,12 @@ func (ws *WebServer) handleResellerThemes(w http.ResponseWriter, r *http.Request
 				fresh.AllowedThemeIDs = removeString(fresh.AllowedThemeIDs, req.ID)
 				fresh.UpdatedAt = time.Now().Unix()
 				return nil
-			})
+			}); err != nil {
+				// Never report a delete whose reference
+				// cleanup failed; the retry above finishes it.
+				httpx.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
 		case "export":
 			for _, t := range st.Imported {
 				if t.ID == req.ID && (t.OwnerResellerID == reseller.ID ||

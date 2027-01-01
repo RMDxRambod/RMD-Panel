@@ -65,7 +65,7 @@ func TestEveryDownloadDomainIsDirectUnderTheVeto(t *testing.T) {
 	m := NewMatcher()
 
 	for _, d := range PresetDownloads {
-		probe := strings.TrimPrefix(normalizeDomain(d), "*.")
+		probe := strings.TrimPrefix(strings.TrimPrefix(normalizeDomain(d), "="), "*.")
 		t.Run(probe, func(t *testing.T) {
 			action, rule := m.Match(probe)
 			if action != ActionDirect {

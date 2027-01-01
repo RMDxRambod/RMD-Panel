@@ -752,6 +752,60 @@ func (rt *salesBotRuntime) sendDailyReport(force bool) int {
 	return sent
 }
 
+// orderHasReceipt reports a non-empty card receipt on the order
+// (text, Telegram file, or web-uploaded image).
+func orderHasReceipt(o *salesBotOrder) bool {
+	return o != nil && (strings.TrimSpace(o.ReceiptText) != "" ||
+		o.ReceiptFileID != "" || o.ReceiptData != "")
+}
+
+// sweepCardReceipts approves pending card-to-card orders under
+// the shop's review policy (round 80, host parity): "none"
+// approves at once, "auto" after CardAutoMinutes from the
+// latest receipt, "manual" never. Only a pending card/wallet_card
+// order carrying a non-empty receipt is ever approved, so a
+// mode switched to none/auto after an order went pending still
+// settles it, and a receipt-less order never slips through.
+// Runs in every scope (master + resellers) from the scheduler's
+// per-minute light pass, and from runDueShopJobs.
+func (rt *salesBotRuntime) sweepCardReceipts() {
+	shop := rt.shop() // ensure() normalises mode + minutes
+	if shop.CardReviewMode != "none" && shop.CardReviewMode != "auto" {
+		return
+	}
+	var due []string
+	for _, o := range rt.state.Orders {
+		if o == nil || o.Status != "pending" ||
+			(o.PayMethod != "card" && o.PayMethod != "wallet_card") ||
+			!orderHasReceipt(o) {
+			continue
+		}
+		if shop.CardReviewMode == "auto" {
+			receiptAt := o.UpdatedAt
+			if receiptAt == 0 {
+				receiptAt = o.CreatedAt
+			}
+			if rt.now-receiptAt < int64(shop.CardAutoMinutes)*60 {
+				continue
+			}
+		}
+		due = append(due, o.ID)
+	}
+	for _, id := range due {
+		// Re-check: an earlier approval in this sweep may have
+		// touched this order (dedupe/refund paths).
+		o := rt.state.Orders[id]
+		if o == nil || o.Status != "pending" || !orderHasReceipt(o) {
+			continue
+		}
+		wasPanel := rt.panelAdmin
+		rt.panelAdmin = true
+		cb := &tgCallback{ID: "auto", From: &tgUser{ID: rt.managerChatID()}}
+		rt.decideOrder(rt.managerChatID(), cb, "order:approve:"+id)
+		rt.panelAdmin = wasPanel
+	}
+}
+
 // runDueShopJobs: scheduled broadcasts, daily report, card
 // auto-approve. Called from the sales scheduler pass.
 func (rt *salesBotRuntime) runDueShopJobs() {
@@ -791,21 +845,7 @@ func (rt *salesBotRuntime) runDueShopJobs() {
 			changed = true
 		}
 	}
-	if shop.CardReviewMode == "auto" && shop.CardAutoMinutes > 0 {
-		for _, o := range rt.state.Orders {
-			receiptAt := o.UpdatedAt
-			if receiptAt == 0 {
-				receiptAt = o.CreatedAt
-			}
-			if o.Status == "pending" && (o.PayMethod == "card" || o.PayMethod == "wallet_card") &&
-				rt.now-receiptAt >= int64(shop.CardAutoMinutes)*60 {
-				rt.panelAdmin = true
-				cb := &tgCallback{ID: "auto", From: &tgUser{ID: rt.managerChatID()}}
-				rt.decideOrder(rt.managerChatID(), cb, "order:approve:"+o.ID)
-				rt.panelAdmin = false
-			}
-		}
-	}
+	rt.sweepCardReceipts()
 	// Panel-cap low-water alert.
 	if shop.CapAlertRemaining > 0 && rt.ws.db != nil {
 		if resellers, err := rt.ws.db.ListResellers(); err == nil {

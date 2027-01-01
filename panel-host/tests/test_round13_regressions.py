@@ -227,8 +227,13 @@ class ViewerReadonlyTest(Round13Base):
         conn.commit()
         conn.close()
         viewer = self.viewer_client()
-        for path in ("/admin/settings?tab=bot", "/admin/nodes",
-                     "/admin/sales"):
+        # Round 80 matrix: settings/bot reads are admin-only
+        # for viewer now (403, card never rendered); nodes and
+        # sales stay readable, masked and form-disabled.
+        resp = viewer.get("/admin/settings?tab=bot")
+        self.assertEqual(resp["status"], 403, resp["body"][:200])
+        self.assertNotIn(card, resp["body"])
+        for path in ("/admin/nodes", "/admin/sales"):
             resp = viewer.get(path)
             self.assertEqual(resp["status"], 200,
                              (path, resp["body"][:200]))
@@ -237,11 +242,14 @@ class ViewerReadonlyTest(Round13Base):
                              path)
             self.assertIn("viewer-readonly-note", resp["body"],
                           path)
-        body = viewer.get("/admin/settings?tab=bot")["body"]
+        body = viewer.get("/admin/sales")["body"]
         self.assertIn("<fieldset disabled", body)
-        # Logout form in the shell is not disabled.
+        # Logout form in the shell is not disabled, and the
+        # viewer's own 2FA card on the dashboard stays usable.
+        body = viewer.get("/admin/dashboard")["body"]
         logout = body.split('action="/logout"', 1)[1][:200]
         self.assertNotIn("fieldset", logout)
+        self.assertIn("/admin/settings/totp/setup", body)
         self.assertEqual(
             viewer.post_form("/logout", {})["status"], 302)
         # Admin still sees the card and working forms.

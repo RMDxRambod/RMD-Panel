@@ -1057,8 +1057,9 @@ func (ws *WebServer) handleSubscriptionSettings(w http.ResponseWriter, r *http.R
 
 // handleAuthUnlock lifts login lockouts on an authenticated operator's word.
 // POST /<admin-path>/api/auth/unlock, body {"ip":"203.0.113.9"} (optional —
-// empty clears every tracked address). Behind requireAuth and, when 2FA is
-// on, behind totpGate: the endpoint exists precisely to undo a security
+// empty clears every tracked address). Behind requireAuth and, when the
+// caller's own 2FA is on, behind identityTOTPGate: the endpoint exists
+// precisely to undo a security
 // control, so it must not be cheaper to reach than the control itself. This
 // is what the TUI's "unlock" entry calls, which is the only way to reach the
 // tracker's in-memory state without restarting the daemon.
@@ -1077,8 +1078,9 @@ func (ws *WebServer) handleAuthUnlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Second factor first: a stolen dashboard session must not be able to
-	// unlock brute-force attempts against itself.
-	if !ws.totpGate(w, r, req.Code) {
+	// unlock brute-force attempts against itself. The factor is the
+	// caller's own (round 80), not always the primary's.
+	if !ws.identityTOTPGate(w, r, req.Code) {
 		return
 	}
 

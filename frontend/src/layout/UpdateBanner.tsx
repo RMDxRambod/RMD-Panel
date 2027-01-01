@@ -3,7 +3,7 @@ import { useMutation, useQuery } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { post, request, ApiError, api, friendlyApiError } from '../api/client'
-import type { PanelConfig, UpdateStatus } from '../api/types'
+import type { UpdateStatus } from '../api/types'
 import { useRole } from '../lib/panel'
 
 const DISMISS = 'wpdns_update_dismissed'
@@ -93,7 +93,7 @@ export function waitForRestart(
 
 export default function UpdateBanner() {
   const { t, i18n } = useTranslation()
-  const { isAdmin } = useRole()
+  const { isAdmin, me } = useRole()
   const { message } = App.useApp()
   const [open, setOpen] = useState(false)
   const [password, setPassword] = useState('')
@@ -117,7 +117,11 @@ export default function UpdateBanner() {
     retry: false,
     enabled: isAdmin,
   })
-  const config = useQuery({ queryKey: ['config'], queryFn: () => request<PanelConfig>('/api/config'), staleTime: 60_000, enabled: isAdmin })
+  // Round 80: the code prompt follows the CALLER's own 2FA
+  // (me.totp_enabled), not the primary's config flag -- an
+  // extra admin with their own TOTP was never asked, and one
+  // without was asked for a code they do not have.
+  const totpEnabled = !!me?.totp_enabled
 
   // Round 29: surface the post-restart verdict waitForRestart
   // stored before reloading to login (success vs rollback).
@@ -222,7 +226,7 @@ export default function UpdateBanner() {
         maskClosable={!apply.isPending}
         keyboard={!apply.isPending}
         cancelButtonProps={{ disabled: apply.isPending }}
-        okButtonProps={{ disabled: !password || apply.isPending || (!!config.data?.auth?.totp_enabled && code.trim().length < 6) }}
+        okButtonProps={{ disabled: !password || apply.isPending || (totpEnabled && code.trim().length < 6) }}
         onCancel={() => {
           if (apply.isPending) return
           setPassword('')
@@ -233,8 +237,8 @@ export default function UpdateBanner() {
       >
         <p>{t('update.confirmBody')}</p>
         <Space orientation="vertical" style={{ width: '100%' }}>
-          <Input.Password autoFocus placeholder={t('update.password')} value={password} disabled={apply.isPending} onChange={(e) => setPassword(e.target.value)} onPressEnter={() => password && !apply.isPending && (!config.data?.auth?.totp_enabled || code.trim().length >= 6) && apply.mutate(st.latest)} />
-          {config.data?.auth?.totp_enabled && <Input placeholder={t('update.code')} inputMode="numeric" autoComplete="one-time-code" dir="ltr" maxLength={6} value={code} disabled={apply.isPending} onChange={(e) => setCode(e.target.value)} onPressEnter={() => password && code.trim().length >= 6 && !apply.isPending && apply.mutate(st.latest)} />}
+          <Input.Password autoFocus placeholder={t('update.password')} value={password} disabled={apply.isPending} onChange={(e) => setPassword(e.target.value)} onPressEnter={() => password && !apply.isPending && (!totpEnabled || code.trim().length >= 6) && apply.mutate(st.latest)} />
+          {totpEnabled && <Input placeholder={t('update.code')} inputMode="numeric" autoComplete="one-time-code" dir="ltr" maxLength={6} value={code} disabled={apply.isPending} onChange={(e) => setCode(e.target.value)} onPressEnter={() => password && code.trim().length >= 6 && !apply.isPending && apply.mutate(st.latest)} />}
         </Space>
       </Modal>
     </>

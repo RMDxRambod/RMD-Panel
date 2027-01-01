@@ -543,9 +543,22 @@ type salesBotOrder struct {
 	ReceiptHash      string `json:"receipt_hash,omitempty"`
 	RejectReason     string `json:"reject_reason,omitempty"`
 	ReceiptResubmits int    `json:"receipt_resubmits,omitempty"`
-	TrafficResetDone bool   `json:"traffic_reset_done,omitempty"`
-	CreatedAt        int64  `json:"created_at"`
-	UpdatedAt        int64  `json:"updated_at"`
+	// TrafficResetDone now marks "renewal traffic applied"
+	// (round 80: usage is preserved, remaining volume carries
+	// over — nothing is reset). The name stays for stored
+	// orders: one already marked under the old reset semantics
+	// must not gain the plan volume a second time.
+	TrafficResetDone bool `json:"traffic_reset_done,omitempty"`
+	// Pre-traffic snapshot (round 80): the client's limit/usage
+	// captured and persisted before the renewal update, so the
+	// resulting quota is a deterministic absolute value and a
+	// retry after a crash recomputes the same quota instead of
+	// adding the plan volume again.
+	PreTrafficSnapshot  bool    `json:"pre_traffic_snapshot,omitempty"`
+	PreTrafficLimitGB   float64 `json:"pre_traffic_limit_gb,omitempty"`
+	PreTrafficUsedBytes uint64  `json:"pre_traffic_used_bytes,omitempty"`
+	CreatedAt           int64   `json:"created_at"`
+	UpdatedAt           int64   `json:"updated_at"`
 	// Shop layer. Kind gains "topup" (wallet charge, no plan) and
 	// Status gains "awaiting_payment" (online payment created, not
 	// yet verified). Price is always the amount the buyer pays;
@@ -3775,7 +3788,8 @@ func (rt *salesBotRuntime) notifyAdminOrder(order *salesBotOrder) bool {
 	// Card review mode "none": no human check — approve right away
 	// through the same decision path as the admin button.
 	if rt.shop().CardReviewMode == "none" && !rt.autoApproving &&
-		order.Status == "pending" && (order.PayMethod == "card" || order.PayMethod == "wallet_card") {
+		order.Status == "pending" && (order.PayMethod == "card" || order.PayMethod == "wallet_card") &&
+		orderHasReceipt(order) {
 		rt.autoApproving = true
 		wasPanel := rt.panelAdmin
 		rt.panelAdmin = true
@@ -4091,6 +4105,24 @@ func clampRenewalExpiry(exp *time.Time, currentExpiry, capAt int64) *time.Time {
 	return nil
 }
 
+// renewalQuotaGB is the traffic limit after a DNS renewal
+// (round 80, host parity): current usage is preserved and the
+// new plan volume is added to the remaining volume, i.e.
+// quota = usage + max(0, oldLimit-usage) + planVolume. An
+// unlimited side (0) stays unlimited: an unlimited plan, or
+// unlimited remaining volume, is never capped by a renewal.
+func renewalQuotaGB(oldLimitGB float64, usedBytes uint64, planGB float64) float64 {
+	if oldLimitGB <= 0 || planGB <= 0 {
+		return 0
+	}
+	usedGB := float64(usedBytes) / (1024 * 1024 * 1024)
+	remaining := oldLimitGB - usedGB
+	if remaining < 0 {
+		remaining = 0
+	}
+	return usedGB + remaining + planGB
+}
+
 // provisionOrder creates or renews the panel subscription for an approved
 // order. Retry-safe: a new order first searches for its note marker, a
 // renewal checks whether the expiry already moved past the recorded
@@ -4129,6 +4161,21 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		if raw.OwnerResellerID != rt.ws.salesScope {
 			return nil, fmt.Errorf("subscription ownership changed")
 		}
+		// Round 80: the renewed quota preserves usage and adds
+		// the plan volume to the remaining volume (see
+		// renewalQuotaGB). A persisted pre-traffic snapshot makes
+		// a retry recompute the same absolute quota; an order
+		// already marked applied (legacy reset included) keeps
+		// the current limit instead of gaining volume twice.
+		quota := order.QuotaGB
+		switch {
+		case order.PreTrafficSnapshot:
+			quota = renewalQuotaGB(order.PreTrafficLimitGB, order.PreTrafficUsedBytes, order.QuotaGB)
+		case order.TrafficResetDone:
+			quota = raw.TrafficLimitGB
+		default:
+			quota = renewalQuotaGB(raw.TrafficLimitGB, before.TrafficUsedBytes, order.QuotaGB)
+		}
 		var renewalCapAt int64
 		if rt.ws.salesScope != "" && rt.ws.db != nil {
 			unlock := lockResellerCaps(rt.ws.salesScope)
@@ -4142,7 +4189,7 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 			}
 			in := resellerClientInput{
 				NodeID: raw.NodeID, ProfilePlan: order.Profile,
-				TrafficLimitGB: order.QuotaGB, MaxClients: raw.MaxClients,
+				TrafficLimitGB: quota, MaxClients: raw.MaxClients,
 			}
 			if err := rt.ws.checkResellerClientCaps(reseller, in, raw, rt.now); err != nil {
 				return nil, err
@@ -4164,7 +4211,7 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		}
 		// Preserve the operator's stored toggle: a renewal extends
 		// time/quota, it does not lift a suspension (round 9).
-		quota, cycle, enabled, profile := order.QuotaGB, order.TrafficReset, raw.Enabled, order.Profile
+		cycle, enabled, profile := order.TrafficReset, raw.Enabled, order.Profile
 		policies := matcher.PlanPolicyKeys(profile)
 		req := service.UpdateClientRequest{
 			TrafficLimitGB: &quota, TrafficResetCycle: &cycle,
@@ -4195,19 +4242,34 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		if err := rt.ws.settleClientBilling(order.PanelClientID, rt.now); err != nil {
 			return nil, err
 		}
+		// Round 80: persist the pre-traffic snapshot BEFORE the
+		// update, so a crash/retry after it recomputes the same
+		// absolute quota from the snapshot instead of adding the
+		// plan volume to the already-raised limit again. Usage
+		// itself is never reset: remaining volume carries over.
+		if !order.PreTrafficSnapshot && !order.TrafficResetDone {
+			fresh, err := rt.ws.clients.GetClient(order.PanelClientID)
+			if err != nil {
+				return nil, err
+			}
+			order.PreTrafficSnapshot = true
+			order.PreTrafficLimitGB = fresh.TrafficLimitGB
+			order.PreTrafficUsedBytes = fresh.TrafficUsedBytes
+			if err := rt.saveState(); err != nil {
+				return nil, err
+			}
+			quota = renewalQuotaGB(order.PreTrafficLimitGB, order.PreTrafficUsedBytes, order.QuotaGB)
+		}
 		client, err := rt.ws.clients.UpdateClient(order.PanelClientID, req)
 		if err != nil {
 			return nil, err
 		}
 		if !order.TrafficResetDone {
-			if err := rt.ws.clients.ResetClientTraffic(order.PanelClientID); err != nil {
-				return nil, err
-			}
 			order.TrafficResetDone = true
 			rt.saveState()
-			if refreshed, err := rt.ws.clients.GetClient(order.PanelClientID); err == nil {
-				client = refreshed
-			}
+		}
+		if refreshed, err := rt.ws.clients.GetClient(order.PanelClientID); err == nil {
+			client = refreshed
 		}
 		// Renewal of a reseller-owned client must bump gateway
 		// configs (and billing tracking) even though ownership
@@ -4217,8 +4279,7 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		}
 		// Every renewal bumps, master-owned included: the client may
 		// sit on an external node, and without the bump that node
-		// keeps serving the pre-renewal expiry/quota (and reports
-		// the pre-reset usage back over the reset above).
+		// keeps serving the pre-renewal expiry/quota.
 		rt.ws.bumpAllGatewayConfigs(rt.now)
 		if rt.ws.clients != nil {
 			rt.ws.clients.Reload()

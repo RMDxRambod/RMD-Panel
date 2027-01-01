@@ -224,13 +224,25 @@ class OperatorTest(Round14Base):
         operator = Client(self.client.app)
         login(operator, username="op1",
               password="Sub-Admin-Pass-1")
-        body = operator.get(
-            "/admin/resellers/%s/settings" % rid)["body"]
+        # Round 80 matrix: resellers reads are admin-only for
+        # operator now -- 403 and none of the financial data.
+        resp = operator.get("/admin/resellers/%s/settings" % rid)
+        self.assertEqual(resp["status"], 403, resp["body"][:200])
+        body = resp["body"]
         self.assertNotIn("6037991234567890", body)
         self.assertNotIn("777,000", body)
         self.assertNotIn("555,000", body)
-        self.assertIn("operator-readonly-note", body)
-        self.assertIn("<fieldset disabled", body)
+        # The dead-form disabling itself still works on pages
+        # the operator can open.
+        out = master._operator_body(
+            '<form method="post" '
+            'action="/admin/resellers/new">'
+            '<button>Save</button></form>'
+            '<form method="post" '
+            'action="/admin/settings/totp/setup">'
+            '<button>2FA</button></form>', "en")
+        self.assertIn("operator-readonly-note", out)
+        self.assertEqual(out.count("<fieldset disabled"), 1)
 
 
 class ApiResellerThemeTest(Round14Base):

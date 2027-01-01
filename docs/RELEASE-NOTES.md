@@ -1,3 +1,17 @@
+# RMD PANEL v1.2.31
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.31
+
+- **آپدیت داخل پنل**: علت گیر فاز نصب پیدا و اصلاح شد؛ فاز حذف دیگر کل درخت نصب را نمی‌گردد و فقط فایل‌های مدیریت‌شده (ریشه و assets) را بررسی می‌کند، پس پوشه‌های بزرگ هاست آپدیت را ده دقیقه معطل نمی‌کنند. قفل آپدیت وسط نصب زنده دیگر گرفته نمی‌شود، نصب نیمه‌کاره با دیدن نسخهٔ جدیدِ فقط یک فایل «موفق» اعلام نمی‌شود و کامل‌بودن درخت با هش فایل‌ها ثابت می‌شود. بلافاصله بعد از نصب، Restart و بررسی سلامت شروع می‌شود و گیر پاک‌سازی بکاپ آپدیت سالم را خراب نمی‌کند. بنر وضعیت هنگام نصب و صفحهٔ آپدیت زنده تازه می‌شود.
+- **بازی و DNS ساده**: hostهای مشخص پریست‌ها (مثل ورود Xbox و کپچای Roblox) حالا واقعاً فقط خودشان پروکسی می‌شوند و زیردامنه‌هایشان ترافیک نامربوط را به نود نمی‌فرستند؛ zoneهای واقعی بازی مثل قبل کامل پوشش دارند. ثبت IP تازه روی IP حساب منقضی دیگر با heartbeat پس گرفته نمی‌شود و تمدید یا فعال‌سازی دوبارهٔ حساب قدیمی روی IP گرفته‌شده با پیام روشن رد می‌شود، نه قطع‌شدن هر دو. کش upstream دیگر یکجا خالی نمی‌شود.
+- **پول و فروش پنل سرور**: موجودی شروع Pay as you go دقیقاً مبلغ پرداختی است و تخفیف موجودی رایگان نمی‌سازد. رسید کارت‌به‌کارت و تمدید خودکار برای ربات نماینده هم اجرا می‌شود، تأخیر خودکار واقعی است و سفارش بدون رسید خودکار تأیید نمی‌شود. تمدید اشتراک حجم باقی‌مانده را نگه می‌دارد و حجم پلن جدید به آن اضافه می‌شود. تمدید همگانی ناموفق‌ها را صادقانه گزارش می‌کند و اجرای دوباره فقط همان‌ها را تلاش می‌کند.
+- **نقش‌ها و امنیت**: ادمین اضافه (viewer/operator) در هر دو پنل می‌تواند تأیید دومرحله‌ای خودش را فعال کند و حدس کد با قفل تلاش بسته شد. تغییر رمز مدیر اصلی و تنظیمات LDAP تأیید دومرحله‌ای می‌خواهد. ماتریس خواندن نقش‌ها با متن پنل یکی شد و لوگو و برند مستر روی دامنهٔ نماینده با توکن بیگانه لو نمی‌رود. سقف دستگاه پلن هاست واقعی شد (اصلی حداکثر ۱۶، نماینده حداکثر ۵) و متن تحویل همان عدد واقعی را نشان می‌دهد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.31: the in-panel update sync phase no longer walks the whole install tree, so large host directories cannot stall an update for minutes; a live sync can no longer be taken over at 120s, a half-finished sync is no longer declared successful from app.py's version alone (the journal now carries file hashes and completeness is proven), restart/health starts immediately after sync, and the update page shows the journal banner with live refresh. Named preset hosts are now truly exact-only in the matcher instead of silently covering all subdomains, a fresh IP bind on a dead holder's address is no longer revoked by heartbeat, and reviving an old account onto a taken IP is refused plainly instead of cutting both customers. On the server panel, Pay-as-you-go starting credit equals the amount actually paid, card-receipt review and auto-renewal now run for reseller bots too with honest delays and no receipt-less auto-approval, DNS renewal keeps remaining volume and adds the new plan on top, and bulk renewal reports failures honestly and retries only those. Extra admins (viewer/operator) can enrol their own 2FA in both panels with lockout on code guessing, primary password and LDAP changes require step-up reauth, role read matrices match the UI, master branding no longer leaks on reseller domains via foreign tokens, and host plan device caps are real (16 master, 5 reseller) with honest delivery text. The node install command is unchanged.
+
 # RMD PANEL v1.2.30
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

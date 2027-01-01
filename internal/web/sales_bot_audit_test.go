@@ -64,7 +64,8 @@ func TestSalesBotRenewalRequiresReceiptBeforeAdmin(t *testing.T) {
 		t.Fatal("expiry changed before receipt/approval")
 	}
 	// Receipt creates exactly one pending order and admin notice; expiry
-	// still unchanged until approval. Traffic resets on approval.
+	// still unchanged until approval. Round 80: usage is preserved
+	// on approval and the plan volume adds to the remaining volume.
 	sbWebhook(t, ws, secret, sbMsgUpdate(6, 222, "buyer", "receipt-1"))
 	if len(ws.loadSalesBotState().Orders) != 1 || fake.lastCallbackDataIn(111, "order:approve:") == "" {
 		t.Fatal("receipt did not create pending renewal/admin notice")
@@ -85,8 +86,11 @@ func TestSalesBotRenewalRequiresReceiptBeforeAdmin(t *testing.T) {
 	if c.ExpiresAt.Unix() <= expiry {
 		t.Fatal("approved renewal did not extend")
 	}
-	if c.TrafficUsedBytes != 0 {
-		t.Fatalf("traffic not reset after renewal: %d", c.TrafficUsedBytes)
+	// Seeded 1 GB limit / 2 GB used, plan adds 50 GB:
+	// quota = 2 used + 0 remaining + 50 = 52, usage untouched.
+	if c.TrafficUsedBytes != 2<<30 || c.TrafficLimitGB != 52 {
+		t.Fatalf("renewal volume = %v GB limit / %d B used, want 52 GB / %d B",
+			c.TrafficLimitGB, c.TrafficUsedBytes, 2<<30)
 	}
 }
 

@@ -164,6 +164,47 @@ func (ws *WebServer) totpGate(w http.ResponseWriter, r *http.Request, code strin
 	return true
 }
 
+// identityTOTPGate is totpGate against the CALLER's own
+// factor (round 80): the primary's panel TOTP for the
+// primary (including the master-key TUI caller, which has
+// no session and resolves to the primary), the additional
+// admin's own TOTP for an additional admin. Unlock used
+// totpGate, so an extra admin who enrolled their own 2FA
+// could unlock with no code at all when the primary had
+// none, and their own code was refused when the primary
+// had one. Primary-credential surfaces (primary password
+// change, LDAP) keep totpGate: there the factor protects
+// the primary credential itself.
+func (ws *WebServer) identityTOTPGate(w http.ResponseWriter, r *http.Request, code string) bool {
+	identity := ws.sessionIdentity(r)
+	secret, enabled := "", false
+	if identity.Primary {
+		secret = ws.authSettings.GetTOTPSecret()
+		enabled = ws.authSettings.TOTPEnabledNow()
+	} else {
+		secret, enabled = ws.panelAdminTOTP(identity.Username)
+	}
+	if !enabled {
+		return true
+	}
+	key := reauthAttemptKey(r, identity.Username)
+	tracker := ws.reauthTracker()
+	if tracker.IsBlocked(key) {
+		httpx.WriteJSONError(w, http.StatusTooManyRequests, "Too many failed attempts; try again later")
+		return false
+	}
+	code = strings.TrimSpace(code)
+	if !auth.ValidateTOTP(secret, code) || !ws.spendTOTP(identity.Username, code) {
+		if code != "" {
+			tracker.RecordFailure(key)
+		}
+		httpx.WriteJSONError(w, http.StatusUnauthorized, "Invalid credentials")
+		return false
+	}
+	tracker.RecordSuccess(key)
+	return true
+}
+
 // totpGateQuiet is totpGate without writing a response (callers
 // with their own envelope, e.g. the public API).
 func (ws *WebServer) totpGateQuiet(code string) bool {

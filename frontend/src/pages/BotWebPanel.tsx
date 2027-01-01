@@ -155,13 +155,24 @@ export default function BotWebPanel() {
       } else if (vars.action === 'bulk_users') {
         const charged = Number(r.result?.charged ?? 0)
         const extended = Number(r.result?.extended ?? 0)
-        void message.success(
-          r.result?.replayed
-            ? L(`Already applied earlier — charged ${charged}, extended ${extended}; nobody was charged twice.`,
-                `قبلاً اعمال شده بود — شارژ ${fmt(true, charged)} نفر و تمدید ${fmt(true, extended)} اشتراک؛ کسی دوباره شارژ نشد.`)
-            : L(`Bulk done — charged ${charged} users, extended ${extended} subscriptions.`,
-                `عملیات همگانی انجام شد — ${fmt(true, charged)} کاربر شارژ و ${fmt(true, extended)} اشتراک تمدید شد.`),
-        )
+        const failed = Number(r.result?.failed ?? 0)
+        if (failed > 0) {
+          // Round 80: failed renewals are not done — warn with
+          // the real counts; retrying the same action resumes
+          // and retries only the failed subscriptions.
+          void message.warning(
+            L(`Bulk partly failed — charged ${charged} users, extended ${extended} subscriptions, but ${failed} renewals failed and were not extended. Run it again to retry only the failed ones.`,
+              `عملیات همگانی کامل نشد — ${fmt(true, charged)} کاربر شارژ و ${fmt(true, extended)} اشتراک تمدید شد، ولی تمدید ${fmt(true, failed)} اشتراک ناموفق بود و انجام نشد. دوباره اجرا کنید تا فقط ناموفق‌ها تلاش شوند.`),
+          )
+        } else {
+          void message.success(
+            r.result?.replayed
+              ? L(`Already applied earlier — charged ${charged}, extended ${extended}; nobody was charged twice.`,
+                  `قبلاً اعمال شده بود — شارژ ${fmt(true, charged)} نفر و تمدید ${fmt(true, extended)} اشتراک؛ کسی دوباره شارژ نشد.`)
+              : L(`Bulk done — charged ${charged} users, extended ${extended} subscriptions.`,
+                  `عملیات همگانی انجام شد — ${fmt(true, charged)} کاربر شارژ و ${fmt(true, extended)} اشتراک تمدید شد.`),
+          )
+        }
       } else if (vars.action === 'broadcast_send') {
         // Queued is not delivered, and a full queue drops
         // recipients: report both counts, never a fake "Saved".
@@ -729,8 +740,9 @@ function Users({ ctx }: { ctx: Ctx }) {
   // Mandatory idempotency_key: one key per confirmed bulk intent,
   // kept across a failed/lost attempt so a retry resumes the same
   // batch server-side instead of charging everyone again. Changing
-  // mode/amount/days is a new intent and mints a new key; success
-  // clears it so the next deliberate bulk run charges again.
+  // mode/amount/days is a new intent and mints a new key; a run
+  // with no failed renewals clears it so the next deliberate bulk
+  // run charges again (round 80: failures keep the key).
   const bulkKey = useRef<{ fingerprint: string; key: string } | null>(null)
   const bulkIdempotencyKey = () => {
     const fingerprint = `${bulk.mode}|${bulk.amount}|${bulk.days}`
@@ -878,7 +890,11 @@ function Users({ ctx }: { ctx: Ctx }) {
               ctx.doAct(
                 'bulk_users',
                 { ...bulk, confirm: true, idempotency_key: bulkIdempotencyKey() },
-                () => { bulkKey.current = null },
+                // Round 80: keep the key while renewals failed,
+                // so running again resumes the same batch and
+                // retries only the failed subs instead of
+                // charging/extending everyone a second time.
+                (r) => { if (Number(r.result?.failed ?? 0) === 0) bulkKey.current = null },
               )
             }}
           >

@@ -91,16 +91,16 @@ var PresetDownloads = []string{
 	// Epic Games Launcher — chunked installs and patches. The numbered hosts are
 	// separate names rather than a wildcard because download*.epicgames.com sits
 	// beside ol., account. and tracking., which carry login and entitlement.
-	"download.epicgames.com",
-	"download2.epicgames.com",
-	"download3.epicgames.com",
-	"download4.epicgames.com",
-	"download5.epicgames.com",
-	"download6.epicgames.com",
-	"download7.epicgames.com",
-	"download8.epicgames.com",
-	"download9.epicgames.com",
-	"fastly-download.epicgames.com",
+	"=download.epicgames.com",
+	"=download2.epicgames.com",
+	"=download3.epicgames.com",
+	"=download4.epicgames.com",
+	"=download5.epicgames.com",
+	"=download6.epicgames.com",
+	"=download7.epicgames.com",
+	"=download8.epicgames.com",
+	"=download9.epicgames.com",
+	"=fastly-download.epicgames.com",
 	"epicgames-download.akamaized.net",
 	"*.epicgames-download.akamaized.net",
 	"epicgames-download1.akamaized.net",
@@ -109,25 +109,25 @@ var PresetDownloads = []string{
 	// Xbox app and Microsoft Store game payloads. All under xboxlive.com, which
 	// PresetXbox wildcards; the sign-in, presence and title services live on other
 	// hosts in that zone and stay proxied.
-	"dlassets.xboxlive.com",
-	"dlassets-ssl.xboxlive.com",
-	"assets1.xboxlive.com",
-	"assets2.xboxlive.com",
-	"d1.xboxlive.com",
-	"d2.xboxlive.com",
-	"xvcf1.xboxlive.com",
-	"xvcf2.xboxlive.com",
-	"xvcf3.xboxlive.com",
+	"=dlassets.xboxlive.com",
+	"=dlassets-ssl.xboxlive.com",
+	"=assets1.xboxlive.com",
+	"=assets2.xboxlive.com",
+	"=d1.xboxlive.com",
+	"=d2.xboxlive.com",
+	"=xvcf1.xboxlive.com",
+	"=xvcf2.xboxlive.com",
+	"=xvcf3.xboxlive.com",
 
 	// Battle.net — the CASC content servers. Covered by PresetBlizzard's
 	// *.blizzard.com; battle.net itself, which carries login and the launcher's own
 	// API, is untouched.
 	"cdn.blizzard.com",
 	"*.cdn.blizzard.com",
-	"level3.blizzard.com",
-	"edge.blizzard.com",
-	"dist.blizzard.com",
-	"llnw.blizzard.com",
+	"=level3.blizzard.com",
+	"=edge.blizzard.com",
+	"=dist.blizzard.com",
+	"=llnw.blizzard.com",
 
 	// Riot's patcher. Only the dynamic-content tree — dyn.riotcdn.net is where the
 	// League and Valorant patchers pull their bundles from, while the rest of
@@ -180,7 +180,7 @@ var PresetDownloads = []string{
 // the veto only where a game preset already proxies the name, so
 // switching PlayStation off still sends these direct.
 var downloadVetoExempt = []string{
-	"psn-rsc.prod.dl.playstation.net",
+	"=psn-rsc.prod.dl.playstation.net",
 	"upload.dl.playstation.net",
 	"*.upload.dl.playstation.net",
 }

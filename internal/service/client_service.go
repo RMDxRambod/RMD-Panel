@@ -650,7 +650,41 @@ func (s *ClientService) refreshClientIndex(c *database.Client) {
 	elig := s.loadEligibility(now)
 	s.mu.Lock()
 	s.deindexLocked(s.idMap[stored.ID])
-	s.indexLockedElig(&stored, now, elig, nil)
+	// Ambiguous-IP fence for this account's addresses (round 80):
+	// the single-account refresh used to index with no fence at
+	// all, so re-filing one account overwrote ipMap over another
+	// live owner of the same address -- the exact last-writer-wins
+	// reloadCache and RefreshClients refuse. Recompute the fence
+	// over the live index for just these IPs: an address another
+	// eligible account also claims serves nobody, so its entry is
+	// deleted and this account is indexed without it.
+	var ambiguous map[string]bool
+	if stored.Enabled && (stored.ExpiresAt.IsZero() || !now.After(stored.ExpiresAt)) && elig.eligible(&stored) {
+		for _, ip := range stored.AllowedIPs {
+			if ip == "" {
+				continue
+			}
+			for _, other := range s.idMap {
+				if other == nil || other.ID == stored.ID || !other.Enabled ||
+					(!other.ExpiresAt.IsZero() && now.After(other.ExpiresAt)) ||
+					!elig.eligible(other) {
+					continue
+				}
+				if slices.Contains(other.AllowedIPs, ip) {
+					if ambiguous == nil {
+						ambiguous = map[string]bool{}
+					}
+					if !ambiguous[ip] {
+						ambiguous[ip] = true
+						log.Printf("[ClientService] IP %s is registered to multiple eligible accounts; refusing it until the duplicate is removed", ip)
+					}
+					delete(s.ipMap, ip)
+					break
+				}
+			}
+		}
+	}
+	s.indexLockedElig(&stored, now, elig, ambiguous)
 	s.mu.Unlock()
 	// Round 58: this account's state just changed (bind,
 	// toggle, expiry sweep, traffic reset); a cached

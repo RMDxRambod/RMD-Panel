@@ -776,6 +776,114 @@ func (ws *WebServer) recoverStuckProvisioningAllScopes(ctx context.Context) {
 	})
 }
 
+// salesScopeHasLightWork probes one scope's stored state
+// (outside the lock, like the provisioning-recovery probe) for
+// work the per-minute pass would actually do: a due card-receipt
+// approval (mode none/auto) or an auto-renew sub inside its
+// window. A stale probe merely runs a pass that finds nothing.
+func (ws *WebServer) salesScopeHasLightWork(scope string, now int64) bool {
+	var probe struct {
+		Shop struct {
+			CardReviewMode  string `json:"card_review_mode,omitempty"`
+			CardAutoMinutes int    `json:"card_auto_minutes,omitempty"`
+		} `json:"shop,omitempty"`
+		Orders        map[string]*salesBotOrder        `json:"orders,omitempty"`
+		Subscriptions map[string]*salesBotSubscription `json:"subscriptions,omitempty"`
+	}
+	if err := ws.db.GetSetting(salesBotStateKey(scope), &probe); err != nil {
+		return false
+	}
+	shop := salesShopConfig{
+		CardReviewMode:  probe.Shop.CardReviewMode,
+		CardAutoMinutes: probe.Shop.CardAutoMinutes,
+	}
+	shop.ensure()
+	if shop.CardReviewMode == "none" || shop.CardReviewMode == "auto" {
+		for _, o := range probe.Orders {
+			if o == nil || o.Status != "pending" ||
+				(o.PayMethod != "card" && o.PayMethod != "wallet_card") ||
+				!orderHasReceipt(o) {
+				continue
+			}
+			if shop.CardReviewMode == "none" {
+				return true
+			}
+			receiptAt := o.UpdatedAt
+			if receiptAt == 0 {
+				receiptAt = o.CreatedAt
+			}
+			if now-receiptAt >= int64(shop.CardAutoMinutes)*60 {
+				return true
+			}
+		}
+	}
+	for _, sub := range probe.Subscriptions {
+		if sub != nil && sub.AutoRenew &&
+			(sub.ExpiresAt == 0 ||
+				(sub.ExpiresAt <= now+86400 && sub.ExpiresAt >= now-7*86400)) {
+			return true
+		}
+	}
+	return false
+}
+
+// runSalesLightJobsAllScopes is the per-minute light pass
+// (round 80): card-receipt sweep (none + auto) and wallet
+// auto-renewals, in the master scope AND every reseller scope
+// with due work. The old half-hour reminder pass was master-only
+// and auto-only, so a short auto delay waited up to 30 extra
+// minutes, a mode switched to none never settled already-pending
+// orders, and reseller scopes never swept or auto-renewed at all.
+func (ws *WebServer) runSalesLightJobsAllScopes(ctx context.Context) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Printf("[SalesBot] light jobs panic recovered: %v", rec)
+		}
+	}()
+	if ws.db == nil {
+		return
+	}
+	now := time.Now().Unix()
+	masterWork := ws.salesScopeHasLightWork("", now)
+	var scopes []string
+	if resellers, err := ws.db.ListResellers(); err == nil {
+		for i := range resellers {
+			r := &resellers[i]
+			if !r.Enabled || !r.BotEnabled || r.BotToken == "" {
+				continue
+			}
+			if ws.salesScopeHasLightWork(r.ID, now) {
+				scopes = append(scopes, r.ID)
+			}
+		}
+	}
+	if !masterWork && len(scopes) == 0 {
+		return
+	}
+	ws.runSalesPass(ctx, func() {
+		if masterWork {
+			if bot := ws.loadSalesBot(); bot.Enabled && bot.Token != "" {
+				rt := ws.newSalesBotRuntime(ctx, bot)
+				rt.processAutoRenewals()
+				rt.sweepCardReceipts()
+				_ = rt.saveState()
+			}
+		}
+		for _, scope := range scopes {
+			r, err := ws.db.GetReseller(scope)
+			if err != nil || r == nil || !r.Enabled || !r.BotEnabled || r.BotToken == "" {
+				continue
+			}
+			_ = ws.withResellerBotScope(r, func() {
+				rt := ws.newSalesBotRuntime(ctx, ws.loadSalesBot())
+				rt.processAutoRenewals()
+				rt.sweepCardReceipts()
+				_ = rt.saveState()
+			})
+		}
+	})
+}
+
 func (ws *WebServer) runSalesBotScheduler(ctx context.Context) {
 	tick := func() {
 		defer func() {
@@ -787,6 +895,10 @@ func (ws *WebServer) runSalesBotScheduler(ctx context.Context) {
 		// when the bot is currently disabled: the money was
 		// taken, the subscription is owed.
 		ws.recoverStuckProvisioningAllScopes(ctx)
+		// Card sweep + auto-renewals in every scope, even when
+		// the master bot itself is disabled (reseller bots may
+		// still be live); the pass checks each bot itself.
+		ws.runSalesLightJobsAllScopes(ctx)
 		var bot salesBotSettings
 		ws.runSalesPass(ctx, func() {
 			ws.replaySalesInbox(ctx)
@@ -818,6 +930,11 @@ func (ws *WebServer) runSalesBotScheduler(ctx context.Context) {
 	// half-hour reminder pass.
 	recovery := time.NewTicker(5 * time.Minute)
 	defer recovery.Stop()
+	// Round 80: card-receipt sweep + auto-renewals check every
+	// minute (light probe first), so a short auto-approve delay
+	// is honoured instead of waiting for the half-hour pass.
+	light := time.NewTicker(time.Minute)
+	defer light.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -827,6 +944,8 @@ func (ws *WebServer) runSalesBotScheduler(ctx context.Context) {
 			timer.Reset(30 * time.Minute)
 		case <-recovery.C:
 			ws.recoverStuckProvisioningAllScopes(ctx)
+		case <-light.C:
+			ws.runSalesLightJobsAllScopes(ctx)
 		}
 	}
 }

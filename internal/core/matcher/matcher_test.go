@@ -266,7 +266,7 @@ func TestNoPresetListsARealtimeDomain(t *testing.T) {
 
 	for name, domains := range GetAllPresets() {
 		for _, d := range domains {
-			probe := strings.TrimPrefix(normalizeDomain(d), "*.")
+			probe := strings.TrimPrefix(strings.TrimPrefix(normalizeDomain(d), "="), "*.")
 			if probe == "" {
 				continue
 			}
@@ -752,7 +752,7 @@ func TestPresetAttributionIsDeterministic(t *testing.T) {
 			// Both spellings of a domain land on the same index key, so they are
 			// folded together — otherwise a preset that lists "foo.com" and
 			// "*.foo.com" would look like two presets claiming one domain.
-			d = strings.TrimPrefix(normalizeDomain(d), "*.")
+			d = strings.TrimPrefix(strings.TrimPrefix(normalizeDomain(d), "="), "*.")
 			if owners[d] == nil {
 				owners[d] = map[string]bool{}
 			}

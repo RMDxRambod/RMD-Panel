@@ -1243,11 +1243,10 @@ func (ws *WebServer) resolvePanelOrderTarget(order *salesBotOrder) (*database.Re
 }
 
 // panelCreditAmount is the balance a panel purchase credits:
-// the list amount, even when a discount lowered what was paid.
+// exactly what was paid (round 80, host parity). A discount or
+// campaign lowers the price, never mints the difference as
+// wallet balance.
 func panelCreditAmount(order *salesBotOrder) int64 {
-	if order.ListPrice > order.Price {
-		return order.ListPrice
-	}
 	return order.Price
 }
 

@@ -483,8 +483,9 @@ func FilterClientPoliciesForPlan(profile string, policies []string) []string {
 // entry for one would break the legitimate "relay this one CDN" use.
 func (m *Matcher) customProxyAllowedLocked(entry string) bool {
 	d := normalizeDomain(entry)
+	d = strings.TrimPrefix(d, "=")
 	d = strings.TrimPrefix(d, "*.")
-	if d == "" || strings.Contains(d, "*") {
+	if d == "" || strings.Contains(d, "*") || strings.Contains(d, "=") {
 		return false
 	}
 	if !strings.Contains(d, ".") {
@@ -502,7 +503,15 @@ func (m *Matcher) customProxyAllowedLocked(entry string) bool {
 	// Covers a locked preset: some locked name sits below the entry. This runs
 	// on rule saves, not on queries, so scanning the locked index is fine.
 	suffix := "." + d
+	// Both maps: an exact-only locked host ("=copilot.microsoft.com")
+	// lives only in exact, and a parent typed over it covers it just
+	// the same.
 	for locked := range m.lockedDomains.wildcard {
+		if strings.HasSuffix(locked, suffix) {
+			return false
+		}
+	}
+	for locked := range m.lockedDomains.exact {
 		if strings.HasSuffix(locked, suffix) {
 			return false
 		}

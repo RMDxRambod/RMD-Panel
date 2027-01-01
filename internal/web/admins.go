@@ -234,6 +234,31 @@ func secretReadPath(path string) bool {
 	return false
 }
 
+// selfTOTPPath matches exactly
+// POST /api/admins/<username>/totp/<setup|enable|disable>.
+// Round 80: viewer/operator enrol their OWN two-factor
+// login; roleAllowed has no session username, so this
+// shape check is the gate and handlePanelAdminTOTP
+// enforces ownership (path username == session identity,
+// own password + code, shared reauth lockout). Every
+// other /api/admins route stays admin-only for them.
+func selfTOTPPath(method, path string) bool {
+	if method != http.MethodPost {
+		return false
+	}
+	parts := strings.Split(path, "/")
+	if len(parts) != 6 || parts[0] != "" || parts[1] != "api" ||
+		parts[2] != "admins" || parts[3] == "" ||
+		parts[4] != "totp" {
+		return false
+	}
+	switch parts[5] {
+	case "setup", "enable", "disable":
+		return true
+	}
+	return false
+}
+
 func roleAllowed(role, method, path string) bool {
 	switch role {
 	case roleAdmin, "":
@@ -247,8 +272,11 @@ func roleAllowed(role, method, path string) bool {
 		if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
 			return !secretReadPath(path)
 		}
-		// Logout and the SSE ticket are observation/session mechanics.
-		return path == "/api/auth/logout" || path == "/api/auth/sse-ticket"
+		// Logout and the SSE ticket are observation/session
+		// mechanics; self-TOTP is own-account security.
+		return path == "/api/auth/logout" ||
+			path == "/api/auth/sse-ticket" ||
+			selfTOTPPath(method, path)
 	case roleOperator:
 		if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
 			return !secretReadPath(path)
@@ -256,6 +284,9 @@ func roleAllowed(role, method, path string) bool {
 		// Operators run subscribers and policies; everything else that
 		// mutates (settings, admins, backup, update, TLS, API
 		// keys, credentials) is admin-only.
+		if selfTOTPPath(method, path) {
+			return true
+		}
 		for _, prefix := range []string{
 			"/api/clients", "/api/policies", "/api/cache/flush",
 			"/api/auth/logout", "/api/auth/sse-ticket",

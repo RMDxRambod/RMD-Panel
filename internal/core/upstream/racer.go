@@ -75,6 +75,42 @@ type cnameCacheEntry struct {
 	at    time.Time
 }
 
+// upstreamCacheCap bounds ipCache and cnameCache.
+const upstreamCacheCap = 4096
+
+// trimUpstreamCache makes room for one new entry in a full
+// cache (round 80). Both caches used to clear wholesale at the
+// cap, so the 4097th distinct relay target evicted every warm
+// entry at once and the next burst re-resolved the whole working
+// set through the shared upstream budget -- the thundering herd
+// the caches exist to prevent, self-inflicted once per cap
+// cycle. Now expired entries go first, and if the cache is
+// still full a quarter of it goes (map iteration order is
+// randomised, so the quarter is an arbitrary sample rather than
+// a correlated slice of the working set). Caller holds the
+// cache's mutex and calls only when inserting a new key.
+func trimUpstreamCache[V any](m map[string]V, expired func(V) bool) {
+	if len(m) < upstreamCacheCap {
+		return
+	}
+	for k, v := range m {
+		if expired(v) {
+			delete(m, k)
+		}
+	}
+	if len(m) < upstreamCacheCap {
+		return
+	}
+	drop := len(m) / 4
+	for k := range m {
+		if drop == 0 {
+			break
+		}
+		delete(m, k)
+		drop--
+	}
+}
+
 // exchangeSemaphore wraps the channel so atomic.Pointer can hold it.
 type exchangeSemaphore struct{ ch chan struct{} }
 
@@ -1208,8 +1244,14 @@ func (p *UpstreamPool) LookupIP(ctx context.Context, host string) ([]netip.Addr,
 			ttl = 30 * time.Second
 		}
 		ttl = min(max(ttl, 5*time.Second), 30*time.Second)
-		if p.ipCache == nil || len(p.ipCache) >= 4096 {
+		if p.ipCache == nil {
 			p.ipCache = map[string]ipCacheEntry{}
+		}
+		if _, exists := p.ipCache[key]; !exists {
+			now := time.Now()
+			trimUpstreamCache(p.ipCache, func(e ipCacheEntry) bool {
+				return !now.Before(e.expires)
+			})
 		}
 		p.ipCache[key] = ipCacheEntry{addrs: addrs, expires: time.Now().Add(ttl)}
 	}
@@ -1422,8 +1464,13 @@ func (p *UpstreamPool) LookupCNAMEChain(ctx context.Context, host string) ([]str
 	chain, err := p.lookupCNAMEChain(ctx, name)
 	if err == nil {
 		p.cnameMu.Lock()
-		if p.cnameCache == nil || len(p.cnameCache) >= 4096 {
+		if p.cnameCache == nil {
 			p.cnameCache = map[string]cnameCacheEntry{}
+		}
+		if _, exists := p.cnameCache[key]; !exists {
+			trimUpstreamCache(p.cnameCache, func(e cnameCacheEntry) bool {
+				return time.Since(e.at) >= 60*time.Second
+			})
 		}
 		p.cnameCache[key] = cnameCacheEntry{chain: chain, at: time.Now()}
 		p.cnameMu.Unlock()

@@ -103,7 +103,12 @@ var defaultOffPresets = func() map[string]bool {
 // themselves; wildcard holds parent domains that match any strict subdomain. A
 // plain rule ("riotgames.com") is indexed in both, a wildcard rule
 // ("*.riotgames.com") only in wildcard — so "*.foo.com" never matches "foo.com",
-// which is what the previous leading-dot suffix encoding did as well.
+// which is what the previous leading-dot suffix encoding did as well. An
+// exact-only rule ("=login.live.com", round 80) is indexed only in exact: it
+// names one host, and its subdomains are somebody else's names. Before that
+// form existed, a preset that listed a specific third-party host to avoid
+// claiming the provider's whole zone still claimed every subdomain of the
+// host itself, because plain meant both maps.
 //
 // This replaced a []struct{suffix, ruleName} scanned with strings.HasSuffix on
 // every query. The built-in presets alone made that 845 string comparisons before
@@ -161,7 +166,9 @@ func acceptFirst(names []string, f policyFilter) (string, bool) {
 	return "", false
 }
 
-// index adds one rule domain. It accepts "foo.com", "*.foo.com" and trailing dots.
+// index adds one rule domain. It accepts "foo.com" (the name and every
+// subdomain), "*.foo.com" (subdomains only), "=foo.com" (the name only) and
+// trailing dots.
 // When overwrite is false an already-indexed domain keeps the rule it has, which is
 // how presets are loaded: they are applied in sorted order, so a domain listed by
 // two presets is attributed to the same one on every start instead of to whichever
@@ -172,13 +179,19 @@ func acceptFirst(names []string, f policyFilter) (string, bool) {
 // entry it replaces: a domain typed into Custom Proxy belongs to that rule alone.
 func (rs *ruleSet) index(domain, ruleName string, overwrite bool) {
 	d := normalizeDomain(domain)
+	exactOnly := strings.HasPrefix(d, "=")
+	if exactOnly {
+		d = d[1:]
+	}
 	wild := strings.HasPrefix(d, "*.")
 	if wild {
 		d = d[2:]
 	}
 	// A pattern the index cannot honor is dropped rather than stored under a
-	// literal "*" label, where it would silently never match.
-	if d == "" || strings.Contains(d, "*") {
+	// literal "*" label, where it would silently never match. "=*.foo.com"
+	// asks for exact and wildcard at once, which is no rule at all.
+	if d == "" || strings.Contains(d, "*") || strings.Contains(d, "=") ||
+		(exactOnly && wild) {
 		return
 	}
 	if !wild {
@@ -190,6 +203,9 @@ func (rs *ruleSet) index(domain, ruleName string, overwrite bool) {
 		} else if cur != ruleName {
 			rs.exactAlso = addOwner(rs.exactAlso, d, ruleName)
 		}
+	}
+	if exactOnly {
+		return
 	}
 	if cur, dup := rs.wildcard[d]; !dup || overwrite {
 		rs.wildcard[d] = ruleName
@@ -212,16 +228,24 @@ func (rs *ruleSet) index(domain, ruleName string, overwrite bool) {
 // works.
 func (rs *ruleSet) unindex(domain string) {
 	d := normalizeDomain(domain)
+	exactOnly := strings.HasPrefix(d, "=")
+	if exactOnly {
+		d = d[1:]
+	}
 	wild := strings.HasPrefix(d, "*.")
 	if wild {
 		d = d[2:]
 	}
-	if d == "" || strings.Contains(d, "*") {
+	if d == "" || strings.Contains(d, "*") || strings.Contains(d, "=") ||
+		(exactOnly && wild) {
 		return
 	}
 	if !wild {
 		delete(rs.exact, d)
 		delete(rs.exactAlso, d)
+	}
+	if exactOnly {
+		return
 	}
 	delete(rs.wildcard, d)
 	delete(rs.wildcardAlso, d)
@@ -280,10 +304,17 @@ func (rs *ruleSet) lookup(d string, f policyFilter) (string, bool) {
 	return "", false
 }
 
-// size is the number of distinct rule domains indexed. Every indexed domain writes
-// the wildcard map, so its length is the count.
+// size is the number of distinct rule domains indexed: the union of both
+// maps, since an exact-only rule writes only exact and a wildcard rule only
+// wildcard.
 func (rs *ruleSet) size() int {
-	return len(rs.wildcard)
+	n := len(rs.wildcard)
+	for d := range rs.exact {
+		if _, ok := rs.wildcard[d]; !ok {
+			n++
+		}
+	}
+	return n
 }
 
 // policyFilter decides whether a matched rule may be returned. perClient is false

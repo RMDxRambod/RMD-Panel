@@ -1293,7 +1293,9 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 				"idempotency_key was already used with different bulk parameters")
 		}
 		if seen && run.Finished {
-			return map[string]any{"charged": run.Charged, "extended": run.Extended, "replayed": true}, nil
+			return map[string]any{"charged": run.Charged, "extended": run.Extended,
+				"failed": len(run.FailedSubs), "failed_subs": run.FailedSubs,
+				"replayed": true}, nil
 		}
 		if !seen {
 			run = salesBulkRun{CreatedAt: rt.now, Fingerprint: fingerprint}
@@ -1317,6 +1319,10 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		doneSubs := map[string]bool{}
 		for _, id := range run.DoneSubs {
 			doneSubs[id] = true
+		}
+		failedSubs := map[string]bool{}
+		for _, id := range run.FailedSubs {
+			failedSubs[id] = true
 		}
 		persistRun := func() error {
 			shop.BulkRuns[in.IdempotencyKey] = run
@@ -1458,13 +1464,35 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			for start := 0; start < len(subIDs); start += bulkPersistBatch {
 				chunk := subIDs[start:min(start+bulkPersistBatch, len(subIDs))]
 				var renewed []*database.Client
+				var failed map[string]bool
 				if bulkCapAt > 0 {
-					renewed, _ = ws.clients.RenewClientsBulkOnceCapped(chunk, in.Days, in.IdempotencyKey, bulkCapAt)
+					renewed, failed = ws.clients.RenewClientsBulkOnceCapped(chunk, in.Days, in.IdempotencyKey, bulkCapAt)
 				} else {
-					renewed, _ = ws.clients.RenewClientsBulkOnce(chunk, in.Days, in.IdempotencyKey)
+					renewed, failed = ws.clients.RenewClientsBulkOnce(chunk, in.Days, in.IdempotencyKey)
 				}
 				run.Extended += len(renewed)
+				// Round 80: a failed renewal is NOT done — it
+				// lands in FailedSubs (never DoneSubs) so a
+				// resume with the same key retries it, and a
+				// later success moves it to DoneSubs.
 				for _, id := range chunk {
+					if failed[id] {
+						if !failedSubs[id] {
+							run.FailedSubs = append(run.FailedSubs, id)
+							failedSubs[id] = true
+						}
+						continue
+					}
+					if failedSubs[id] {
+						delete(failedSubs, id)
+						kept := run.FailedSubs[:0]
+						for _, fid := range run.FailedSubs {
+							if fid != id {
+								kept = append(kept, fid)
+							}
+						}
+						run.FailedSubs = kept
+					}
 					run.DoneSubs = append(run.DoneSubs, id)
 					doneSubs[id] = true
 				}
@@ -1495,7 +1523,10 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 				}
 			}
 		}
-		run.Finished = true
+		// Round 80: unfinished while failures remain, so the
+		// same idempotency key resumes and retries them instead
+		// of replaying a fake-complete result.
+		run.Finished = len(run.FailedSubs) == 0
 		if len(shop.BulkRuns) > 100 {
 			var oldest string
 			var oldestAt int64 = 1 << 62
@@ -1511,7 +1542,8 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		if err := persistRun(); err != nil {
 			return nil, err
 		}
-		return map[string]any{"charged": run.Charged, "extended": run.Extended}, nil
+		return map[string]any{"charged": run.Charged, "extended": run.Extended,
+			"failed": len(run.FailedSubs), "failed_subs": run.FailedSubs}, nil
 
 	case "ticket_reply":
 		var in struct {

@@ -10378,11 +10378,15 @@ def page(req, title, body, authed=False, csrf="", brand=None):
         "api": path == "/admin/api",
     }
     en = lang == "en"
-    # Operator sessions cannot open Settings at all (403); do
-    # not show sidebar entries that only lead to an error.
-    # (Sales/themes stay: operator may read them.)
+    # Operator/viewer sessions cannot open the pages the role
+    # matrix refuses (round 80); do not show sidebar entries
+    # that only lead to an error. Operator: no nodes,
+    # resellers, settings, logs, themes, API or sales. Viewer:
+    # no settings, logs or API (nodes/resellers/themes/sales
+    # stay readable).
     operator = _is_operator(req)
-    sales_item = sales_sidebar_item(
+    viewer = _is_viewer(req)
+    sales_item = "" if operator else sales_sidebar_item(
         lang, "/admin/sales", path, getattr(req, "query", {}), "main")
     tab = (getattr(req, "query", {}) or {}).get("tab", "general")
     settings_sub = "".join(
@@ -10401,29 +10405,31 @@ def page(req, title, body, authed=False, csrf="", brand=None):
         + side_link("/admin/dashboard", "dashboard",
                     t(lang, "dashboard"), active["dashboard"])
         + side_section("Management" if en else "مدیریت")
-        + side_link("/admin/nodes", "nodes", t(lang, "nodes"),
-                    active["nodes"])
+        + ("" if operator else side_link(
+            "/admin/nodes", "nodes", t(lang, "nodes"),
+            active["nodes"]))
         + side_link("/admin/users", "users", t(lang, "users"),
                     active["users"])
-        + side_link("/admin/resellers", "resellers",
-                    t(lang, "resellers"), active["resellers"])
+        + ("" if operator else side_link(
+            "/admin/resellers", "resellers",
+            t(lang, "resellers"), active["resellers"]))
         + side_section("Configuration" if en else "پیکربندی")
-        + ("" if operator else side_collapsible(
+        + ("" if operator or viewer else side_collapsible(
             "settings", t(lang, "settings"), settings_sub,
             open_=active["settings"], active=active["settings"]))
         # Standalone pages like the server panel sidebar;
         # same cards as Settings > Advanced, nothing removed.
-        # Operator keeps Policies/Guide (its role matrix);
-        # Logs/API stay admin/viewer like Settings.
+        # Operator/viewer keep Policies/Guide (their role
+        # matrix); Logs/API/Settings are admin-only reads.
         + side_link("/admin/policies", "security",
                     "Policies" if en else "سیاست‌ها",
                     active["policies"])
-        + ("" if operator else
+        + ("" if operator or viewer else
            side_link("/admin/logs", "logs",
                      "Live queries" if en else "کوئری‌های زنده", active["logs"]))
         + side_link("/admin/guide", "guide",
                     "Connect guide" if en else "راهنمای اتصال", active["guide"])
-        + side_collapsible(
+        + ("" if operator else side_collapsible(
             "theme",
             "Subscription themes" if en else "تم‌های اشتراک",
             side_sub_link(
@@ -10437,8 +10443,8 @@ def page(req, title, body, authed=False, csrf="", brand=None):
                 path.startswith("/admin/themes")
                 and tab == "import"),
             open_=path.startswith("/admin/themes"),
-            active=path.startswith("/admin/themes"))
-        + ("" if operator else
+            active=path.startswith("/admin/themes")))
+        + ("" if operator or viewer else
            side_link("/admin/api", "api",
                      "API gateway" if en else "درگاه API", active["api"]))
         + sales_item)
@@ -10489,7 +10495,7 @@ def page(req, title, body, authed=False, csrf="", brand=None):
            icon("search"), search_ph, search_ph, lang_switch,
            esc(username[:1].upper()), esc(username),
            t(lang, "master_panel"),
-           "" if operator else menu_link(
+           "" if operator or viewer else menu_link(
                "/admin/settings", t(lang, "settings")),
            csrf_field(csrf), t(lang, "logout"), body,
            confirm_modal_html(lang), PAGE_JS))
@@ -10570,7 +10576,10 @@ def _viewer_readonly_body(body, lang):
             mutating = bool(method) and \
                 method.group(1).lower() == "post" and not (
                     action and action.group(1).split("?")[0]
-                    == "/logout")
+                    in ("/logout",
+                        "/admin/settings/totp/setup",
+                        "/admin/settings/totp/enable",
+                        "/admin/settings/totp/disable"))
             stack.append(mutating)
             out.append(tag)
             if mutating:
@@ -11332,14 +11341,20 @@ def admin_role_forbidden(role, path, method):
     """Role matrix for /admin/*, mirroring the Go panel.
 
     admin: everything. viewer: read-only, and credential/money
-    downloads are refused even on GET. operator: runs subscribers
+    downloads are refused even on GET; settings/bot/logs/api/
+    system reads are admin-only too (round 80, matching the UI
+    text and the server panel). operator: runs subscribers
     (node-user create/edit/enable/disable/delete/extend), plan
     policies and cache flush only -- resellers (create/edit/delete/
     password/wallet), sales orders/offers/discounts, gateways and
     logical nodes (incl. join codes and credentials), themes,
     settings, bot, backup, exports and update are admin-only, so
     an operator session can never take over a reseller account or
-    approve its own order.
+    approve its own order; its resellers/sales/themes/nodes/orders
+    reads are refused as well (round 80). Dashboard, users,
+    policies and guide stay open for both roles. The one write
+    both roles keep is their OWN two-factor enrolment (the
+    handler checks ownership + own password + own code).
     """
     if role == "admin":
         return False
@@ -11364,8 +11379,21 @@ def admin_role_forbidden(role, path, method):
         if role == "operator":
             return path.startswith((
                 "/admin/settings", "/admin/system", "/admin/bot",
-                "/admin/advanced/", "/admin/logs")) or \
+                "/admin/advanced/", "/admin/logs",
+                "/admin/resellers", "/admin/sales",
+                "/admin/themes", "/admin/nodes",
+                "/admin/orders")) or \
                 path == "/admin/api"
+        return path.startswith((
+            "/admin/settings", "/admin/system", "/admin/bot",
+            "/admin/logs")) or path == "/admin/api"
+    # Self-service 2FA (round 80): an extra admin of any role
+    # enrols/disables their OWN TOTP; _totp_actor_guard plus
+    # the reauth check in each handler enforce ownership.
+    if method == "POST" and path in (
+            "/admin/settings/totp/setup",
+            "/admin/settings/totp/enable",
+            "/admin/settings/totp/disable"):
         return False
     if role == "viewer":
         return True
@@ -12783,11 +12811,14 @@ def handle_ldap_save(app, req, conn):
     guard = _totp_primary_guard(app, req, conn)
     if guard is not None:
         return guard
-    if not check_password(req.form.get("current_password", ""),
-                          app.admin_password_hash(conn)):
+    # Round 80: LDAP is the login path; saving it reauths
+    # with the primary's own password + TOTP under the
+    # shared lockout, like the server panel.
+    if not _reauth_ok(app, req, conn):
         return _settings_error(
-            req, "Current password is wrong." if en else
-            "رمز فعلی اشتباه است.", 401)
+            req, "Current password or two-factor code is wrong."
+            if en else
+            "رمز فعلی یا کد ورود دومرحله‌ای اشتباه است.", 401)
     url = (req.form.get("ldap_url") or "").strip()[:300]
     mode = (req.form.get("ldap_login_mode") or "both").strip()
     if mode not in ("local", "ldap", "both"):
@@ -15237,13 +15268,13 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
            "settings, backup, update or keys); the primary admin "
            "is always admin and only the primary sees/regenerates "
            "the master API key. Extra admins enrol their own "
-           "TOTP in Settings." if en else
+           "TOTP from their dashboard (Settings for admins)." if en else
            "viewer فقط خواندن است؛ operator فقط کاربران و "
            "سیاست‌ها را مدیریت می‌کند (نه نماینده، سفارش، نود، "
            "تم، تنظیمات، بکاپ، آپدیت یا کلید)؛ مدیر اصلی همیشه "
            "admin است و فقط او کلید مستر API را می‌بیند/تازه "
-           "می‌کند. مدیرهای اضافی TOTP خودشان را در تنظیمات "
-           "فعال می‌کنند."))
+           "می‌کند. مدیرهای اضافی TOTP خودشان را از داشبوردشان "
+           "(مدیرها از تنظیمات) فعال می‌کنند."))
 
     # --- security: idle timeout + lockout unlock ---
     failures = conn.execute(
@@ -16807,55 +16838,7 @@ def handle_system(app, req, conn):
            "The lockout protects panel sign-in attempts." if en else
            "قفل برای محافظت از تلاش‌های ورود به پنل است.",
            "Save settings" if en else "ذخیره تنظیمات"))
-    _identity, _sub = _admin_actor(app, req, conn)
-    totp_on = _actor_totp_on(conn, _identity, _sub) \
-        if _identity else False
-    if _identity and _identity.get("role") == "admin":
-        if totp_on:
-            totp_html = (
-                '<div class="card-foot"><p><span class="badge '
-                'b-active">%s</span></p>'
-                '<form method="post" '
-                'action="/admin/settings/totp/disable">%s'
-                '<div class="grid2">'
-                '<div><label>%s</label>'
-                '<input type="password" name="current_password" '
-                'autocomplete="current-password" required></div>'
-                '<div><label>%s</label>'
-                '<input type="text" name="totp_code" dir="ltr" '
-                'inputmode="numeric" autocomplete="one-time-code" '
-                'required></div></div>'
-                '<div class="form-foot"><button class="btn danger '
-                'small" type="submit">%s</button></div></form></div>'
-                % ("Two-factor login is on" if en else
-                   "ورود دومرحله‌ای فعال است",
-                   csrf_field(csrf),
-                   "Current password" if en else "رمز فعلی",
-                   t(lang, "totp_code"),
-                   "Disable 2FA" if en else "غیرفعال‌کردن 2FA"))
-        else:
-            totp_html = (
-                '<div class="card-foot"><p class="muted small">%s</p>'
-                '<form method="post" '
-                'action="/admin/settings/totp/setup">%s'
-                '<label>%s</label>'
-                '<input type="password" name="current_password" '
-                'autocomplete="current-password" required>'
-                '<button class="btn ghost small" type="submit">%s'
-                '</button></form></div>'
-                % ("Two-factor login (TOTP) is off for your "
-                   "account. Enrol an authenticator app to require "
-                   "a one-time code at sign-in; every admin has "
-                   "their own secret." if en else
-                   "ورود دومرحله‌ای (TOTP) برای حساب شما خاموش "
-                   "است. برای لازم‌شدن کد یک‌بارمصرف هنگام ورود، "
-                   "اپ احراز هویت را ثبت کنید؛ هر مدیر کلید "
-                   "خودش را دارد.",
-                   csrf_field(csrf),
-                   "Current password" if en else "رمز فعلی",
-                   "Set up 2FA" if en else "راه‌اندازی 2FA"))
-    else:
-        totp_html = ""
+    totp_html = _totp_card_html(app, req, conn, lang, csrf)
     account = (
         '<div class="card"><h2>%s</h2>'
         '<form method="post" action="/admin/settings/account">%s'
@@ -16871,6 +16854,9 @@ def handle_system(app, req, conn):
         '<div><label>%s</label>'
         '<input type="password" name="new_password2" '
         'autocomplete="new-password"></div>'
+        '<div><label>%s</label>'
+        '<input type="text" name="totp_code" dir="ltr" '
+        'inputmode="numeric" autocomplete="one-time-code"></div>'
         '</div><p class="muted small">%s</p>'
         '<div class="form-foot"><button class="btn" type="submit">%s'
         '</button></div></form>'
@@ -16886,6 +16872,7 @@ def handle_system(app, req, conn):
            "New password (empty = unchanged)" if en else
            "رمز جدید (خالی = بدون تغییر)",
            "Repeat new password" if en else "تکرار رمز جدید",
+           t(lang, "totp_code"),
            "Login works from anywhere with username + password. "
            "Sessions stay signed in for the configured lifetime."
            if en else
@@ -16939,6 +16926,9 @@ def handle_system(app, req, conn):
             '<div><label>%s</label><input type="password" '
             'name="current_password" '
             'autocomplete="current-password" required></div>'
+            '<div><label>%s</label><input type="text" '
+            'name="totp_code" dir="ltr" inputmode="numeric" '
+            'autocomplete="one-time-code"></div>'
             '</div>'
             '<label class="check"><input type="checkbox" '
             'name="ldap_clear_bind_password"> %s</label>'
@@ -16971,6 +16961,7 @@ def handle_system(app, req, conn):
                "User attribute" if en else "ویژگی کاربر",
                esc(lc["user_attr"]),
                "Current password" if en else "رمز فعلی",
+               t(lang, "totp_code"),
                "Clear stored bind password" if en else
                "پاک‌کردن رمز Bind ذخیره‌شده",
                "Save LDAP" if en else "ذخیره LDAP"))
@@ -17517,10 +17508,15 @@ def handle_account_settings(app, req, conn):
     changing_password = bool(new_password)
     if username.lower() != app.admin_username(conn).lower() \
             or changing_password:
-        if not check_password(current, app.admin_password_hash(conn)):
+        # Round 80: like the server panel, a primary name/
+        # password change reauths with the actor's own
+        # password + TOTP under the shared lockout (a stolen
+        # session cannot guess either here).
+        if not _reauth_ok(app, req, conn):
             return _settings_error(
-                req, "Current password is wrong." if en else
-                "رمز فعلی اشتباه است.", 401)
+                req, "Current password or two-factor code is "
+                "wrong." if en else
+                "رمز فعلی یا کد ورود دومرحله‌ای اشتباه است.", 401)
     if changing_password:
         if app.cfg.get("admin_password_hash"):
             return _settings_error(
@@ -17639,7 +17635,7 @@ def _actor_totp_spend(app, conn, identity, sub, code):
         _spend_totp_counter_sub(conn, sub["id"], counter)
 
 
-def _reauth_ok(app, req, conn):
+def _reauth_ok(app, req, conn, own_totp=True, extra_ok=None):
     """Current password (+ own TOTP code when enrolled) from the
     form fields current_password / totp_code. Gates minting durable
     credentials and panel-admin management from a session, so a
@@ -17649,7 +17645,18 @@ def _reauth_ok(app, req, conn):
     cannot brute-force the password/TOTP either. The attempt
     record is committed here -- callers invoke this before their
     own writes, and a failure return path might otherwise roll
-    the record back."""
+    the record back.
+
+    Round 80: every credential-changing surface (2FA
+    setup/enable/disable, primary account change, LDAP save)
+    runs through this one budget, like the server panel, so
+    rotating endpoints cannot reset the lockout. ``own_totp``
+    is off only where the code being checked is a different
+    one (2FA setup mints a pending secret and refuses when
+    already on; enable checks the pending secret's code via
+    ``extra_ok``). ``extra_ok`` runs before the budget is
+    cleared, so a wrong pending code spends from the same
+    budget instead of a password success erasing it."""
     identity, sub = _admin_actor(app, req, conn)
     if identity is None:
         return False
@@ -17663,10 +17670,16 @@ def _reauth_ok(app, req, conn):
     ok = _actor_password_ok(
         app, conn, identity, sub,
         req.form.get("current_password", ""))
-    if ok and _actor_totp_on(conn, identity, sub):
+    if ok and own_totp and _actor_totp_on(conn, identity, sub):
         ok = _actor_totp_spend(
             app, conn, identity, sub, req.form.get("totp_code", ""))
+    if ok and extra_ok is not None:
+        ok = bool(extra_ok())
     if not ok:
+        # A spent-TOTP write above must not ride the failure
+        # commit as a half-applied change: roll back first,
+        # then record the attempt on a clean transaction.
+        conn.rollback()
         app.record_attempt(conn, "reauth", req.ip, False,
                            subject=subject)
         conn.commit()
@@ -17688,19 +17701,90 @@ def _revoke_other_sessions(req, conn, identity):
             "AND token_hash<>?", (identity["username"], digest))
 
 
+def _totp_card_html(app, req, conn, lang, csrf):
+    """Own-2FA card fragment for the signed-in admin account.
+
+    Round 80: shown for every extra admin, not only role
+    admin -- in Settings for admins, on the dashboard for
+    viewer/operator (who have no Settings read)."""
+    en = lang == "en"
+    identity, sub = _admin_actor(app, req, conn)
+    if identity is None or (
+            not identity.get("primary") and sub is None):
+        return ""
+    totp_on = _actor_totp_on(conn, identity, sub)
+    if totp_on:
+        totp_html = (
+            '<div class="card-foot"><p><span class="badge '
+            'b-active">%s</span></p>'
+            '<form method="post" '
+            'action="/admin/settings/totp/disable">%s'
+            '<div class="grid2">'
+            '<div><label>%s</label>'
+            '<input type="password" name="current_password" '
+            'autocomplete="current-password" required></div>'
+            '<div><label>%s</label>'
+            '<input type="text" name="totp_code" dir="ltr" '
+            'inputmode="numeric" autocomplete="one-time-code" '
+            'required></div></div>'
+            '<div class="form-foot"><button class="btn danger '
+            'small" type="submit">%s</button></div></form></div>'
+            % ("Two-factor login is on" if en else
+               "ورود دومرحله‌ای فعال است",
+               csrf_field(csrf),
+               "Current password" if en else "رمز فعلی",
+               t(lang, "totp_code"),
+               "Disable 2FA" if en else "غیرفعال‌کردن 2FA"))
+    else:
+        totp_html = (
+            '<div class="card-foot"><p class="muted small">%s</p>'
+            '<form method="post" '
+            'action="/admin/settings/totp/setup">%s'
+            '<label>%s</label>'
+            '<input type="password" name="current_password" '
+            'autocomplete="current-password" required>'
+            '<button class="btn ghost small" type="submit">%s'
+            '</button></form></div>'
+            % ("Two-factor login (TOTP) is off for your "
+               "account. Enrol an authenticator app to require "
+               "a one-time code at sign-in; every admin has "
+               "their own secret." if en else
+               "ورود دومرحله‌ای (TOTP) برای حساب شما خاموش "
+               "است. برای لازم‌شدن کد یک‌بارمصرف هنگام ورود، "
+               "اپ احراز هویت را ثبت کنید؛ هر مدیر کلید "
+               "خودش را دارد.",
+               csrf_field(csrf),
+               "Current password" if en else "رمز فعلی",
+               "Set up 2FA" if en else "راه‌اندازی 2FA"))
+    return totp_html
+
+
 def _totp_actor_guard(app, req, conn):
     """(identity, sub, error): primary or an extra admin managing
-    their OWN two-factor login. Operator/viewer have no settings
-    access and no TOTP enrolment surface."""
+    their OWN two-factor login. Round 80: every role enrols
+    their own TOTP (viewer/operator from the dashboard card,
+    admins from Settings too); ownership is the session
+    identity itself, and each handler reauths with that
+    account's own password (+ code) under the shared lockout."""
     identity, sub = _admin_actor(app, req, conn)
-    if identity is None or identity.get("role") != "admin" or (
+    if identity is None or (
             not identity.get("primary") and sub is None):
         lang = getattr(req, "lang", "en")
         return None, None, _settings_error(
-            req, "Only an admin manages two-factor login."
+            req, "Sign in to manage two-factor login."
             if lang == "en" else
-            "فقط مدیر ورود دومرحله‌ای را مدیریت می‌کند.", 403)
+            "برای مدیریت ورود دومرحله‌ای وارد شوید.", 403)
     return identity, sub, None
+
+
+def _totp_done_redirect(req, identity, msg):
+    """Admins land back in Settings; viewer/operator have no
+    Settings read (round 80 matrix), so their card lives on
+    the dashboard and they return there."""
+    if identity.get("role") == "admin":
+        return redirect(
+            req, "/admin/settings?tab=general&msg=" + msg)
+    return redirect(req, "/admin/dashboard?msg=" + msg)
 
 
 def handle_totp_setup(app, req, conn):
@@ -17709,9 +17793,10 @@ def handle_totp_setup(app, req, conn):
     identity, sub, guard = _totp_actor_guard(app, req, conn)
     if guard is not None:
         return guard
-    if not _actor_password_ok(
-            app, conn, identity, sub,
-            req.form.get("current_password", "")):
+    # Password-only reauth (setup refuses when already on, so
+    # no downgrade rides this), but under the shared lockout:
+    # a stolen session cannot guess the password here either.
+    if not _reauth_ok(app, req, conn, own_totp=False):
         return _settings_error(
             req, "Current password is wrong." if en else
             "رمز فعلی اشتباه است.", 401)
@@ -17770,23 +17855,37 @@ def handle_totp_enable(app, req, conn):
     identity, sub, guard = _totp_actor_guard(app, req, conn)
     if guard is not None:
         return guard
-    if not _actor_password_ok(
-            app, conn, identity, sub,
-            req.form.get("current_password", "")):
-        return _settings_error(
-            req, "Current password is wrong." if en else
-            "رمز فعلی اشتباه است.", 401)
     if identity.get("primary"):
         pending_enc = get_setting(conn, "totp_pending_secret_enc", "")
     else:
         pending_enc = sub["totp_pending_secret_enc"] or ""
     secret = decrypt_secret(app, pending_enc) or ""
-    counter = verify_totp(secret, req.form.get("totp_code", ""),
-                          app.now())
-    if not secret or counter is None:
+    found = {}
+
+    def _pending_code_ok():
+        counter = verify_totp(
+            secret, req.form.get("totp_code", ""), app.now())
+        if counter is None:
+            return False
+        found["counter"] = counter
+        return True
+
+    # One budget for password + pending code: a wrong code
+    # spends a reauth attempt (unlimited 6-digit guessing with
+    # a stolen session + known password is closed), and the
+    # budget clears only when both pass. No pending enrolment
+    # is not a guess, so it adds no extra check.
+    if not _reauth_ok(app, req, conn, own_totp=False,
+                      extra_ok=_pending_code_ok if secret else None):
+        return _settings_error(
+            req, "Current password or two-factor code is wrong."
+            if en else
+            "رمز فعلی یا کد ورود دومرحله‌ای اشتباه است.", 401)
+    if not secret:
         return _settings_error(
             req, "Wrong two-factor code." if en else
             "کد ورود دومرحله‌ای اشتباه است.", 401)
+    counter = found["counter"]
     if identity.get("primary"):
         set_setting(conn, "totp_secret_enc", pending_enc)
         set_setting(conn, "totp_pending_secret_enc", "")
@@ -17803,7 +17902,7 @@ def handle_totp_enable(app, req, conn):
     # session minted before enrolment must not ride past it.
     _revoke_other_sessions(req, conn, identity)
     conn.commit()
-    return redirect(req, "/admin/settings?tab=general&msg=totp_enabled")
+    return _totp_done_redirect(req, identity, "totp_enabled")
 
 
 def handle_totp_disable(app, req, conn):
@@ -17812,19 +17911,11 @@ def handle_totp_disable(app, req, conn):
     identity, sub, guard = _totp_actor_guard(app, req, conn)
     if guard is not None:
         return guard
-    if not _actor_password_ok(
-            app, conn, identity, sub,
-            req.form.get("current_password", "")):
+    if not _reauth_ok(app, req, conn):
         return _settings_error(
-            req, "Current password is wrong." if en else
-            "رمز فعلی اشتباه است.", 401)
-    if _actor_totp_on(conn, identity, sub) and not _actor_totp_spend(
-            app, conn, identity, sub,
-            req.form.get("totp_code", "")):
-        conn.rollback()
-        return _settings_error(
-            req, "Wrong two-factor code." if en else
-            "کد ورود دومرحله‌ای اشتباه است.", 401)
+            req, "Current password or two-factor code is wrong."
+            if en else
+            "رمز فعلی یا کد ورود دومرحله‌ای اشتباه است.", 401)
     if identity.get("primary"):
         set_setting(conn, "totp_enabled", "0")
         set_setting(conn, "totp_secret_enc", "")
@@ -17837,7 +17928,7 @@ def handle_totp_disable(app, req, conn):
             "totp_last_counter=NULL WHERE id=?", (sub["id"],))
     _revoke_other_sessions(req, conn, identity)
     conn.commit()
-    return redirect(req, "/admin/settings?tab=general&msg=totp_disabled")
+    return _totp_done_redirect(req, identity, "totp_disabled")
 
 
 def handle_revoke_sessions(app, req, conn):
@@ -18267,7 +18358,18 @@ def handle_dashboard(app, req, conn):
                esc(fa_digits(upd.get("version") or "", lang)),
                esc(PANEL_VERSION),
                esc(fa_digits(PANEL_VERSION, lang))))
-    body = ((alert_html("ok", msg_text(req,msg)) if msg in MSG_FA else "") + warnings + update_banner
+    # Round 80: viewer/operator enrol their own 2FA here --
+    # Settings reads are admin-only for them, so the card
+    # must live on a page their role can open.
+    totp_card = ""
+    if getattr(req, "admin_role", "admin") in ("viewer", "operator"):
+        _frag = _totp_card_html(app, req, conn, lang, csrf)
+        if _frag:
+            totp_card = (
+                '<div class="card"><h2>%s</h2>%s</div>' % (
+                    "Two-factor login (TOTP)" if en else
+                    "ورود دومرحله‌ای (TOTP)", _frag))
+    body = ((alert_html("ok", msg_text(req,msg)) if msg in MSG_FA else "") + warnings + update_banner + totp_card
         + '<div class="page-head"><h1>%s</h1><a class="btn" href="/admin/nodes">+ %s</a></div>' % (t(lang,"dashboard"), t(lang,"nodes"))
         + stat_cards([("Gateways online" if en else "سرور نود آنلاین", "%d/%d" % (gateways_online,gateways_total)),
                       ("Active users" if en else "کاربر فعال", users_active),
@@ -20070,6 +20172,38 @@ def _ip_conflict_message(lang, ip):
             "IP %s قبلاً برای اشتراک دیگری روی همین سرور ثبت شده "
             "است؛ اول از آن اشتراک حذفش کنید یا IP دیگری "
             "بگذارید." % ip)
+
+
+def _begin_user_write(conn, user_id):
+    """Take the write lock and re-read one node user (round 80).
+
+    Extend/enable revive a dead holder: its stale registered
+    IPs may have been recycled to a live account meanwhile
+    (registered_ip_conflict only counts live holders), so the
+    conflict check and the revive must be one atomic step
+    under BEGIN IMMEDIATE, on the fresh row. Caller commits
+    or rolls back."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    else:
+        conn.execute(
+            "UPDATE node_users SET updated_at=updated_at "
+            "WHERE id=?", (user_id,))
+    return get_node_user(conn, user_id)
+
+
+def _revive_ip_conflict(conn, user, gateway_id, will_live):
+    """Conflicting own IP when a revive makes ``user`` live.
+
+    A revive that leaves the account dead (extend while
+    suspended, enable while expired) cannot conflict yet;
+    the later step that does make it live runs this check.
+    Caller holds the write lock (see _begin_user_write)."""
+    if not will_live:
+        return None
+    return registered_ip_conflict(
+        conn, gateway_id,
+        parse_registered_ips(user["registered_ip"]), user["id"])
 
 
 def assigned_users_of(conn, node_id):
@@ -23196,7 +23330,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.30"
+PANEL_VERSION = "1.2.31"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -26559,6 +26693,26 @@ def _sync_staged_panel(staging, install_dir, protect=(),
     # new owner; the syncing journal stays for safe recovery.
     _assert_update_fence()
     if journal_path:
+        # Round 80: journal the staged files' hashes too.
+        # Recovery used to declare a half-synced tree
+        # "superseded/successful" from the new PANEL_VERSION
+        # string in app.py alone (app.py lands early in the
+        # copy plan); the hash set is the proof the WHOLE
+        # staged tree actually landed before the journal may
+        # be settled without a rollback.
+        import hashlib
+        file_hashes = {}
+        for src, rel in plan:
+            _assert_update_fence()
+            _touch_update_lock()
+            digest = hashlib.sha256()
+            with open(src, "rb") as fh:
+                while True:
+                    chunk = fh.read(1024 * 256)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+            file_hashes[rel] = digest.hexdigest()
         _write_sync_journal(journal_path, {
             "state": "syncing", "backup_path": backup_path or "",
             "install_dir": os.path.abspath(install_dir),
@@ -26569,7 +26723,9 @@ def _sync_staged_panel(staging, install_dir, protect=(),
             "version": str((journal_final or {}).get(
                 "version") or ""),
             "deadline": int(time.time()) + 20 * 60,
-            "files": sorted(staged), "started_at": int(time.time())})
+            "files": sorted(staged),
+            "file_hashes": file_hashes,
+            "started_at": int(time.time())})
     for src, rel in plan:
         _assert_update_fence()
         _touch_update_lock()
@@ -26596,12 +26752,54 @@ def _sync_staged_panel(staging, install_dir, protect=(),
             except OSError:
                 pass
     _assert_update_fence()
-    for base, dirs, files in os.walk(install_dir, topdown=False):
+    # Round 80: the delete phase walks ONLY the managed
+    # allowlist (round 79 backup set): the install root and
+    # assets/. The old whole-tree topdown=False walk descended
+    # into every skip/host/data directory on the install tree
+    # and ran rmdir+fsync on every directory it found, even
+    # though only root .py files, the three shipped root files
+    # and assets/** can ever be deleted -- on the live host
+    # that wedged the sync phase for ~10 minutes behind junk
+    # the updater was never going to touch. fsync now runs
+    # only on a directory where a deletion/rmdir actually
+    # happened, and the fence is asserted in every directory
+    # and again before each rmdir, so a taken-over holder
+    # stops inside the delete phase instead of only at the
+    # next file it happens to delete.
+    delete_dirs = []
+    try:
+        root_files = [name for name in os.listdir(install_dir)
+                      if not os.path.isdir(os.path.join(
+                          install_dir, name))
+                      or os.path.islink(os.path.join(
+                          install_dir, name))]
+    except OSError:
+        root_files = []
+    delete_dirs.append((install_dir, ".", root_files))
+    assets_dir = os.path.join(install_dir, "assets")
+    if os.path.isdir(assets_dir) and \
+            not os.path.islink(assets_dir) and \
+            not _is_protected_rel("assets", protected):
+        asset_dirs = []
+        for base, dirs, files in os.walk(assets_dir):
+            rel_base = os.path.relpath(base, install_dir)
+            dirs[:] = [
+                d for d in dirs
+                if d not in _UPDATE_SKIP_DIRS
+                and not os.path.islink(os.path.join(base, d))
+                and not _is_protected_rel(
+                    os.path.join(rel_base, d), protected)]
+            asset_dirs.append((base, rel_base, list(files)))
+        # Deepest first, so emptied subdirectories rmdir
+        # before their parents are considered.
+        asset_dirs.sort(
+            key=lambda item: item[1].count(os.sep),
+            reverse=True)
+        delete_dirs.extend(asset_dirs)
+    for base, rel_base, files in delete_dirs:
+        _assert_update_fence()
         _touch_update_lock()
-        rel_base = os.path.relpath(base, install_dir)
-        top = "" if rel_base == "." else rel_base.split(os.sep)[0]
-        if top in _UPDATE_SKIP_DIRS:
-            continue
+        changed = False
         for name in files:
             rel = name if rel_base == "." else os.path.join(
                 rel_base, name)
@@ -26610,33 +26808,36 @@ def _sync_staged_panel(staging, install_dir, protect=(),
             if name == ".rmd-sync-journal.json" or \
                     ".rmd-tmp-" in name:
                 continue
-            # Only managed release files are deleted: root modules,
-            # assets and the shipped docs. Host files (.htaccess,
-            # venv, uploads) are never the updater's to remove.
-            deletable = (
-                (os.path.dirname(rel) == "" and
-                 rel.endswith(".py"))
-                or rel.startswith("assets" + os.sep)
-                or rel in ("requirements.txt", "README.fa.md",
-                           "BOT-README.fa.md"))
-            if not deletable:
+            # Only managed release files are deleted (the
+            # round-79 allowlist): root modules, the shipped
+            # root docs/requirements and assets/**. Host
+            # files (.htaccess, venv, uploads, logs) are
+            # never the updater's to remove.
+            if not _is_update_managed_rel(rel):
                 continue
             _assert_update_fence()
             try:
                 os.remove(os.path.join(base, name))
+                changed = True
             except OSError:
                 pass
+        removed_dir = False
         if rel_base != "." and not _is_protected_rel(
                 rel_base, protected):
+            _assert_update_fence()
             try:
                 os.rmdir(base)
-                _fsync_directory(os.path.dirname(
-                    os.path.abspath(base)))
+                removed_dir = True
             except OSError:
                 pass
-        # Deletions in this directory are durable only once
-        # the directory itself is fsynced.
-        _fsync_directory(base)
+        # Deletions are durable only once the directory
+        # holding them is fsynced -- but only pay that fsync
+        # where something actually changed (round 80).
+        if removed_dir:
+            _fsync_directory(os.path.dirname(
+                os.path.abspath(base)))
+        elif changed:
+            _fsync_directory(base)
     _assert_update_fence()
     if journal_path:
         if journal_final:
@@ -26683,6 +26884,130 @@ def _journal_matches_install(journal, install_dir):
     recorded = str(journal.get("install_dir") or "")
     return bool(recorded) and os.path.abspath(recorded) == \
         os.path.abspath(install_dir)
+
+
+def _journal_started_deadline(app, journal):
+    """(started_at, deadline) for a journal, hardened like
+    recovery/takeover always were: a missing start falls back
+    to the journal file's mtime and a corrupt/zero/far-future
+    deadline caps at started+20m, so no journal shape reads
+    as fresh (or wedged) forever."""
+    try:
+        started = int(journal.get("started_at") or 0)
+    except (TypeError, ValueError):
+        started = 0
+    try:
+        deadline = int(journal.get("deadline") or 0)
+    except (TypeError, ValueError):
+        deadline = 0
+    if not started:
+        try:
+            started = int(os.path.getmtime(
+                _update_journal_path(app)))
+        except OSError:
+            started = 0
+    if started:
+        deadline = min(deadline, started + 20 * 60) \
+            if deadline else started + 20 * 60
+    return started, deadline
+
+
+def _syncing_journal_fresh(app, journal):
+    """True while a syncing journal is inside the mutation
+    window (round 80): younger than the 600s takeover
+    threshold and before its deadline. A holder in this
+    window is mid-mutation; neither lock takeover nor a
+    second single-flight run may preempt it merely because
+    its progress heartbeat crossed the 120s stale window
+    (a slow-host sync touches files, not the heartbeat,
+    while one big fsync/delete batch runs)."""
+    # Unknown states recover as syncing, so they guard as
+    # syncing too; only pending_health (sync finished) is
+    # outside the mutation window.
+    if not journal or str(journal.get("state") or "") \
+            == "pending_health":
+        return False
+    stale = _update_cfg_seconds(
+        app, "update_lock_stale_seconds", 120, 5, 3600)
+    started, deadline = _journal_started_deadline(app, journal)
+    if not started:
+        return False
+    now = app.now()
+    if deadline and now > deadline:
+        return False
+    return now - started <= max(600, stale * 3)
+
+
+def _journal_tree_complete(journal, install_dir):
+    """Proof the whole journaled tree landed (round 80):
+    every file the sync plan carried exists in install_dir
+    and, when the journal carries hashes (round 80+), its
+    content matches. A legacy journal without hashes proves
+    existence only. No file list at all proves nothing."""
+    files = journal.get("files")
+    if not isinstance(files, list) or not files:
+        return False
+    hashes = journal.get("file_hashes")
+    if not isinstance(hashes, dict):
+        hashes = {}
+    import hashlib
+    for rel in files:
+        rel = str(rel or "")
+        if not rel or os.path.isabs(rel) or \
+                ".." in rel.split(os.sep):
+            return False
+        path = os.path.join(install_dir, rel)
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        expected = hashes.get(rel)
+        if expected:
+            digest = hashlib.sha256()
+            try:
+                with open(path, "rb") as fh:
+                    while True:
+                        chunk = fh.read(1024 * 256)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+            except OSError:
+                return False
+            if digest.hexdigest() != str(expected):
+                return False
+    return True
+
+
+def _core_modules_compile(install_dir):
+    """Every core module present in install_dir and compiling
+    (the completeness bar for a tree NEWER than the journal
+    target, whose files legitimately differ from the
+    journal's hash set)."""
+    for name in _UPDATE_CORE_MODULES:
+        path = os.path.join(install_dir, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        try:
+            with open(path, encoding="utf-8") as fh:
+                compile(fh.read(), name, "exec")
+        except Exception:
+            return False
+    return True
+
+
+def _takeover_from_live_holder():
+    """True when THIS thread's update lock was taken over
+    from a holder that may still be alive (round 80): its
+    pid is recorded at takeover and still running, or it was
+    a legacy holder with no sidecar pid to prove dead.
+    Recovery must never settle a syncing journal as
+    superseded/successful in that window -- the fenced
+    holder may still be between mutation boundaries."""
+    lock = _UPDATE_LOCK_FENCE.get()
+    if lock is None or not getattr(lock, "took_over", False):
+        return False
+    prev_pid = getattr(lock, "prev_owner_pid", None)
+    if prev_pid is None:
+        return True
+    return _pid_alive(prev_pid)
 
 
 def _rollback_from_journal(app, conn, journal, install_dir,
@@ -26871,7 +27196,10 @@ def _recover_update_journal_locked(app, install_dir, conn=None,
 
     - corrupt journal: preserved as .corrupt-<ts>, explicit
       error (never silently ignored/deleted).
-    - syncing (died mid-sync): roll back from the backup.
+    - syncing (died mid-sync): roll back from the backup,
+      unless the on-disk tree provably completed the target
+      (round 80 hash/existence proof, never during takeover
+      from a live holder).
     - pending_health + running version == target: this boot
       imported and migrated the new code, so health is proven;
       journal cleared, applied version recorded.
@@ -27008,9 +27336,23 @@ def _recover_update_journal_locked(app, install_dir, conn=None,
                 "نمی‌شود و اگر اثبات نشود خودکار به نسخه "
                 "قبلی برمی‌گردد." % (target or "?"))
     # syncing (or unknown state): died mid-sync -> roll back,
-    # unless the tree on disk already IS the target (manual
-    # Extract after the wedge): rolling that back undoes a
-    # healthy manual update (round 47).
+    # unless the tree on disk provably IS the finished target
+    # (manual Extract after the wedge): rolling that back
+    # undoes a healthy manual update (round 47). Round 80:
+    # the new PANEL_VERSION string in app.py alone proved
+    # nothing -- app.py lands early in the copy plan, so a
+    # half-synced tree wore the target version while later
+    # modules/assets were still old or missing, and recovery
+    # declared it successful and cleared the journal.
+    # Supersede now needs completeness proof: every journal
+    # file present with matching hash (existence for legacy
+    # journals), or -- for a tree newer than the target,
+    # whose files legitimately differ from the journal set --
+    # every core module present and compiling. And never
+    # while this lock was just taken over from a holder that
+    # may still be alive between mutation boundaries: defer
+    # (journal kept) to the next recovery pass, when the
+    # fenced holder has stopped and the lock is free.
     _target = str(journal.get("version") or "")
     if _target:
         try:
@@ -27019,9 +27361,24 @@ def _recover_update_journal_locked(app, install_dir, conn=None,
             _disk = ""
         if _disk and _version_tuple(_disk) >= \
                 _version_tuple(_target):
-            return _supersede_pending_health_locked(
-                app, conn, journal, _target,
-                running_version=_disk)
+            if _version_tuple(_disk) > \
+                    _version_tuple(_target):
+                _complete = _core_modules_compile(install_dir)
+            else:
+                _complete = _journal_tree_complete(
+                    journal, install_dir)
+            if _complete:
+                if _takeover_from_live_holder():
+                    return (
+                        "آپدیت نسخه %s روی دیسک کامل دیده "
+                        "می‌شود ولی عملیات قبلی هنوز ممکن "
+                        "است زنده باشد؛ journal نگه داشته "
+                        "شد و بررسی نهایی به تلاش بعدی "
+                        "موکول شد تا چیزی نیمه‌کاره موفق "
+                        "اعلام نشود." % _target)
+                return _supersede_pending_health_locked(
+                    app, conn, journal, _target,
+                    running_version=_disk)
     return _rollback_from_journal(app, conn, journal, install_dir)
 
 
@@ -27162,6 +27519,15 @@ def _update_run_touch(phase=None, version=None):
     """Record progress on this thread's single-flight run."""
     run = _UPDATE_RUN_CTX.get()
     if run is None:
+        return
+    # Round 80: a fenced holder (lease taken over) must not
+    # keep its run record's progress fresh -- the zombie
+    # heartbeat made the taken-over run look live, blocked
+    # the new owner's claim/banner logic and could resurrect
+    # the record after cleanup. No lock fence at all is the
+    # prepare/download phase, whose heartbeat is legitimate.
+    _fence = _UPDATE_LOCK_FENCE.get()
+    if _fence is not None and not _fence.owned():
         return
     run["progress_mono"] = time.monotonic()
     run["progress_wall"] = int(time.time())
@@ -27340,8 +27706,14 @@ def _write_update_run_record_locked(run, force=False):
                 existing = json.load(fh)
         except (OSError, ValueError):
             existing = None
-        if isinstance(existing, dict) and \
-                existing.get("token") not in (None, run["token"]):
+        # Round 80: only the claim (force=True) creates the
+        # record. A heartbeat write whose record is GONE
+        # (finished run, takeover cleanup) or carries another
+        # token must not resurrect a zombie run with the old
+        # token -- the resurrected record bannered/blocked as
+        # a live run long after its thread had finished.
+        if not isinstance(existing, dict) or \
+                existing.get("token") != run["token"]:
             return
     payload = {
         "token": run["token"], "action": run.get("action"),
@@ -27400,8 +27772,12 @@ def _touch_update_lock():
     # Round 48: progress also feeds the single-flight run
     # record, so prepare/download (no lock held) is visible
     # and its wedge is takeover-able like a locked phase.
-    _update_run_touch()
+    # Round 80: but only with a healthy fence -- a taken-over
+    # holder touching progress resurrects its zombie run.
     lock = _UPDATE_LOCK_FENCE.get()
+    if lock is not None and not lock.owned():
+        return
+    _update_run_touch()
     if lock is not None:
         lock.touch()
 
@@ -27473,6 +27849,11 @@ class _update_lock:
         self._fence_prev = None
         self._entered = False
         self.took_over = False
+        # Round 80: pid of the holder this lock was taken
+        # over from (None = legacy holder, no sidecar pid to
+        # prove dead); recovery reads it before settling a
+        # syncing journal as superseded.
+        self.prev_owner_pid = None
         # Round 48: what this holder is doing, for the busy
         # message / update page (owner sidecar fields).
         self.action = ""
@@ -27578,8 +27959,26 @@ class _update_lock:
             # No progress for the stale window (or a progress
             # stamp impossibly far in the future after a clock
             # correction): the holder is wedged, not working.
-            return bool(progress) and \
-                abs(now_wall - progress) > stale
+            if not progress or \
+                    abs(now_wall - progress) <= stale:
+                return False
+            # Round 80: a healthy sidecar used to bypass the
+            # journal entirely -- progress stale past 120s
+            # alone allowed takeover mid-sync, while the
+            # 600s mutation threshold only guarded legacy
+            # holders with no sidecar. A live holder inside a
+            # fresh syncing journal is mutating the tree (one
+            # slow fsync/delete batch can silence the
+            # heartbeat); takeover of the mutation phase waits
+            # for the journal threshold/deadline. A dead pid
+            # proves the holder is gone whatever the journal
+            # age, so the stale-progress rule stands for it.
+            journal = self._journal_peek()
+            if journal and _syncing_journal_fresh(
+                    self.app, journal) and \
+                    _pid_alive(owner.get("pid")):
+                return False
+            return True
         # Legacy holder (old code, first hop): no live sidecar.
         # The journal is the only honest evidence of its phase.
         journal = self._journal_peek()
@@ -27732,6 +28131,14 @@ class _update_lock:
             if not self._takeover_allowed():
                 raise _UpdateBusy(
                     _update_operation_info(self.app))
+            _prev_owner = self._read_json(self.owner_path)
+            if _prev_owner and \
+                    _prev_owner.get("state") == "held":
+                try:
+                    self.prev_owner_pid = int(
+                        _prev_owner.get("pid") or 0) or None
+                except (TypeError, ValueError):
+                    self.prev_owner_pid = None
             # Provably stale: rename the wedged holder's lock
             # file aside (its fd keeps the old inode; fencing
             # stops it at its next mutation boundary) and flock
@@ -27953,17 +28360,33 @@ def _update_operation_info(app):
     telling the admin a bare "try again later"."""
     info = {}
     journal = _peek_update_journal(app)
+    # Round 80: the journal is the mutation truth. A syncing
+    # (or pending-health) journal outranks the lock sidecar
+    # and any run record: a second prepare run claiming
+    # beside a live sync used to overwrite phase/source here,
+    # so the page bannered "prepare" (or nothing) while the
+    # tree was mid-sync. Lock/run may still freshen the
+    # progress stamp below, never the phase or source.
+    # A journal recorded for another install_dir is not this
+    # panel's operation (same rule as the pending-health
+    # banner); it must not banner or outrank a live run here.
+    if journal and str(journal.get("install_dir") or "") and \
+            not _journal_matches_install(
+                journal,
+                os.path.dirname(os.path.abspath(__file__))):
+        journal = None
+    journal_priority = bool(journal)
     if journal:
         state = str(journal.get("state") or "")
+        _j_started, _j_deadline = \
+            _journal_started_deadline(app, journal)
         info.update({
             "action": "update",
             "phase": "health" if state == "pending_health"
                      else "sync",
             "version": str(journal.get("version") or ""),
-            "started_wall": int(journal.get("started_at")
-                                or 0),
-            "progress_wall": int(journal.get("started_at")
-                                 or 0),
+            "started_wall": _j_started,
+            "progress_wall": _j_started,
             "journal_state": state,
             "source": "journal",
         })
@@ -27974,29 +28397,44 @@ def _update_operation_info(app):
             not _update_target_superseded(
                 owner.get("version"), owner.get("phase")) and \
             _update_lock_holder_live(app):
-        info.update({
-            "action": str(owner.get("action") or
-                          info.get("action") or "update"),
-            "phase": str(owner.get("phase") or
-                         info.get("phase") or ""),
-            "version": str(owner.get("version") or
-                           info.get("version") or ""),
-            # Round 54: journal/run start wins; the lock
-            # sidecar resets at every short recovery pass
-            # and made the banner timer restart per refresh.
-            "started_wall": int(info.get("started_wall")
-                                or owner.get("started_at")
-                                or 0),
-            "progress_wall": int(owner.get("progress_at")
-                                 or info.get("progress_wall")
-                                 or 0),
-            "source": "lock",
-        })
+        if journal_priority:
+            # Only the holder's progress stamp is news; the
+            # journal keeps phase/version/source (round 80).
+            try:
+                _owner_progress = int(
+                    owner.get("progress_at") or 0)
+            except (TypeError, ValueError):
+                _owner_progress = 0
+            if _owner_progress:
+                info["progress_wall"] = _owner_progress
+            if owner.get("action"):
+                info["action"] = str(owner["action"])
+        else:
+            info.update({
+                "action": str(owner.get("action") or
+                              info.get("action") or "update"),
+                "phase": str(owner.get("phase") or
+                             info.get("phase") or ""),
+                "version": str(owner.get("version") or
+                               info.get("version") or ""),
+                # Round 54: journal/run start wins; the lock
+                # sidecar resets at every short recovery pass
+                # and made the banner timer restart per refresh.
+                "started_wall": int(info.get("started_wall")
+                                    or owner.get("started_at")
+                                    or 0),
+                "progress_wall": int(owner.get("progress_at")
+                                     or info.get(
+                                         "progress_wall")
+                                     or 0),
+                "source": "lock",
+            })
     run = getattr(app, "_panel_update_run", None)
     # Round 61: a wedged in-memory run (taken over and finished
     # by another worker) must not resurrect the lock banner on
     # whichever worker the page happens to land on.
-    if isinstance(run, dict) and run and \
+    if not journal_priority and \
+            isinstance(run, dict) and run and \
             not _update_target_superseded(
                 run.get("version"), run.get("phase")) and \
             _update_run_provably_live(
@@ -28023,7 +28461,7 @@ def _update_operation_info(app):
                                  or 0),
             "source": "run",
         })
-    if info.get("source") != "run":
+    if not journal_priority and info.get("source") != "run":
         # Round 51: another worker's run, from its lease
         # file. This outranks the lock sidecar, whose
         # started_at resets at every short recovery/apply
@@ -29023,14 +29461,33 @@ def _service_pending_update_health(app, conn):
         return
     app._pending_health_serviced_at = now_mono
     try:
-        journal = _pending_health_journal(app)
+        journal = _peek_update_journal(app)
         if not journal:
             return
         install_dir = os.path.dirname(os.path.abspath(__file__))
         if not _journal_matches_install(journal, install_dir):
             return
+        if str(journal.get("state") or "") != "pending_health":
+            # Round 80: a syncing journal was invisible here
+            # (_pending_health_journal filtered it out), so a
+            # holder that died mid-sync left the journal --
+            # and the half-synced tree -- unsettled until an
+            # apply/boot/periodic pass happened to recover
+            # it. Service it from the request path once it is
+            # past the mutation window AND the lock is free
+            # or provably stale: a fresh sync, or a live
+            # holder still making progress, is never touched.
+            if _syncing_journal_fresh(app, journal):
+                return
+            if _update_lock_holder_live(app) and \
+                    not _update_lock_stale(app):
+                return
+            _recover_update_journal(app, install_dir, conn=conn,
+                                    startup=True)
+            return
         target = str(journal.get("version") or "")
-        deadline = int(journal.get("deadline") or 0)
+        _started, deadline = _journal_started_deadline(
+            app, journal)
         if target and _version_tuple(PANEL_VERSION) > \
                 _version_tuple(target):
             # Round 46: superseded journal -- settle it now
@@ -29603,17 +30060,18 @@ def _apply_panel_update_locked(app, conn, opener=None,
     # migrates; only then is the applied version recorded.
     # Past the deadline without that boot, recovery rolls
     # back automatically and blacklists the version.
-    set_setting(conn, "panel_update_latest", "")
-    set_setting(conn, "panel_update_checked_at", 0)
-    set_setting(conn, "panel_update_last_attempt_at", 0)
-    set_setting(conn, "panel_update_check_failed", "0")
-    set_setting(conn, "panel_update_check_error", "")
-    set_setting(conn, "panel_update_check_error_at", 0)
-    set_setting(
-        conn, "panel_update_check_failed_version", "")
-    conn.commit()
-    # Keep only the newest (validated) backup.
-    _prune_update_backups(app, keep_path=backup_path)
+    # Round 80: health first, bookkeeping after. Settings +
+    # backup prune used to run before the restart triggers
+    # and watcher, so a wedged prune (slow disk validating
+    # old backups) held the lock with the new tree already
+    # synced and pending_health journaled -- and a prune
+    # failure/fence then reported the healthy, installed
+    # update as failed. Kick restart+watcher immediately;
+    # settings/prune afterwards, best-effort: their failure
+    # is logged, never the update's verdict (the journal
+    # confirmation rewrites the settings anyway).
+    _update_phase("health", action="update",
+                  version=status.get("version"))
     _touch_restart(app, install_dir)
     # Round 34: keep touching + probing in the background
     # until the new worker proves itself; the customer never
@@ -29621,6 +30079,26 @@ def _apply_panel_update_locked(app, conn, opener=None,
     _kick_restart_watcher(
         app, install_dir, target_version=status["version"],
         deadline=app.now() + 15 * 60)
+    try:
+        set_setting(conn, "panel_update_latest", "")
+        set_setting(conn, "panel_update_checked_at", 0)
+        set_setting(conn, "panel_update_last_attempt_at", 0)
+        set_setting(conn, "panel_update_check_failed", "0")
+        set_setting(conn, "panel_update_check_error", "")
+        set_setting(conn, "panel_update_check_error_at", 0)
+        set_setting(
+            conn, "panel_update_check_failed_version", "")
+        conn.commit()
+        # Keep only the newest (validated) backup.
+        _prune_update_backups(app, keep_path=backup_path)
+    except Exception:
+        logger.exception(
+            "post-sync update bookkeeping failed; the "
+            "pending-health journal still governs the result")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
     return True, ("⏳ نسخه %s نصب شد و Restart و بررسی سلامت "
                   "آن به‌صورت خودکار در حال انجام است؛ نیازی "
                   "به Restart دستی در cPanel نیست. موفقیت "
@@ -29746,6 +30224,20 @@ def _claim_update_run(app, action):
         lock = app._panel_update_kick_lock = threading.Lock()
         app._panel_update_running = False
     with lock:
+        # Round 80: a fresh syncing journal with a live lock
+        # holder is a mutation in progress, whatever the run
+        # record's heartbeat says. The old claim only read
+        # the run record, so 121s of heartbeat silence during
+        # a slow sync let a second prepare run claim beside
+        # the live holder -- two runs, phases/timers flipping,
+        # and the second run's recovery racing the sync.
+        _journal = _peek_update_journal(app)
+        if _journal and _syncing_journal_fresh(
+                app, _journal) and \
+                _update_lock_holder_live(app):
+            if action == "update":
+                return {"joined": True, "action": action}, ""
+            return None, _update_busy_message(app)
         if getattr(app, "_panel_update_running", False):
             stale = _update_cfg_seconds(
                 app, "update_lock_stale_seconds", 120, 5, 3600)
@@ -30351,7 +30843,14 @@ def handle_panel_update(app, req, conn):
     _busy_in_message = bool(message) and (
         "در حال انجام" in message
         or "in progress" in message)
+    # Round 80: source="journal" banners too -- a syncing
+    # journal (and a pending-health one the dedicated banner
+    # above filtered out) used to render no operation banner
+    # at all, so the page looked idle mid-sync.
     if not _busy_in_message and not pending_html and ((
+            _op_info.get("source") == "journal" and
+            _op_info.get("journal_state") in (
+                "syncing", "pending_health", "")) or (
             _op_info.get("source") == "run" and not (
             _op_info.get("phase") == "recovery" and
             not _op_info.get("journal_state"))) or (
@@ -30380,10 +30879,15 @@ def handle_panel_update(app, req, conn):
         # Round 78: while a check runs the page refreshes
         # itself every 5s (live_refresh_html defers over
         # modals/forms); the admin no longer has to guess
-        # when to reload or re-click check.
+        # when to reload or re-click check. Round 80: the
+        # same while an update operation is active (sync /
+        # health / run / busy message) -- it used to refresh
+        # only during check, so a syncing update looked
+        # frozen until a manual reload.
         (live_refresh_html(5, lang, target="/admin/update")
          if status.get("check_in_progress")
-         or _check_refresh else "")
+         or _check_refresh or operation_html
+         or pending_html or _busy_in_message else "")
         + '<div class="page-head"><h1>⬆ %s</h1></div>'
         % ("Master panel update" if en else "آپدیت پنل مستر")
         + (alert_html("ok" if message_ok else "err", message)
@@ -31738,6 +32242,22 @@ def handle_node_user_action(app, req, conn, user_id, action):
         return redirect(req, "/admin/users?msg=user_saved&created=%s"
                         % user_id)
     if action == "extend":
+        user = _begin_user_write(conn, user_id)
+        if user is None:
+            conn.rollback()
+            return _nodes_error(
+                req, "Assigned user not found." if en else
+                "کاربر اختصاص‌یافته پیدا نشد.", status=404)
+        # Round 80: reviving an expired account whose IP was
+        # recycled meanwhile must not silently share/steal it
+        # back -- refuse clearly, nothing changes.
+        conflict = _revive_ip_conflict(
+            conn, user, gateway_id, bool(user["enabled"]))
+        if conflict:
+            conn.rollback()
+            return _nodes_error(
+                req, _ip_conflict_message(lang, conflict),
+                status=409)
         settle_reseller_billing(conn, user["reseller_id"], now)
         # An unlimited user (no expiry) stays unlimited.
         new_expiry = None
@@ -31761,6 +32281,22 @@ def handle_node_user_action(app, req, conn, user_id, action):
         kick_webhook_delivery(app)
         return redirect(req, "/admin/users?msg=user_saved")
     if action in ("enable", "disable"):
+        if action == "enable":
+            user = _begin_user_write(conn, user_id)
+            if user is None:
+                conn.rollback()
+                return _nodes_error(
+                    req, "Assigned user not found." if en else
+                    "کاربر اختصاص‌یافته پیدا نشد.", status=404)
+            conflict = _revive_ip_conflict(
+                conn, user, gateway_id,
+                not (user["expires_at"]
+                     and int(user["expires_at"]) <= now))
+            if conflict:
+                conn.rollback()
+                return _nodes_error(
+                    req, _ip_conflict_message(lang, conflict),
+                    status=409)
         settle_reseller_billing(conn, user["reseller_id"], now)
         conn.execute("UPDATE node_users SET enabled=?,updated_at=? "
                      "WHERE id=?",
@@ -32627,17 +33163,30 @@ def _valid_wallet_amount(amount_toman):
 
 def credit_reseller_wallet(conn, reseller_id, amount_toman,
                            kind="charge", order_id="", now=None,
-                           detail=""):
+                           detail="", amount_micro=None):
     """Credit a panel wallet. With an order_id the credit is
     idempotent (duplicate payment callbacks never double-charge).
-    Caller commits. Returns (wallet, credited_bool)."""
+    Caller commits. Returns (wallet, credited_bool).
+
+    ``amount_micro`` (round 80) credits an exact micro-Toman
+    amount instead of whole Toman, so a balance_toman target
+    can be hit exactly when usage billing left a fractional
+    balance."""
     now = int(now if now is not None else time.time())
-    if amount_toman == 0 and isinstance(amount_toman, int) \
-            and not isinstance(amount_toman, bool):
-        return get_reseller_wallet(conn, reseller_id), False
-    if not _valid_wallet_amount(amount_toman):
-        raise ValueError("amount_toman is out of range")
-    amount = amount_toman * MICRO
+    if amount_micro is not None:
+        if not isinstance(amount_micro, int) or \
+                isinstance(amount_micro, bool) or \
+                not 0 < amount_micro <= \
+                MAX_WALLET_AMOUNT_TOMAN * MICRO:
+            raise ValueError("amount_micro is out of range")
+        amount = amount_micro
+    else:
+        if amount_toman == 0 and isinstance(amount_toman, int) \
+                and not isinstance(amount_toman, bool):
+            return get_reseller_wallet(conn, reseller_id), False
+        if not _valid_wallet_amount(amount_toman):
+            raise ValueError("amount_toman is out of range")
+        amount = amount_toman * MICRO
     _wallet_write_lock(conn)
     wallet = ensure_reseller_wallet(conn, reseller_id, now=now)
     if wallet is not None and wallet["billing_mode"] == "manual":
@@ -32697,7 +33246,9 @@ def credit_reseller_wallet(conn, reseller_id, amount_toman,
     wallet = get_reseller_wallet(conn, reseller_id)
     emit_webhook_event(conn, "wallet.charged", {
         "reseller_id": reseller_id,
-        "amount_toman": int(amount_toman or 0),
+        "amount_toman": (amount // MICRO
+                         if amount % MICRO == 0
+                         else amount / MICRO),
         "balance_micro": int(wallet["balance_micro"] or 0),
         "balance_toman": int(wallet["balance_micro"] or 0) / MICRO,
         "kind": kind, "order_id": order_id or None}, now=now)
@@ -32706,17 +33257,27 @@ def credit_reseller_wallet(conn, reseller_id, amount_toman,
 
 def debit_reseller_wallet(conn, reseller_id, amount_toman,
                           kind="manual", order_id="", now=None,
-                          detail=""):
+                          detail="", amount_micro=None):
     """Debit a panel wallet; never goes negative. Idempotent
     with an order_id. Caller commits. Returns (wallet, debited).
-    Raises ValueError when the balance is insufficient."""
+    Raises ValueError when the balance is insufficient.
+    ``amount_micro`` debits an exact micro-Toman amount
+    (round 80, see credit_reseller_wallet)."""
     now = int(now if now is not None else time.time())
-    if amount_toman == 0 and isinstance(amount_toman, int) \
-            and not isinstance(amount_toman, bool):
-        return get_reseller_wallet(conn, reseller_id), False
-    if not _valid_wallet_amount(amount_toman):
-        raise ValueError("amount_toman is out of range")
-    amount = amount_toman * MICRO
+    if amount_micro is not None:
+        if not isinstance(amount_micro, int) or \
+                isinstance(amount_micro, bool) or \
+                not 0 < amount_micro <= \
+                MAX_WALLET_AMOUNT_TOMAN * MICRO:
+            raise ValueError("amount_micro is out of range")
+        amount = amount_micro
+    else:
+        if amount_toman == 0 and isinstance(amount_toman, int) \
+                and not isinstance(amount_toman, bool):
+            return get_reseller_wallet(conn, reseller_id), False
+        if not _valid_wallet_amount(amount_toman):
+            raise ValueError("amount_toman is out of range")
+        amount = amount_toman * MICRO
     _wallet_write_lock(conn)
     wallet = bill_reseller_wallet(conn, reseller_id, now)
     if wallet is not None and wallet["billing_mode"] == "manual":
@@ -36401,8 +36962,17 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
         return redirect(req, "/reseller/users?msg=user_saved&created=%s"
                         % user_id)
     if action == "extend":
+        # Round 80: write lock + fresh row first, so the
+        # revive conflict check below is atomic with the
+        # extend (see _begin_user_write).
+        user = _begin_user_write(conn, user_id)
+        if user is None or user["reseller_id"] != reseller["id"]:
+            conn.rollback()
+            return _reseller_user_error(
+                req, reseller, "User not found.", status=404)
         if (normalize_plan(user["plan"]) or "gaming") not in \
                 reseller_allowed_plans(reseller):
+            conn.rollback()
             return _reseller_user_error(
                 req, reseller,
                 "This plan is no longer allowed; renewal with it "
@@ -36423,6 +36993,7 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
         if _ends:
             _term_end = min(_ends)
             if _term_end <= now:
+                conn.rollback()
                 return _reseller_user_error(
                     req, reseller,
                     "Panel term has ended; renew the panel first."
@@ -36430,6 +37001,15 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
                     "مدت پنل تمام شده است؛ اول پنل را تمدید کنید.")
             new_expiry = _term_end if new_expiry is None else \
                 min(new_expiry, _term_end)
+        conflict = _revive_ip_conflict(
+            conn, user, gateway_id, bool(user["enabled"]))
+        if conflict:
+            conn.rollback()
+            return _reseller_user_error(
+                req, reseller,
+                _ip_conflict_message(
+                    getattr(req, "lang", "en"), conflict),
+                status=409)
         settle_reseller_billing(conn, reseller["id"], now)
         # Extend must not lift an operator suspension.
         conn.execute("UPDATE node_users SET expires_at=?,"
@@ -36445,6 +37025,24 @@ def handle_reseller_user_action(app, req, conn, reseller, user_id,
         kick_webhook_delivery(app)
         return redirect(req, "/reseller/users?msg=user_saved")
     if action in ("enable", "disable"):
+        if action == "enable":
+            user = _begin_user_write(conn, user_id)
+            if user is None or \
+                    user["reseller_id"] != reseller["id"]:
+                conn.rollback()
+                return _reseller_user_error(
+                    req, reseller, "User not found.", status=404)
+            conflict = _revive_ip_conflict(
+                conn, user, gateway_id,
+                not (user["expires_at"]
+                     and int(user["expires_at"]) <= now))
+            if conflict:
+                conn.rollback()
+                return _reseller_user_error(
+                    req, reseller,
+                    _ip_conflict_message(
+                        getattr(req, "lang", "en"), conflict),
+                    status=409)
         settle_reseller_billing(conn, reseller["id"], now)
         conn.execute("UPDATE node_users SET enabled=?,updated_at=? "
                      "WHERE id=? AND reseller_id=?",
@@ -40435,6 +41033,16 @@ def handle_subscription(app, req, conn, token, host_reseller=None):
     if host_reseller is not None and (
             reseller is None or reseller["id"] != host_reseller["id"]):
         # A custom domain only ever serves its own reseller's users.
+        return _sub_error_response(req, 404)
+    # Round 80: the shared reseller domain serves reseller
+    # customers only. A master customer's token there must
+    # not render the master brand -- same neutral 404 as a
+    # dedicated reseller domain gives a foreign token.
+    _shared = getattr(req, "reseller_domain", "") or \
+        reseller_domain(app, conn)
+    if host_reseller is None and _shared and \
+            getattr(req, "host", "") == _shared and \
+            reseller is None:
         return _sub_error_response(req, 404)
     return subscription_page(req, conn, user, reseller,
                              now=app.now(), sub_token=token)
@@ -46202,7 +46810,7 @@ def handle_api_node_heartbeat(app, req, conn):
         gateway_users = conn.execute(
             "SELECT u.id,u.username,u.max_clients,"
             "u.registered_ip,u.last_client_count,u.usage_bytes,"
-            "u.node_id "
+            "u.node_id,u.enabled,u.expires_at "
             "FROM node_users u JOIN nodes n "
             "ON n.id=u.node_id WHERE n.gateway_id=?",
             (gateway["id"],)).fetchall()
@@ -46210,9 +46818,19 @@ def handle_api_node_heartbeat(app, req, conn):
         # gateway scope -- gateway_users already spans every
         # logical node of this gateway): a heartbeat must never
         # move another account's IP anywhere on this gateway
-        # onto this account.
+        # onto this account. Round 80: only a LIVE holder owns
+        # an IP here -- the same definition
+        # registered_ip_conflict uses (enabled and unexpired).
+        # A dead holder's stale registered_ip used to win the
+        # heartbeat map, so a fresh bind on the recycled IP
+        # was silently taken back by the next heartbeat.
+        def _live_holder(_row):
+            return bool(_row[7]) and not (
+                _row[8] and int(_row[8]) <= now)
         ip_owners = {}
         for _row in gateway_users:
+            if not _live_holder(_row):
+                continue
             for _ip in parse_registered_ips(_row[3]):
                 ip_owners.setdefault(_ip, _row[0])
         by_id = {row[0]: row for row in gateway_users}
@@ -46268,7 +46886,10 @@ def handle_api_node_heartbeat(app, req, conn):
                     _owner = ip_owners.get(_ip)
                     if _owner is not None and _owner != user_id:
                         continue
-                    ip_owners[_ip] = user_id
+                    # A dead reporting account does not claim
+                    # ownership in this heartbeat either.
+                    if _live_holder(row):
+                        ip_owners[_ip] = user_id
                     kept.append(_ip)
                 joined = ",".join(kept)
                 if joined != (row[3] or ""):
@@ -48808,21 +49429,39 @@ def _rest_wallet_operation(app, req, conn, identity, rest,
                 conn, reseller["id"], amount, kind="api_charge",
                 now=now, detail="api key %s" % identity["id"])
             delta = amount if credited else 0
+            delta_micro = delta * MICRO
         elif data.get("balance_toman") is not None:
             wallet = bill_reseller_wallet(conn, reseller["id"], now)
-            current = int(wallet["balance_micro"] or 0) // MICRO
-            delta = amount - current
-            if delta > 0:
+            # Round 80: compute the delta in micro-Toman.
+            # Flooring the current balance to whole Toman
+            # first left a fractional remainder behind (or
+            # overshot), while the response claimed the
+            # target balance was reached.
+            delta_micro = amount * MICRO - int(
+                wallet["balance_micro"] or 0)
+            delta = (delta_micro // MICRO
+                     if delta_micro % MICRO == 0
+                     else delta_micro / MICRO)
+            if delta_micro > 0:
                 wallet, _c = credit_reseller_wallet(
-                    conn, reseller["id"], delta, kind="api_adjust",
-                    now=now, detail="api key %s" % identity["id"])
-            elif delta < 0:
+                    conn, reseller["id"], 0, kind="api_adjust",
+                    now=now, detail="api key %s" % identity["id"],
+                    amount_micro=delta_micro)
+            elif delta_micro < 0:
                 wallet, _d = debit_reseller_wallet(
-                    conn, reseller["id"], -delta,
+                    conn, reseller["id"], 0,
                     kind="api_adjust", now=now,
-                    detail="api key %s" % identity["id"])
+                    detail="api key %s" % identity["id"],
+                    amount_micro=-delta_micro)
+            if int(wallet["balance_micro"] or 0) != \
+                    amount * MICRO:
+                # Never report a target balance that was not
+                # actually reached.
+                raise ValueError(
+                    "wallet balance did not reach the target")
         else:
             delta = amount
+            delta_micro = delta * MICRO
             if delta > 0:
                 wallet, _c = credit_reseller_wallet(
                     conn, reseller["id"], delta, kind="api_adjust",
@@ -48839,7 +49478,8 @@ def _rest_wallet_operation(app, req, conn, identity, rest,
     fresh = get_reseller(conn, reseller["id"])
     obj = {"ok": True, "data": {
         "wallet": _rest_wallet_json(conn, fresh, now),
-        "delta_toman": delta}}
+        "delta_toman": delta,
+        "delta_micro": delta_micro}}
     _idem_store(conn, identity, req, rest, data, idem_key, 200,
                 obj, now)
     conn.commit()
@@ -51795,7 +52435,12 @@ def _dispatch_inner(app, req):
                     or re.match(r"^/api/sub/[A-Za-z0-9_-]+$", path)
                     or path == "/status"
                     or path.startswith("/reseller/")
-                    or path.startswith("/assets/")
+                    # Round 80: only the font asset exists on
+                    # the shared reseller domain; the master
+                    # logo (/assets/rambod-panel.svg) is a
+                    # neutral 404 there, like a dedicated
+                    # reseller domain.
+                    or path == "/assets/vazirmatn-var.woff2"
                     or path.startswith("/pay/callback/")
                     or path == "/miniapp"
                     or path.startswith("/miniapp/")

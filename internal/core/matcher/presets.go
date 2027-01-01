@@ -1,6 +1,12 @@
 package matcher
 
 // Comprehensive policies for Gaming, Streaming, Developer Tools, and Security Filters
+//
+// Entry forms (matcher.go index): "zone.com" plus "*.zone.com" claims a whole
+// zone; "=host.zone.com" claims that one host only. A specific third-party
+// host is always written exact-only — plain would also claim every subdomain
+// of the host, which is how "=login.live.com" used to proxy x.login.live.com
+// (round 80). Plain without its "*.zone" pair does not appear below.
 var (
 	// --- GAMING POLICIES ---
 
@@ -30,14 +36,14 @@ var (
 		// talks to, not as the provider's whole zone. "*.launchdarkly.com" meant that
 		// switching on the Riot policy proxied the feature-flag traffic of every
 		// unrelated application on the network through the operator's VPS.
-		"app.launchdarkly.com",
-		"clientstream.launchdarkly.com",
-		"events.launchdarkly.com",
-		"riotgames.zendesk.com",
+		"=app.launchdarkly.com",
+		"=clientstream.launchdarkly.com",
+		"=events.launchdarkly.com",
+		"=riotgames.zendesk.com",
 		"playruneterra.com",
 		"*.playruneterra.com",
-		"teamfighttactics.leagueoflegends.com",
-		"wildrift.leagueoflegends.com",
+		"=teamfighttactics.leagueoflegends.com",
+		"=wildrift.leagueoflegends.com",
 		"riotgames.co.kr",
 		"*.riotgames.co.kr",
 		"riotgames.jp",
@@ -46,22 +52,22 @@ var (
 		"*.riotgames.com.tr",
 		"riotgames.eu",
 		"*.riotgames.eu",
-		"val.services.riotgames.com",
-		"playerplatform.riotgames.com",
-		"auth.riotgames.com",
-		"entitlements.auth.riotgames.com",
-		"edge.riotgames.com",
-		"cloud.riotgames.com",
-		"rec.riotgames.com",
-		"anticheat.riotgames.com",
-		"vanguard.riotgames.com",
-		"cdr.riotgames.com",
-		"content.developer.riotgames.com",
+		"=val.services.riotgames.com",
+		"=playerplatform.riotgames.com",
+		"=auth.riotgames.com",
+		"=entitlements.auth.riotgames.com",
+		"=edge.riotgames.com",
+		"=cloud.riotgames.com",
+		"=rec.riotgames.com",
+		"=anticheat.riotgames.com",
+		"=vanguard.riotgames.com",
+		"=cdr.riotgames.com",
+		"=content.developer.riotgames.com",
 		"valorantesports.com",
 		"*.valorantesports.com",
 		"lolesports.com",
 		"*.lolesports.com",
-		"riot-client.riotgames.com",
+		"=riot-client.riotgames.com",
 		// Vivox (in-game voice) is deliberately absent: its media plane is UDP and
 		// the proxy has no UDP path, so it lives in forcedDirectGroups instead.
 	}
@@ -80,7 +86,7 @@ var (
 		"*.easyanticheat.net",
 		"eac-cdn.com",
 		"*.eac-cdn.com",
-		"eac.easyanticheat.net",
+		"=eac.easyanticheat.net",
 		"fortnite.com",
 		"*.fortnite.com",
 		"fallguys.com",
@@ -95,11 +101,11 @@ var (
 		"*.epicgames-download.akamaized.net",
 		"epicgames-download1.akamaized.net",
 		"*.epicgames-download1.akamaized.net",
-		"ol.epicgames.com",
-		"account.epicgames.com",
-		"tracking.epicgames.com",
-		"epicgames.statuspage.io",
-		"live.epicgames.com",
+		"=ol.epicgames.com",
+		"=account.epicgames.com",
+		"=tracking.epicgames.com",
+		"=epicgames.statuspage.io",
+		"=live.epicgames.com",
 	}
 
 	// Steam & Valve: Store, Community, Dota 2, CS2, Deadlock, Steam CDN, VAC
@@ -177,8 +183,8 @@ var (
 		"*.origin-a.akamaihd.net",
 		"sims.com",
 		"*.sims.com",
-		"help.ea.com",
-		"answers.ea.com",
+		"=help.ea.com",
+		"=answers.ea.com",
 	}
 
 	// Blizzard: Battle.net, Overwatch 2, WoW, Diablo IV, Hearthstone, StarCraft
@@ -257,8 +263,8 @@ var (
 		"*.gtaonline.com",
 		"reddeadonline.com",
 		"*.reddeadonline.com",
-		"rockstargames.statuspage.io",
-		"prod.ros.rockstargames.com",
+		"=rockstargames.statuspage.io",
+		"=prod.ros.rockstargames.com",
 	}
 
 	// Xbox & Microsoft Gaming: Xbox Live, Game Pass, Minecraft, PlayFab, Bethesda, Sea of Thieves, Halo, Forza
@@ -303,9 +309,9 @@ var (
 		// beside it relayed. Named hosts only: *.live.com /
 		// *.microsoft.com / *.microsoftonline.com would proxy
 		// mail, Office and every work tenant's login.
-		"login.live.com",
-		"login.microsoftonline.com",
-		"login.microsoft.com",
+		"=login.live.com",
+		"=login.microsoftonline.com",
+		"=login.microsoft.com",
 	}
 
 	// PlayStation: PSN, PlayStation Store, Sony Network, PS5, SIE.
@@ -338,8 +344,8 @@ var (
 		"*.sie.com",
 		"psn.dl.playstation.net",
 		"*.psn.dl.playstation.net",
-		"account.np.ac.playstation.net",
-		"auth.np.ac.playstation.net",
+		"=account.np.ac.playstation.net",
+		"=auth.np.ac.playstation.net",
 		// Sony account / profile editing (web and app sign-in, the
 		// profile-picture upload flow) lives on sony.com, outside every
 		// zone above. Named hosts only: *.sony.com would proxy Sony's
@@ -378,12 +384,12 @@ var (
 		"*.robloxlabs.com",
 		"rbx.com",
 		"*.rbx.com",
-		"setup.rbxcdn.com",
-		"versioncompatibility.api.roblox.com",
+		"=setup.rbxcdn.com",
+		"=versioncompatibility.api.roblox.com",
 		// Arkose (FunCaptcha) login challenge, from Roblox's own
 		// required-domain list.
-		"cdn.arkoselabs.com",
-		"roblox-api.arkoselabs.com",
+		"=cdn.arkoselabs.com",
+		"=roblox-api.arkoselabs.com",
 	}
 
 	// PUBG: Mobile, PC, Krafton, Level Infinite, ProximaBeta, Lightspeed, Midasbuy, Tencent Cloud Engine
@@ -503,7 +509,7 @@ var (
 		"*.supercell.net",
 		"supercell-cdn.net",
 		"*.supercell-cdn.net",
-		"id.supercell.com",
+		"=id.supercell.com",
 	}
 
 	// --- STREAMING & MEDIA POLICIES ---
@@ -535,13 +541,13 @@ var (
 		"*.discord-activities.com",
 		"discordapp.io",
 		"*.discordapp.io",
-		"router.discordapp.net",
+		"=router.discordapp.net",
 		"updates.discord.com",
 		"*.updates.discord.com",
 		"dl.discordapp.net",
 		"*.dl.discordapp.net",
-		"dl-media.discordapp.net",
-		"discord-attachments-uploads-prd.storage.googleapis.com",
+		"=dl-media.discordapp.net",
+		"=discord-attachments-uploads-prd.storage.googleapis.com",
 	}
 
 	// Twitch: Live Streams & Chat
@@ -599,7 +605,7 @@ var (
 	// own domain: co-ownership (matcher's exactAlso/wildcardAlso) keeps
 	// overlapping names honest when both presets are on.
 	PresetAIAssistants = []string{
-		"copilot.microsoft.com",
+		"=copilot.microsoft.com",
 		"bing.com",
 		"*.bing.com",
 		"perplexity.ai",
@@ -624,7 +630,7 @@ var (
 		"*.midjourney.com",
 		"you.com",
 		"*.you.com",
-		"lechat.claude.com",
+		"=lechat.claude.com",
 	}
 
 	// Social networks and messaging. Facebook/Meta's CDN (fbcdn.net) and
@@ -638,7 +644,7 @@ var (
 		"*.twitter.com",
 		"twimg.com",
 		"*.twimg.com",
-		"t.co",
+		"=t.co",
 		"instagram.com",
 		"*.instagram.com",
 		"cdninstagram.com",
@@ -652,25 +658,25 @@ var (
 		// whatsapp.net is where WhatsApp's chat and media servers actually live.
 		"fb.com",
 		"*.fb.com",
-		"fb.me",
+		"=fb.me",
 		"fbsbx.com",
 		"*.fbsbx.com",
 		"facebook.net",
 		"*.facebook.net",
 		"messenger.com",
 		"*.messenger.com",
-		"m.me",
-		"instagr.am",
+		"=m.me",
+		"=instagr.am",
 		"threads.net",
 		"*.threads.net",
 		"whatsapp.net",
 		"*.whatsapp.net",
-		"wa.me",
+		"=wa.me",
 		"whatsapp.com",
 		"*.whatsapp.com",
 		"telegram.org",
 		"*.telegram.org",
-		"t.me",
+		"=t.me",
 		"reddit.com",
 		"*.reddit.com",
 		"redd.it",
@@ -700,14 +706,14 @@ var (
 		"*.docker.com",
 		"docker.io",
 		"*.docker.io",
-		"registry-1.docker.io",
-		"auth.docker.io",
+		"=registry-1.docker.io",
+		"=auth.docker.io",
 		"gradle.org",
 		"*.gradle.org",
 		"android.com",
 		"*.android.com",
-		"developer.android.com",
-		"source.android.com",
+		"=developer.android.com",
+		"=source.android.com",
 		"openai.com",
 		"*.openai.com",
 		"chatgpt.com",
@@ -724,7 +730,7 @@ var (
 		"*.npmjs.org",
 		"npmjs.com",
 		"*.npmjs.com",
-		"registry.npmjs.org",
+		"=registry.npmjs.org",
 		"maven.org",
 		"*.maven.org",
 		"mongodb.com",
@@ -1158,7 +1164,7 @@ var (
 		// Bethesda / Zenimax: Fallout 76, ESO
 		"elderscrollsonline.com",
 		"*.elderscrollsonline.com",
-		"fallout.bethesda.net",
+		"=fallout.bethesda.net",
 		"zenimax.com",
 		"*.zenimax.com",
 		// Command & Conquer Generals, Age of Empires

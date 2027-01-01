@@ -492,9 +492,12 @@ func TestRound12PublicRateCollisionPoisoning(t *testing.T) {
 func TestRound12StateLoadRawHashDirty(t *testing.T) {
 	ws, _, cleanup := setupTestWebServer(t)
 	defer cleanup()
+	// Round 80: seed the normalised card policy — a zero shop
+	// is a legacy record ensure() rewrites (manual/30), so it
+	// loads dirty once by design, like the legacy case below.
 	st := &salesBotState{Users: map[string]*salesBotUser{
 		"1": {ID: 1, Username: "u"},
-	}}
+	}, Shop: salesShopConfig{CardReviewMode: "manual", CardAutoMinutes: 30}}
 	if err := ws.db.SetSetting(salesBotStateSettingKey, st); err != nil {
 		t.Fatal(err)
 	}

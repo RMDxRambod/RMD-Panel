@@ -363,7 +363,10 @@ func (rt *salesBotRuntime) processAutoRenewals() {
 			continue
 		}
 		client := rt.clientFor(sub)
-		if client == nil || client.ExpiresAt.IsZero() {
+		// Round 80: only an enabled subscription auto-renews —
+		// a suspended/disabled client is never charged back to
+		// life (the buyer-blocked check below is the other half).
+		if client == nil || !client.Enabled || client.ExpiresAt.IsZero() {
 			continue
 		}
 		expiry := client.ExpiresAt.Unix()

@@ -178,7 +178,12 @@ type salesBulkRun struct {
 	// idempotency key resumes instead of re-charging everyone.
 	DoneUsers []int64  `json:"done_users,omitempty"`
 	DoneSubs  []string `json:"done_subs,omitempty"`
-	Finished  bool     `json:"finished,omitempty"`
+	// FailedSubs are renewals that did not land (round 80):
+	// kept apart from DoneSubs so a resume with the same key
+	// retries exactly them, and the run stays unfinished while
+	// any remain.
+	FailedSubs []string `json:"failed_subs,omitempty"`
+	Finished   bool     `json:"finished,omitempty"`
 }
 
 func shopBool(p *bool, def bool) bool {
@@ -229,6 +234,20 @@ func (c *salesShopConfig) ensure() {
 	}
 	if c.ReferralPercent > 100 {
 		c.ReferralPercent = 100
+	}
+	// Card receipt review policy (round 80, host parity): an
+	// unknown/empty mode is manual review, never instant; a
+	// zero/invalid auto delay means the 30-minute default, and
+	// the delay is clamped to 1 minute .. 7 days.
+	switch c.CardReviewMode {
+	case "manual", "none", "auto":
+	default:
+		c.CardReviewMode = "manual"
+	}
+	if c.CardAutoMinutes <= 0 {
+		c.CardAutoMinutes = 30
+	} else if c.CardAutoMinutes > 10080 {
+		c.CardAutoMinutes = 10080
 	}
 	// The tariff button/section was removed: silently drop its
 	// remnants from stored configs (old menu layouts, texts,

@@ -119,9 +119,9 @@ var forcedDirectGroups = []forcedDirectGroup{
 			// measured download direct at 55.7 Mbps and upload
 			// through the relay at 12.6 kbps (round 70). The
 			// the test trio does not.
-			"ena.net.playstation.net",
-			"get.net.playstation.net",
-			"post.net.playstation.net",
+			"=ena.net.playstation.net",
+			"=get.net.playstation.net",
+			"=post.net.playstation.net",
 
 			// PlayStation push/presence (communication) plane.
 			// Round 69 proxied it hoping the relay's new TCP
@@ -198,7 +198,7 @@ var forcedDirectGroups = []forcedDirectGroup{
 			// SNI and both of which stay proxied. So the censored path to logging
 			// in is untouched, and the path that this proxy cannot carry stops
 			// being advertised as one it can.
-			"cm.steampowered.com",
+			"=cm.steampowered.com",
 
 			// Google's update CDNs (v2.2.0 Google preset). *.google.com in
 			// PresetGoogle unavoidably covers these subdomains, and proxying them
@@ -223,17 +223,17 @@ var forcedDirectGroups = []forcedDirectGroup{
 			// HTTPS service/supercell-id names beside it worked. Only
 			// the documented game hosts are listed; the rest of each
 			// zone (store, ID, CDN) stays proxied.
-			"game.brawlstarsgame.com",
-			"game.clashofclans.com",
-			"gamea.clashofclans.com",
-			"game.clashroyaleapp.com",
+			"=game.brawlstarsgame.com",
+			"=game.clashofclans.com",
+			"=gamea.clashofclans.com",
+			"=game.clashroyaleapp.com",
 			// Round 47: same game.* raw-TCP shape for the other
 			// wildcarded Supercell zones; a name that does not
 			// exist costs nothing, a real one was a black hole.
-			"game.clashroyale.com",
-			"game.squadbustersgame.com",
-			"game.haydaygame.com",
-			"game.boombeach.com",
+			"=game.clashroyale.com",
+			"=game.squadbustersgame.com",
+			"=game.haydaygame.com",
+			"=game.boombeach.com",
 
 			// EA's Blaze redirector: every EA title's online session
 			// starts by dialing <title>.gosredirector.ea.com on TCP

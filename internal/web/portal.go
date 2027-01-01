@@ -114,6 +114,21 @@ func canFetchDeliveryLinks(id service.SessionIdentity, client *database.Client) 
 	return false
 }
 
+// portalHostMismatch reports whether the request arrived on
+// a reseller's dedicated domain but the token belongs to
+// someone else (the master or another reseller). Round 80:
+// that domain serves only its owner's customers -- a foreign
+// token gets the same neutral 404 as an invalid one, so the
+// master brand and master subscription link never render on
+// a reseller domain. Non-custom hosts never mismatch.
+func (ws *WebServer) portalHostMismatch(r *http.Request, client *database.Client) bool {
+	if client == nil {
+		return false
+	}
+	owner := ws.customDomainOwner(landingHostKey(r.Host))
+	return owner != "" && client.OwnerResellerID != owner
+}
+
 func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -135,6 +150,17 @@ func (ws *WebServer) handleSubDataAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client, err := ws.clients.LookupByToken(token)
+	if ws.portalHostMismatch(r, client) {
+		// Foreign token on a reseller domain: neutral 404,
+		// even for an owner session -- the master link must
+		// not leak through this host.
+		if !linkCaller {
+			ws.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRead)
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"success":false,"error":"Invalid or expired subscription token"}`))
+		return
+	}
 	ownerFetch := linkCaller && canFetchDeliveryLinks(identity, client)
 	// The public portal switch closes this route for everyone
 	// except an owner session fetching delivery links; likewise an
@@ -309,6 +335,11 @@ func (ws *WebServer) handleSubscriptionPage(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	client, err := ws.clients.LookupByToken(token)
+	if ws.portalHostMismatch(r, client) {
+		ws.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRead)
+		http.NotFound(w, r)
+		return
+	}
 	if err != nil {
 		status := portalStatusInvalid
 		if errors.Is(err, database.ErrClientExpired) {
@@ -420,6 +451,16 @@ func (ws *WebServer) handleRegisterIPAPI(w http.ResponseWriter, r *http.Request)
 	// only write and it must never dead-end on a full cap.
 	var prevIPs []string
 	if prev, perr := ws.clients.FindClientByToken(token); perr == nil && prev != nil {
+		if ws.portalHostMismatch(r, prev) {
+			// Same domain rule as the read surface: a
+			// foreign token cannot bind (or learn the
+			// master brand) through a reseller domain.
+			ws.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRegister)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"success":false,"error":"Invalid or expired subscription token"}`))
+			return
+		}
 		prevIPs = append(prevIPs, prev.AllowedIPs...)
 	}
 	var client *database.Client

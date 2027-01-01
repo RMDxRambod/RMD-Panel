@@ -122,7 +122,9 @@ function ImportedPreview({ css, name, fa }: { css: string; name: string; fa: boo
       />
       {warnings.map((w) => <Alert key={w} type="warning" showIcon title={w} />)}
       <div style={{ overflowX: 'auto', maxWidth: '100%' }}>
-        <div aria-hidden="true" style={{ ...previewVars(style), width: px, maxWidth: '100%', background: 'var(--bg)', color: 'var(--ink)', borderRadius: 14, padding: 14 }}>
+        {/* Round 80: desktop preview keeps its 720px width and
+            scrolls horizontally; maxWidth only caps mobile. */}
+        <div aria-hidden="true" style={{ ...previewVars(style), width: px, maxWidth: width === 'mobile' ? '100%' : undefined, background: 'var(--bg)', color: 'var(--ink)', borderRadius: 14, padding: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
             <b style={{ overflowWrap: 'anywhere', minWidth: 0 }}>{name || (fa ? 'برند نمونه' : 'Sample brand')}</b>
             <span style={{ color: 'var(--cyan)', border: '1px solid var(--line)', borderRadius: 999, padding: '0 8px', fontSize: 12 }}>{fa ? 'فعال' : 'Active'}</span>
