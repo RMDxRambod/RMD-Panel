@@ -47,8 +47,8 @@ type SalesPlan struct {
 	StockLimit int    `json:"stock_limit,omitempty"` // 0 = unlimited
 	Category   string `json:"category,omitempty"`
 	Price      int64  `json:"price"` // as the operator prices (e.g. تومان)
-	Currency     string  `json:"currency,omitempty"`
-	Enabled      bool    `json:"enabled"`
+	Currency   string `json:"currency,omitempty"`
+	Enabled    bool   `json:"enabled"`
 }
 
 // SalesBotCatalog is the stored catalogue plus its sync stamp.

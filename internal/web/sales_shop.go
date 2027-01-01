@@ -1499,7 +1499,7 @@ func (rt *salesBotRuntime) newShopOrder(u *salesBotUser, kind string, plan servi
 		PayMethod:        payMethod, Days: plan.Days, Months: plan.Months, QuotaGB: plan.TrafficGB,
 		TrafficReset: plan.TrafficReset, PanelClientID: clientID,
 		MaxClients: plan.EffectiveMaxClients(rt.ws.salesScope != ""),
-		CreatedAt: rt.now, UpdatedAt: rt.now,
+		CreatedAt:  rt.now, UpdatedAt: rt.now,
 	}
 	if kind == "topup" {
 		order.Price = plan.Price
