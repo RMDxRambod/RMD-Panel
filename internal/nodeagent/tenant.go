@@ -1041,6 +1041,14 @@ func (t *tenantRuntime) usageFromStatus(st TenantStatus, clients []database.Clie
 			if !c.ExpiresAt.IsZero() {
 				cu.ExpiresAt = c.ExpiresAt.Unix()
 			}
+			if t.stats != nil {
+				if seen, ok := t.stats.LastPlainSeenFor(c.Name, c.AllowedIPs); ok {
+					cu.LastPlainQueryAt = seen.At.Unix()
+					cu.LastPlainQueryProtocol = seen.Protocol
+					cu.LastPlainQueryAction = seen.Action
+					cu.LastPlainQueryIP = seen.ClientIP
+				}
+			}
 			u.ClientUsage = append(u.ClientUsage, cu)
 		}
 		sort.Slice(u.ClientUsage, func(i, j int) bool { return u.ClientUsage[i].ID < u.ClientUsage[j].ID })

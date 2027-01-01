@@ -518,6 +518,11 @@ func (ws *WebServer) viewGatewayForRoleNodes(g *database.Gateway, now int64, rol
 		v.PlainDNS = nil
 		v.PlainDNSJSON = ""
 		v.PlainProbeJSON = ""
+		// Round 83: PlainDNSStatus carries the admin
+		// diagnosis (last-query / last-REFUSED source IPs —
+		// subscriber data). Non-admins get the plain
+		// verdict text only, never the diagnosis.
+		_, _, v.PlainDNSStatus = plainDNSVerdict(g, now)
 		v.StatsJSON = ""
 		v.PublicKey, v.KeyFingerprint, v.InstanceID = "", "", ""
 		v.UpdateURL, v.UpdateSHA256, v.ACMEEmail = "", "", ""
@@ -1167,6 +1172,11 @@ type nodeReport struct {
 			AllowedIPs       []string `json:"allowed_ips"`
 			MaxClients       int      `json:"max_clients"`
 			TrafficResetAt   int64    `json:"traffic_reset_at"`
+			// Last plain query summary (round 83).
+			LastPlainQueryAt       int64  `json:"last_plain_query_at"`
+			LastPlainQueryProtocol string `json:"last_plain_query_protocol"`
+			LastPlainQueryAction   string `json:"last_plain_query_action"`
+			LastPlainQueryIP       string `json:"last_plain_query_ip"`
 		} `json:"client_usage"`
 	} `json:"tenants"`
 	UpdateStatus *string `json:"update_status"`
@@ -1330,6 +1340,9 @@ func sanitizeNodeReport(rep *nodeReport) {
 			for k := range cu.AllowedIPs {
 				cu.AllowedIPs[k] = capNodeString(cu.AllowedIPs[k], 64)
 			}
+			cu.LastPlainQueryProtocol = capNodeString(cu.LastPlainQueryProtocol, 16)
+			cu.LastPlainQueryAction = capNodeString(cu.LastPlainQueryAction, 64)
+			cu.LastPlainQueryIP = capNodeString(cu.LastPlainQueryIP, 64)
 		}
 	}
 	if rep.ReinstallStatus != nil {
@@ -2285,8 +2298,13 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 		id, nodeID string
 		usedBytes  uint64
 		resetAt    int64
-		ips        []string
-		hasIPs     bool
+		// Last plain query summary (round 83).
+		plainAt       int64
+		plainProtocol string
+		plainAction   string
+		plainIP       string
+		ips           []string
+		hasIPs        bool
 		// snapshotIPs is AllowedIPs as read at heartbeat start
 		// (clientByID). Round 78: the write closure compares
 		// the fresh row against it -- a panel-side IP
@@ -2335,6 +2353,8 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			reportSeen[cu.ID] = true
 			rep := hbClientReport{id: cu.ID, nodeID: node.ID,
 				usedBytes: cu.TrafficUsedBytes, resetAt: cu.TrafficResetAt,
+				plainAt: cu.LastPlainQueryAt, plainProtocol: cu.LastPlainQueryProtocol,
+				plainAction: cu.LastPlainQueryAction, plainIP: cu.LastPlainQueryIP,
 				snapshotIPs: append([]string(nil), client.AllowedIPs...)}
 			if ips, ok := reportedIPs[cu.ID]; ok && !stale {
 				dup := false
@@ -2411,6 +2431,21 @@ func (ws *WebServer) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request)
 			if applyReportedTrafficReset(fresh, rep.resetAt, rep.usedBytes, now) {
 				changed = true
 				needReload = true
+			}
+			// Last plain query summary (round 83): only a
+			// newer, sane stamp with a plain protocol and a
+			// parseable source replaces the stored one; a
+			// stale heartbeat window never rewinds it.
+			if rep.plainAt > fresh.LastPlainQueryAt &&
+				rep.plainAt <= now+300 &&
+				(rep.plainProtocol == "UDP" || rep.plainProtocol == "TCP") {
+				if ip := normalizeSeenIPWeb(rep.plainIP); ip != "" {
+					fresh.LastPlainQueryAt = rep.plainAt
+					fresh.LastPlainQueryProtocol = rep.plainProtocol
+					fresh.LastPlainQueryAction = rep.plainAction
+					fresh.LastPlainQueryIP = ip
+					changed = true
+				}
 			}
 			if rep.hasIPs &&
 				heartbeatReportedIPsApply(fresh.AllowedIPs, rep.snapshotIPs, rep.ips) {

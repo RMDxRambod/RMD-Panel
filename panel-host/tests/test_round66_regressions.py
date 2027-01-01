@@ -6,7 +6,10 @@
    only the official repo path is ever a candidate.
 2. An inconclusive plain-DNS probe round dropped a verified
    verdict instantly and the label flapped; verified legs
-   now hold through 2 inconclusive rounds, 3rd drops.
+   hold through inconclusive rounds. Round 83: they hold
+   until a definite probe decides (inconclusive is panel
+   egress evidence, not node evidence); only definite
+   failures drop the verdict, after hysteresis.
 """
 import json
 import os
@@ -66,23 +69,25 @@ class PlainProbeHysteresisTest(unittest.TestCase):
                 "checked_at": checked, "error": "egress",
                 "ip": "206.1.98.26"}
 
-    def test_inconclusive_holds_verified_twice_then_drops(self):
+    def test_inconclusive_holds_verified_until_definite(self):
         prev = {"udp_ok": True, "tcp_ok": True,
                 "udp_rcode": "REFUSED", "tcp_rcode": "REFUSED",
                 "checked_at": 1000, "ip": "206.1.98.26",
                 "fail_streak": 0}
         conn = self._conn(prev)
-        for i, expect_ok in enumerate((True, True, False)):
+        for i in range(5):
             self.assertTrue(panel._apply_plain_probe_verdict(
                 conn, "g1", self._inconclusive(2000 + i)))
             conn.commit()
             stored = json.loads(conn.execute(
                 "SELECT plain_probe_json FROM gateways "
                 "WHERE id='g1'").fetchone()[0])
-            self.assertEqual(
-                bool(stored.get("udp_ok")
-                     and stored.get("tcp_ok")), expect_ok,
+            self.assertTrue(
+                stored.get("udp_ok") and stored.get("tcp_ok"),
                 "round %d" % i)
+            # Age of the last definite success is preserved.
+            self.assertEqual(stored.get("verified_at"), 1000)
+            self.assertEqual(stored.get("checked_at"), 2000 + i)
 
 
 if __name__ == "__main__":

@@ -406,6 +406,28 @@ func (h *Handler) InheritRuntimeFrom(prev *Handler, rateLimitQPS int) {
 	}
 }
 
+// negativeWithSOA is the handler-side shape check for the
+// consensus-negative cache gate (round 83): NXDOMAIN, or
+// NOERROR with an empty answer section, carrying an SOA in
+// the authority section. Anything else (a sinkhole address,
+// a CNAME-only answer, a negative without authority) is not
+// cacheable as a consensus negative.
+func negativeWithSOA(resp *dns.Msg) bool {
+	if resp == nil || resp.Truncated {
+		return false
+	}
+	if resp.Rcode != dns.RcodeNameError &&
+		!(resp.Rcode == dns.RcodeSuccess && len(resp.Answer) == 0) {
+		return false
+	}
+	for _, rr := range resp.Ns {
+		if _, ok := rr.(*dns.SOA); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // stripSuspectSinkholes drops private/sinkhole addresses from
 // a mixed public+private suspect fallback before it reaches
 // the client (round 79, upstream.StripSinkholeAddresses).
@@ -627,7 +649,7 @@ func missKey(r *dns.Msg) string {
 // follower copies are marked shared so the caller does not
 // re-cache or re-filter a copy another client already handled —
 // filtering is per-client, so followers still filter their copy.
-func (h *Handler) exchangeCoalesced(r *dns.Msg) (resp *dns.Msg, shared bool, negCached bool, err error) {
+func (h *Handler) exchangeCoalesced(r *dns.Msg) (resp *dns.Msg, shared bool, negCached bool, meta upstream.ExchangeMeta, err error) {
 	key := missKey(r)
 	now := time.Now()
 	h.missMu.Lock()
@@ -639,7 +661,7 @@ func (h *Handler) exchangeCoalesced(r *dns.Msg) (resp *dns.Msg, shared bool, neg
 		h.missMu.Unlock()
 		m := new(dns.Msg)
 		m.SetRcode(r, dns.RcodeServerFailure)
-		return m, true, true, nil
+		return m, true, true, upstream.ExchangeMeta{}, nil
 	}
 	if call, ok := h.inflight[key]; ok {
 		h.missMu.Unlock()
@@ -647,18 +669,18 @@ func (h *Handler) exchangeCoalesced(r *dns.Msg) (resp *dns.Msg, shared bool, neg
 		if call.err != nil || call.resp == nil {
 			m := new(dns.Msg)
 			m.SetRcode(r, dns.RcodeServerFailure)
-			return m, true, false, call.err
+			return m, true, false, upstream.ExchangeMeta{}, call.err
 		}
 		cp := call.resp.Copy()
 		cp.Id = r.Id
 		cp.Question = r.Question
-		return cp, true, false, nil
+		return cp, true, false, upstream.ExchangeMeta{}, nil
 	}
 	call := &missCall{done: make(chan struct{})}
 	h.inflight[key] = call
 	h.missMu.Unlock()
 
-	resp, _, _, err = h.upstreams.Exchange(r)
+	resp, _, _, meta, err = h.upstreams.ExchangeWithMeta(r)
 
 	h.missMu.Lock()
 	// Followers copy from a snapshot: the leader goes on to filter
@@ -684,7 +706,7 @@ func (h *Handler) exchangeCoalesced(r *dns.Msg) (resp *dns.Msg, shared bool, neg
 	}
 	h.missMu.Unlock()
 	close(call.done)
-	return resp, false, false, err
+	return resp, false, false, meta, err
 }
 
 // maxInFlightQueries is the per-handler (per-tenant) concurrent
@@ -1016,7 +1038,7 @@ func AttachProhibitedEDE(resp, req *dns.Msg) {
 	}
 	opt.Option = append(opt.Option, &dns.EDNS0_EDE{
 		InfoCode:  dns.ExtendedErrorCodeProhibited,
-		ExtraText: "This address is not registered with this WhitePrivateDns server.",
+		ExtraText: "This address is not registered with this server.",
 	})
 }
 
@@ -1573,7 +1595,7 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 
 	// 6. Query Upstream Resolver Pool (Fastest Racing), coalescing
 	// identical concurrent misses and short-caching SERVFAILs.
-	resp, shared, negCached, err := h.exchangeCoalesced(r)
+	resp, shared, negCached, meta, err := h.exchangeCoalesced(r)
 	if negCached {
 		act := "SERVFAIL"
 		if logAction != "" {
@@ -1605,17 +1627,35 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 		h.filterBailiwickFor(resp, r, activeClient, directOverride)
 		stripSuspectSinkholes(resp, ruleName)
 	}
-	if !shared && h.cache != nil && resp != nil && !resp.Truncated && !upstream.SuspectAnswer(resp) && (resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
+	// Round 83: a suspect negative answer may enter the
+	// cache ONLY as a two-upstream consensus (same negative
+	// class from two distinct upstreams) carrying an SOA,
+	// and then only for 30-60s. A single suspect answer --
+	// one filtered resolver's NXDOMAIN/NODATA -- is served
+	// as fallback but never cached, exactly as before. The
+	// shape is re-checked here, after bailiwick filtering,
+	// so a stripped SOA or a surviving answer record
+	// disqualifies it.
+	consensusNegative := meta.ConsensusNegative &&
+		upstream.SuspectAnswer(resp) && negativeWithSOA(resp)
+	if !shared && h.cache != nil && resp != nil && !resp.Truncated &&
+		(!upstream.SuspectAnswer(resp) || consensusNegative) &&
+		(resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
 		// PutRequest keys the entry by this request's DO/CD variant and
 		// strips the OPT record (ECS echo included) from the stored copy.
 		// It runs before normalizeUpstreamReply below, which gates the AD
 		// bit for this client: the cache must keep the upstream's raw AD,
 		// or a later client that does ask for it would never see it.
-		h.cache.PutRequest(r, resp)
-		// The cached copy is clamped to the configured TTL window; clamp the
-		// answer this client gets too, so the first requester is not the one
-		// client told to hold the record for longer than the cache will.
-		h.cache.ClampTTLs(resp)
+		if consensusNegative {
+			h.cache.PutRequestNegativeConsensus(r, resp)
+			cache.CapTTLs(resp, 60)
+		} else {
+			h.cache.PutRequest(r, resp)
+			// The cached copy is clamped to the configured TTL window; clamp the
+			// answer this client gets too, so the first requester is not the one
+			// client told to hold the record for longer than the cache will.
+			h.cache.ClampTTLs(resp)
+		}
 	}
 
 	// A stream client (TCP/DoT/DoH) must never receive TC=1 (RFC 7766 §4.2.2):

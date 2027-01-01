@@ -104,6 +104,17 @@ type Client struct {
 	// marker on the client record itself and never extends the
 	// same batch twice. Only the hash is stored, never the key.
 	LastBulkRenewKey string `json:"last_bulk_renew_key,omitempty"`
+
+	// Last plain (UDP/TCP) query summary reported by the
+	// node in client usage (round 83): newest plain query
+	// seen from this account's registered addresses.
+	// Panel-side copy for the subscription connection
+	// test; zero/empty until a node reports one. Additive:
+	// older records decode empty, older nodes omit it.
+	LastPlainQueryAt       int64  `json:"last_plain_query_at,omitempty"`
+	LastPlainQueryProtocol string `json:"last_plain_query_protocol,omitempty"`
+	LastPlainQueryAction   string `json:"last_plain_query_action,omitempty"`
+	LastPlainQueryIP       string `json:"last_plain_query_ip,omitempty"`
 }
 
 // Policy represents a rule toggle or custom domain list

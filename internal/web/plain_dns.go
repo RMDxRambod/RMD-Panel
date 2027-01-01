@@ -60,6 +60,17 @@ type plainProbeStored struct {
 	coredns.PlainDNSProbe
 	IP         string `json:"ip,omitempty"`
 	FailStreak int    `json:"fail_streak,omitempty"`
+	// InconclusiveHeld (round 83): the verified legs are a
+	// PREVIOUS external success being held through
+	// inconclusive rounds (panel egress blocked) while the
+	// node heartbeat is fresh and both plain listeners are
+	// reported up. The verdict stays verified but must carry
+	// the cannot-verify warning; HeldSince is when the hold
+	// began. A definite failure still drops it through the
+	// FailStreak hysteresis, and losing the heartbeat or a
+	// listener drops it at once.
+	InconclusiveHeld bool  `json:"inconclusive_held,omitempty"`
+	HeldSince        int64 `json:"held_since,omitempty"`
 }
 
 func gatewayPlainReport(g *database.Gateway) (plainDNSReport, bool) {
@@ -113,11 +124,8 @@ func plainDNSVerdict(g *database.Gateway, now int64) (verified, inconclusive boo
 	probe, hasProbe := gatewayPlainProbe(g)
 	heartbeatFresh := gatewayHeartbeatFresh(g, now)
 	probeFresh := hasProbe && probeFreshAt(probe.CheckedAt, now)
+	listenersUp := hasRep && rep.UDPListening && rep.TCPListening
 	switch {
-	case probeFresh && probe.Verified():
-		return true, false, fmt.Sprintf(
-			"DNS ساده (UDP و TCP %d) از بیرون تأیید شده است: پنل کوئری واقعی فرستاد و هر دو مسیر جواب دادند (جواب REFUSED برای IP ثبت‌نشدهٔ پنل یعنی listener زنده است و ثبت IP را اعمال می‌کند).",
-			plainPortOf(rep))
 	case hasRep && heartbeatFresh && (!rep.UDPListening || !rep.TCPListening):
 		down := []string{}
 		if !rep.UDPListening {
@@ -132,6 +140,23 @@ func plainDNSVerdict(g *database.Gateway, now int64) (verified, inconclusive boo
 			"DNS ساده از بیرون تأیید نشده است: listener %s %d روی نود بالا نیست؛ ممکن است پورت دست سرویس دیگری باشد یا نود bind نشده باشد.",
 			strings.Join(down, " و "), plainPortOf(rep))
 		return false, false, msg
+	case probeFresh && probe.Verified() && probe.InconclusiveHeld:
+		// Round 83: held through inconclusive rounds. It
+		// only stays verified while the evidence that
+		// justifies the hold is still live at read time —
+		// fresh heartbeat and both listeners up. The
+		// warning rides along either way: the panel cannot
+		// currently re-verify from outside.
+		if heartbeatFresh && listenersUp {
+			return true, true, fmt.Sprintf(
+				"هشدار: DNS ساده (UDP و TCP %d) قبلاً از بیرون تأیید شده و نود با heartbeat تازه listener هر دو مسیر را بالا گزارش می‌دهد، ولی بررسی خارجی تازه از این پنل قطعی نبود (از این پنل قابل راستی‌آزمایی نیست، خروجی پنل به پورت 53 ظاهراً بسته است)؛ تأیید قبلی نگه داشته شده است.",
+				plainPortOf(rep))
+		}
+		return false, true, "هشدار: DNS ساده از بیرون تأیید نشده است؛ بررسی خارجی از این پنل قطعی نبود (از این پنل قابل راستی‌آزمایی نیست) و heartbeat تازه یا listener بالا هم نیست تا تأیید قبلی نگه داشته شود؛ آماده‌بودن مسیر ساده ثابت نشده است."
+	case probeFresh && probe.Verified():
+		return true, false, fmt.Sprintf(
+			"DNS ساده (UDP و TCP %d) از بیرون تأیید شده است: پنل کوئری واقعی فرستاد و هر دو مسیر جواب دادند (جواب REFUSED برای IP ثبت‌نشدهٔ پنل یعنی listener زنده است و ثبت IP را اعمال می‌کند).",
+			plainPortOf(rep))
 	case probeFresh && probe.Inconclusive():
 		return false, true, "هشدار: DNS ساده از بیرون تأیید نشده است؛ بررسی خارجی از این پنل قطعی نبود (از این پنل قابل راستی‌آزمایی نیست، خروجی پنل به پورت 53 ظاهراً بسته است) و آماده‌بودن مسیر ساده ثابت نشده است؛ ممکن است از شبکهٔ مشتری کار کند."
 	case probeFresh:
@@ -273,6 +298,19 @@ func (ws *WebServer) maybePlainDNSProbe(g *database.Gateway) {
 	}(g.ID, ip, port)
 }
 
+// plainHoldEvidenceLive is the evidence that justifies holding
+// a verified plain verdict through inconclusive probe rounds
+// (round 83): a fresh heartbeat whose plain report shows both
+// UDP and TCP listeners up, judged at the probe's completion
+// time.
+func plainHoldEvidenceLive(cur *database.Gateway, at int64) bool {
+	if cur == nil || !gatewayHeartbeatFresh(cur, at) {
+		return false
+	}
+	rep, ok := gatewayPlainReport(cur)
+	return ok && rep.UDPListening && rep.TCPListening
+}
+
 // applyPlainProbeVerdict folds one probe run into the stored
 // verdict with hysteresis (see plainProbeStored).
 func applyPlainProbeVerdict(cur *database.Gateway, probe coredns.PlainDNSProbe, ip string) {
@@ -281,20 +319,36 @@ func applyPlainProbeVerdict(cur *database.Gateway, probe coredns.PlainDNSProbe, 
 	switch {
 	case probe.Verified():
 		next.FailStreak = 0
-	case probe.Inconclusive() && prev.Verified() && prev.IP == ip && prev.FailStreak < 2:
-		// Round 66 (host parity): an inconclusive round
-		// (panel egress intermittent live) dropped a
-		// verified verdict instantly and the label
-		// flapped. Hold the verified legs through 2
-		// inconclusive rounds; the 3rd drops it.
+	case probe.Inconclusive() && prev.Verified() && prev.IP == ip &&
+		plainHoldEvidenceLive(cur, probe.CheckedAt):
+		// Round 83: an inconclusive round says nothing
+		// about the node — the panel's own egress to 53 is
+		// blocked. While the heartbeat is fresh and both
+		// plain listeners are reported up, hold the
+		// verified verdict indefinitely (the old 2-round
+		// cap dropped it after ~3 minutes of panel egress
+		// trouble) and flag it held so every surface
+		// carries the cannot-verify warning. The definite
+		// -failure streak is untouched: only a definite
+		// failure (hysteresis below) or losing the
+		// heartbeat/listener evidence drops the verdict.
 		next.PlainDNSProbe.UDPOK = prev.UDPOK
 		next.PlainDNSProbe.TCPOK = prev.TCPOK
 		next.PlainDNSProbe.UDPRcode = prev.UDPRcode
 		next.PlainDNSProbe.TCPRcode = prev.TCPRcode
 		next.PlainDNSProbe.UDPInconclusive = false
 		next.PlainDNSProbe.TCPInconclusive = false
-		next.FailStreak = prev.FailStreak + 1
+		next.FailStreak = prev.FailStreak
+		next.InconclusiveHeld = true
+		next.HeldSince = prev.HeldSince
+		if next.HeldSince <= 0 {
+			next.HeldSince = probe.CheckedAt
+		}
 	case probe.Inconclusive():
+		// No verified verdict to hold, or the hold evidence
+		// (fresh heartbeat + listeners up) is gone: the
+		// inconclusive result stands as-is and any previous
+		// verified legs drop with it.
 		next.FailStreak = prev.FailStreak
 	case prev.Verified() && prev.IP == ip && prev.FailStreak < 2:
 		// Definite failure 1-2 against a verified verdict:

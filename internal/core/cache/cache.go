@@ -352,7 +352,26 @@ func (c *Cache) PutRequest(req, msg *dns.Msg) {
 	c.PutVariant(req.Question[0], VariantOf(req), msg)
 }
 
+// PutRequestNegativeConsensus caches a two-upstream consensus
+// negative answer (NXDOMAIN/NODATA with SOA, round 83) for
+// 30-60 seconds only, whatever lifetime the SOA claims: long
+// enough to stop re-asking every upstream for a name that
+// really is absent, short enough that a name created (or
+// un-filtered) seconds later is not held down. The caller
+// (handler) has already proven the consensus; a single
+// suspect answer never reaches here.
+func (c *Cache) PutRequestNegativeConsensus(req, msg *dns.Msg) {
+	if req == nil || len(req.Question) != 1 {
+		return
+	}
+	c.putVariant(req.Question[0], VariantOf(req), msg, true)
+}
+
 func (c *Cache) PutVariant(q dns.Question, v Variant, msg *dns.Msg) {
+	c.putVariant(q, v, msg, false)
+}
+
+func (c *Cache) putVariant(q dns.Question, v Variant, msg *dns.Msg, consensusNegative bool) {
 	if msg == nil || len(msg.Question) == 0 {
 		return
 	}
@@ -378,12 +397,18 @@ func (c *Cache) PutVariant(q dns.Question, v Variant, msg *dns.Msg) {
 	}
 
 	minTTL := c.getMinTTL(msg)
-	if minTTL == 0 {
+	if minTTL == 0 && !consensusNegative {
 		return
 	}
 
-	// Clamp into the configured [minTTL, maxTTL] window.
-	minTTL = min(max(minTTL, c.minTTL), c.maxTTL)
+	if consensusNegative {
+		// 30-60s window (round 83), independent of the
+		// configured clamp and of a day-long SOA.
+		minTTL = min(max(minTTL, 30), 60)
+	} else {
+		// Clamp into the configured [minTTL, maxTTL] window.
+		minTTL = min(max(minTTL, c.minTTL), c.maxTTL)
+	}
 
 	key := c.cacheKey(q, v)
 	shard := c.getShard(key)
@@ -391,7 +416,11 @@ func (c *Cache) PutVariant(q dns.Question, v Variant, msg *dns.Msg) {
 	// Copy before clamping: the caller's message is the one being sent to the
 	// client, and Put must not rewrite it as a side effect.
 	stored := msg.Copy()
-	c.ClampTTLs(stored)
+	if consensusNegative {
+		CapTTLs(stored, 60)
+	} else {
+		c.ClampTTLs(stored)
+	}
 
 	// Strip what belongs to the fetching exchange, not the answer: the OPT
 	// record (whose options include any ECS the upstream echoed, scoped to
@@ -518,6 +547,27 @@ func (c *Cache) ClampTTLs(msg *dns.Msg) {
 	c.clampRRs(msg.Answer)
 	c.clampRRs(msg.Ns)
 	c.clampRRs(msg.Extra)
+}
+
+// CapTTLs lowers every record TTL in msg to at most cap
+// seconds (OPT skipped, as in ClampTTLs). Used for the
+// consensus-negative answer handed to the client, so the
+// stub does not hold it longer than the cache will.
+func CapTTLs(msg *dns.Msg, cap uint32) {
+	if msg == nil {
+		return
+	}
+	for _, rrs := range [][]dns.RR{msg.Answer, msg.Ns, msg.Extra} {
+		for _, rr := range rrs {
+			h := rr.Header()
+			if h.Rrtype == dns.TypeOPT {
+				continue
+			}
+			if h.Ttl > cap {
+				h.Ttl = cap
+			}
+		}
+	}
 }
 
 func (c *Cache) clampRRs(rrs []dns.RR) {

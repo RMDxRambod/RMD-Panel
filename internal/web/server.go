@@ -1834,7 +1834,15 @@ func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		tlsView.CertPath, tlsView.KeyPath, tlsView.Email = "", "", ""
 		accessView.DoHTokens = []string{}
 		subView.CertPath, subView.KeyPath = "", ""
-		authView.LDAPBindDN, authView.LDAPServerURL = "", ""
+		// Round 83: the whole LDAP section is admin-only
+		// (round 82 did this for 2fa/status). Clearing only
+		// BindDN/ServerURL still leaked BaseDN, UserAttr,
+		// LoginMode and Enabled — the directory layout.
+		authView.LDAPEnabled = false
+		authView.LDAPServerURL, authView.LDAPBindDN = "", ""
+		authView.LDAPBaseDN, authView.LDAPUserAttr = "", ""
+		authView.LDAPLoginMode = "local"
+		authView.LDAPReachable = nil
 		authView.OTPAuthURI = ""
 	}
 	dnsPrimary, dnsSecondary := ws.dnsPairForClient(nil, ws.settings.GetPublicIP())

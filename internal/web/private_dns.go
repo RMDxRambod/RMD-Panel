@@ -505,9 +505,12 @@ func mustHostname(rawURL string) string {
 // encrypted transports are ready. It never claims all device
 // traffic passes here.
 type dnsTestResult struct {
-	Seen            bool   `json:"seen"`
-	LastSeenAt      string `json:"last_seen_at,omitempty"`
-	Protocol        string `json:"protocol,omitempty"`
+	Seen       bool   `json:"seen"`
+	LastSeenAt string `json:"last_seen_at,omitempty"`
+	Protocol   string `json:"protocol,omitempty"`
+	// LastAction is the matcher action of that last query
+	// (round 83), when the sighting source carries it.
+	LastAction      string `json:"last_action,omitempty"`
 	SourceIP        string `json:"source_ip,omitempty"`
 	MatchedBy       string `json:"matched_by,omitempty"`
 	CurrentIP       string `json:"current_ip"`
@@ -583,6 +586,7 @@ func (ws *WebServer) dnsTestForClientLang(client *database.Client, currentIP str
 			ClientIP    string `json:"client_ip"`
 			AccountName string `json:"account_name"`
 			Protocol    string `json:"protocol"`
+			Action      string `json:"action"`
 		}
 		if json.Unmarshal([]byte(g.RecentQueriesJSON), &rows) == nil {
 			allowed := map[string]bool{}
@@ -605,8 +609,34 @@ func (ws *WebServer) dnsTestForClientLang(client *database.Client, currentIP str
 					if row.AccountName == client.Name {
 						matched = "account"
 					}
-					best = service.LastSeenQuery{ClientIP: ip, AccountName: row.AccountName, Protocol: row.Protocol, At: at, MatchedBy: matched}
+					best = service.LastSeenQuery{ClientIP: ip, AccountName: row.AccountName, Protocol: row.Protocol, Action: row.Action, At: at, MatchedBy: matched}
 					found = true
+				}
+			}
+		}
+	}
+	// Round 83: the per-account last-plain-query summary
+	// the node reports in client usage. On a busy gateway
+	// the buyer's row fell out of the 50-row recent batch
+	// before the heartbeat and the test read "never seen"
+	// for a working subscription. Same attribution fence:
+	// the summary's source must be a current/registered
+	// address of THIS buyer.
+	if client.LastPlainQueryAt > 0 {
+		if ip := normalizeSeenIPWeb(client.LastPlainQueryIP); ip != "" {
+			for _, own := range ips {
+				if normalizeSeenIPWeb(own) == ip {
+					at := time.Unix(client.LastPlainQueryAt, 0)
+					if !found || at.After(best.At) {
+						best = service.LastSeenQuery{
+							ClientIP: ip, AccountName: client.Name,
+							Protocol: client.LastPlainQueryProtocol,
+							Action:   client.LastPlainQueryAction,
+							At:       at, MatchedBy: "account",
+						}
+						found = true
+					}
+					break
 				}
 			}
 		}
@@ -615,6 +645,7 @@ func (ws *WebServer) dnsTestForClientLang(client *database.Client, currentIP str
 		out.Seen = true
 		out.LastSeenAt = best.At.UTC().Format(time.RFC3339)
 		out.Protocol = best.Protocol
+		out.LastAction = best.Action
 		out.SourceIP = best.ClientIP
 		out.MatchedBy = best.MatchedBy
 	}

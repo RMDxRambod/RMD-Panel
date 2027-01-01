@@ -34,11 +34,17 @@ const (
 
 // LastSeenQuery is the newest query observed for an IP or account.
 type LastSeenQuery struct {
-	ClientIP    string    `json:"client_ip"`
-	AccountName string    `json:"account_name,omitempty"`
-	Protocol    string    `json:"protocol"`
-	At          time.Time `json:"at"`
-	MatchedBy   string    `json:"matched_by"` // "ip" | "account"
+	ClientIP    string `json:"client_ip"`
+	AccountName string `json:"account_name,omitempty"`
+	Protocol    string `json:"protocol"`
+	// Action is the matcher action the query got
+	// (PROXY/DIRECT/BLOCK/…), round 83: the per-account
+	// plain summary in client usage carries it so the
+	// subscription test can say what happened, not just
+	// that something arrived.
+	Action    string    `json:"action,omitempty"`
+	At        time.Time `json:"at"`
+	MatchedBy string    `json:"matched_by"` // "ip" | "account"
 }
 
 func normalizeSeenIP(ip string) string {
@@ -66,24 +72,33 @@ func (s *StatsService) recordLastSeen(item database.QueryLogItem) {
 	if at.IsZero() {
 		at = time.Now()
 	}
-	entry := LastSeenQuery{ClientIP: ip, AccountName: account, Protocol: item.Protocol, At: at}
+	entry := LastSeenQuery{ClientIP: ip, AccountName: account,
+		Protocol: item.Protocol, Action: item.Action, At: at}
 	s.lastSeenMu.Lock()
 	defer s.lastSeenMu.Unlock()
 	if s.lastSeenByIP == nil {
 		s.lastSeenByIP = map[string]LastSeenQuery{}
 		s.lastSeenByAccount = map[string]LastSeenQuery{}
+		s.lastPlainByIP = map[string]LastSeenQuery{}
+		s.lastPlainByAccount = map[string]LastSeenQuery{}
 	}
-	if ip != "" {
-		if old, ok := s.lastSeenByIP[ip]; !ok || at.After(old.At) {
-			s.lastSeenByIP[ip] = entry
+	record := func(byIP, byAccount map[string]LastSeenQuery) {
+		if ip != "" {
+			if old, ok := byIP[ip]; !ok || at.After(old.At) {
+				byIP[ip] = entry
+			}
+		}
+		// "Public" is the allow-all placeholder, not an account; keying
+		// on it would attribute a stranger's query to every subscriber.
+		if account != "" && account != "Public" {
+			if old, ok := byAccount[account]; !ok || at.After(old.At) {
+				byAccount[account] = entry
+			}
 		}
 	}
-	// "Public" is the allow-all placeholder, not an account; keying
-	// on it would attribute a stranger's query to every subscriber.
-	if account != "" && account != "Public" {
-		if old, ok := s.lastSeenByAccount[account]; !ok || at.After(old.At) {
-			s.lastSeenByAccount[account] = entry
-		}
+	record(s.lastSeenByIP, s.lastSeenByAccount)
+	if item.Protocol == "UDP" || item.Protocol == "TCP" {
+		record(s.lastPlainByIP, s.lastPlainByAccount)
 	}
 	s.maybePruneLastSeenLocked(at)
 }
@@ -94,6 +109,8 @@ func (s *StatsService) recordLastSeen(item database.QueryLogItem) {
 func (s *StatsService) maybePruneLastSeenLocked(now time.Time) {
 	if len(s.lastSeenByIP) <= lastSeenMaxEntries &&
 		len(s.lastSeenByAccount) <= lastSeenMaxEntries &&
+		len(s.lastPlainByIP) <= lastSeenMaxEntries &&
+		len(s.lastPlainByAccount) <= lastSeenMaxEntries &&
 		!s.lastSeenPrunedAt.IsZero() &&
 		now.Sub(s.lastSeenPrunedAt) < lastSeenPruneInterval {
 		return
@@ -104,7 +121,10 @@ func (s *StatsService) maybePruneLastSeenLocked(now time.Time) {
 
 func (s *StatsService) pruneLastSeenLocked(now time.Time) {
 	cutoff := now.Add(-lastSeenTTL)
-	for _, m := range []map[string]LastSeenQuery{s.lastSeenByIP, s.lastSeenByAccount} {
+	for _, m := range []map[string]LastSeenQuery{
+		s.lastSeenByIP, s.lastSeenByAccount,
+		s.lastPlainByIP, s.lastPlainByAccount,
+	} {
 		for k, v := range m {
 			if v.At.Before(cutoff) {
 				delete(m, k)
@@ -139,6 +159,20 @@ func (s *StatsService) LastSeenFor(account string, ips []string) (LastSeenQuery,
 	if s == nil {
 		return LastSeenQuery{}, false
 	}
+	return s.lastSeenFrom(account, ips, false)
+}
+
+// LastPlainSeenFor is LastSeenFor restricted to plain
+// UDP/TCP queries (round 83): the per-account summary the
+// node reports in client usage.
+func (s *StatsService) LastPlainSeenFor(account string, ips []string) (LastSeenQuery, bool) {
+	if s == nil {
+		return LastSeenQuery{}, false
+	}
+	return s.lastSeenFrom(account, ips, true)
+}
+
+func (s *StatsService) lastSeenFrom(account string, ips []string, plain bool) (LastSeenQuery, bool) {
 	allowed := map[string]bool{}
 	for _, ip := range ips {
 		if n := normalizeSeenIP(ip); n != "" {
@@ -147,16 +181,20 @@ func (s *StatsService) LastSeenFor(account string, ips []string) (LastSeenQuery,
 	}
 	s.lastSeenMu.RLock()
 	defer s.lastSeenMu.RUnlock()
+	byIP, byAccount := s.lastSeenByIP, s.lastSeenByAccount
+	if plain {
+		byIP, byAccount = s.lastPlainByIP, s.lastPlainByAccount
+	}
 	var best LastSeenQuery
 	found := false
 	for ip := range allowed {
-		if e, ok := s.lastSeenByIP[ip]; ok && (!found || e.At.After(best.At)) {
+		if e, ok := byIP[ip]; ok && (!found || e.At.After(best.At)) {
 			e.MatchedBy = "ip"
 			best, found = e, true
 		}
 	}
 	if account = strings.TrimSpace(account); account != "" && account != "Public" {
-		if e, ok := s.lastSeenByAccount[account]; ok && allowed[e.ClientIP] {
+		if e, ok := byAccount[account]; ok && allowed[e.ClientIP] {
 			if !found || e.At.After(best.At) {
 				e.MatchedBy = "account"
 				best, found = e, true

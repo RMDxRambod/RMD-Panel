@@ -103,8 +103,11 @@ var plainProbeExchange = func(ctx context.Context, proto, addr string) (string, 
 // public IP. Only a public IP may be dialled (SSRF guard,
 // same rule as the transport probe): the caller passes the
 // gateway's proven address, never a typed guide value.
-func ProbePlainDNSExternal(ctx context.Context, ip string, port int) PlainDNSProbe {
-	out := PlainDNSProbe{CheckedAt: time.Now().Unix()}
+func ProbePlainDNSExternal(ctx context.Context, ip string, port int) (out PlainDNSProbe) {
+	// CheckedAt stamps completion, not start (round 83, same
+	// rule as the transport probe): retries + control legs can
+	// take seconds, and a start stamp ate the freshness window.
+	defer func() { out.CheckedAt = time.Now().Unix() }()
 	parsed := net.ParseIP(strings.TrimSpace(ip))
 	if parsed == nil || !IsPublicProbeIP(parsed) {
 		out.UDPInconclusive = true

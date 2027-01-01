@@ -371,7 +371,72 @@ func (p *UpstreamPool) BenchmarkAll() {
 // direct name's CDN answer is placed near the subscriber who
 // will connect to it directly.
 func (p *UpstreamPool) Exchange(req *dns.Msg) (*dns.Msg, time.Duration, string, error) {
+	resp, dur, addr, _, err := p.exchange(req, true)
+	return resp, dur, addr, err
+}
+
+// ExchangeMeta is what the exchange learned beyond the answer
+// itself (round 83): how many DISTINCT upstreams independently
+// returned the same suspect-negative class (NXDOMAIN, or
+// filtered NODATA) as the answer being served, and whether
+// that is a two-member consensus carrying an SOA. Only a
+// consensus negative may enter the cache (30-60s); a single
+// suspect answer never does -- one filtered resolver must not
+// poison a name for every subscriber.
+type ExchangeMeta struct {
+	NegativeVotes     int
+	ConsensusNegative bool
+}
+
+// ExchangeWithMeta is Exchange plus the consensus metadata
+// for the handler's negative-cache gate.
+func (p *UpstreamPool) ExchangeWithMeta(req *dns.Msg) (*dns.Msg, time.Duration, string, ExchangeMeta, error) {
 	return p.exchange(req, true)
+}
+
+// negativeClass names the suspect-negative shape of resp:
+// "nxdomain", "nodata" (NOERROR, empty answer, suspect for
+// the qtype), or "" for anything else (positive, sinkhole,
+// error). Votes only count within one class: an NXDOMAIN
+// plus a NODATA is disagreement, not consensus.
+func negativeClass(resp *dns.Msg) string {
+	if resp == nil || resp.Truncated {
+		return ""
+	}
+	switch {
+	case resp.Rcode == dns.RcodeNameError:
+		return "nxdomain"
+	case resp.Rcode == dns.RcodeSuccess && len(resp.Answer) == 0 &&
+		suspectAnswer(resp):
+		return "nodata"
+	}
+	return ""
+}
+
+func hasSOARecord(resp *dns.Msg) bool {
+	if resp == nil {
+		return false
+	}
+	for _, rr := range resp.Ns {
+		if _, ok := rr.(*dns.SOA); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// consensusMeta folds the per-class vote counts into the
+// metadata for the fallback answer being served.
+func consensusMeta(fallback *dns.Msg, votes map[string]int) ExchangeMeta {
+	class := negativeClass(fallback)
+	if class == "" {
+		return ExchangeMeta{}
+	}
+	n := votes[class]
+	return ExchangeMeta{
+		NegativeVotes:     n,
+		ConsensusNegative: n >= 2 && hasSOARecord(fallback),
+	}
 }
 
 // exchangeWithoutECS is for the relay's own target lookups
@@ -383,12 +448,13 @@ func (p *UpstreamPool) Exchange(req *dns.Msg) (*dns.Msg, time.Duration, string, 
 // the pool is built with no ECS at all; this binds the
 // standalone shape where an operator configured one.)
 func (p *UpstreamPool) exchangeWithoutECS(req *dns.Msg) (*dns.Msg, time.Duration, string, error) {
-	return p.exchange(req, false)
+	resp, dur, addr, _, err := p.exchange(req, false)
+	return resp, dur, addr, err
 }
 
-func (p *UpstreamPool) exchange(req *dns.Msg, withECS bool) (*dns.Msg, time.Duration, string, error) {
+func (p *UpstreamPool) exchange(req *dns.Msg, withECS bool) (*dns.Msg, time.Duration, string, ExchangeMeta, error) {
 	if req == nil {
-		return nil, 0, "", errors.New("nil dns request")
+		return nil, 0, "", ExchangeMeta{}, errors.New("nil dns request")
 	}
 
 	p.mu.RLock()
@@ -403,7 +469,7 @@ func (p *UpstreamPool) exchange(req *dns.Msg, withECS bool) (*dns.Msg, time.Dura
 	}
 
 	if len(upstreams) == 0 {
-		return nil, 0, "", errors.New("no upstream resolvers configured")
+		return nil, 0, "", ExchangeMeta{}, errors.New("no upstream resolvers configured")
 	}
 
 	// Round 67: launch order by measured latency/error, not
@@ -746,7 +812,7 @@ func (p *UpstreamPool) queryOne(ctx context.Context, req *dns.Msg, addr string) 
 	return resp, rtt, err
 }
 
-func (p *UpstreamPool) exchangeRacing(req *dns.Msg, upstreams []string, timeout time.Duration) (*dns.Msg, time.Duration, string, error) {
+func (p *UpstreamPool) exchangeRacing(req *dns.Msg, upstreams []string, timeout time.Duration) (*dns.Msg, time.Duration, string, ExchangeMeta, error) {
 	type result struct {
 		resp     *dns.Msg
 		duration time.Duration
@@ -802,6 +868,7 @@ func (p *UpstreamPool) exchangeRacing(req *dns.Msg, upstreams []string, timeout 
 		lastErr      error
 		fallback     *result
 		suspectVotes int
+		negVotes     = map[string]int{}
 	)
 	// Round 79: suspect consensus is declared only once every
 	// upstream has been launched AND the attempts still in
@@ -832,7 +899,8 @@ collect:
 			// upstream's full timeout.
 			cancel()
 			return fallback.resp, fallback.duration,
-				fallback.upstream, nil
+				fallback.upstream,
+				consensusMeta(fallback.resp, negVotes), nil
 		case <-hedgeTimer.C:
 			if launched < len(upstreams) {
 				launchNext()
@@ -843,10 +911,14 @@ collect:
 			if res.err == nil && usableRcode(res.resp) &&
 				!suspectAnswer(res.resp) {
 				cancel()
-				return res.resp, res.duration, res.upstream, nil
+				return res.resp, res.duration, res.upstream,
+					ExchangeMeta{}, nil
 			}
 			if res.err == nil && suspectAnswer(res.resp) {
 				suspectVotes++
+				if class := negativeClass(res.resp); class != "" {
+					negVotes[class]++
+				}
 				if fallback == nil {
 					held := res
 					fallback = &held
@@ -894,22 +966,25 @@ collect:
 	}
 
 	if fallback != nil {
-		return fallback.resp, fallback.duration, fallback.upstream, nil
+		return fallback.resp, fallback.duration, fallback.upstream,
+			consensusMeta(fallback.resp, negVotes), nil
 	}
 	if lastErr != nil {
-		return nil, 0, "", lastErr
+		return nil, 0, "", ExchangeMeta{}, lastErr
 	}
 	if ctx.Err() != nil {
-		return nil, 0, "", errors.New("upstream query timed out")
+		return nil, 0, "", ExchangeMeta{},
+			errors.New("upstream query timed out")
 	}
-	return nil, 0, "", errors.New("all upstream servers failed to respond")
+	return nil, 0, "", ExchangeMeta{},
+		errors.New("all upstream servers failed to respond")
 }
 
 // exchangeSequential tries each upstream in order. The whole walk shares one
 // deadline (matching the racing path) so a long upstream list cannot stall a
 // client for len(upstreams) × timeout. The first upstream always gets an
 // attempt; later ones are skipped once the budget is spent.
-func (p *UpstreamPool) exchangeSequential(req *dns.Msg, upstreams []string, timeout time.Duration) (*dns.Msg, time.Duration, string, error) {
+func (p *UpstreamPool) exchangeSequential(req *dns.Msg, upstreams []string, timeout time.Duration) (*dns.Msg, time.Duration, string, ExchangeMeta, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
@@ -918,6 +993,7 @@ func (p *UpstreamPool) exchangeSequential(req *dns.Msg, upstreams []string, time
 		fallback     *dns.Msg
 		fallbackRTT  time.Duration
 		fallbackAddr string
+		negVotes     = map[string]int{}
 	)
 	for i, u := range upstreams {
 		if i > 0 && ctx.Err() != nil {
@@ -929,7 +1005,12 @@ func (p *UpstreamPool) exchangeSequential(req *dns.Msg, upstreams []string, time
 			!suspectAnswer(resp)
 		p.recordStat(u, time.Since(start), ok)
 		if ok {
-			return resp, rtt, u, nil
+			return resp, rtt, u, ExchangeMeta{}, nil
+		}
+		if err == nil && suspectAnswer(resp) {
+			if class := negativeClass(resp); class != "" {
+				negVotes[class]++
+			}
 		}
 		if err == nil && suspectAnswer(resp) && fallback == nil {
 			fallback, fallbackRTT, fallbackAddr = resp, rtt, u
@@ -948,12 +1029,13 @@ func (p *UpstreamPool) exchangeSequential(req *dns.Msg, upstreams []string, time
 		}
 	}
 	if fallback != nil {
-		return fallback, fallbackRTT, fallbackAddr, nil
+		return fallback, fallbackRTT, fallbackAddr,
+			consensusMeta(fallback, negVotes), nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("all upstream servers failed to respond")
 	}
-	return nil, 0, "", lastErr
+	return nil, 0, "", ExchangeMeta{}, lastErr
 }
 
 // UpstreamStat is an exported, read-only snapshot of a single upstream server health.

@@ -285,14 +285,23 @@ type Server struct {
 
 // relayEntry is one established relay's revalidation context.
 type relayEntry struct {
-	tenantKey           string
-	clientIP            string
-	hostname            string
-	isTLS               bool
-	listenPort          int
-	clientID            string // "" = anonymous allow-all
+	tenantKey  string
+	clientIP   string
+	hostname   string
+	isTLS      bool
+	listenPort int
+	clientID   string // "" = anonymous allow-all
+	// stateMu guards the revalidation/metering state below:
+	// the sever sweep adopts the CURRENT route's access,
+	// meter and traffic callback (round 83 -- a tenant
+	// deleted and recreated under the same id must govern
+	// and meter its established relays, not the dead
+	// incarnation captured at admission), while the relay
+	// report closure reads them per chunk.
+	stateMu             sync.Mutex
 	access              AccessValidator
 	meter               TrafficMeter
+	onTraffic           func(uint64)
 	clientDomainAllowed func(*database.Client, string) bool
 	publicDomainAllowed func(string) bool
 	clientConn          net.Conn
@@ -301,6 +310,42 @@ type relayEntry struct {
 	// the sever sweep may read it concurrently.
 	targetMu   sync.Mutex
 	targetConn net.Conn
+}
+
+// adoptRoute moves the entry's revalidation and metering
+// state onto a fresh route (round 83). A route without an
+// Access (policy-only revalidation) leaves access/meter
+// untouched; a route WITH one replaces both, deriving the
+// meter from the access exactly as admission does, so a
+// recreated tenant's quota and counters govern the relay
+// from the next sweep/report on.
+func (e *relayEntry) adoptRoute(route *Route) {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	if route.Access != nil {
+		e.access = route.Access
+		e.meter = route.Meter
+		if e.meter == nil {
+			if m, ok := route.Access.(TrafficMeter); ok {
+				e.meter = m
+			}
+		}
+	}
+	e.onTraffic = route.OnTraffic
+	if route.ClientDomainAllowed != nil {
+		e.clientDomainAllowed = route.ClientDomainAllowed
+	}
+	if route.PublicDomainAllowed != nil {
+		e.publicDomainAllowed = route.PublicDomainAllowed
+	}
+}
+
+// meteringState snapshots the current access/meter/callback
+// for the relay report closure.
+func (e *relayEntry) meteringState() (AccessValidator, TrafficMeter, func(uint64)) {
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	return e.access, e.meter, e.onTraffic
 }
 
 func (e *relayEntry) setTarget(c net.Conn) {
@@ -329,8 +374,10 @@ func (s *Server) stillAllowed(e *relayEntry) bool {
 	// a custom-direct rule) never severed an established
 	// relay -- it kept the old policy until idle timeout,
 	// exactly what this sweep exists to prevent.
+	e.stateMu.Lock()
 	clientDomainAllowed := e.clientDomainAllowed
 	publicDomainAllowed := e.publicDomainAllowed
+	e.stateMu.Unlock()
 	if s.router == nil {
 		// Single-tenant revalidation policies (round 77):
 		// fresher than the admission closures the entry
@@ -352,6 +399,13 @@ func (s *Server) stillAllowed(e *relayEntry) bool {
 		if !ok || route == nil || route.TenantID != e.tenantKey {
 			return false
 		}
+		// Round 83: the fresh route's access/meter decide
+		// and meter from here on. The entry's captured
+		// pair belongs to the tenant incarnation that
+		// admitted the relay; after a delete+recreate
+		// under the same tenant id it kept validating
+		// against (and billing) the dead tenant's table.
+		e.adoptRoute(route)
 		if route.ClientDomainAllowed != nil {
 			clientDomainAllowed = route.ClientDomainAllowed
 		}
@@ -359,10 +413,11 @@ func (s *Server) stillAllowed(e *relayEntry) bool {
 			publicDomainAllowed = route.PublicDomainAllowed
 		}
 	}
-	if e.access == nil {
+	access, meter, _ := e.meteringState()
+	if access == nil {
 		return true
 	}
-	client, allowed := e.access.IsIPAllowed(e.clientIP)
+	client, allowed := access.IsIPAllowed(e.clientIP)
 	if !allowed {
 		return false
 	}
@@ -373,7 +428,7 @@ func (s *Server) stillAllowed(e *relayEntry) bool {
 		if !client.Enabled || (!client.ExpiresAt.IsZero() && time.Now().After(client.ExpiresAt)) {
 			return false
 		}
-		if e.meter != nil && e.meter.QuotaExceeded(client) {
+		if meter != nil && meter.QuotaExceeded(client) {
 			return false
 		}
 		if clientDomainAllowed != nil && !clientDomainAllowed(client, e.hostname) {
@@ -1081,6 +1136,7 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	entry := &relayEntry{
 		tenantKey: tenantKey, clientIP: clientIP, hostname: hostname,
 		isTLS: isTLS, listenPort: listenPort, access: access, meter: meter,
+		onTraffic:           onTraffic,
 		clientDomainAllowed: clientDomainAllowed, publicDomainAllowed: publicDomainAllowed,
 		clientConn: clientConn,
 	}
@@ -1210,15 +1266,21 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	s.bytesSent.Add(uint64(n))
 
 	var report func(uint64)
-	if (client != nil && meter != nil) || onTraffic != nil {
+	if (client != nil && meter != nil) || onTraffic != nil || s.router != nil {
 		report = func(delta uint64) {
-			if onTraffic != nil {
-				onTraffic(delta)
+			// Round 83: meter against the CURRENT route
+			// state, not the admission capture -- after a
+			// tenant delete+recreate the sweep adopts the
+			// new incarnation's access/meter/callback
+			// into the entry and billing follows it.
+			curAccess, curMeter, curOnTraffic := entry.meteringState()
+			if curOnTraffic != nil {
+				curOnTraffic(delta)
 			}
-			if client == nil || meter == nil {
+			if client == nil || curMeter == nil {
 				return
 			}
-			meter.AddTraffic(client.ID, delta)
+			curMeter.AddTraffic(client.ID, delta)
 
 			// Enforce mid-relay as well. The check at connection time cannot
 			// bound a single long-lived stream, so without this one connection
@@ -1227,10 +1289,12 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 			// replaces the entries in the access table, and the captured copy
 			// would keep reporting the total as it stood when the relay opened.
 			cur := client
-			if fresh, ok := access.IsIPAllowed(clientIP); ok && fresh != nil {
-				cur = fresh
+			if curAccess != nil {
+				if fresh, ok := curAccess.IsIPAllowed(clientIP); ok && fresh != nil {
+					cur = fresh
+				}
 			}
-			if meter.QuotaExceeded(cur) {
+			if curMeter.QuotaExceeded(cur) {
 				// Closing both sockets makes the next read and write in each
 				// direction fail, so both copies unwind on their own.
 				_ = clientConn.Close()

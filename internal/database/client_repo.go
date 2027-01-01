@@ -110,6 +110,13 @@ type encClient struct {
 	// LastBulkRenewKey is a batch hash, not identity data; stored
 	// in the clear like the traffic-cycle fields (round 15).
 	LastBulkRenewKey string `json:"last_bulk_renew_key,omitempty"`
+	// Last plain query summary (round 83), clear like the
+	// traffic fields: a timestamp/protocol/action and the
+	// already-registered source address.
+	LastPlainQueryAt       int64  `json:"last_plain_query_at,omitempty"`
+	LastPlainQueryProtocol string `json:"last_plain_query_protocol,omitempty"`
+	LastPlainQueryAction   string `json:"last_plain_query_action,omitempty"`
+	LastPlainQueryIP       string `json:"last_plain_query_ip,omitempty"`
 }
 
 // plainToken returns the plaintext subscription token of a stored record,
@@ -238,15 +245,19 @@ func (db *DB) packClient(c Client) ([]byte, error) {
 		CustomPolicies:    c.CustomPolicies,
 		ProfilePlan:       c.ProfilePlan,
 
-		TrafficResetCycle:     c.TrafficResetCycle,
-		TrafficResetAnchor:    c.TrafficResetAnchor,
-		TrafficResetCount:     c.TrafficResetCount,
-		TrafficPrevCycleBytes: c.TrafficPrevCycleBytes,
-		TrafficManualResetAt:  c.TrafficManualResetAt,
-		OwnerResellerID:       c.OwnerResellerID,
-		ServiceSuspended:      c.ServiceSuspended,
-		NodeID:                c.NodeID,
-		LastBulkRenewKey:      c.LastBulkRenewKey,
+		TrafficResetCycle:      c.TrafficResetCycle,
+		TrafficResetAnchor:     c.TrafficResetAnchor,
+		TrafficResetCount:      c.TrafficResetCount,
+		TrafficPrevCycleBytes:  c.TrafficPrevCycleBytes,
+		TrafficManualResetAt:   c.TrafficManualResetAt,
+		OwnerResellerID:        c.OwnerResellerID,
+		ServiceSuspended:       c.ServiceSuspended,
+		NodeID:                 c.NodeID,
+		LastBulkRenewKey:       c.LastBulkRenewKey,
+		LastPlainQueryAt:       c.LastPlainQueryAt,
+		LastPlainQueryProtocol: c.LastPlainQueryProtocol,
+		LastPlainQueryAction:   c.LastPlainQueryAction,
+		LastPlainQueryIP:       c.LastPlainQueryIP,
 	}
 
 	return json.Marshal(enc)
@@ -326,16 +337,20 @@ func (db *DB) unpackClient(data []byte) (*Client, error) {
 		CustomPolicies:   customPolicies,
 		ProfilePlan:      enc.ProfilePlan,
 
-		TrafficResetCycle:     enc.TrafficResetCycle,
-		TrafficResetAnchor:    enc.TrafficResetAnchor,
-		TrafficResetCount:     enc.TrafficResetCount,
-		TrafficPrevCycleBytes: enc.TrafficPrevCycleBytes,
-		TrafficManualResetAt:  enc.TrafficManualResetAt,
-		OwnerResellerID:       enc.OwnerResellerID,
-		ServiceSuspended:      enc.ServiceSuspended,
-		NodeID:                enc.NodeID,
-		LastBulkRenewKey:      enc.LastBulkRenewKey,
-		StoredEnabled:         enc.Enabled,
+		TrafficResetCycle:      enc.TrafficResetCycle,
+		TrafficResetAnchor:     enc.TrafficResetAnchor,
+		TrafficResetCount:      enc.TrafficResetCount,
+		TrafficPrevCycleBytes:  enc.TrafficPrevCycleBytes,
+		TrafficManualResetAt:   enc.TrafficManualResetAt,
+		OwnerResellerID:        enc.OwnerResellerID,
+		ServiceSuspended:       enc.ServiceSuspended,
+		NodeID:                 enc.NodeID,
+		LastBulkRenewKey:       enc.LastBulkRenewKey,
+		LastPlainQueryAt:       enc.LastPlainQueryAt,
+		LastPlainQueryProtocol: enc.LastPlainQueryProtocol,
+		LastPlainQueryAction:   enc.LastPlainQueryAction,
+		LastPlainQueryIP:       enc.LastPlainQueryIP,
+		StoredEnabled:          enc.Enabled,
 	}, nil
 }
 

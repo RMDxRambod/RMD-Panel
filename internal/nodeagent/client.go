@@ -350,6 +350,17 @@ type ClientUsage struct {
 	// local cycle rollover): the panel accepts the lower
 	// post-reset figure when this advances.
 	TrafficResetAt int64 `json:"traffic_reset_at,omitempty"`
+	// Last plain (UDP/TCP) query summary for this account
+	// (round 83): time/protocol/action/source IP of the
+	// newest plain query the node saw from the account's
+	// registered addresses. The subscription test used to
+	// infer sightings from the capped 50-row recent-query
+	// batch, which on a busy gateway evicted the buyer's
+	// row before the heartbeat and read as "never seen".
+	LastPlainQueryAt       int64  `json:"last_plain_query_at,omitempty"`
+	LastPlainQueryProtocol string `json:"last_plain_query_protocol,omitempty"`
+	LastPlainQueryAction   string `json:"last_plain_query_action,omitempty"`
+	LastPlainQueryIP       string `json:"last_plain_query_ip,omitempty"`
 }
 
 type HeartbeatResponse struct {

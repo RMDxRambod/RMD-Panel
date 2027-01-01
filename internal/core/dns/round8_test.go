@@ -36,7 +36,7 @@ func TestRound8MissCoalesceAndNegativeCache(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		resp, shared, _, err := h.exchangeCoalesced(mk(101, "coalesce.whiteprivatedns.test."))
+		resp, shared, _, _, err := h.exchangeCoalesced(mk(101, "coalesce.whiteprivatedns.test."))
 		done <- result{resp, shared, err}
 	}()
 	time.Sleep(50 * time.Millisecond)
@@ -63,7 +63,7 @@ func TestRound8MissCoalesceAndNegativeCache(t *testing.T) {
 	failReq := mk(200, "fail.whiteprivatedns.test.")
 	h.negFail[missKey(failReq)] = time.Now().Add(servfailNegativeTTL)
 	start := time.Now()
-	resp, _, neg, err := h.exchangeCoalesced(failReq)
+	resp, _, neg, _, err := h.exchangeCoalesced(failReq)
 	if err != nil || resp.Rcode != dns.RcodeServerFailure || !neg {
 		t.Fatalf("negative cache: rcode=%v neg=%v err=%v", resp.Rcode, neg, err)
 	}
@@ -72,7 +72,7 @@ func TestRound8MissCoalesceAndNegativeCache(t *testing.T) {
 	}
 	// Expired entry is not served from the negative cache.
 	h.negFail[missKey(failReq)] = time.Now().Add(-time.Second)
-	_, _, neg, _ = h.exchangeCoalesced(failReq)
+	_, _, neg, _, _ = h.exchangeCoalesced(failReq)
 	if neg {
 		t.Fatal("expired negative entry still served")
 	}

@@ -308,12 +308,16 @@ export function Servers() {
   const gateways = useQuery({
     queryKey: ['gateways'],
     queryFn: () => request<{ gateways: GatewayRow[] }>('/api/nodes/gateways'),
-    // Live reinstall/benchmark status: poll every 3s while one is
-    // pending or running, otherwise the usual 15s heartbeat cadence.
+    // Live reinstall/benchmark/update status: poll every 3s while
+    // one is pending or running, otherwise the usual 15s heartbeat
+    // cadence. An update directive (update_version/url set, cleared
+    // by the panel once the node reports the target version) is
+    // live work too — at 15s its progress looked stuck (round 83).
     refetchInterval: (query) =>
       (query.state.data?.gateways ?? []).some((g) =>
         isBenchmarkActive(nodeBenchmarkView(g).state)
-        || isReinstallActive(nodeReinstallView(g).phase))
+        || isReinstallActive(nodeReinstallView(g).phase)
+        || !!(g.update_version || g.update_url))
         ? 3000
         : 15000,
   })

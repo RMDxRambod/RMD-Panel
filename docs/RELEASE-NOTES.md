@@ -1,3 +1,15 @@
+# RMD PANEL v1.2.34
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.34
+
+- **پنل هاست**: صفحهٔ نودها هنگام نصب مجدد خودش تازه می‌شود و گزارش پایانی نصب مجدد و بنچمارک دیگر با زمان قدیمی ثبت نمی‌شود. نتیجهٔ بررسی DNS ساده پایدار شد و هدف پروب همان DNS اصلی تحویلی به کاربر است. حالت صورت‌حساب پلن دستی در API حفظ می‌شود، فیلد DNS دوم از راهنما حذف شد (خانهٔ دوم همیشه خالی است)، مسیر سفارش‌های ادمین از ماتریس نقش‌ها بیرون رفت و پیام آپدیت دوزبانه شد. تست اشتراک دیگر پاسخ REFUSED را «دیده‌شده» حساب نمی‌کند.
+- **پنل سرور و نود**: وضعیت DNS ساده دیگر به نقش operator لو نمی‌رود و تنظیمات LDAP در مسیر کانفیگ برای غیرادمین خنثی می‌شود. وضعیت تأییدشده در نتیجهٔ نامشخص پروب نگه داشته می‌شود و رابط کاربری هنگام دستور آپدیت نود هر سه ثانیه تازه می‌شود تا پیشرفت گیرکرده دیده نشود. رلهٔ مستأجر بازساخته با دسترسی و شمارش تازه کار می‌کند، پاسخ خطای EDE بدون برند است، آی‌پی مقید به شکل استاندارد درمی‌آید، کش منفی اجماع درست شد و خلاصهٔ آخرین کوئری ساده برای هر حساب جدا نگه داشته می‌شود.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.34: on the host panel, the nodes page now refreshes itself during a reinstall and the final reinstall/benchmark report is no longer recorded with a stale timestamp; the Plain DNS verdict is stable and the probe targets the delivered Primary DNS; a manual plan keeps its billing_mode through the API, the Secondary DNS field is gone from the guide (the second box always stays empty), /admin/orders left the role matrix, the update message is bilingual, and the subscription test no longer counts a REFUSED answer as seen. On the server panel and node, PlainDNSStatus no longer leaks to the operator role, LDAP settings are neutralized in /api/config for non-admins, a verified state survives an inconclusive probe, the UI polls every three seconds while an update directive is active, a rebuilt tenant relay uses fresh access/meter state, EDE errors carry no brand, bound_ip is canonicalized, the consensus negative cache is fixed, and the per-account last plain-query summary is kept separately. The node install command is unchanged.
+
 # RMD PANEL v1.2.33
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

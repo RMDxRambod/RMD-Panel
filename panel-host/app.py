@@ -10208,7 +10208,10 @@ def live_refresh_html(seconds=15, lang="fa", target=None):
     Replaces the old <meta http-equiv="refresh">, which fired
     mid-typing and with a modal open, losing form input. This
     defers while a modal is open, a field is focused, a form is
-    dirty, or the tab is hidden, retrying every 5 seconds."""
+    dirty, or the tab is hidden, retrying every 5 seconds. An
+    open <details> menu defers for at most 60 seconds (round
+    83): a menu left open must not block the refresh forever,
+    while modal/focus/dirty/hidden keep deferring."""
     en = lang == "en"
     pause = "⏸ Pause auto-refresh" if en else "⏸ توقف به‌روزرسانی خودکار"
     resume = "▶ Resume auto-refresh" if en else "▶ ادامه به‌روزرسانی خودکار"
@@ -10221,7 +10224,7 @@ def live_refresh_html(seconds=15, lang="fa", target=None):
             'font:inherit;font-size:12px;cursor:pointer">'
             + pause + '</button>'
             '<script>(function(){var delay=' + str(int(seconds) * 1000) +
-            ';var paused=false;'
+            ';var paused=false;var detailsSince=0;'
             'var btn=document.getElementById('
             '"live-refresh-toggle");'
             'if(btn)btn.addEventListener("click",function(){'
@@ -10234,7 +10237,10 @@ def live_refresh_html(seconds=15, lang="fa", target=None):
             'if(paused)return true;'
             'if(document.hidden)return true;'
             'if(document.querySelector(".modal.open"))return true;'
-            'if(document.querySelector("details[open]"))return true;'
+            'if(document.querySelector("details[open]")){'
+            'if(!detailsSince)detailsSince=Date.now();'
+            'if(Date.now()-detailsSince<60000)return true;}'
+            'else detailsSince=0;'
             'if(window.__rmdFormDirty)return true;'
             'var a=document.activeElement;'
             'if(a&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName))'
@@ -10374,7 +10380,6 @@ def page(req, title, body, authed=False, csrf="", brand=None):
         "dashboard": path in ("/admin", "/admin/dashboard"),
         "users": path.startswith("/admin/users"),
         "resellers": path.startswith("/admin/resellers"),
-        "orders": path.startswith("/admin/orders"),
         "sales": path.startswith("/admin/sales"),
         "nodes": path.startswith("/admin/nodes"),
         "settings": path.startswith(("/admin/settings", "/admin/system",
@@ -11358,8 +11363,10 @@ def admin_role_forbidden(role, path, method):
     logical nodes (incl. join codes and credentials), themes,
     settings, bot, backup, exports and update are admin-only, so
     an operator session can never take over a reseller account or
-    approve its own order; its resellers/sales/themes/nodes/orders
-    reads are refused as well (round 80). Dashboard, users,
+    approve its own order; its resellers/sales/themes/nodes
+    reads are refused as well (round 80). There is no
+    /admin/orders page (round 83): it 404s for every role and
+    the matrix does not special-case it. Dashboard, users,
     policies and guide stay open for both roles. The one write
     both roles keep is their OWN two-factor enrolment (the
     handler checks ownership + own password + own code).
@@ -11371,8 +11378,8 @@ def admin_role_forbidden(role, path, method):
     # Secret/money-bearing reads: admin-only for both roles.
     # The bank-receipt photo is one: it carries the buyer's
     # payment proof (card/bank details), so viewer/operator
-    # sessions never fetch it even though the orders list
-    # itself is readable.
+    # sessions never fetch it even though the sales orders
+    # list (/admin/sales) itself is readable.
     if path.startswith(("/admin/backup/", "/admin/export/",
                         "/admin/update",
                         "/admin/sales/export.csv",
@@ -11389,8 +11396,7 @@ def admin_role_forbidden(role, path, method):
                 "/admin/settings", "/admin/system", "/admin/bot",
                 "/admin/advanced/", "/admin/logs",
                 "/admin/resellers", "/admin/sales",
-                "/admin/themes", "/admin/nodes",
-                "/admin/orders")) or \
+                "/admin/themes", "/admin/nodes")) or \
                 path == "/admin/api"
         return path.startswith((
             "/admin/settings", "/admin/system", "/admin/bot",
@@ -15422,9 +15428,13 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
             '<div><label>Primary DNS</label>'
             '<input type="text" name="guide_primary" dir="ltr" '
             'value="%s" placeholder="%s"></div>'
+            # Round 83: Secondary is single-DNS dead weight --
+            # a typed value was always rejected at save. Show
+            # it readonly/always-empty, with no field name, so
+            # nothing can be submitted for it.
             '<div><label>Secondary DNS</label>'
-            '<input type="text" name="guide_secondary" dir="ltr" '
-            'value="%s" placeholder="%s"></div>'
+            '<input type="text" dir="ltr" value="" readonly '
+            'placeholder="%s"></div>'
             '<div><label>DoH URL</label>'
             '<input type="text" name="guide_doh_url" dir="ltr" '
             'value="%s" placeholder="%s"></div>'
@@ -15436,10 +15446,8 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
             'type="submit">%s</button></div></form>'
             % (esc(gw["id"]), csrf_field(csrf), esc(gw["name"]),
                esc(shown_primary), esc(derived_primary),
-               esc(shown_secondary),
-               esc(derived_secondary or (
-                   "single-address: leave blank" if en else
-                   "تک‌آدرس: خالی بگذارید")),
+               esc("always empty (single DNS)" if en else
+                   "همیشه خالی (تک‌DNS)"),
                esc(gw["guide_doh_url"]), esc(derived_doh),
                "Public IP" if en else "IP عمومی",
                esc(shown_public_ip), esc(derived_ip),
@@ -15467,13 +15475,13 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         "<ol><li>Android mobile data: Settings → Network &amp; "
         "internet → Private DNS → Private DNS provider hostname "
         "= the ready Private DNS hostname only (never an IP or "
-        "the DoH URL); Wi-Fi DNS = Primary/Secondary numeric, "
+        "the DoH URL); Wi-Fi DNS = Primary numeric only (Secondary always stays empty), "
         "for that Wi-Fi network only.</li>"
         "<li>iOS: Wi-Fi → Configure DNS → Manual → Primary "
-        "(Secondary only if shown) (DoH via a profile/app).</li>"
+        "(Secondary always stays empty) (DoH via a profile/app).</li>"
         "<li>Windows: Settings → Network → DNS server assignment "
-        "→ Manual → Primary (Alternate only if Secondary is "
-        "shown), DoH template if offered.</li>"
+        "→ Manual → Primary (Alternate always stays empty), "
+        "DoH template if offered.</li>"
         "<li>Router/console: DNS 1 = Primary, DNS 2 stays "
         "blank on every network; never repeat the Primary in "
         "both fields and never add a public DNS. If the "
@@ -15484,13 +15492,13 @@ def advanced_html(app, conn, lang, csrf="", plan_rules_card="",
         "<ol><li>اندروید روی دیتای سیم‌کارت: تنظیمات ← شبکه و "
         "اینترنت ← DNS خصوصی (Private DNS) ← نام میزبان ارائه‌دهنده "
         "= فقط نام میزبان Private DNS آماده (هرگز IP یا آدرس "
-        "DoH)؛ DNS وای‌فای = Primary عددی (Secondary فقط اگر "
-        "نمایش داده شده؛ در حالت تک‌آدرس خانهٔ دوم خالی) و فقط برای "
+        "DoH)؛ DNS وای‌فای = Primary عددی (Secondary همیشه خالی؛ "
+        "خانهٔ دوم در همهٔ شبکه‌ها خالی می‌ماند) و فقط برای "
         "همان شبکهٔ Wi-Fi.</li>"
         "<li>iOS: وای‌فای ← Configure DNS ← Manual ← "
-        "Primary (Secondary فقط اگر نمایش داده شده) (DoH با پروفایل/اپ).</li>"
+        "Primary (Secondary همیشه خالی) (DoH با پروفایل/اپ).</li>"
         "<li>ویندوز: تنظیمات ← شبکه ← DNS ← دستی ← "
-        "Primary (Alternate فقط اگر Secondary نمایش داده شده) و قالب DoH اگر بود.</li>"
+        "Primary (Alternate همیشه خالی) و قالب DoH اگر بود.</li>"
         "<li>مودم/کنسول: DNS 1 = Primary و DNS 2 در همهٔ "
         "شبکه‌ها خالی بماند؛ Primary در هر دو خانه تکرار "
         "نشود و DNS عمومی گذاشته نشود. اگر روتر خانهٔ دوم "
@@ -21317,16 +21325,34 @@ def _record_reinstall_status(conn, gateway, fields, now, ip=""):
     # already landed a terminal state (or a newer report), and
     # this stale one must not regress it. Terminal states are
     # final and report times only move forward.
-    cur = conn.execute(
-        "UPDATE gateways SET reinstall_state=?,"
-        "reinstall_message=?,reinstall_status_updated_at=?,"
-        "updated_at=? WHERE id=? AND reinstall_id=? "
-        "AND reinstall_state NOT IN "
-        "('succeeded','failed','rolled_back') "
-        "AND (reinstall_status_updated_at IS NULL "
-        "OR reinstall_status_updated_at<=?)",
-        (state, message, updated_at, now, gateway["id"],
-         report["id"], updated_at))
+    if state in ("succeeded", "failed", "rolled_back"):
+        # Round 83: a terminal report for the current id whose
+        # node timestamp predates the stored running stamp was
+        # discarded by the monotonic guard forever. Terminal
+        # wins over a non-terminal stored state; the stored
+        # time is clamped forward, never backwards. A stored
+        # terminal state / superseded id still refuses it.
+        cur = conn.execute(
+            "UPDATE gateways SET reinstall_state=?,"
+            "reinstall_message=?,"
+            "reinstall_status_updated_at=MAX(COALESCE("
+            "reinstall_status_updated_at,?),?),"
+            "updated_at=? WHERE id=? AND reinstall_id=? "
+            "AND reinstall_state NOT IN "
+            "('succeeded','failed','rolled_back')",
+            (state, message, updated_at, updated_at, now,
+             gateway["id"], report["id"]))
+    else:
+        cur = conn.execute(
+            "UPDATE gateways SET reinstall_state=?,"
+            "reinstall_message=?,reinstall_status_updated_at=?,"
+            "updated_at=? WHERE id=? AND reinstall_id=? "
+            "AND reinstall_state NOT IN "
+            "('succeeded','failed','rolled_back') "
+            "AND (reinstall_status_updated_at IS NULL "
+            "OR reinstall_status_updated_at<=?)",
+            (state, message, updated_at, now, gateway["id"],
+             report["id"], updated_at))
     if cur.rowcount and (state != stored or message != (
             _row_value(gateway, "reinstall_message") or "")):
         log_node_event(conn, gateway["id"],
@@ -21393,16 +21419,29 @@ def _record_benchmark_result(conn, gateway, fields, now, ip=""):
     updated_at = reported_at if requested_at <= reported_at \
         <= now + 300 else now
     result_json = json.dumps(report.get("upstreams") or [])
-    cur = conn.execute(
-        "UPDATE gateways SET benchmark_state=?,"
-        "benchmark_message=?,benchmark_status_updated_at=?,"
-        "benchmark_result_json=?,updated_at=? WHERE id=? "
-        "AND benchmark_id=? AND benchmark_state NOT IN "
-        "('succeeded','failed') "
-        "AND (benchmark_status_updated_at IS NULL "
-        "OR benchmark_status_updated_at<=?)",
-        (state, message, updated_at, result_json, now,
-         gateway["id"], report["id"], updated_at))
+    if state in ("succeeded", "failed"):
+        # Round 83: same terminal clamp as reinstall (above).
+        cur = conn.execute(
+            "UPDATE gateways SET benchmark_state=?,"
+            "benchmark_message=?,"
+            "benchmark_status_updated_at=MAX(COALESCE("
+            "benchmark_status_updated_at,?),?),"
+            "benchmark_result_json=?,updated_at=? WHERE id=? "
+            "AND benchmark_id=? AND benchmark_state NOT IN "
+            "('succeeded','failed')",
+            (state, message, updated_at, updated_at,
+             result_json, now, gateway["id"], report["id"]))
+    else:
+        cur = conn.execute(
+            "UPDATE gateways SET benchmark_state=?,"
+            "benchmark_message=?,benchmark_status_updated_at=?,"
+            "benchmark_result_json=?,updated_at=? WHERE id=? "
+            "AND benchmark_id=? AND benchmark_state NOT IN "
+            "('succeeded','failed') "
+            "AND (benchmark_status_updated_at IS NULL "
+            "OR benchmark_status_updated_at<=?)",
+            (state, message, updated_at, result_json, now,
+             gateway["id"], report["id"], updated_at))
     if cur.rowcount and state != stored:
         log_node_event(conn, gateway["id"],
                        "node_benchmark_" + state, message, ip, now)
@@ -22411,6 +22450,16 @@ def _pagination_html(req, page, per_page, total, lang="en"):
 
 
 
+def _nodes_live_refresh_needed(gateways, now):
+    """Round 83: the nodes page refreshes itself while a
+    reinstall is pending/running, so its outcome appears
+    without a manual reload (?live=1 still forces it)."""
+    return any(
+        _reinstall_effective_state(gw, now)
+        in ("pending", "running")
+        for gw in gateways)
+
+
 def handle_nodes(app, req, conn):
     lang = getattr(req, "lang", "en")
     en = lang == "en"
@@ -23223,8 +23272,21 @@ def handle_nodes(app, req, conn):
            "Add gateway" if en else "افزودن سرور نود"),
         lang=lang)
     msg = req.query.get("msg", "")
+    _reinstall_active = _nodes_live_refresh_needed(gateways, now)
+    if not _reinstall_active:
+        # The list is paginated: an active reinstall on another
+        # page still refreshes this one.
+        _reinstall_active = _nodes_live_refresh_needed(
+            conn.execute(
+                "SELECT reinstall_id,reinstall_state,"
+                "reinstall_expires_at,"
+                "reinstall_status_updated_at,"
+                "reinstall_requested_at FROM gateways WHERE "
+                "reinstall_state IN ('pending','running')"
+            ).fetchall(), now)
     live_refresh = (live_refresh_html(15, lang)
-                    if req.query.get("live") == "1" else "")
+                    if req.query.get("live") == "1"
+                    or _reinstall_active else "")
     body = (
         live_refresh
         + _nodes_msg_html(req, gateways, lang)
@@ -23346,7 +23408,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.33"
+PANEL_VERSION = "1.2.34"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -27532,7 +27594,11 @@ _UPDATE_PHASE_LABELS_FA = {
 }
 
 
-def _update_phase_label(phase):
+def _update_phase_label(phase, lang="fa"):
+    if lang == "en":
+        # The raw phase key (prepare/download/sync/...) is
+        # already the English label the update page shows.
+        return str(phase or "working")
     return _UPDATE_PHASE_LABELS_FA.get(
         str(phase or ""), str(phase or "در حال انجام"))
 
@@ -28521,18 +28587,43 @@ def _fa_age(seconds):
                                     (seconds % 3600) // 60)
 
 
-def _update_busy_message(app, info=None):
+def _update_busy_message(app, info=None, lang="fa"):
     """Informative busy message (round 48): what operation,
     which version, which phase, since when, last progress.
     Keeps the «در حال انجام است» substring the auto-update
-    backoff detection relies on."""
+    backoff detection relies on (English keeps the matching
+    "already running" / "in progress" substrings, round 83).
+    """
     if info is None:
         info = _update_operation_info(app)
+    version = str(info.get("version") or "")
+    now = int(time.time())
+    if lang == "en":
+        action = ("Rollback" if info.get("action") == "rollback"
+                  else "Update")
+        phase = _update_phase_label(info.get("phase"), "en")
+        def _age(ts):
+            # ago_text already ends in "ago" (or "just now").
+            return ago_text(ts, now, "en")
+        parts = []
+        if info.get("started_wall"):
+            parts.append("started %s" % _age(info["started_wall"]))
+        if info.get("progress_wall"):
+            parts.append("last progress %s"
+                         % _age(info["progress_wall"]))
+        detail = ("; " + ", ".join(parts)) if parts else ""
+        return (
+            "%s%s in progress (phase: %s)%s; already running "
+            "in the background, no manual cPanel restart is "
+            "needed and the result will show on this page. "
+            "If progress stalls, the next attempt takes over "
+            "automatically."
+            % (action,
+               (" version %s" % version) if version else "",
+               phase, detail))
     action = ("برگشت" if info.get("action") == "rollback"
               else "آپدیت")
-    version = str(info.get("version") or "")
     phase = _update_phase_label(info.get("phase"))
-    now = int(time.time())
     parts = []
     if info.get("started_wall"):
         parts.append("از %s پیش شروع شده"
@@ -30242,7 +30333,7 @@ def _rollback_panel_update_locked(app, conn, install_dir=None):
                      os.path.basename(snapshot_path)))
 
 
-def _claim_update_run(app, action):
+def _claim_update_run(app, action, lang="fa"):
     """Single-flight claim for a background update/rollback.
 
     Returns (run, "") on claim, (None, busy_message) when a
@@ -30277,7 +30368,7 @@ def _claim_update_run(app, action):
                 _update_lock_holder_live(app):
             if action == "update":
                 return {"joined": True, "action": action}, ""
-            return None, _update_busy_message(app)
+            return None, _update_busy_message(app, lang=lang)
         if getattr(app, "_panel_update_running", False):
             stale = _update_cfg_seconds(
                 app, "update_lock_stale_seconds", 120, 5, 3600)
@@ -30311,7 +30402,7 @@ def _claim_update_run(app, action):
                     joined = dict(run)
                     joined["joined"] = True
                     return joined, ""
-                return None, _update_busy_message(app)
+                return None, _update_busy_message(app, lang=lang)
             logger.warning(
                 "background panel %s wedged (no progress); "
                 "starting a takeover run", action)
@@ -30328,7 +30419,7 @@ def _claim_update_run(app, action):
                         joined = dict(existing)
                         joined["joined"] = True
                         return joined, ""
-                    return None, _update_busy_message(app)
+                    return None, _update_busy_message(app, lang=lang)
                 now_mono = time.monotonic()
                 run = {
                     "token": secrets.token_hex(8),
@@ -30348,7 +30439,7 @@ def _claim_update_run(app, action):
                 _write_update_run_record_locked(
                     run, force=True)
         except _UpdateBusy:
-            return None, _update_busy_message(app)
+            return None, _update_busy_message(app, lang=lang)
         app._panel_update_running = True
         app._panel_update_run_token = run["token"]
         app._panel_update_started_at = now_mono
@@ -30422,7 +30513,7 @@ def _run_update_thread(app, run, work, fail_message):
     return True
 
 
-def _kick_panel_update(app, probe_host=""):
+def _kick_panel_update(app, probe_host="", lang="fa"):
     """Run a manual update off the request path. Returns
     (started, message).
 
@@ -30450,32 +30541,50 @@ def _kick_panel_update(app, probe_host=""):
             return ok, message
         finally:
             conn.close()
-    run, busy = _claim_update_run(app, "update")
+    en = lang == "en"
+    run, busy = _claim_update_run(app, "update", lang=lang)
     if run is None:
         return False, busy
     if run.get("joined"):
-        return True, ("⏳ آپدیت همین حالا در پس‌زمینه در حال "
-                      "انجام است و این کلیک به همان اجرا وصل "
-                      "شد؛ نیازی به Restart دستی در cPanel "
-                      "نیست و نتیجه در همین صفحه نمایش داده "
-                      "می‌شود. " +
-                      _update_busy_message(app))
+        return True, ((
+            "⏳ The update is already running in the "
+            "background and this click joined that run; no "
+            "manual cPanel restart is needed and the result "
+            "will show on this page. " if en else
+            "⏳ آپدیت همین حالا در پس‌زمینه در حال "
+            "انجام است و این کلیک به همان اجرا وصل "
+            "شد؛ نیازی به Restart دستی در cPanel "
+            "نیست و نتیجه در همین صفحه نمایش داده "
+            "می‌شود. ") +
+            _update_busy_message(app, lang=lang))
     if not _run_update_thread(
             app, run,
             lambda conn: apply_panel_update(
                 app, conn, probe_host=probe_host),
+            "The update failed (%s); nothing was recorded as "
+            "a success and you can try again." if en else
             "آپدیت ناموفق بود (%s)؛ چیزی به‌عنوان موفقیت "
             "ثبت نشد و می‌توانید دوباره تلاش کنید."):
-        return False, ("شروع آپدیت در پس‌زمینه ناموفق بود؛ "
-                       "دوباره تلاش کنید.")
-    return True, ("⏳ آپدیت در پس‌زمینه شروع شد؛ دانلود، بررسی "
-                  "و نصب خودکار انجام می‌شود و نیازی به Restart "
-                  "دستی در cPanel نیست. نتیجه در همین صفحه "
-                  "نمایش داده می‌شود و موفقیت فقط پس از اثبات "
-                  "سلامت نسخهٔ جدید تأیید می‌شود.")
+        return False, (
+            "The background update could not start; try "
+            "again." if en else
+            "شروع آپدیت در پس‌زمینه ناموفق بود؛ "
+            "دوباره تلاش کنید.")
+    return True, (
+        "⏳ The update started in the background; download, "
+        "verification and installation run automatically and "
+        "no manual cPanel restart is needed. The result "
+        "will show on this page and success is confirmed "
+        "only after the new version proves healthy." if en
+        else
+        "⏳ آپدیت در پس‌زمینه شروع شد؛ دانلود، بررسی "
+        "و نصب خودکار انجام می‌شود و نیازی به Restart "
+        "دستی در cPanel نیست. نتیجه در همین صفحه "
+        "نمایش داده می‌شود و موفقیت فقط پس از اثبات "
+        "سلامت نسخهٔ جدید تأیید می‌شود.")
 
 
-def _kick_panel_rollback(app):
+def _kick_panel_rollback(app, lang="fa"):
     """Round 39: manual rollback off the request path, sharing
     the update single-flight flag so apply/rollback never race
     and LiteSpeed cannot 503 the POST mid-restore. Round 48:
@@ -30489,24 +30598,38 @@ def _kick_panel_rollback(app):
             return ok, message
         finally:
             conn.close()
-    run, busy = _claim_update_run(app, "rollback")
+    en = lang == "en"
+    run, busy = _claim_update_run(app, "rollback", lang=lang)
     if run is None:
         return False, busy
     if run.get("joined"):
-        return True, ("⏳ برگشت همین حالا در پس‌زمینه در حال "
-                      "انجام است و این کلیک به همان اجرا وصل "
-                      "شد؛ نتیجه در همین صفحه نمایش داده "
-                      "می‌شود.")
+        return True, (
+            "⏳ The rollback is already running in the "
+            "background and this click joined that run; the "
+            "result will show on this page." if en else
+            "⏳ برگشت همین حالا در پس‌زمینه در حال "
+            "انجام است و این کلیک به همان اجرا وصل "
+            "شد؛ نتیجه در همین صفحه نمایش داده "
+            "می‌شود.")
     if not _run_update_thread(
             app, run,
             lambda conn: rollback_panel_update(app, conn),
+            "The rollback failed (%s); nothing was recorded "
+            "as a success and you can try again." if en else
             "برگشت ناموفق بود (%s)؛ چیزی به‌عنوان موفقیت "
             "ثبت نشد و می‌توانید دوباره تلاش کنید."):
-        return False, ("شروع برگشت در پس‌زمینه ناموفق بود؛ "
-                       "دوباره تلاش کنید.")
-    return True, ("⏳ برگشت به بکاپ قبلی در پس‌زمینه شروع شد؛ "
-                  "نیازی به Restart دستی در cPanel نیست. نتیجه "
-                  "در همین صفحه نمایش داده می‌شود.")
+        return False, (
+            "The background rollback could not start; try "
+            "again." if en else
+            "شروع برگشت در پس‌زمینه ناموفق بود؛ "
+            "دوباره تلاش کنید.")
+    return True, (
+        "⏳ Rollback to the previous backup started in the "
+        "background; no manual cPanel restart is needed. "
+        "The result will show on this page." if en else
+        "⏳ برگشت به بکاپ قبلی در پس‌زمینه شروع شد؛ "
+        "نیازی به Restart دستی در cPanel نیست. نتیجه "
+        "در همین صفحه نمایش داده می‌شود.")
 
 
 def _update_last_result_visible(result, stored_version):
@@ -30671,7 +30794,8 @@ def handle_panel_update(app, req, conn):
                         "دوباره تلاش کنید.")
         elif action == "apply":
             message_ok, message = _kick_panel_update(
-                app, probe_host=getattr(req, "host", ""))
+                app, probe_host=getattr(req, "host", ""),
+                lang=lang)
         elif action == "unblacklist":
             set_setting(conn, "panel_update_blacklist", "[]")
             conn.commit()
@@ -30693,7 +30817,8 @@ def handle_panel_update(app, req, conn):
                 message = ("Auto-update disabled." if en
                            else "آپدیت خودکار خاموش شد.")
         elif action == "rollback":
-            message_ok, message = _kick_panel_rollback(app)
+            message_ok, message = _kick_panel_rollback(
+                app, lang=lang)
     status = panel_update_status(app, conn)
     csrf = req.csrf_token()
     avail = bool(status.get("available"))
@@ -30897,15 +31022,9 @@ def handle_panel_update(app, req, conn):
             _op_info.get("source") == "lock" and
             _op_info.get("phase") not in (
                 "recovery", "prepare"))):
-        operation_html = alert_html("warn", _update_busy_message(
-            app, _op_info) if not en else (
-            "⏳ %s%s in progress (phase: %s); no manual cPanel "
-            "restart is needed and the result will show here."
-            % ("Rollback" if _op_info.get("action") == "rollback"
-               else "Update",
-               (" " + _op_info["version"])
-               if _op_info.get("version") else "",
-               _op_info.get("phase") or "working")))
+        operation_html = alert_html(
+            "warn", "⏳ " + _update_busy_message(
+                app, _op_info, lang=lang))
     check_error_html = ""
     if status.get("check_failed") and status.get("check_error"):
         _age = _check_error_age_text(status, en, lang)
@@ -36019,7 +36138,9 @@ def handle_reseller_nodes(app, req, conn, reseller):
                "Add logical node" if en else "افزودن نود"))
     msg = req.query.get("msg", "")
     live_refresh = (live_refresh_html(15, lang)
-                    if req.query.get("live") == "1" else "")
+                    if req.query.get("live") == "1"
+                    or _nodes_live_refresh_needed(gateways, now)
+                    else "")
     body = (
         live_refresh
         + _nodes_msg_html(req, gateways, lang)
@@ -38293,8 +38414,8 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "شبکهٔ Wi-Fi یا کابل خودت را انتخاب کن و وارد تنظیمات "
           "پیشرفته (Advanced Settings) شو.",
           "DNS را روی دستی (Manual) بگذار؛ DNS اصلی بالای همین "
-          "آموزش را وارد کن و DNS فرعی را فقط اگر نمایش داده شده؛ "
-          "اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و تأیید/ذخیره کن.",
+          "آموزش را وارد کن و خانهٔ دوم را همیشه خالی بگذار (DNS فرعی همیشه خالی "
+          "است) و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و تأیید/ذخیره کن.",
           "یک بار کنسول را ری‌استارت کن و بازی را تست کن.",
           "اگر NAT Type 3 دیدی، یعنی روتر/اینترنتت سخت‌گیر است "
           "(مثل هات‌اسپات گوشی) و DNS نوع NAT را عوض نمی‌کند؛ "
@@ -38307,7 +38428,7 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "Pick your Wi-Fi network or LAN cable and open Advanced "
           "Settings.",
           "Set DNS to Manual, enter the primary DNS shown above "
-          "and the secondary only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, and "
+          "and leave the second field blank (Secondary always stays empty), do not repeat the primary, and do not enter a public DNS or any other address, and "
           "confirm/save.",
           "Restart the console once and test your game.",
           "NAT Type 3 means your router/internet is strict "
@@ -38323,8 +38444,8 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "حالت سفارشی (Custom) را انتخاب کن؛ IP را خودکار "
           "(Automatic) و DHCP را «مشخص نکن» (Do Not Specify) بگذار.",
           "DNS را دستی (Manual) کن، DNS اصلی بالای همین آموزش را "
-          "وارد کن و DNS فرعی را فقط اگر نمایش داده شده؛ "
-          "اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار.",
+          "وارد کن و خانهٔ دوم را همیشه خالی بگذار (DNS فرعی همیشه خالی "
+          "است) و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار.",
           "MTU را خودکار و پروکسی را «استفاده نکن» (Do Not Use) "
           "بگذار، ذخیره کن و کنسول را ری‌استارت کن."],
          ["First register your IP on this page while connected to "
@@ -38334,7 +38455,7 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "Choose Custom; keep IP Automatic and DHCP Host Name on "
           "Do Not Specify.",
           "Set DNS to Manual, enter the primary DNS shown above "
-          "and the secondary only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address.",
+          "and leave the second field blank (Secondary always stays empty), do not repeat the primary, and do not enter a public DNS or any other address.",
           "Keep MTU Automatic and Proxy Server on Do Not Use, "
           "save, and restart the console."],
          "", ""),
@@ -38345,16 +38466,16 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "(Network settings) ← تنظیمات پیشرفته "
           "(Advanced settings).",
           "تنظیمات DNS (DNS settings) ← دستی (Manual).",
-          "DNS اصلی بالای همین آموزش را وارد کن و DNS فرعی را فقط "
-          "اگر نمایش داده شده؛ اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره کن.",
+          "DNS اصلی بالای همین آموزش را وارد کن و خانهٔ دوم را همیشه خالی بگذار (DNS فرعی همیشه "
+          "خالی است) و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره کن.",
           "کنسول را یک بار ری‌استارت کن و بازی را تست کن."],
          ["First register your IP on this page while connected to "
           "the same internet the console uses.",
           "Settings → General → Network settings → Advanced "
           "settings.",
           "DNS settings → Manual.",
-          "Enter the primary DNS shown above and the secondary "
-          "only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, and save.",
+          "Enter the primary DNS shown above and leave the "
+          "second field blank (Secondary always stays empty), do not repeat the primary, and do not enter a public DNS or any other address, and save.",
           "Restart the console once and test your game."],
          "", ""),
         ("switch", "نینتندو سوییچ", "Nintendo Switch",
@@ -38365,15 +38486,15 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "شبکهٔ خودت را انتخاب کن ← تغییر تنظیمات "
           "(Change Settings).",
           "DNS را دستی (Manual) کن، DNS اصلی بالای همین آموزش را "
-          "وارد کن و DNS فرعی را فقط اگر نمایش داده شده؛ "
-          "اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره کن.",
+          "وارد کن و خانهٔ دوم را همیشه خالی بگذار (DNS فرعی همیشه خالی "
+          "است) و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره کن.",
           "دستگاه را یک بار ری‌استارت کن و بازی را تست کن."],
          ["First register your IP on this page while connected to "
           "the same internet the device uses.",
           "System Settings → Internet → Internet Settings.",
           "Select your network → Change Settings.",
           "Set DNS to Manual, enter the primary DNS shown above "
-          "and the secondary only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, and save.",
+          "and leave the second field blank (Secondary always stays empty), do not repeat the primary, and do not enter a public DNS or any other address, and save.",
           "Restart the device once and test your game."],
          "", ""),
         ("android-data",
@@ -38550,7 +38671,7 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "تنظیمات IP را روی ثابت (Static) بگذار تا خانه‌های DNS "
           "باز شوند. ⚠️ مهم: خانه‌های «IP address» و «Gateway» گوشی را اصلاً دست نزن و همان عددهای خودش بماند؛ عدد DNS فقط و فقط در خانهٔ «DNS 1» نوشته می‌شود و «DNS 2» کاملاً خالی می‌ماند. اگر عدد DNS را اشتباهی در IP address یا Gateway بگذاری، اینترنت گوشی کامل قطع می‌شود و علامت تعجب می‌آید.",
           "DNS 1 را DNS اصلی بالای همین آموزش بگذار و DNS 2 را "
-          "فقط اگر DNS فرعی نمایش داده شده؛ اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره کن.",
+          "همیشه خالی بگذار (DNS فرعی همیشه خالی است) و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره کن.",
           "Wi-Fi را یک بار خاموش و روشن کن و بازی را تست کن."],
          ["Register your IP on this page over the same Wi-Fi you "
           "play on.",
@@ -38558,7 +38679,7 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "Wi-Fi network (gear/edit).",
           "Set IP settings to Static so the DNS fields appear. ⚠️ Important: do NOT touch the phone's “IP address” and “Gateway” fields; leave their own values exactly as shown. The DNS number goes ONLY in “DNS 1” and “DNS 2” stays completely blank. Putting the DNS number in IP address or Gateway cuts the phone's internet completely (exclamation mark).",
           "Put the primary DNS above in DNS 1 and the secondary "
-          "in DNS 2 only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, then save.",
+          "out of DNS 2: leave the second field blank (Secondary always stays empty), do not repeat the primary, and do not enter a public DNS or any other address, then save.",
           "Toggle Wi-Fi off and on once and test your game."],
          "این تنظیم DNS عددی فقط برای همان یک شبکهٔ Wi-Fi است و "
          "روی دیتای سیم‌کارت اعمال نمی‌شود؛ برای دیتا آموزش "
@@ -38578,16 +38699,16 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "تنظیمات ← Wi-Fi ← روی علامت (i) کنار شبکهٔ خودت بزن.",
           "پیکربندی DNS (Configure DNS) ← دستی (Manual).",
           "سرورهای قبلی را حذف کن، با + DNS اصلی بالای همین آموزش "
-          "را اضافه کن و DNS فرعی را فقط اگر نمایش داده شده؛ "
-          "اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره (Save) کن.",
+          "را اضافه کن و خانهٔ دوم را همیشه خالی بگذار (DNS فرعی همیشه خالی "
+          "است) و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره (Save) کن.",
           "Wi-Fi را یک بار خاموش و روشن کن و بازی را تست کن."],
          ["Register your IP on this page over the same Wi-Fi you "
           "play on.",
           "Settings → Wi-Fi → tap the (i) next to your network.",
           "Configure DNS → Manual.",
           "Remove the old servers, add the primary DNS shown "
-          "above with + and the secondary only if shown; "
-          "if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, and Save.",
+          "above with +; leave the second field blank "
+          "(Secondary always stays empty), do not repeat the primary, and do not enter a public DNS or any other address, and Save.",
           "Toggle Wi-Fi off and on once and test your game."],
          "این تنظیم فقط برای همان شبکهٔ Wi-Fi ذخیره می‌شود؛ روی "
          "اینترنت موبایل (دیتا) اعمال نمی‌شود.",
@@ -38601,8 +38722,8 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "کنار «تخصیص سرور DNS» (DNS server assignment) ویرایش "
           "(Edit) را بزن و حالت دستی (Manual) را انتخاب کن.",
           "IPv4 را روشن کن؛ DNS ترجیحی (Preferred) را DNS اصلی "
-          "بالای همین آموزش بگذار و جایگزین (Alternate) را فقط "
-          "اگر DNS فرعی نمایش داده شده؛ اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره کن.",
+          "بالای همین آموزش بگذار و جایگزین (Alternate) را همیشه "
+          "خالی بگذار (DNS فرعی همیشه خالی است) و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار و ذخیره کن.",
           "بازی یا مرورگر را ببند و دوباره باز کن و تست کن."],
          ["Register your IP on this page over the same internet "
           "the PC uses.",
@@ -38610,8 +38731,8 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "your current connection.",
           "Next to DNS server assignment choose Edit, then Manual.",
           "Turn IPv4 on; put the primary DNS above as Preferred "
-          "and the secondary as Alternate only if shown; "
-          "if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address, then save.",
+          "and leave Alternate blank (Secondary always "
+          "stays empty), do not repeat the primary, and do not enter a public DNS or any other address, then save.",
           "Reopen your game or browser and test."],
          "", ""),
         ("macos", "مک (macOS)", "Mac (macOS)",
@@ -38620,8 +38741,8 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "تنظیمات سیستم ← شبکه (Network) ← سرویس فعال خودت "
           "(Wi-Fi یا اترنت) ← جزئیات (Details).",
           "بخش DNS را باز کن و با + DNS اصلی بالای همین آموزش را "
-          "اضافه کن و DNS فرعی را فقط اگر نمایش داده شده؛ "
-          "اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار.",
+          "اضافه کن و خانهٔ دوم را همیشه خالی بگذار (DNS فرعی همیشه خالی "
+          "است) و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار.",
           "تأیید (OK) و اعمال (Apply) کن.",
           "بازی یا مرورگر را ببند و دوباره باز کن و تست کن."],
          ["Register your IP on this page over the same internet "
@@ -38629,7 +38750,7 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "System Settings → Network → your active service "
           "(Wi-Fi or Ethernet) → Details.",
           "Open DNS and add the primary DNS shown above with + "
-          "and the secondary only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address.",
+          "and leave the second field blank (Secondary always stays empty), do not repeat the primary, and do not enter a public DNS or any other address.",
           "Confirm with OK and Apply.",
           "Reopen your game or browser and test."],
          "", ""),
@@ -38682,15 +38803,15 @@ def _sub_device_guide_html(en, primary="", secondary="",
           "تنظیمات ← شبکه ← وضعیت/تنظیمات اتصال ← تنظیمات IP "
           "یا DNS (اسم دقیقش در هر برند فرق می‌کند).",
           "DNS را دستی کن و DNS اصلی بالای همین آموزش را وارد کن؛ "
-          "DNS دوم را فقط اگر DNS فرعی نمایش داده شده بگذار؛ "
-          "اگر DNS فرعی نمایش داده نشده، خانهٔ دوم را خالی بگذار و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار.",
+          "خانهٔ دوم را همیشه خالی بگذار (DNS فرعی همیشه "
+          "خالی است) و DNS اصلی را تکرار نکن و DNS عمومی یا آدرس دیگری نگذار.",
           "ذخیره کن و تلویزیون را یک بار خاموش و روشن کن."],
          ["Register your IP on this page over the same internet "
           "the TV uses.",
           "Settings → Network → connection settings → IP/DNS "
           "settings (the exact name differs by brand).",
           "Set DNS to manual and enter the primary DNS shown "
-          "above; add the secondary only if shown; if no secondary is shown, leave the second field blank, do not repeat the primary, and do not enter a public DNS or any other address.",
+          "above; leave the second field blank (Secondary always stays empty), do not repeat the primary, and do not enter a public DNS or any other address.",
           "Save and restart the TV once."],
          "", ""),
     ]
@@ -38885,13 +39006,13 @@ def _sub_guide_html(en, primary="", secondary="", guide=None,
     steps = "".join([
         ip_step,
         step("copy", "۲. DNS را کپی کن", "2. Copy the DNS",
-             "DNS اصلی بالای همین صفحه را با دکمهٔ کپی بردار و "
-             "DNS فرعی را فقط اگر نمایش داده شده؛ اگر نمایش داده "
-             "نشده اشتراک تک‌آدرس است و خانهٔ دوم در همهٔ "
+             "DNS اصلی بالای همین صفحه را با دکمهٔ کپی بردار؛ "
+             "اشتراک تک‌DNS است (DNS فرعی همیشه خالی) و خانهٔ "
+             "دوم در همهٔ "
              "دستگاه‌ها و شبکه‌ها خالی می‌ماند.",
-             "Copy the primary DNS shown above and the secondary "
-             "only if shown; if none is shown the subscription "
-             "is single-address and the second field stays blank "
+             "Copy the primary DNS shown above; the subscription "
+             "is single-DNS and the second field always stays "
+             "blank "
              "on every device and network."),
         step("gear", "۳. در دستگاهت واردش کن",
              "3. Enter it on your device",
@@ -44788,6 +44909,15 @@ _PLAIN_PROBE_LOCK = threading.Lock()
 _PLAIN_PROBE_SEM = threading.BoundedSemaphore(2)
 _PLAIN_PROBE_SEM_WAIT_SECONDS = 15
 _PLAIN_PROBE_CLAIM_LEASE_SECONDS = 45
+# Round 83: probe cadence is 60s; the verdict freshness
+# window is 30 cadences, so claim/semaphore/DB-busy skips
+# (which write no verdict) cannot age a verified verdict
+# out between heartbeats. Inconclusive rounds hold the
+# previous verified verdict until a definite probe decides
+# (see _apply_plain_probe_verdict); a stale heartbeat or a
+# down listener still drops it at read time.
+_PLAIN_DNS_PROBE_CADENCE_SECONDS = 60
+_PLAIN_DNS_VERDICT_FRESH_SECONDS = 1800
 _PLAIN_DNS_RCODE_NAMES = {
     0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN",
     4: "NOTIMP", 5: "REFUSED"}
@@ -44840,30 +44970,54 @@ def _plain_dns_verdict(gateway, now, en=False, admin_detail=False):
     heartbeat_fresh = bool(
         heartbeat_at and now - 180 <= heartbeat_at <= now + 300)
     probe_at = 0
+    verified_at = 0
     if probe:
         try:
             probe_at = int(probe.get("checked_at") or 0)
         except (TypeError, ValueError):
             probe_at = 0
-    probe_fresh = bool(probe and now - 420 < probe_at <= now + 300)
+        try:
+            verified_at = int(probe.get("verified_at") or 0)
+        except (TypeError, ValueError):
+            verified_at = 0
+        if not verified_at and probe.get("udp_ok") \
+                and probe.get("tcp_ok"):
+            verified_at = probe_at
+    probe_fresh = bool(
+        probe and now - _PLAIN_DNS_VERDICT_FRESH_SECONDS
+        < probe_at <= now + 300)
+    # Round 83: the verdict describes the delivered Primary
+    # (gateway_dns_pair[0]) only, and a stale heartbeat or a
+    # down listener drops verified at once -- a held verdict
+    # must never paper over a dead node.
+    primary = gateway_dns_pair(gateway)[0]
+    listener_down = bool(
+        rep and heartbeat_fresh and not (
+            rep.get("udp_listening")
+            and rep.get("tcp_listening")))
     verified = bool(probe_fresh and probe.get("udp_ok")
-                    and probe.get("tcp_ok"))
+                    and probe.get("tcp_ok")
+                    and heartbeat_fresh and not listener_down
+                    and probe.get("ip") == primary)
     inconclusive = bool(
         probe_fresh and not verified
         and (probe.get("udp_inconclusive")
              or probe.get("tcp_inconclusive")))
     if verified:
+        _age = ago_text(verified_at, now,
+                        "en" if en else "fa")
         status = (
             "Plain DNS (UDP and TCP %d) is verified from "
             "outside: this panel sent a real query and both "
             "legs answered (REFUSED for the panel's "
             "unregistered IP proves the listener is alive "
-            "and enforcing registration)." % port if en else
+            "and enforcing registration). Last successful "
+            "external check: %s." % (port, _age) if en else
             "DNS ساده (UDP و TCP %d) از بیرون تأیید شده است: "
             "پنل کوئری واقعی فرستاد و هر دو مسیر جواب دادند "
             "(جواب REFUSED برای IP ثبت‌نشدهٔ پنل یعنی "
-            "listener زنده است و ثبت IP را اعمال می‌کند)."
-            % port)
+            "listener زنده است و ثبت IP را اعمال می‌کند). "
+            "آخرین تأیید موفق از بیرون: %s." % (port, _age))
     elif rep and heartbeat_fresh and not (
             rep.get("udp_listening")
             and rep.get("tcp_listening")):
@@ -45096,12 +45250,17 @@ def _plain_dns_exchange(proto, ip, port, timeout=3.0):
 
 
 def _external_plain_dns_probe(ip, port=53):
-    """Panel-side UDP+TCP plain probe with control legs."""
+    """Panel-side UDP+TCP plain probe with control legs.
+
+    Round 83: checked_at is stamped when the probe FINISHES,
+    not when it starts -- a slow probe (control legs, retries)
+    used to be born already aged toward the freshness window.
+    """
     result = {"udp_ok": False, "tcp_ok": False,
               "udp_inconclusive": False,
               "tcp_inconclusive": False,
               "udp_rcode": "", "tcp_rcode": "",
-              "checked_at": int(time.time()), "error": "",
+              "checked_at": 0, "error": "",
               "ip": ip}
     if not _is_public_probe_ip(ip):
         result["udp_inconclusive"] = True
@@ -45113,6 +45272,7 @@ def _external_plain_dns_probe(ip, port=53):
             "ساده قطعی نیست: IP عمومی اثبات‌شده‌ای از نود "
             "برای تست نیست (از این پنل قابل راستی‌آزمایی "
             "نیست)")
+        result["checked_at"] = int(time.time())
         return result
     errors = []
     for proto in ("udp", "tcp"):
@@ -45160,6 +45320,7 @@ def _external_plain_dns_probe(ip, port=53):
                 proto.upper(), port, proto.upper(),
                 proto.upper(), port))
     result["error"] = "; ".join(errors)
+    result["checked_at"] = int(time.time())
     return result
 
 
@@ -45217,7 +45378,13 @@ def _release_plain_probe_claim(db_path, gid, token):
 
 def _apply_plain_probe_verdict(conn, gateway_id, result,
                                claim_token=None):
-    """Store the verdict with hysteresis (2 kept, 3rd drops).
+    """Store the verdict with hysteresis.
+
+    Round 83: an inconclusive round never drops a verified
+    verdict (it is held, with its original verified_at,
+    until a definite probe decides); only definite failures
+    drop it, after the 2-kept/3rd-drops hysteresis. Skips
+    (claim/semaphore/DB busy) write nothing at all.
 
     With claim_token the write is guarded on still holding
     the DB claim and clears it in the same UPDATE (verdict
@@ -45258,26 +45425,42 @@ def _apply_plain_probe_verdict(conn, gateway_id, result,
                          and prev.get("tcp_ok"))
     streak = int(prev.get("fail_streak") or 0)
     stored = dict(result)
+    try:
+        _checked = int(result.get("checked_at") or 0)
+    except (TypeError, ValueError):
+        _checked = 0
+    try:
+        _prev_verified_at = int(prev.get("verified_at") or 0) \
+            or int(prev.get("checked_at") or 0)
+    except (TypeError, ValueError):
+        _prev_verified_at = 0
+    if prev.get("ip") != result.get("ip"):
+        _prev_verified_at = 0
     if verified:
         stored["fail_streak"] = 0
+        stored["verified_at"] = _checked
     elif inconclusive and prev_verified and \
-            prev.get("ip") == result.get("ip") and streak < 2:
-        # Round 66: an inconclusive round (panel egress
-        # intermittent live) dropped a verified verdict
-        # instantly and the label flapped verified ->
-        # unverified -> verified. Hold the verified legs
-        # through 2 inconclusive rounds like definite
-        # failures; the 3rd drops it, so a permanently
-        # blocked egress cannot launder it forever.
+            prev.get("ip") == result.get("ip"):
+        # Round 66 held through 2 inconclusive rounds and
+        # dropped on the 3rd; round 83: inconclusive is not
+        # evidence against the node (panel egress), so the
+        # verified verdict is held until a definite probe.
+        # checked_at still advances (cadence), verified_at
+        # keeps the age of the last definite success, and a
+        # stale heartbeat / down listener drops it at read.
         stored["udp_ok"] = prev.get("udp_ok")
         stored["tcp_ok"] = prev.get("tcp_ok")
         stored["udp_rcode"] = prev.get("udp_rcode") or ""
         stored["tcp_rcode"] = prev.get("tcp_rcode") or ""
         stored["udp_inconclusive"] = False
         stored["tcp_inconclusive"] = False
-        stored["fail_streak"] = streak + 1
+        stored["fail_streak"] = streak
+        stored["verified_at"] = _prev_verified_at
+        stored["held_inconclusive"] = int(
+            prev.get("held_inconclusive") or 0) + 1
     elif inconclusive:
         stored["fail_streak"] = streak
+        stored["verified_at"] = _prev_verified_at
     elif prev_verified and prev.get("ip") == result.get("ip") \
             and streak < 2:
         stored["udp_ok"] = prev.get("udp_ok")
@@ -45285,10 +45468,12 @@ def _apply_plain_probe_verdict(conn, gateway_id, result,
         stored["udp_rcode"] = prev.get("udp_rcode") or ""
         stored["tcp_rcode"] = prev.get("tcp_rcode") or ""
         stored["fail_streak"] = streak + 1
+        stored["verified_at"] = _prev_verified_at
     else:
         stored["fail_streak"] = (
             streak + 1 if prev.get("ip") == result.get("ip")
             else 1)
+        stored["verified_at"] = _prev_verified_at
     try:
         checked_at = int(result.get("checked_at") or 0)
     except (TypeError, ValueError):
@@ -45315,26 +45500,19 @@ def _maybe_plain_dns_probe(app, gateway, fields, now):
 
     No hostname/certificate gate (unlike DoT/DoH): the plain
     path is the main path and must be verified even on a
-    node with no Private DNS domain. Only a proven public
-    IP of this gateway is dialled.
+    node with no Private DNS domain. Round 83: the probe
+    dials exactly the delivered Primary,
+    gateway_dns_pair(gateway)[0] -- not the first reported
+    server_ip, which can differ from what buyers are given.
     """
     if (_row_value(gateway, "approval_status") or "") \
             != "approved":
         return
     if not _transport_flag(_row_value(gateway, "enabled")):
         return
-    proven_ips = []
-    for candidate in (
-            [(fields.get("server_ip") or "").strip()]
-            + _gateway_proven_ips(gateway)
-            + [(fields.get("secondary_public_ip")
-                or "").strip()]):
-        vetted = _is_public_probe_ip(candidate)
-        if vetted and vetted not in proven_ips:
-            proven_ips.append(vetted)
-    if not proven_ips:
+    ip = _is_public_probe_ip(gateway_dns_pair(gateway)[0])
+    if not ip:
         return
-    ip = proven_ips[0]
     stored = _plain_dns_probe_stored(gateway) or {}
     try:
         checked = int(stored.get("checked_at") or 0)
@@ -47700,6 +47878,7 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
     last = None
     seen_ip = False
     seen_account = False
+    plain_seen = False
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -47720,18 +47899,30 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
             # No valid/fresh timestamp: not proof of a current
             # connection, however well the IP/account matches.
             continue
+        # Round 83: only a successful action is a connection
+        # sign. REFUSED/BLOCK/PROXY_FAILED (or an unknown
+        # action) reaching the node proves the opposite, and
+        # a DoH/DoT query is not a plain-path sign: plain
+        # needs a successful UDP/TCP query.
+        action = re.sub(
+            r"[^A-Za-z0-9/+_-]", "",
+            str(entry.get("action") or ""))[:32]
+        if action.upper() not in ("PROXY", "DIRECT"):
+            continue
+        protocol = re.sub(
+            r"[^A-Za-z0-9/+_-]", "",
+            str(entry.get("protocol") or ""))[:16]
         seen_ip = seen_ip or match_ip
         seen_account = seen_account or match_account
+        if protocol.upper() in ("UDP", "TCP"):
+            plain_seen = True
         candidate = {
             "at": at,
-            "protocol": re.sub(
-                r"[^A-Za-z0-9/+_-]", "",
-                str(entry.get("protocol") or ""))[:16],
-            "action": re.sub(
-                r"[^A-Za-z0-9/+_-]", "",
-                str(entry.get("action") or ""))[:32],
+            "protocol": protocol,
+            "action": action,
             "from_current_ip": match_ip,
             "for_account": match_account,
+            "plain": protocol.upper() in ("UDP", "TCP"),
         }
         if last is None or (at or 0) >= (last["at"] or 0):
             last = candidate
@@ -47741,6 +47932,7 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
     # mismatch or a registration not yet synced. Another
     # buyer's refused IP is never read into this result.
     refused_seen = False
+    refused_at = 0
     plain_rep = _plain_dns_report(gateway) if gateway else None
     if plain_rep and plain_rep.get("last_refused_at"):
         try:
@@ -47754,7 +47946,19 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
                 <= refused_at <= now + DNS_TEST_CLOCK_SKEW_SECONDS \
                 and refused_ip and refused_ip in own_ips:
             refused_seen = True
-    if seen and ip_registered and node_online:
+    # Round 83: a REFUSED at least as fresh as the last
+    # successful query wins the verdict -- an older success
+    # must not mask the refusal the buyer is hitting now. A
+    # success after the refusal still proves recovery.
+    refused_wins = bool(
+        refused_seen
+        and (last is None or refused_at >= last["at"]))
+    if refused_wins:
+        title = ("Your query reached the node but was refused"
+                 if en else
+                 "کوئری تو به نود رسید ولی رد شد")
+        verdict = "refused"
+    elif seen and ip_registered and node_online:
         title = ("A connection sign was seen" if en else
                  "نشانهٔ اتصال دیده شد")
         verdict = "seen"
@@ -47763,11 +47967,6 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
                  if en else
                  "کوئری دیده شد، ولی موارد زیر را بررسی کن")
         verdict = "seen_with_issues"
-    elif refused_seen:
-        title = ("Your query reached the node but was refused"
-                 if en else
-                 "کوئری تو به نود رسید ولی رد شد")
-        verdict = "refused"
     else:
         title = ("No query from you has been seen yet" if en
                  else "هنوز کوئری از تو دیده نشده است")
@@ -47882,7 +48081,7 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
             "آخرین کوئری: هنوز کوئری تازه‌ای از IP/حساب تو "
             "دیده نشده است.")
     next_steps = []
-    if not seen:
+    if not seen or refused_wins:
         if not ip_registered:
             next_steps.append(
                 "First register your IP on this page over the "
@@ -47997,6 +48196,9 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
         "plain_dns_inconclusive": bool(
             guide.get("plain_dns_inconclusive")),
         "refused_seen": refused_seen,
+        # Round 83: a plain-path query sign is only a
+        # successful UDP/TCP query, never DoH/DoT/BLOCK.
+        "plain_query_seen": plain_seen,
         "dot_inconclusive": bool(guide.get("dot_inconclusive")),
         "doh_inconclusive": bool(guide.get("doh_inconclusive")),
         "warnings": warnings,
@@ -48018,6 +48220,7 @@ def _dns_test_result(conn, user, reseller, gateway, node, req,
             if last and last["at"] else "",
             "protocol": last["protocol"] if last else "",
             "action": last["action"] if last else "",
+            "plain_seen": plain_seen,
         },
         "server_time": now,
     }
@@ -49234,9 +49437,17 @@ def _rest_ticket_json(ticket, identity=None):
 
 
 def _rest_plan_json(offer):
+    # Round 83: billing_mode must round-trip. Without it a
+    # price-only PATCH merged a manual (دستی) plan, the form
+    # parser defaulted it to PAYG and zeroed its traffic cap.
+    _raw_mode = offer["billing_mode"] \
+        if "billing_mode" in offer.keys() else ""
     return {
         "id": offer["id"], "owner": offer["owner"],
         "kind": offer["kind"],
+        "billing_mode": (
+            "manual" if _raw_mode == "manual" else "payg")
+        if offer["kind"] == "reseller" else "",
         "title_fa": offer["title_fa"],
         "title_en": offer["title_en"],
         "plan": normalize_plan(offer["plan"]) or "gaming",
@@ -50662,6 +50873,11 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                 for k, v in merged.items()
                 if not isinstance(v, (list, dict))}
         form["allowed_plans"] = merged.get("allowed_plans") or ""
+        if "billing_mode" not in data:
+            # Round 83: an update that does not name the model
+            # keeps the current one, never the parser's PAYG
+            # default (which also zeroes the traffic cap).
+            form["billing_mode"] = merged.get("billing_mode") or ""
         _cap, _cap_error = _rest_cap_bytes(data)
         if _cap_error:
             return _rest_fail(req, 400, "bad_request",

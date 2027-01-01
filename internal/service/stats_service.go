@@ -86,7 +86,13 @@ type StatsService struct {
 	lastSeenMu        sync.RWMutex
 	lastSeenByIP      map[string]LastSeenQuery
 	lastSeenByAccount map[string]LastSeenQuery
-	lastSeenPrunedAt  time.Time
+	// Plain-only twins (round 83): last UDP/TCP query per
+	// IP/account, reported per-account in client usage so
+	// the subscription test does not infer sightings from
+	// the capped 50-row recent-query batch.
+	lastPlainByIP      map[string]LastSeenQuery
+	lastPlainByAccount map[string]LastSeenQuery
+	lastSeenPrunedAt   time.Time
 
 	// Shared-scheduler state (round 8): touched only by the one
 	// telemetry goroutine after registration.

@@ -382,6 +382,13 @@ func (p *portalHandler) serveRegisterIP(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	p.agent.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRegister)
+	// Round 83: answer with the canonical bound address, not
+	// the raw input form ("1.2.3.4:53", "[1.2.3.4]") the
+	// subscriber pasted — the stored binding is canonical
+	// and the portal must echo what was actually bound.
+	if canonical, nerr := service.NormalizeAllowedIP(bindIP); nerr == nil && canonical != "" {
+		bindIP = canonical
+	}
 	tenant.noteRegisteredIPLocked(client)
 	unlockRegistration()
 	// The routing IP index must learn the new binding now,

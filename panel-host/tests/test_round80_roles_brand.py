@@ -111,12 +111,17 @@ class Round80Base(unittest.TestCase):
 class RoleMatrixTest(Round80Base):
     def test_read_matrix(self):
         for path in ("/admin/resellers", "/admin/sales",
-                     "/admin/themes", "/admin/nodes",
-                     "/admin/orders"):
+                     "/admin/themes", "/admin/nodes"):
             self.assertTrue(master.admin_role_forbidden(
                 "operator", path, "GET"), path)
             self.assertFalse(master.admin_role_forbidden(
                 "viewer", path, "GET"), path)
+        # Round 83: /admin/orders does not exist; the matrix
+        # must not special-case it (it 404s for every role,
+        # asserted in test_pages_follow_matrix).
+        for role in ("admin", "viewer", "operator"):
+            self.assertFalse(master.admin_role_forbidden(
+                role, "/admin/orders", "GET"), role)
         for path in ("/admin/settings", "/admin/bot",
                      "/admin/logs", "/admin/api",
                      "/admin/system"):
@@ -149,6 +154,10 @@ class RoleMatrixTest(Round80Base):
             operator.get("/admin/dashboard")["status"], 200)
         self.assertEqual(
             operator.get("/admin/users")["status"], 200)
+        # Round 83: no /admin/orders page for any role.
+        for client in (self.client, viewer, operator):
+            self.assertEqual(
+                client.get("/admin/orders")["status"], 404)
 
 
 class SelfTotpTest(Round80Base):
