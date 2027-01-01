@@ -501,7 +501,7 @@ user IP.
 Be honest with your users; this is where gaming DNS products usually oversell.
 
 - **It is not a VPN.** Only DNS answers for selected domains point at the node, and the following TCP/TLS connection is relayed. Everything else goes direct.
-- **Game UDP traffic goes direct** to the game servers (voice, physics, tick rate). Login, lobby, matchmaking, store and TCP APIs may pass through the node.
+- **Game UDP traffic goes direct** to the game servers (voice, physics, tick rate). Login, lobby, matchmaking, store and TCP APIs may pass through the node. That means DNS cannot open your NAT type, lower in-match ping, or bypass a region/geo restriction that the game enforces on its UDP leg — do not sell it as doing so; a game whose gameplay UDP is blocked or region-locked on the subscriber's own line stays that way.
 - **TLS stays end-to-end** between the user and the real destination; the node relays encrypted bytes.
 - **Heavy traffic costs real bandwidth.** Game downloads/updates and cloud gaming through the node will burn server traffic fast — that is why Downloads and GeForce NOW are locked off in plans.
 - **DNS itself is tiny**; your server bill comes from relayed TCP data.

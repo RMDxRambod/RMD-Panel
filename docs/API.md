@@ -667,7 +667,7 @@ Three consequences for anything automated:
 
 - **`GET /stats` proxied/blocked/direct rule counts do not move** when this key is toggled. The category is not an action index of its own; it only vetoes. A monitor that watches those numbers to confirm a write landed will see nothing — read the value back from `/policies` instead.
 - **It cannot proxy a game whose own preset is off.** With `enable_steam` off, a Steam depot is direct in both states, because there is nothing to subtract from.
-- **A single host can be excused** without switching the whole category on: add it to `custom_proxied`, which outranks the veto. `custom_blocked` outranks both.
+- **PlayStation bulk/update is never lifted by this key.** `dl.playstation.net` and `update.playstation.net` stay `DIRECT` even with `enable_downloads` on for the client (relaying them collapsed the console speed test to 23 kbps); profile/avatar and upload hosts inside that tree stay proxied. The only lift is the explicit per-client opt-in `enable_ps_bulk_downloads` in that client's `custom_policies` — never defaulted on, lifts only those two trees, and still needs the PlayStation preset to proxy the name. Expect relay speed and relay bandwidth if you use it.
 
 Read the bandwidth warnings in the README before turning this on for a paying subscriber base — the traffic meter counts these bytes and has no per-domain accounting.
 

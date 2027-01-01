@@ -18,6 +18,7 @@ import (
 
 	"whiteprivatedns/internal/database"
 	"whiteprivatedns/internal/httpx"
+	"whiteprivatedns/internal/service"
 )
 
 // Pay-as-you-go panel billing, ported from the host panel
@@ -110,14 +111,52 @@ type paygSettings struct {
 // a required DurationDays, with MaxUsers/TrafficCapGB 0 =
 // unlimited.
 type panelProduct struct {
-	ID           string  `json:"id"`
-	Name         string  `json:"name,omitempty"`
-	BillingMode  string  `json:"billing_mode"` // payg|manual (required, no default)
-	Enabled      bool    `json:"enabled"`
-	DurationDays int     `json:"duration_days"`
-	MaxUsers     int     `json:"max_users"`
-	TrafficCapGB float64 `json:"traffic_cap_gb,omitempty"`
-	Price        int64   `json:"price,omitempty"`
+	ID           string `json:"id"`
+	Name         string `json:"name,omitempty"`
+	BillingMode  string `json:"billing_mode"` // payg|manual (required, no default)
+	Enabled      bool   `json:"enabled"`
+	DurationDays int    `json:"duration_days"`
+	// DurationMonths is whole CALENDAR months (round 84): the
+	// term end is AddCalendarDuration(base, months, days), so
+	// a 1-month product bought Jan 31 ends Feb 28/29, never a
+	// flat 30 days. Months and days add (months first).
+	DurationMonths int     `json:"duration_months,omitempty"`
+	MaxUsers       int     `json:"max_users"`
+	TrafficCapGB   float64 `json:"traffic_cap_gb,omitempty"`
+	Price          int64   `json:"price,omitempty"`
+	// PricePerUserMonth (round 84, manual only): monthly
+	// pricing — the fixed price is derived as
+	// rate * max_users * duration_months and stored in Price
+	// on save, so every existing reader (order snapshot,
+	// discount quote, delivery) charges the derived total.
+	// Requires a positive user cap and duration_months > 0;
+	// mutually exclusive with a hand-set differing Price.
+	PricePerUserMonth int64 `json:"price_per_user_month,omitempty"`
+}
+
+// maxPanelDurationMonths bounds calendar-month panel terms.
+const maxPanelDurationMonths = 120
+
+// panelProductEffectivePrice is what a buyer pays for the
+// product before discount: the derived monthly total when
+// per-user-month pricing is set, else the fixed Price (0 for
+// PAYG, whose amount is the minimum starting balance).
+func panelProductEffectivePrice(p panelProduct) int64 {
+	if p.PricePerUserMonth > 0 && p.MaxUsers > 0 && p.DurationMonths > 0 {
+		return p.PricePerUserMonth * int64(p.MaxUsers) * int64(p.DurationMonths)
+	}
+	return p.Price
+}
+
+// panelTermEnd is the fixed-term end for a months+days panel
+// duration from base (unix): calendar months (clamped,
+// Asia/Tehran) first, then days. 0 months + 0 days = no fixed
+// term (0).
+func panelTermEnd(base int64, months, days int) int64 {
+	if months <= 0 && days <= 0 {
+		return 0
+	}
+	return service.AddCalendarDuration(time.Unix(base, 0), months, days).Unix()
 }
 
 const legacyPanelProductID = "legacy-payg"
@@ -155,7 +194,8 @@ func validatePanelProducts(products []panelProduct) error {
 		return fmt.Errorf("تعداد محصول پنل بیش از حد مجاز است (حداکثر %d)", maxPanelProducts)
 	}
 	seen := map[string]bool{}
-	for _, p := range products {
+	for i := range products {
+		p := &products[i]
 		if p.ID != "" {
 			if seen[p.ID] {
 				return fmt.Errorf("شناسهٔ محصول پنل تکراری است")
@@ -168,6 +208,12 @@ func validatePanelProducts(products []panelProduct) error {
 		if p.DurationDays < 0 || p.DurationDays > maxPanelDurationDays {
 			return fmt.Errorf("مدت محصول پنل باید بین ۰ تا %d روز باشد", maxPanelDurationDays)
 		}
+		if p.DurationMonths < 0 || p.DurationMonths > maxPanelDurationMonths {
+			return fmt.Errorf("مدت ماهانهٔ محصول پنل باید بین ۰ تا %d ماه باشد", maxPanelDurationMonths)
+		}
+		if p.PricePerUserMonth < 0 || p.PricePerUserMonth > paygMaxAmountToman {
+			return fmt.Errorf("قیمت ماهانهٔ هر کاربر نامعتبر است")
+		}
 		if p.MaxUsers < 0 || p.MaxUsers > maxPanelMaxUsers {
 			return fmt.Errorf("سقف کاربر محصول پنل باید بین ۰ تا %d باشد (۰ یعنی نامحدود)", maxPanelMaxUsers)
 		}
@@ -176,14 +222,30 @@ func validatePanelProducts(products []panelProduct) error {
 		}
 		switch p.BillingMode {
 		case database.BillingPayg:
-			if p.Price != 0 || p.TrafficCapGB != 0 {
+			if p.Price != 0 || p.TrafficCapGB != 0 || p.PricePerUserMonth != 0 {
 				return fmt.Errorf("محصول Pay as you go قیمت ثابت و سقف حجم ندارد؛ مبلغ آن حداقل موجودی شروع است")
 			}
 		case database.BillingManual:
-			if p.DurationDays <= 0 {
-				return fmt.Errorf("مدت محصول دستی باید بیشتر از صفر روز باشد")
+			if p.DurationDays <= 0 && p.DurationMonths <= 0 {
+				return fmt.Errorf("مدت محصول دستی باید بیشتر از صفر باشد (روز یا ماه)")
 			}
-			if p.Price <= 0 || p.Price > paygMaxAmountToman {
+			if p.PricePerUserMonth > 0 {
+				if p.DurationMonths <= 0 || p.MaxUsers <= 0 {
+					return fmt.Errorf("قیمت ماهانهٔ هر کاربر به مدت ماهانه و سقف کاربر مثبت نیاز دارد")
+				}
+				// Overflow-safe derived total, capped like a
+				// fixed price.
+				users := int64(p.MaxUsers)
+				months := int64(p.DurationMonths)
+				if p.PricePerUserMonth > paygMaxAmountToman/users/months {
+					return fmt.Errorf("قیمت نهایی محصول ماهانه بیش از حد مجاز است")
+				}
+				derived := p.PricePerUserMonth * users * months
+				if p.Price != 0 && p.Price != derived {
+					return fmt.Errorf("قیمت ثابت با قیمت ماهانهٔ هر کاربر نمی‌خواند")
+				}
+				p.Price = derived
+			} else if p.Price <= 0 || p.Price > paygMaxAmountToman {
 				return fmt.Errorf("قیمت ثابت محصول دستی باید بیشتر از صفر باشد")
 			}
 		default:
@@ -336,10 +398,12 @@ func normalizePaygSettings(s paygSettings) paygSettings {
 		seen := map[string]bool{}
 		kept := s.PanelProducts[:0]
 		for _, p := range s.PanelProducts {
+			one := []panelProduct{p}
 			if p.ID == "" || seen[p.ID] ||
-				validatePanelProducts([]panelProduct{p}) != nil {
+				validatePanelProducts(one) != nil {
 				continue
 			}
+			p = one[0]
 			seen[p.ID] = true
 			kept = append(kept, p)
 			if len(kept) >= maxPanelProducts {

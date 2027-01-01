@@ -462,6 +462,7 @@ func (rt *salesBotRuntime) checkJoinGateOrder(userID int64) error {
 func (rt *salesBotRuntime) campaignPercent() int {
 	shop := rt.shop()
 	if shop.CampaignEnabled && shop.CampaignPercent > 0 &&
+		(shop.CampaignStartsAt == 0 || rt.now >= shop.CampaignStartsAt) &&
 		(shop.CampaignEndsAt == 0 || rt.now < shop.CampaignEndsAt) {
 		return shop.CampaignPercent
 	}

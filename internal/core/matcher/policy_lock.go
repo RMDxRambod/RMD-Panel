@@ -407,15 +407,19 @@ func LockedPolicyKeys() []string {
 	return out
 }
 
-// isDownloadsPolicy reports whether p names the per-client download
-// switch. It is the one locked category a client selection may carry:
-// globally locked off (veto active), per-client it lifts the veto for
-// that client only when their game category proxies the name
-// (matcher.go matchProfile). Filters preserve it; every other locked
-// category is still dropped.
+// isDownloadsPolicy reports whether p names a per-client download
+// switch: enable_downloads, or the explicit PlayStation-bulk opt-in
+// PolicyPSBulkDownloads (round 84, downloads.go). enable_downloads is
+// the one locked category a client selection may carry: globally
+// locked off (veto active), per-client it lifts the veto for that
+// client only when their game category proxies the name (matcher.go
+// matchProfile) — except the PlayStation bulk trees, which only the
+// opt-in lifts. Filters preserve both; every other locked category
+// is still dropped.
 func isDownloadsPolicy(p string) bool {
 	p = strings.TrimSpace(p)
-	return p == "enable_downloads" || p == RuleDownloads
+	return p == "enable_downloads" || p == RuleDownloads ||
+		p == PolicyPSBulkDownloads
 }
 
 // FilterClientPolicies drops locked (and blank) entries from a per-client

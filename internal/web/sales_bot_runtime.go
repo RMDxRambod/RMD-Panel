@@ -630,7 +630,12 @@ type salesBotOrder struct {
 	// exactly the pre-feature behaviour.
 	PanelOfferSnapshot bool `json:"panel_offer_snapshot,omitempty"`
 	PanelDurationDays  int  `json:"panel_duration_days,omitempty"`
-	PanelMaxUsers      int  `json:"panel_max_users,omitempty"`
+	// PanelDurationMonths / PanelPricePerUserMonth snapshot the
+	// monthly model (round 84): calendar-month term and the
+	// per-user-month rate the fixed price was derived from.
+	PanelDurationMonths    int   `json:"panel_duration_months,omitempty"`
+	PanelPricePerUserMonth int64 `json:"panel_price_per_user_month,omitempty"`
+	PanelMaxUsers          int   `json:"panel_max_users,omitempty"`
 	// Panel product snapshot: which product/model was bought
 	// and, for manual («دستی»), its traffic cap. Empty mode on
 	// a legacy snapshot order reads as payg (the only model

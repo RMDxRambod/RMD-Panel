@@ -308,9 +308,13 @@ or send a screenshot of it).
 3. Behind the scenes that is a `POST /ip/<token>` carrying the secret. The
    daemon verifies it, records the source IP, and the account is live.
 
-From that moment, DNS queries from that IP are served. If the subscriber's IP
-changes (mobile data, a new router, a flight), they open the same link and
-register again — no intervention from you.
+The panel records the registration immediately, but the node only learns it
+on its next heartbeat — up to about 30 seconds. **Tell the subscriber to wait
+up to a minute after registering, then test again** before concluding it does
+not work; a test in the first seconds can still be refused. After that, DNS
+queries from that IP are served. If the subscriber's IP changes (mobile data,
+a new router, a flight), they open the same link and register again — no
+intervention from you, and the same up-to-a-minute wait applies.
 
 ### 7b. If you set the Initial IP yourself
 
@@ -405,7 +409,9 @@ toggle. They are **all on by default except three**:
 
 - `enable_downloads` — multi-gigabyte game installs. Off, because egress is
   billed by the gigabyte and a relayed download is usually slower than a direct
-  one. See the README's "Before you turn it on" paragraph before flipping it.
+  one. PlayStation bulk/update (`dl`/`update.playstation.net`) is the exception
+  that stays direct even when this is on for a client; see the downloads row in
+  Troubleshooting for the explicit `enable_ps_bulk_downloads` opt-in.
 - `enable_adblock` — ad blocking.
 - `enable_familysafe` — adult-content filtering.
 
@@ -594,9 +600,9 @@ documented in [SECURITY.md](SECURITY.md).
 | **Installer says the panel certificate failed** | The A record must resolve to this server *from outside*; port 80 must be open end-to-end including the provider's cloud firewall; no other service on 80. The installer names the cause. |
 | **I lost the admin path** | `wpdns status`, or `journalctl -u whiteprivatedns | head` — it is reprinted on every start. |
 | **I lost the admin password** | Not recoverable, only resettable — run the installer with `WHITEPRIVATEDNS_FRESH=1` (it archives the old install first), or boot the binary with a fresh config. |
-| **Subscriber says "nothing works"** | Did they register their IP? Their link is `/sub/<token>`; the secret is separate. Check **Clients** for their current bound IP, and ask them to re-register on the network they're using. |
+| **Subscriber says "nothing works"** | Did they register their IP — and wait up to a minute afterwards for the node to learn it, then retest? Their link is `/sub/<token>`; the secret is separate. Check **Clients** for their current bound IP, and ask them to re-register on the network they're using. |
 | **Queries answered but game still lags** | Check **Live Stream** for the game's domains: are they `PROXY` (going through the SNI proxy) or `DIRECT`? A `DIRECT` answer means the preset for that game is off. |
-| **Downloads stuck at 0 B/s, store page loads fine** | The one case `enable_downloads` exists for — their line cannot reach the CDN at all. Turn it on, or add the specific CDN host to **Custom Proxied**. |
+| **Downloads stuck at 0 B/s, store page loads fine** | The one case `enable_downloads` exists for — their line cannot reach the CDN at all. Turn it on for that client. **PlayStation exception:** `dl.playstation.net` / `update.playstation.net` stay direct even with `enable_downloads` on (relaying them collapsed the console speed test), so flipping that switch will not move a PS download; only the explicit per-client `enable_ps_bulk_downloads` opt-in in the client's `custom_policies` relays PS packages, at relay speed and on your bandwidth. Profile/avatar and upload hosts inside the PS tree stay proxied either way. |
 | **Changed a rule, nothing changed** | Cached answers keep their old routing until TTL expiry. **Flush Cache** (sidebar) or `wpdns flush`. |
 | **Port 53 already in use** | `systemd-resolved`. The installer handles it; if you uninstalled and reinstalled manually, check `/etc/systemd/resolved.conf.d/whiteprivatedns.conf`. |
 | **Dashboard loads but `wpdns status` shows a listener NOT answering** | Firewall. Verify with `ss -lnup` locally and a port checker from outside. |

@@ -914,18 +914,161 @@ func (ws *WebServer) pubTickets(w http.ResponseWriter, r *http.Request, ident *p
 func planView(p service.SalesPlan, owner string) map[string]any {
 	return map[string]any{
 		"id": p.ID, "name": p.Name, "label_fa": p.LabelFA, "label_en": p.LabelEN,
-		"profile_plan": "gaming", "price_toman": p.Price, "price": p.Price,
+		"title_fa": p.LabelFA, "title_en": p.LabelEN,
+		"profile_plan": "gaming", "plan": "gaming",
+		"price_toman": p.Price, "price": p.Price,
 		"currency": p.Currency,
-		"days":     p.Days, "duration_months": p.Months, "quota_gb": p.TrafficGB,
-		"traffic_gb": p.TrafficGB, "traffic_reset_cycle": p.TrafficReset,
+		"days":     p.Days, "duration_days": p.Days,
+		"duration_months": p.Months, "quota_gb": p.TrafficGB,
+		"traffic_gb": p.TrafficGB, "traffic_cap_gb": p.TrafficGB,
+		"traffic_cap_bytes":   trafficGBToBytes(p.TrafficGB),
+		"traffic_reset_cycle": p.TrafficReset,
+		"max_clients":         p.MaxClients, "max_users": p.MaxClients,
+		"stock_limit": p.StockLimit, "category": p.Category,
 		"enabled": p.Enabled, "owner": owner, "kind": "dns",
+		"billing_mode": "",
 	}
+}
+
+// panelPlanView is a panel product (kind=reseller) in the
+// public plans contract (round 84, host parity): manual and
+// PAYG products list beside DNS plans with their model, caps
+// and price. A PAYG product's price is the minimum starting
+// balance (also min_balance); a monthly manual product's
+// price is the derived per-user-month total.
+func panelPlanView(p panelProduct, settings paygSettings) map[string]any {
+	price := panelProductEffectivePrice(p)
+	if p.BillingMode == database.BillingPayg {
+		price = settings.PanelMinBalance
+	}
+	return map[string]any{
+		"id": p.ID, "name": p.Name, "title_fa": p.Name, "title_en": p.Name,
+		"label_fa": p.Name, "label_en": p.Name,
+		"owner": "master", "kind": "reseller",
+		"billing_mode":         p.BillingMode,
+		"duration_months":      p.DurationMonths,
+		"duration_days":        p.DurationDays,
+		"days":                 p.DurationDays,
+		"max_users":            p.MaxUsers,
+		"max_clients":          p.MaxUsers,
+		"traffic_cap_gb":       p.TrafficCapGB,
+		"quota_gb":             p.TrafficCapGB,
+		"traffic_gb":           p.TrafficCapGB,
+		"traffic_cap_bytes":    trafficGBToBytes(p.TrafficCapGB),
+		"price":                price,
+		"price_toman":          price,
+		"price_per_user_month": p.PricePerUserMonth,
+		"min_balance":          settings.PanelMinBalance,
+		"enabled":              p.Enabled,
+		"profile_plan":         "gaming", "plan": "gaming",
+	}
+}
+
+// pubPlanInput is the plans write body: a DNS plan plus the
+// panel-product fields. Raw presence (fields map) drives the
+// true partial PATCH merge.
+type pubPlanInput struct {
+	service.SalesPlan
+	Owner             string   `json:"owner"`
+	Kind              string   `json:"kind"`
+	BillingMode       string   `json:"billing_mode"`
+	PriceToman        *int64   `json:"price_toman"`
+	DurationDays      *int     `json:"duration_days"`
+	MaxUsers          *int     `json:"max_users"`
+	TrafficCapGB      *float64 `json:"traffic_cap_gb"`
+	PricePerUserMonth *int64   `json:"price_per_user_month"`
+	TitleFA           string   `json:"title_fa"`
+}
+
+// panelProductFromInput builds a panel product from a write
+// body (POST/PUT replace shape).
+func panelProductFromInput(in pubPlanInput, fields map[string]json.RawMessage) panelProduct {
+	p := panelProduct{
+		ID: in.ID, Name: in.Name, BillingMode: in.BillingMode,
+		Enabled: in.Enabled, DurationDays: in.Days,
+		DurationMonths: in.Months, MaxUsers: in.MaxClients,
+		TrafficCapGB: in.TrafficGB, Price: in.Price,
+	}
+	if p.Name == "" {
+		p.Name = in.TitleFA
+	}
+	if in.DurationDays != nil {
+		p.DurationDays = *in.DurationDays
+	}
+	if in.MaxUsers != nil {
+		p.MaxUsers = *in.MaxUsers
+	}
+	if in.TrafficCapGB != nil {
+		p.TrafficCapGB = *in.TrafficCapGB
+	}
+	if in.PricePerUserMonth != nil {
+		p.PricePerUserMonth = *in.PricePerUserMonth
+	}
+	if _, ok := fields["enabled"]; !ok {
+		p.Enabled = true
+	}
+	return p
+}
+
+// mergePanelProductPatch applies only the fields present in
+// the raw body onto the stored product (round 84: a
+// price-only PATCH must not zero duration/caps/model).
+func mergePanelProductPatch(p panelProduct, raw json.RawMessage, in pubPlanInput, fields map[string]json.RawMessage) panelProduct {
+	// Canonical fields first (name, billing_mode, enabled,
+	// duration_months, max_users, traffic_cap_gb, price,
+	// price_per_user_month ride panelProduct's own tags).
+	_ = json.Unmarshal(raw, &p)
+	// Aliases.
+	if _, ok := fields["days"]; ok {
+		p.DurationDays = in.Days
+	}
+	if in.DurationDays != nil {
+		p.DurationDays = *in.DurationDays
+	}
+	if _, ok := fields["max_clients"]; ok && in.MaxUsers == nil {
+		p.MaxUsers = in.MaxClients
+	}
+	if _, ok := fields["traffic_gb"]; ok && in.TrafficCapGB == nil {
+		p.TrafficCapGB = in.TrafficGB
+	}
+	if _, ok := fields["quota_gb"]; ok && in.TrafficCapGB == nil {
+		p.TrafficCapGB = in.TrafficGB
+	}
+	if in.PriceToman != nil {
+		p.Price = *in.PriceToman
+	}
+	if p.Name == "" && in.TitleFA != "" {
+		p.Name = in.TitleFA
+	}
+	// A monthly product whose rate/cap/months changed without
+	// an explicit price re-derives its total instead of
+	// failing the stored-price match.
+	if p.PricePerUserMonth > 0 {
+		if _, hasPrice := fields["price"]; !hasPrice && in.PriceToman == nil {
+			p.Price = 0
+		}
+	}
+	return p
+}
+
+// savePanelCatalogue persists a panel-product catalogue edit
+// through the one settings save (validation + settle rules).
+func (ws *WebServer) savePanelCatalogue(products []panelProduct) error {
+	settings := ws.loadPaygSettings()
+	settings.PanelProducts = products
+	settings.PanelProductsSet = true
+	return ws.savePaygSettings(settings)
 }
 
 // pubPlans: GET list/detail plus create/update/delete (host
 // parity), for the master catalogue or one reseller's own
 // (?owner=<reseller id|username>, or "owner" in the body).
-// Writes need plans:write (pubAuth scope gate).
+// Writes need plans:write (pubAuth scope gate). Round 84:
+// the master list also carries the panel products
+// (kind=reseller, manual/PAYG) and they are addressable by
+// id for GET/PUT/PATCH/DELETE; POST kind=reseller creates
+// one. A reseller owner never sees or sells panel products.
+// PATCH is a true partial merge for both kinds.
 func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []string) {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodPost,
@@ -940,16 +1083,19 @@ func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []st
 	}
 	ownerName := r.URL.Query().Get("owner")
 	var bodyPlan *service.SalesPlan
+	var in pubPlanInput
+	var rawBody json.RawMessage
+	fields := map[string]json.RawMessage{}
 	if r.Method == http.MethodPost || r.Method == http.MethodPut ||
 		r.Method == http.MethodPatch {
-		var in struct {
-			service.SalesPlan
-			Owner      string `json:"owner"`
-			PriceToman *int64 `json:"price_toman"`
-		}
-		if !pubDecode(w, r, &in) {
+		if !pubDecode(w, r, &rawBody) {
 			return
 		}
+		if err := json.Unmarshal(rawBody, &in); err != nil {
+			pubErr(w, http.StatusBadRequest, "invalid_request", "Invalid JSON payload")
+			return
+		}
+		_ = json.Unmarshal(rawBody, &fields)
 		if in.Owner != "" {
 			ownerName = in.Owner
 		}
@@ -968,12 +1114,131 @@ func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []st
 	if owner != nil {
 		ownerLabel = owner.ID
 	}
+	kind := strings.ToLower(strings.TrimSpace(in.Kind))
+	if kind != "" && kind != "dns" && kind != "reseller" {
+		pubErr(w, http.StatusBadRequest, "invalid_request", "kind must be dns or reseller")
+		return
+	}
+	if kind == "reseller" && owner != nil {
+		pubErr(w, http.StatusBadRequest, "invalid_request", "reseller plans are main-owner only")
+		return
+	}
+
+	ws.salesBotMu.Lock()
+	defer ws.salesBotMu.Unlock()
+
+	// Panel-product target? Explicit kind=reseller, or an id
+	// that is a panel product and not a DNS plan (master only).
+	settings := ws.loadPaygSettings()
+	catalogue := panelProductsOf(settings)
+	planID := ""
+	if len(parts) > 1 {
+		planID = parts[1]
+	}
+	panelIdx := -1
+	if owner == nil && planID != "" {
+		dnsHas := false
+		for _, p := range ws.loadSalesBot().Plans {
+			if p.ID == planID {
+				dnsHas = true
+			}
+		}
+		if !dnsHas {
+			for i, p := range catalogue {
+				if p.ID == planID {
+					panelIdx = i
+				}
+			}
+		}
+	}
+	if owner == nil && (kind == "reseller" || panelIdx >= 0) {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead:
+			if panelIdx < 0 {
+				pubErr(w, http.StatusNotFound, "not_found", "plan not found")
+				return
+			}
+			pubOK(w, http.StatusOK, panelPlanView(catalogue[panelIdx], settings))
+		case http.MethodPost:
+			if planID != "" {
+				pubErr(w, http.StatusNotFound, "not_found", "unknown sub-resource")
+				return
+			}
+			p := panelProductFromInput(in, fields)
+			if p.ID == "" {
+				p.ID = "pp-" + sbRandomHex(4)
+			}
+			for _, e := range catalogue {
+				if e.ID == p.ID {
+					pubErr(w, http.StatusConflict, "invalid_request", "plan id already exists")
+					return
+				}
+			}
+			for _, e := range ws.loadSalesBot().Plans {
+				if e.ID == p.ID {
+					pubErr(w, http.StatusConflict, "invalid_request", "plan id already exists")
+					return
+				}
+			}
+			next := append(append([]panelProduct{}, catalogue...), p)
+			if err := ws.savePanelCatalogue(next); err != nil {
+				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			saved := panelProductsOf(ws.loadPaygSettings())
+			for _, e := range saved {
+				if e.ID == p.ID {
+					pubOK(w, http.StatusCreated, panelPlanView(e, ws.loadPaygSettings()))
+					return
+				}
+			}
+			pubOK(w, http.StatusCreated, panelPlanView(p, settings))
+		case http.MethodPut, http.MethodPatch:
+			if panelIdx < 0 {
+				pubErr(w, http.StatusNotFound, "not_found", "plan not found")
+				return
+			}
+			var p panelProduct
+			if r.Method == http.MethodPatch {
+				p = mergePanelProductPatch(catalogue[panelIdx], rawBody, in, fields)
+			} else {
+				p = panelProductFromInput(in, fields)
+			}
+			p.ID = planID
+			next := append([]panelProduct{}, catalogue...)
+			next[panelIdx] = p
+			if err := ws.savePanelCatalogue(next); err != nil {
+				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			saved := panelProductsOf(ws.loadPaygSettings())
+			for _, e := range saved {
+				if e.ID == planID {
+					pubOK(w, http.StatusOK, panelPlanView(e, ws.loadPaygSettings()))
+					return
+				}
+			}
+			pubErr(w, http.StatusNotFound, "not_found", "plan not found")
+		case http.MethodDelete:
+			if panelIdx < 0 {
+				pubErr(w, http.StatusNotFound, "not_found", "plan not found")
+				return
+			}
+			next := append([]panelProduct{}, catalogue[:panelIdx]...)
+			next = append(next, catalogue[panelIdx+1:]...)
+			if err := ws.savePanelCatalogue(next); err != nil {
+				pubErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			pubOK(w, http.StatusOK, map[string]any{"deleted": true, "id": planID})
+		}
+		return
+	}
 
 	// One locked scope pass for read or write.
 	var plans []service.SalesPlan
 	var opErr error
 	var status int
-	ws.salesBotMu.Lock()
 	run := func() {
 		bot := ws.loadSalesBot()
 		plans = bot.Plans
@@ -1023,6 +1288,14 @@ func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []st
 					return
 				}
 			}
+			if owner == nil {
+				for _, p := range catalogue {
+					if p.ID == bodyPlan.ID {
+						opErr, status = pubScopeError("plan id already exists"), http.StatusConflict
+						return
+					}
+				}
+			}
 			save(append(append([]service.SalesPlan{}, plans...), *bodyPlan))
 		case http.MethodPut, http.MethodPatch:
 			if len(parts) < 2 || parts[1] == "" {
@@ -1033,8 +1306,31 @@ func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []st
 			found := false
 			for i := range next {
 				if next[i].ID == parts[1] {
-					bodyPlan.ID = parts[1]
-					next[i] = *bodyPlan
+					if r.Method == http.MethodPatch {
+						// True partial merge (round 84):
+						// only present fields overwrite;
+						// a price-only PATCH keeps name,
+						// duration, quota and enabled.
+						merged := next[i]
+						_ = json.Unmarshal(rawBody, &merged)
+						if in.PriceToman != nil {
+							merged.Price = *in.PriceToman
+						}
+						if in.DurationDays != nil {
+							merged.Days = *in.DurationDays
+						}
+						if in.MaxUsers != nil {
+							merged.MaxClients = *in.MaxUsers
+						}
+						if in.TrafficCapGB != nil {
+							merged.TrafficGB = *in.TrafficCapGB
+						}
+						merged.ID = parts[1]
+						next[i] = merged
+					} else {
+						bodyPlan.ID = parts[1]
+						next[i] = *bodyPlan
+					}
 					found = true
 				}
 			}
@@ -1071,11 +1367,13 @@ func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []st
 	} else if err := ws.withResellerBotScope(owner, run); err != nil {
 		opErr, status = err, http.StatusInternalServerError
 	}
-	ws.salesBotMu.Unlock()
 	if opErr != nil {
 		code := "invalid_request"
 		if status == http.StatusNotFound {
 			code = "not_found"
+		}
+		if status == http.StatusConflict {
+			code = "invalid_request"
 		}
 		pubErr(w, status, code, opErr.Error())
 		return
@@ -1106,7 +1404,16 @@ func (ws *WebServer) pubPlans(w http.ResponseWriter, r *http.Request, parts []st
 	for _, p := range plans {
 		items = append(items, planView(p, ownerLabel))
 	}
-	pubOK(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
+	if owner == nil {
+		// Panel products ride the master list (round 84).
+		fresh := ws.loadPaygSettings()
+		for _, p := range panelProductsOf(fresh) {
+			items = append(items, panelPlanView(p, fresh))
+		}
+	}
+	pubOK(w, http.StatusOK, map[string]any{
+		"items": items, "plans": items, "total": len(items),
+	})
 }
 
 // --- API keys -----------------------------------------------------------------

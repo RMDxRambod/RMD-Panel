@@ -34,7 +34,7 @@ import SalesBotSection from './settings/panelSections/SalesBotSection'
 import CapInput from '../components/CapInput'
 import {
   PANEL_PRODUCT_LIMITS, newPanelProduct, normalizePanelProducts, panelModelLabel,
-  panelProductPreview, panelProductValid, serializePanelProduct,
+  panelProductEffectivePrice, panelProductPreview, panelProductValid, serializePanelProduct,
   type PanelBillingMode, type PanelProduct,
 } from '../lib/panelModels'
 
@@ -398,14 +398,14 @@ function Toggle({ ctx, k, label, def = false }: { ctx: Ctx; k: string; label: st
   )
 }
 
-function Text({ ctx, k, label, area, ltr, placeholder }: { ctx: Ctx; k: string; label: string; area?: boolean; ltr?: boolean; placeholder?: string }) {
+function Text({ ctx, k, label, area, ltr, placeholder, maxLength }: { ctx: Ctx; k: string; label: string; area?: boolean; ltr?: boolean; placeholder?: string; maxLength?: number }) {
   const v = String(ctx.shop[k] ?? '')
   return (
     <Field label={label}>
       {area ? (
         <Input.TextArea value={v} rows={3} dir={ltr ? 'ltr' : undefined} placeholder={placeholder} onChange={(e) => ctx.set({ [k]: e.target.value })} />
       ) : (
-        <Input value={v} dir={ltr ? 'ltr' : undefined} placeholder={placeholder} onChange={(e) => ctx.set({ [k]: e.target.value })} />
+        <Input value={v} dir={ltr ? 'ltr' : undefined} placeholder={placeholder} maxLength={maxLength} onChange={(e) => ctx.set({ [k]: e.target.value })} />
       )}
     </Field>
   )
@@ -1184,7 +1184,7 @@ function SalesMode({ ctx }: { ctx: Ctx }) {
                   ]}
                 />
               </Field>
-              <Num ctx={ctx} k="panel_trial_days" label={L('Free panel trial duration (days)', 'مدت تست رایگان پنل (روز)')} min={1} max={30} />
+              <Num ctx={ctx} k="panel_trial_days" label={L('Free panel trial duration (days, 0 = disabled)', 'مدت تست رایگان پنل (روز، ۰ = غیرفعال)')} min={0} max={36500} />
               <Num ctx={ctx} k="panel_trial_max_users" label={L('Free panel trial user cap (users)', 'سقف کاربر تست رایگان پنل (کاربر)')} min={1} />
               <Field label={L('Pending order cap per buyer (0 = unlimited)', 'سقف سفارش در انتظار هر خریدار (۰ = نامحدود)')}>
                 <InputNumber {...localeNumberParserProps}
@@ -1266,7 +1266,7 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
   const active = (d.resellers ?? []).filter((r: any) => r.enabled).length
   const totalPanels = (d.resellers ?? []).length
   const cap = Number(p.panel_sales_cap ?? 0)
-  const trialDays = Number(ctx.shop.panel_trial_days ?? 1) || 1
+  const trialDays = ctx.shop.panel_trial_days === null || ctx.shop.panel_trial_days === undefined ? 1 : Number(ctx.shop.panel_trial_days)
   const trialUsers = Number(ctx.shop.panel_trial_max_users ?? 5) || 5
   const num = (k: string, label: string) => (
     <Field label={label}>
@@ -1353,6 +1353,26 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
                 <CapInput fa={ctx.fa} integer allowUnlimited={false} max={PANEL_PRODUCT_LIMITS.durationDays} unit={L('days', 'روز')} ariaLabel={L('Manual duration (days)', 'مدت پنل دستی (روز)')}
                   value={x.duration_days} onChange={(v) => updProduct(x.id, { duration_days: v })} />
               </Field>
+              <Field label={L('Duration (calendar months)', 'مدت (ماه تقویمی)')}>
+                <InputNumber value={x.duration_months} min={0} max={PANEL_PRODUCT_LIMITS.durationMonths} step={1} precision={0}
+                  style={{ width: '100%' }} {...localeNumberProps(ctx.fa)}
+                  aria-label={L('Manual duration (calendar months)', 'مدت پنل دستی (ماه تقویمی)')}
+                  onChange={(v) => updProduct(x.id, { duration_months: typeof v === 'number' ? v : null })} />
+              </Field>
+              <Field label={L('Price per user per month (Toman, 0 = fixed price)', 'قیمت هر کاربر در ماه (تومان، ۰ = قیمت ثابت)')}>
+                <InputNumber value={x.price_per_user_month} min={0} max={PANEL_PRODUCT_LIMITS.price} step={1} precision={0}
+                  style={{ width: '100%' }} {...localeNumberProps(ctx.fa)}
+                  aria-label={L('Price per user per month', 'قیمت هر کاربر در ماه')}
+                  onChange={(v) => updProduct(x.id, { price_per_user_month: typeof v === 'number' ? v : null })} />
+                {(x.price_per_user_month ?? 0) > 0 && (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {L(
+                      `Total price: ${fmt(ctx.fa, panelProductEffectivePrice(x))} Toman (rate × user cap × months; needs a positive user cap and months).`,
+                      `قیمت نهایی: ${fmt(ctx.fa, panelProductEffectivePrice(x))} تومان (نرخ × سقف کاربر × ماه؛ سقف کاربر و ماه مثبت لازم است).`,
+                    )}
+                  </Typography.Text>
+                )}
+              </Field>
               <Field label={L('Fixed price (Toman)', 'قیمت ثابت (تومان)')}>
                 <InputNumber value={x.price} min={0} max={PANEL_PRODUCT_LIMITS.price} step={1} precision={0}
                   status={x.price === null || x.price <= 0 || !Number.isInteger(x.price) ? 'error' : undefined}
@@ -1382,6 +1402,12 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
                   unlimitedLabel={L('No fixed term (while balance remains)', 'بدون مدت ثابت (تا وقتی موجودی هست)')}
                   ariaLabel={L('Pay as you go duration (days)', 'مدت Pay as you go (روز)')}
                   value={x.duration_days} onChange={(v) => updProduct(x.id, { duration_days: v })} />
+              </Field>
+              <Field label={L('Duration (calendar months)', 'مدت (ماه تقویمی)')}>
+                <InputNumber value={x.duration_months} min={0} max={PANEL_PRODUCT_LIMITS.durationMonths} step={1} precision={0}
+                  style={{ width: '100%' }} {...localeNumberProps(ctx.fa)}
+                  aria-label={L('Pay as you go duration (calendar months)', 'مدت Pay as you go (ماه تقویمی)')}
+                  onChange={(v) => updProduct(x.id, { duration_months: typeof v === 'number' ? v : null })} />
               </Field>
               <Field label={L('Wallet prices (global)', 'قیمت‌های کیف پول (سراسری)')}>
                 <Typography.Text type="secondary">
@@ -1434,7 +1460,7 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
               ? enabledProducts.map((x) => productLabel(x)).join('، ')
               : L('None — no panel product is on sale', 'هیچ‌کدام — محصول پنلی برای فروش نیست')}
           </Descriptions.Item>
-          <Descriptions.Item label={L('Free trial', 'تست رایگان')}>{L(`${fmt(ctx.fa, trialDays)} day(s) · up to ${fmt(ctx.fa, trialUsers)} users`, `${fmt(ctx.fa, trialDays)} روز · حداکثر ${fmt(ctx.fa, trialUsers)} کاربر`)}</Descriptions.Item>
+          <Descriptions.Item label={L('Free trial', 'تست رایگان')}>{trialDays > 0 ? L(`${fmt(ctx.fa, trialDays)} day(s) · up to ${fmt(ctx.fa, trialUsers)} users`, `${fmt(ctx.fa, trialDays)} روز · حداکثر ${fmt(ctx.fa, trialUsers)} کاربر`) : L('Disabled', 'غیرفعال')}</Descriptions.Item>
         </Descriptions>
         {ctx.paygDirty && !productsDirty && (
           <Alert type="warning" showIcon
@@ -1617,7 +1643,7 @@ function PanelPage({ ctx }: { ctx: Ctx }) {
             </div>
           )}
           <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
-            {L(`Free trial: ${fmt(ctx.fa, trialDays)} day(s), up to ${fmt(ctx.fa, trialUsers)} users.`, `تست رایگان: ${fmt(ctx.fa, trialDays)} روز، حداکثر ${fmt(ctx.fa, trialUsers)} کاربر.`)}
+            {trialDays > 0 ? L(`Free trial: ${fmt(ctx.fa, trialDays)} day(s), up to ${fmt(ctx.fa, trialUsers)} users.`, `تست رایگان: ${fmt(ctx.fa, trialDays)} روز، حداکثر ${fmt(ctx.fa, trialUsers)} کاربر.`) : L('Free trial: disabled.', 'تست رایگان: غیرفعال.')}
           </Typography.Text>
         </div>
         <div>
@@ -1701,6 +1727,17 @@ function GatewayCard({ ctx, gw }: { ctx: Ctx; gw: Gateway }) {
           >
             {L('Save gateway', 'ذخیره درگاه')}
           </Button>
+          <Popconfirm
+            title={L('Delete this gateway config entirely?', 'پیکربندی این درگاه کامل حذف شود؟')}
+            okText={L('Delete', 'حذف')}
+            cancelText={L('Cancel', 'انصراف')}
+            okButtonProps={{ danger: true, loading: ctx.busy, disabled: ctx.busy }}
+            onConfirm={() => { if (!ctx.busy) ctx.doAct('gateway_delete', { id: gw.id }, () => setFields({})) }}
+          >
+            <Button size="small" danger loading={ctx.busy} disabled={ctx.busy}>
+              {L('Delete gateway', 'حذف درگاه')}
+            </Button>
+          </Popconfirm>
           <Button
             size="small"
             loading={ctx.busy}
@@ -1885,7 +1922,20 @@ function Discount({ ctx }: { ctx: Ctx }) {
           {grid(
             <>
               <Num ctx={ctx} k="campaign_percent" label={L('Campaign %', 'درصد کمپین')} min={0} max={100} />
-              <Text ctx={ctx} k="campaign_title" label={L('Campaign title', 'عنوان کمپین')} />
+              <Text ctx={ctx} k="campaign_title" label={L('Campaign title (max 80)', 'عنوان کمپین (حداکثر ۸۰ نویسه)')} maxLength={80} />
+              <Field label={L('Campaign starts', 'شروع کمپین')}>
+                <Input
+                  type="datetime-local"
+                  dir="ltr"
+                  value={unixToLocalInput(ctx.shop.campaign_starts_at)}
+                  onChange={(e) => ctx.set({ campaign_starts_at: e.target.value ? Math.floor(new Date(e.target.value).getTime() / 1000) : 0 })}
+                />
+                {ctx.fa && ctx.shop.campaign_starts_at ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    معادل شمسی: {date(true, Number(ctx.shop.campaign_starts_at))} (تهران)
+                  </Typography.Text>
+                ) : null}
+              </Field>
               <Field label={L('Campaign ends', 'پایان کمپین')}>
                 <Input
                   type="datetime-local"
@@ -1924,18 +1974,18 @@ function Discount({ ctx }: { ctx: Ctx }) {
             />
           </Field>
           <Field label={L('Value', 'مقدار')}>
-            <InputNumber {...localeNumberParserProps} value={coupon.value} min={1} step={1} precision={0} max={coupon.kind === 'percent' ? 100 : undefined} onChange={(v) => setCoupon({ ...coupon, value: coupon.kind === 'percent' ? Math.min(v ?? 0, 100) : (v ?? 0) })} />
+            <InputNumber {...localeNumberParserProps} value={coupon.value} min={1} step={1} precision={0} max={coupon.kind === 'percent' ? 100 : 1000000000000} onChange={(v) => setCoupon({ ...coupon, value: coupon.kind === 'percent' ? Math.min(v ?? 0, 100) : (v ?? 0) })} />
           </Field>
           <Field
-            label={L('Max uses (minimum 1)', 'سقف استفاده (حداقل ۱)')}
+            label={L('Max uses (0 = unlimited)', 'سقف استفاده (۰ = نامحدود)')}
             help={L(
-              'Zero is NOT unlimited: the server stores it as 1. For many uses, enter a large number.',
-              'صفر نامحدود نیست؛ سرور آن را ۱ ذخیره می‌کند. برای استفادهٔ زیاد، عدد بزرگ وارد کنید.',
+              '0 = unlimited for percent/fixed codes. Gift codes are money: 0 is stored as 1, never unlimited.',
+              'برای کد درصدی/ثابت، ۰ یعنی نامحدود. کد هدیه پول است؛ صفر آن ۱ ذخیره می‌شود و هرگز نامحدود نیست.',
             )}
           >
-            <InputNumber {...localeNumberParserProps} value={coupon.max_uses ?? 1} min={1} step={1} precision={0} onChange={(v) => setCoupon({ ...coupon, max_uses: v ?? 1 })} />
+            <InputNumber {...localeNumberParserProps} value={coupon.max_uses ?? 0} min={0} max={1000000} step={1} precision={0} onChange={(v) => setCoupon({ ...coupon, max_uses: v ?? 0 })} />
           </Field>
-          <Button type="primary" loading={ctx.busy} disabled={!coupon.code || ctx.busy || (coupon.kind === 'percent' && coupon.value > 100)} onClick={() => ctx.doAct('coupon_save', { ...coupon, max_uses: Math.max(1, Number(coupon.max_uses ?? 1)) }, () => setCoupon({ code: '', kind: 'percent', value: 10, max_uses: 1, enabled: true }))}>
+          <Button type="primary" loading={ctx.busy} disabled={!coupon.code || ctx.busy || (coupon.kind === 'percent' && coupon.value > 100)} onClick={() => ctx.doAct('coupon_save', { ...coupon, max_uses: coupon.kind === 'gift' ? Math.max(1, Number(coupon.max_uses ?? 0)) : Number(coupon.max_uses ?? 0) }, () => setCoupon({ code: '', kind: 'percent', value: 10, max_uses: 0, enabled: true }))}>
             {L('Save code', 'ذخیره کد')}
           </Button>
         </Space>
@@ -1960,23 +2010,23 @@ function Discount({ ctx }: { ctx: Ctx }) {
             { title: L('Code', 'کد'), dataIndex: 'code', render: (v: string) => <code dir="ltr">{v}</code> },
             { title: L('Kind', 'نوع'), dataIndex: 'kind', render: (v: string) => statusLabel(ctx.fa, v) },
             { title: L('Value', 'مقدار'), dataIndex: 'value', render: (v: number) => fmt(ctx.fa, v) },
-            { title: L('Used', 'استفاده'), render: (_: any, c: any) => `${fmt(ctx.fa, c.used_count ?? 0)} / ${c.max_uses ? fmt(ctx.fa, c.max_uses) : L('unlimited (legacy)', 'نامحدود (قدیمی)')}` },
+            { title: L('Used', 'استفاده'), render: (_: any, c: any) => `${fmt(ctx.fa, c.used_count ?? 0)} / ${c.max_uses ? fmt(ctx.fa, c.max_uses) : c.kind === 'gift' ? '1' : L('unlimited', 'نامحدود')}` },
             { title: L('Enabled', 'فعال'), dataIndex: 'enabled', render: (v: boolean) => <Tag color={v ? 'green' : 'default'}>{v ? L('Enabled', 'فعال') : L('Disabled', 'غیرفعال')}</Tag> },
             {
               title: '',
               render: (_: any, c: any) => (
                 <Space>
-                  {c.max_uses ? (
+                  {c.max_uses || c.kind !== 'gift' ? (
                     <Button size="small" loading={ctx.busy} disabled={ctx.busy} aria-label={`${c.enabled ? L('Disable coupon', 'غیرفعال‌کردن کوپن') : L('Enable coupon', 'فعال‌کردن کوپن')}: ${c.code}`} onClick={() => ctx.doAct('coupon_save', { ...c, enabled: !c.enabled })}>
                       {c.enabled ? L('Disable', 'غیرفعال') : L('Enable', 'فعال')}
                     </Button>
                   ) : (
-                    // Legacy unlimited (max_uses=0): re-saving clamps
-                    // it to 1 server-side — warn before that happens
-                    // silently behind an enable/disable toggle.
+                    // Legacy gift with max_uses=0: re-saving clamps
+                    // it to 1 server-side (gift is never unlimited)
+                    // — warn before that happens silently.
                     <Popconfirm
                       title={L(
-                        `“${c.code}” is legacy unlimited (max uses 0). Saving it now stores max uses as 1 — it will no longer be unlimited. Continue?`,
+                        `“${c.code}” is a legacy gift code with max uses 0. Saving it now stores max uses as 1. Continue?`,
                         `«${c.code}» قدیمی و نامحدود است (سقف استفاده صفر). ذخیرهٔ الان سقف را ۱ می‌کند و دیگر نامحدود نخواهد بود. ادامه می‌دهید؟`,
                       )}
                       okText={L('Yes, cap it at 1', 'بله، سقف ۱ شود')}

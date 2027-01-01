@@ -82,14 +82,14 @@ test('bot panel: broadcast/bulk confirms name audience, count and total', () => 
 })
 
 test('bot panel: gift max-uses label matches server behaviour', () => {
+  // Round 84 unified contract: percent/fixed 0 = unlimited,
+  // gift 0 -> 1 (never unlimited money).
   const panel = read('src/pages/BotWebPanel.tsx')
-  assert.ok(!panel.includes("Max uses (0=∞)"))
-  assert.ok(panel.includes("label={L('Max uses (minimum 1)', 'سقف استفاده (حداقل ۱)')}"))
-  assert.ok(panel.includes('صفر نامحدود نیست؛ سرور آن را ۱ ذخیره می‌کند.'))
-  assert.ok(panel.includes('value={coupon.max_uses ?? 1} min={1}'))
+  assert.ok(panel.includes("label={L('Max uses (0 = unlimited)', 'سقف استفاده (۰ = نامحدود)')}"))
+  assert.ok(panel.includes('برای کد درصدی/ثابت، ۰ یعنی نامحدود. کد هدیه پول است؛ صفر آن ۱ ذخیره می‌شود'))
+  assert.ok(panel.includes('value={coupon.max_uses ?? 0} min={0}'))
+  assert.ok(panel.includes("coupon.kind === 'gift' ? Math.max(1"))
   assert.ok(panel.includes('تعهد کد هدیه:'))
-  assert.ok(panel.includes('نامحدود (قدیمی)'))
-  assert.ok(panel.includes('ذخیرهٔ الان سقف را ۱ می‌کند و دیگر نامحدود نخواهد بود.'))
 })
 
 test('frontend contrast: light status, custom neon menu and skip-link', () => {

@@ -303,6 +303,9 @@ def make_client(test_case, **overrides):
         # auto-apply a cached (fake) release over the repo
         # tree; direct process_auto_update tests still work.
         "disable_periodic_auto_update": True,
+        # Round 84: no background cache-retry threads in
+        # tests unless a test opts back in explicitly.
+        "disable_update_cache_retry": True,
     }
     cfg.update(overrides)
     wsgi_app = create_app(cfg)

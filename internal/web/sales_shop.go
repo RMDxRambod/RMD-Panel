@@ -107,8 +107,11 @@ type salesShopConfig struct {
 	DailyReport    *bool             `json:"daily_report,omitempty"`
 	MiniAppOn      *bool             `json:"miniapp_enabled,omitempty"`
 	MiniAppText    string            `json:"miniapp_button_text,omitempty"`
-	PanelTrialDays int               `json:"panel_trial_days,omitempty"`
-	PanelTrialCap  int               `json:"panel_trial_max_users,omitempty"`
+	// PanelTrialDays is a pointer (round 84): nil = never
+	// configured (legacy default 1 day), explicit 0 = trial
+	// DISABLED, >0 = that many days.
+	PanelTrialDays *int `json:"panel_trial_days,omitempty"`
+	PanelTrialCap  int  `json:"panel_trial_max_users,omitempty"`
 
 	PayCard             *bool   `json:"pay_card,omitempty"`
 	PayWallet           *bool   `json:"pay_wallet,omitempty"`
@@ -123,6 +126,7 @@ type salesShopConfig struct {
 	CampaignEnabled   bool   `json:"campaign_enabled,omitempty"`
 	CampaignPercent   int    `json:"campaign_percent,omitempty"`
 	CampaignTitle     string `json:"campaign_title,omitempty"`
+	CampaignStartsAt  int64  `json:"campaign_starts_at,omitempty"`
 	CampaignEndsAt    int64  `json:"campaign_ends_at,omitempty"`
 	FirstBuyPercent   int    `json:"first_buy_percent,omitempty"`
 	CapAlertRemaining int    `json:"cap_alert_remaining,omitempty"`
@@ -185,6 +189,9 @@ type salesBulkRun struct {
 	FailedSubs []string `json:"failed_subs,omitempty"`
 	Finished   bool     `json:"finished,omitempty"`
 }
+
+// intPtr84 boxes an int for pointer shop fields.
+func intPtr84(v int) *int { return &v }
 
 func shopBool(p *bool, def bool) bool {
 	if p == nil {
@@ -1290,6 +1297,25 @@ func (rt *salesBotRuntime) ticketCard(lang string, t *salesTicket, admin bool) s
 // expired, locking all four forever).
 const awaitingPaymentTTLSeconds = 3600
 
+// maxOrderPaymentLifetimeSeconds caps an order's TOTAL
+// payment window from creation (round 84): continue-payment
+// may mint a fresh link inside it, but each mint used to
+// reset PaymentExpiresAt to now+TTL, so an order (and its
+// coupon/wallet-share/first-buy holds) could live forever.
+const maxOrderPaymentLifetimeSeconds = 24 * 3600
+
+// orderPaymentDeadlineFor is the deadline a (re)started
+// online payment gets: now+TTL, never past creation+cap.
+func orderPaymentDeadlineFor(order *salesBotOrder, now int64) int64 {
+	deadline := now + awaitingPaymentTTLSeconds
+	if order != nil && order.CreatedAt > 0 {
+		if cap := order.CreatedAt + maxOrderPaymentLifetimeSeconds; deadline > cap {
+			deadline = cap
+		}
+	}
+	return deadline
+}
+
 func (o *salesBotOrder) paymentDeadline() int64 {
 	if o.PaymentExpiresAt > 0 {
 		return o.PaymentExpiresAt
@@ -1473,6 +1499,8 @@ func checkoutErrText(lang, code string) string {
 		return shopText(lang, "این تیکت به سقف پیام رسیده است؛ برای ادامه یک تیکت تازه باز کنید.", "This ticket reached its message limit; open a new ticket to continue.")
 	case code == "no_sub":
 		return sbTr(lang, "no_subs")
+	case code == "state_unavailable":
+		return shopText(lang, "ذخیره انجام نشد؛ تغییری ثبت نشده است. چند لحظه دیگر دوباره تلاش کنید.", "Saving failed; nothing was changed. Please try again in a moment.")
 	case code == "paused":
 		// Round 81: pause is enforced at order creation, not
 		// only when rendering menus -- a stale button or a
@@ -1730,7 +1758,7 @@ func (rt *salesBotRuntime) startOnlinePayment(order *salesBotOrder, gatewayID st
 		order.GatewayRate = 0
 	}
 	order.Status = "awaiting_payment"
-	order.PaymentExpiresAt = rt.now + awaitingPaymentTTLSeconds
+	order.PaymentExpiresAt = orderPaymentDeadlineFor(order, rt.now)
 	order.UpdatedAt = rt.now
 	if err := rt.saveState(); err != nil {
 		// Round 20: the gateway invoice exists but its

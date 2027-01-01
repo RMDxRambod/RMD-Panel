@@ -119,7 +119,7 @@ func TestRound10MiniAppCouponServersTrialReplay(t *testing.T) {
 	h := newShopHarness(t)
 	h.seed(func(st *salesBotState) {
 		st.Users["444"] = &salesBotUser{ID: 444, Username: "buyer", Lang: "fa", WalletBalance: 500000}
-		st.Shop.PanelTrialDays = 7
+		st.Shop.PanelTrialDays = intPtr84(7)
 	})
 	init := h.initData(444, "buyer")
 	if res := h.miniAPI(t, map[string]any{

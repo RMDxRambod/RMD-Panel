@@ -454,7 +454,11 @@ func (ws *WebServer) syncResellerShopConfig(r *database.Reseller) {
 	if err != nil || fresh == nil {
 		return
 	}
-	if (gatewaysJSON == "" || fresh.BotGatewaysJSON == gatewaysJSON) &&
+	// Round 84: an empty gateway set mirrors too. The old
+	// gatewaysJSON=="" exemption left the row's old gateways
+	// in place, and the next scope pass re-seeded them —
+	// deleting every gateway resurrected them all.
+	if fresh.BotGatewaysJSON == gatewaysJSON &&
 		fresh.BotReferralPercent == st.Shop.ReferralPercent &&
 		fresh.BotPauseDNS == st.Shop.PauseDNS &&
 		fresh.BotFAQ == st.Shop.Texts["faq"] &&
@@ -466,9 +470,7 @@ func (ws *WebServer) syncResellerShopConfig(r *database.Reseller) {
 	// and concurrent admin fields are not overwritten.
 	var saved *database.Reseller
 	_ = ws.db.MutateReseller(r.ID, func(fresh *database.Reseller) error {
-		if gatewaysJSON != "" {
-			fresh.BotGatewaysJSON = gatewaysJSON
-		}
+		fresh.BotGatewaysJSON = gatewaysJSON
 		fresh.BotReferralPercent = st.Shop.ReferralPercent
 		fresh.BotPauseDNS = st.Shop.PauseDNS
 		fresh.BotFAQ = st.Shop.Texts["faq"]
@@ -729,9 +731,16 @@ func (ws *WebServer) resellerByTelegramID(tgID int64) *database.Reseller {
 // so the label can never promise a different length than the
 // trial actually granted.
 func (rt *salesBotRuntime) panelTrialDays() int {
-	days := rt.shop().PanelTrialDays
-	if days < 1 {
-		days = 1
+	// Round 84: explicit 0 disables the panel trial; only a
+	// never-configured (nil) value keeps the legacy 1-day
+	// default. A negative stored value reads as disabled,
+	// never as a free default trial.
+	if rt.shop().PanelTrialDays == nil {
+		return 1
+	}
+	days := *rt.shop().PanelTrialDays
+	if days <= 0 {
+		return 0
 	}
 	// A stored config past the cap must not wrap the trial
 	// expiry (round 13); clamp at the one resolution point so
@@ -740,6 +749,12 @@ func (rt *salesBotRuntime) panelTrialDays() int {
 		days = service.MaxValidityDays
 	}
 	return days
+}
+
+// panelTrialEnabled: the trial is offered only with a
+// positive configured duration (0 = disabled, round 84).
+func (rt *salesBotRuntime) panelTrialEnabled() bool {
+	return rt.panelTrialDays() > 0
 }
 
 // panelTrialCap is the one resolution of the panel-trial user
@@ -761,10 +776,24 @@ func (rt *salesBotRuntime) panelTrialCap() int {
 // the balance-driven PAYG panel (no fixed end); a zero cap is
 // unlimited users.
 func panelOfferLabel(lang string, durationDays, maxUsers int) string {
+	return panelOfferLabelMonths(lang, 0, durationDays, maxUsers)
+}
+
+// panelOfferLabelMonths is panelOfferLabel with calendar
+// months (round 84): «۱ ماه + ۵ روز», never a flat day count
+// for a monthly term.
+func panelOfferLabelMonths(lang string, durationMonths, durationDays, maxUsers int) string {
 	duration := shopText(lang, "بدون محدودیت زمان (تا وقتی موجودی هست)",
 		"no fixed duration (while balance remains)")
-	if durationDays > 0 {
-		duration = fmt.Sprintf(shopText(lang, "%d روز", "%d day(s)"), durationDays)
+	if durationMonths > 0 || durationDays > 0 {
+		var parts []string
+		if durationMonths > 0 {
+			parts = append(parts, fmt.Sprintf(shopText(lang, "%d ماه", "%d month(s)"), durationMonths))
+		}
+		if durationDays > 0 {
+			parts = append(parts, fmt.Sprintf(shopText(lang, "%d روز", "%d day(s)"), durationDays))
+		}
+		duration = strings.Join(parts, " + ")
 	}
 	capText := shopText(lang, "نامحدود", "unlimited")
 	if maxUsers > 0 {
@@ -853,11 +882,15 @@ func panelProductLabel(lang string, p panelProduct, settings paygSettings) strin
 	if name != "" {
 		prefix = name + " (" + prefix + ")"
 	}
-	line := prefix + " · " + panelOfferLabel(lang, p.DurationDays, p.MaxUsers)
+	line := prefix + " · " + panelOfferLabelMonths(lang, p.DurationMonths, p.DurationDays, p.MaxUsers)
 	if p.BillingMode == database.BillingManual {
 		line += shopText(lang, " · سقف حجم: ", " · Traffic cap: ") +
 			panelTrafficLabel(lang, p.TrafficCapGB)
-		line += shopText(lang, " · قیمت: ", " · Price: ") + sbFormatPrice(p.Price, lang)
+		line += shopText(lang, " · قیمت: ", " · Price: ") + sbFormatPrice(panelProductEffectivePrice(p), lang)
+		if p.PricePerUserMonth > 0 {
+			line += fmt.Sprintf(shopText(lang, " (%s به‌ازای هر کاربر در ماه)",
+				" (%s per user per month)"), sbFormatPrice(p.PricePerUserMonth, lang))
+		}
 	} else {
 		line += shopText(lang, " · حداقل موجودی شروع: ", " · Minimum starting balance: ") +
 			sbFormatPrice(settings.PanelMinBalance, lang)
@@ -938,12 +971,12 @@ func (ws *WebServer) applyPanelOffer(resellerID string, order *salesBotOrder, no
 	applyCaps := func(fresh *database.Reseller, effectiveTrafficCap int64) {
 		fresh.MaxUsers = order.PanelMaxUsers
 		fresh.UserCapEnforced = true
-		if order.PanelDurationDays > 0 {
+		if order.PanelDurationDays > 0 || order.PanelDurationMonths > 0 {
 			base := now
 			if fresh.PanelOfferExpiresAt > base {
 				base = fresh.PanelOfferExpiresAt
 			}
-			fresh.PanelOfferExpiresAt = base + int64(order.PanelDurationDays)*86400
+			fresh.PanelOfferExpiresAt = panelTermEnd(base, order.PanelDurationMonths, order.PanelDurationDays)
 		} else {
 			fresh.PanelOfferExpiresAt = 0
 		}
@@ -1375,8 +1408,8 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 		reseller.UserCapEnforced = true
 		reseller.TrafficCapBytes = trafficGBToBytes(order.PanelTrafficCapGB)
 		reseller.PanelOfferOrderID = order.ID
-		if order.PanelDurationDays > 0 {
-			reseller.PanelOfferExpiresAt = now + int64(order.PanelDurationDays)*86400
+		if order.PanelDurationDays > 0 || order.PanelDurationMonths > 0 {
+			reseller.PanelOfferExpiresAt = panelTermEnd(now, order.PanelDurationMonths, order.PanelDurationDays)
 		}
 	} else {
 		wallet.BillingMode = database.BillingPayg
@@ -1387,8 +1420,8 @@ func (rt *salesBotRuntime) provisionPanel(order *salesBotOrder, trial bool) (*da
 			reseller.MaxUsers = order.PanelMaxUsers
 			reseller.UserCapEnforced = true
 			reseller.PanelOfferOrderID = order.ID
-			if order.PanelDurationDays > 0 {
-				reseller.PanelOfferExpiresAt = now + int64(order.PanelDurationDays)*86400
+			if order.PanelDurationDays > 0 || order.PanelDurationMonths > 0 {
+				reseller.PanelOfferExpiresAt = panelTermEnd(now, order.PanelDurationMonths, order.PanelDurationDays)
 			}
 		}
 	}
@@ -1753,6 +1786,68 @@ func (rt *salesBotRuntime) createPanelOrderProduct(u *salesBotUser, kind, produc
 	return rt.createPanelOrderProductCoupon(u, kind, productID, amount, payMethod, gatewayID, receiptText, "", receiptFile...)
 }
 
+// quotePanelDiscount is quotePlanDiscount for a panel purchase
+// with the PAYG floor (round 84): a PAYG panel's credited
+// balance is exactly what was paid (panelCreditAmount), so a
+// coupon/campaign/first-buy discount must never bring the due
+// below the minimum starting balance — that delivered a panel
+// born suspended (or at zero). The discount is capped at
+// list-minimum; at the minimum itself no discount applies and
+// no coupon/first-buy slot is consumed. Manual products keep
+// the plain quote (a 100% discount may deliver them free).
+func (rt *salesBotRuntime) quotePanelDiscount(userID int64, product panelProduct, listPrice, couponDiscount int64) planQuote {
+	q := rt.quotePlanDiscount(userID, listPrice, couponDiscount)
+	if product.BillingMode != database.BillingPayg {
+		return q
+	}
+	floor := rt.ws.loadPaygSettings().PanelMinBalance
+	if floor > listPrice {
+		floor = listPrice
+	}
+	if floor <= 0 || q.Due >= floor {
+		return q
+	}
+	q.Discount = listPrice - floor
+	q.Due = floor
+	if q.CouponApplied {
+		q.CouponDiscount = q.Discount
+		q.ExtraDiscount = 0
+	} else {
+		q.ExtraDiscount = q.Discount
+		q.CouponDiscount = 0
+	}
+	if q.Discount <= 0 {
+		q.CouponApplied = false
+		q.FirstBuyReserved = false
+	}
+	return q
+}
+
+// quotePanel validates the coupon (if any) and quotes a panel
+// purchase through quotePanelDiscount — the one quote display
+// and charge share.
+func (rt *salesBotRuntime) quotePanel(userID int64, product panelProduct, listPrice int64, couponCode string) (planQuote, string) {
+	var couponDiscount int64
+	if couponCode != "" {
+		d, reason := rt.couponDiscountFor(couponCode, listPrice, userID)
+		if reason != "" {
+			return planQuote{}, reason
+		}
+		couponDiscount = d
+	}
+	return rt.quotePanelDiscount(userID, product, listPrice, couponDiscount), ""
+}
+
+// panelQuoteForID resolves the product for display quotes; an
+// unresolvable id falls back to the plain quote (creation
+// refuses it anyway).
+func (rt *salesBotRuntime) panelQuoteForID(userID int64, productID string, listPrice int64) planQuote {
+	if product, ok := rt.ws.panelProductByID(productID); ok {
+		return rt.quotePanelDiscount(userID, product, listPrice, 0)
+	}
+	return rt.quotePlanDiscount(userID, listPrice, 0)
+}
+
 // createPanelOrderProductCoupon additionally applies the single
 // largest discount (coupon/campaign/first-buy) to a panel purchase
 // (kind "panel"), exactly like a DNS plan order and the host panel.
@@ -1806,8 +1901,8 @@ func (rt *salesBotRuntime) createPanelOrderProductCoupon(u *salesBotUser, kind, 
 			// Fixed price: the amount is the product's, never a
 			// buyer-chosen top-up.
 			if amount == 0 {
-				amount = product.Price
-			} else if amount != product.Price {
+				amount = panelProductEffectivePrice(product)
+			} else if amount != panelProductEffectivePrice(product) {
 				return nil, "", "", &checkoutError{"price_changed"}
 			}
 		} else if amount < settings.PanelMinBalance {
@@ -1828,6 +1923,9 @@ func (rt *salesBotRuntime) createPanelOrderProductCoupon(u *salesBotUser, kind, 
 			return nil, "", "", &checkoutError{"amount_invalid"}
 		}
 	case "panel_trial":
+		if !rt.panelTrialEnabled() {
+			return nil, "", "", &checkoutError{"trial_disabled"}
+		}
 		if ws.resellerByTelegramID(u.ID) != nil {
 			return nil, "", "", &checkoutError{"duplicate_order"}
 		}
@@ -1845,7 +1943,7 @@ func (rt *salesBotRuntime) createPanelOrderProductCoupon(u *salesBotUser, kind, 
 	var quote planQuote
 	if kind == "panel" && amount > 0 {
 		var reason string
-		quote, reason = rt.quotePlan(u.ID, amount, couponCode)
+		quote, reason = rt.quotePanel(u.ID, product, amount, couponCode)
 		if reason != "" {
 			return nil, "", "", &checkoutError{"coupon:" + reason}
 		}
@@ -1950,6 +2048,8 @@ func (rt *salesBotRuntime) createPanelOrderProductCoupon(u *salesBotUser, kind, 
 		order.PanelProductID = product.ID
 		order.PanelBillingMode = product.BillingMode
 		order.PanelDurationDays = product.DurationDays
+		order.PanelDurationMonths = product.DurationMonths
+		order.PanelPricePerUserMonth = product.PricePerUserMonth
 		order.PanelMaxUsers = product.MaxUsers
 		order.PanelTrafficCapGB = product.TrafficCapGB
 	}
@@ -2059,8 +2159,8 @@ func (rt *salesBotRuntime) showPanel(chatID int64, lang string, u *salesBotUser)
 			label = product.Name + " (" + label + ")"
 		}
 		if product.BillingMode == database.BillingManual {
-			label += fmt.Sprintf(shopText(lang, " · %d روز · %s", " · %d day(s) · %s"),
-				product.DurationDays, sbFormatPrice(product.Price, lang))
+			label += " · " + panelOfferLabelMonths(lang, product.DurationMonths, product.DurationDays, product.MaxUsers) +
+				" · " + sbFormatPrice(panelProductEffectivePrice(product), lang)
 		}
 		productRows = append(productRows, []map[string]any{
 			kbButton("🖥 "+label, "panel:buy:"+product.ID)})
@@ -2138,12 +2238,14 @@ func (rt *salesBotRuntime) showPanel(chatID int64, lang string, u *salesBotUser)
 				"فعلاً محصول پنلی برای فروش فعال نیست.",
 				"No panel product is on sale right now."))
 		}
-		lines = append(lines,
-			shopText(lang, "تست رایگان: ", "Free trial: ")+
-				panelOfferLabel(lang, rt.panelTrialDays(), rt.panelTrialCap()))
-		rows = append(rows, []map[string]any{
-			kbButton(rt.panelTrialLabel(lang), "panel:trial"),
-		})
+		if rt.panelTrialEnabled() {
+			lines = append(lines,
+				shopText(lang, "تست رایگان: ", "Free trial: ")+
+					panelOfferLabel(lang, rt.panelTrialDays(), rt.panelTrialCap()))
+			rows = append(rows, []map[string]any{
+				kbButton(rt.panelTrialLabel(lang), "panel:trial"),
+			})
+		}
 	}
 	rows = append(rows, sbMainRow(lang))
 	rt.presentHTML(chatID, strings.Join(lines, "\n"), inlineKeyboard(rows...))
@@ -2159,7 +2261,7 @@ func (rt *salesBotRuntime) showPanelPayChoice(chatID int64, lang string, u *sale
 	due := amount
 	var discount int64
 	if kind == "panel" {
-		q := rt.quotePlanDiscount(u.ID, amount, 0)
+		q := rt.panelQuoteForID(u.ID, productID, amount)
 		due, discount = q.Due, q.Discount
 	}
 	amount = due
@@ -2249,7 +2351,7 @@ func (rt *salesBotRuntime) panelCallback(chatID int64, lang string, u *salesBotU
 		}
 		amount := settings.PanelMinBalance
 		if product.BillingMode == database.BillingManual {
-			amount = product.Price
+			amount = panelProductEffectivePrice(product)
 		}
 		rt.showPanelPayChoice(chatID, lang, u, "panel", product.ID, amount)
 	case data == "panel:trial":
@@ -2288,7 +2390,7 @@ func (rt *salesBotRuntime) panelCallback(chatID int64, lang string, u *salesBotU
 		switch {
 		case method == "card" || method == "wallet_card":
 			if kind == "panel" {
-				amount = rt.quotePlanDiscount(u.ID, amount, 0).Due
+				amount = rt.panelQuoteForID(u.ID, u.Session.PanelProductID, amount).Due
 			}
 			u.SessionState = "awaiting_topup_receipt"
 			u.Session.PayMethod = method
@@ -2409,7 +2511,7 @@ func (rt *salesBotRuntime) panelSessionMessage(chatID int64, lang string, u *sal
 		kind, amount := u.Session.Kind, u.Session.TopupAmount
 		due := amount
 		if kind == "panel" {
-			due = rt.quotePlanDiscount(u.ID, amount, 0).Due
+			due = rt.panelQuoteForID(u.ID, u.Session.PanelProductID, amount).Due
 		}
 		if receipt == "" {
 			receipt = sbTr(lang, "receipt_photo")

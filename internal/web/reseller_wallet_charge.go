@@ -215,7 +215,7 @@ func (ws *WebServer) handleResellerWalletCharge(w http.ResponseWriter, r *http.R
 			order.PayMethod = "online"
 			order.GatewayID = in.GatewayID
 			order.Status = "awaiting_payment"
-			order.PaymentExpiresAt = now + awaitingPaymentTTLSeconds
+			order.PaymentExpiresAt = orderPaymentDeadlineFor(order, now)
 			rt.state.Orders[order.ID] = order
 			// Round 63: never mint a gateway link for an order
 			// that is not persisted; the callback would have

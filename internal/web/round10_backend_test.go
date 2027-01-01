@@ -523,7 +523,7 @@ func TestRound10PanelTrialLabelDynamic(t *testing.T) {
 	if rt.panelTrialDays() != 1 || !strings.Contains(rt.panelTrialLabel("en"), "1 day") {
 		t.Fatalf("default trial = %d / %q, want 1 day", rt.panelTrialDays(), rt.panelTrialLabel("en"))
 	}
-	h.seed(func(st *salesBotState) { st.Shop.PanelTrialDays = 3 })
+	h.seed(func(st *salesBotState) { st.Shop.PanelTrialDays = intPtr84(3) })
 	rt = h.ws.newSalesBotRuntime(context.Background(), h.ws.loadSalesBot())
 	if rt.panelTrialDays() != 3 {
 		t.Fatalf("configured trial days = %d, want 3", rt.panelTrialDays())

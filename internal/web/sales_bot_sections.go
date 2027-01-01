@@ -377,7 +377,7 @@ func (rt *salesBotRuntime) showMyPanels(chatID int64, lang string, u *salesBotUs
 // showPanelTrial explains the panel trial before claiming it; the
 // claim itself stays the existing panel:trial callback.
 func (rt *salesBotRuntime) showPanelTrial(chatID int64, lang string, u *salesBotUser) {
-	if !rt.ws.panelSellEnabled() {
+	if !rt.ws.panelSellEnabled() || !rt.panelTrialEnabled() {
 		rt.showSectionMenu(chatID, lang, u.ID, menuSectionDNS, "")
 		return
 	}

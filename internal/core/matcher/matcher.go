@@ -818,8 +818,18 @@ func (m *Matcher) matchProfile(domain, profilePlan string, policies []string) (A
 			// speed test measured the relay at 23 kbps against
 			// 4.6 Mbps direct. Profile/upload hosts are exempt
 			// above and stay proxied.
-			if policyAllows(policies, RuleDownloads) &&
-				!isPlayStationBulkName(d) {
+			// Round 84: the separate explicit opt-in
+			// PolicyPSBulkDownloads (never defaulted on) lifts
+			// exactly those trees for a client whose direct leg
+			// is blocked; it does not need enable_downloads and
+			// lifts nothing else.
+			lift := policyAllows(policies, RuleDownloads) &&
+				!isPlayStationBulkName(d)
+			if isPlayStationBulkName(d) &&
+				hasPSBulkDownloadOptIn(policies) {
+				lift = true
+			}
+			if lift {
 				if _, proxied := m.proxied.lookup(d, f); proxied {
 					// Fall through to the proxy verdict below.
 					goto proxiedVerdict
@@ -876,11 +886,13 @@ func (m *Matcher) RuleCounts() (direct, blocked, proxied int) {
 // downloads-only list therefore inherits the global categories exactly like
 // an empty list, with the veto lifted by the exception in matchProfile; the
 // moment any real category is present the selection is explicit again and
-// only those categories proxy.
+// only those categories proxy. PolicyPSBulkDownloads (round 84) is the same
+// kind of non-category switch and is treated identically.
 func hasPolicy(policies []string) bool {
 	for _, p := range policies {
 		p = strings.TrimSpace(p)
-		if p == "" || p == "enable_downloads" || p == RuleDownloads {
+		if p == "" || p == "enable_downloads" || p == RuleDownloads ||
+			p == PolicyPSBulkDownloads {
 			continue
 		}
 		return true

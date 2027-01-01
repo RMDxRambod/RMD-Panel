@@ -52,11 +52,15 @@ test('miniapp page: dynamic sections localized, tabs answer arrow keys', () => {
 
 test('game downloads: switch alone keeps inheritance (matcher), bot buyer default open', () => {
   const matcher = readGo('internal/core/matcher/matcher.go')
-  // Downloads-only selection is not an explicit category list.
-  assert.match(matcher, /p == "enable_downloads" \|\| p == RuleDownloads/)
-  // Round 61 shape: the veto lift also excludes the
-  // PlayStation bulk trees (enable_downloads defaults ON).
-  assert.match(matcher, /if policyAllows\(policies, RuleDownloads\) &&\s*!isPlayStationBulkName\(d\) \{/)
+  // Downloads-only selection is not an explicit category list;
+  // neither is the round-84 PS bulk opt-in switch.
+  assert.match(matcher, /p == "enable_downloads" \|\| p == RuleDownloads \|\|\s*p == PolicyPSBulkDownloads/)
+  // Round 61 + 84 shape: enable_downloads lifts the veto except
+  // on the PlayStation bulk trees (it defaults ON); only the
+  // separate explicit PolicyPSBulkDownloads opt-in (never
+  // defaulted on) lifts those trees.
+  assert.match(matcher, /lift := policyAllows\(policies, RuleDownloads\) &&\s*!isPlayStationBulkName\(d\)/)
+  assert.match(matcher, /if isPlayStationBulkName\(d\) &&\s*hasPSBulkDownloadOptIn\(policies\) \{\s*lift = true\s*\}\s*if lift \{/)
   assert.doesNotMatch(matcher, /f\.perClient && policyAllows\(policies, RuleDownloads\)/)
   const svc = readGo('internal/service/client_service.go')
   assert.match(svc, /withBotGameDownloadsDefault\(req\.Note, policies\)/)

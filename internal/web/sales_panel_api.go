@@ -97,7 +97,7 @@ func (ws *WebServer) salesPanelView() map[string]any {
 	if ws.salesScope != "" {
 		// Master-only shop fields never ride a reseller view.
 		shopView.PausePanel = false
-		shopView.PanelTrialDays = 0
+		shopView.PanelTrialDays = nil
 		shopView.PanelTrialCap = 0
 	}
 
@@ -662,6 +662,20 @@ func normalizeCouponForSave(in *salesCoupon) error {
 			return fmt.Errorf("invalid coupon limits")
 		}
 	}
+	// Round 84 caps + one max_uses contract everywhere:
+	// percent/fixed 0 = unlimited, gift 0 -> 1 (never
+	// unlimited money). Fixed/gift value and total gift
+	// liability are capped so a typo cannot mint unbounded
+	// discount/wallet credit.
+	if in.MaxUses > 1000000 || in.PerUserLimit > 1000000 {
+		return fmt.Errorf("coupon use limit too large (max 1000000; 0 = unlimited except gift)")
+	}
+	if in.Kind != "percent" && in.Value > paygMaxAmountToman {
+		return fmt.Errorf("coupon value too large")
+	}
+	if in.MinAmount > paygMaxAmountToman {
+		return fmt.Errorf("coupon min_amount too large")
+	}
 	if in.Kind == "gift" {
 		// A gift code is money: never mint/restore an unlimited
 		// one. Same rule as the bot admin flow.
@@ -669,6 +683,9 @@ func normalizeCouponForSave(in *salesCoupon) error {
 			in.MaxUses = 1
 		}
 		in.PerUserLimit = 1
+		if in.Value > paygMaxAmountToman/int64(in.MaxUses) {
+			return fmt.Errorf("gift code total liability too large")
+		}
 	}
 	return nil
 }
@@ -685,6 +702,24 @@ func validateShopConfigForSave(in *salesShopConfig) error {
 		in.FirstBuyPercent < 0 || in.FirstBuyPercent > 100 ||
 		in.CardCashbackPercent < 0 || in.CardCashbackPercent > 100 {
 		return fmt.Errorf("percent out of range")
+	}
+	// Round 84: campaign window + title cap, panel-trial
+	// duration range (0 = disabled).
+	if utf8.RuneCountInString(strings.TrimSpace(in.CampaignTitle)) > 80 {
+		return fmt.Errorf("campaign title too long (max 80)")
+	}
+	in.CampaignTitle = strings.TrimSpace(in.CampaignTitle)
+	if in.CampaignStartsAt < 0 || in.CampaignEndsAt < 0 ||
+		(in.CampaignStartsAt > 0 && in.CampaignEndsAt > 0 &&
+			in.CampaignStartsAt >= in.CampaignEndsAt) {
+		return fmt.Errorf("campaign window invalid (starts must be before ends)")
+	}
+	if in.PanelTrialDays != nil &&
+		(*in.PanelTrialDays < 0 || *in.PanelTrialDays > 36500) {
+		return fmt.Errorf("panel trial days out of range (0 = disabled)")
+	}
+	if in.PanelTrialCap < 0 || in.PanelTrialCap > maxPanelMaxUsers {
+		return fmt.Errorf("panel trial user cap out of range")
 	}
 	if len(in.ExtraAdmins) > 1000 {
 		return fmt.Errorf("too many extra admins (max 1000)")
@@ -1070,6 +1105,26 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			return nil, err
 		}
 		return map[string]any{"configured": cfg.configured(def)}, nil
+
+	case "gateway_delete":
+		// Round 84: remove a gateway config entirely (fields
+		// + enabled flag). Deleting the last one stores an
+		// empty set that sync mirrors as empty — the old
+		// configs never resurrect on the next scope pass.
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := decodeInto(req.Data, &in); err != nil {
+			return nil, err
+		}
+		if _, ok := salesGatewayDefByID(in.ID); !ok {
+			return nil, fmt.Errorf("unknown gateway")
+		}
+		delete(shop.Gateways, in.ID)
+		if err := save(); err != nil {
+			return nil, err
+		}
+		return map[string]any{"deleted": true, "id": in.ID}, nil
 
 	case "save_payg":
 		var in paygSettings

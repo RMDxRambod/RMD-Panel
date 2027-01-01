@@ -271,6 +271,6 @@ test('22. mobile overflow, menu highlight, fa popconfirms, ACME, misc', () => {
   assert.match(unified, /value=\{domain\}/)
   assert.doesNotMatch(unified, /getElementById\(`acme-/)
   assert.match(bot, /disabled=\{ctx\.busy \|\| !\(reply\[t\.id\] \?\? ''\)\.trim\(\)\}/)
-  assert.match(bot, /max=\{coupon\.kind === 'percent' \? 100 : undefined\}/)
+  assert.match(bot, /max=\{coupon\.kind === 'percent' \? 100 : 1000000000000\}/)
   assert.match(reauth, /disabled: busy \|\| !data/)
 })

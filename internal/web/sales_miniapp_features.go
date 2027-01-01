@@ -71,6 +71,18 @@ func (rt *salesBotRuntime) continuePaymentOrder(u *salesBotUser, orderID, gatewa
 	if order.PayMethod != "online" && order.PayMethod != "wallet_online" {
 		return nil, "", "online_unavailable"
 	}
+	// Round 84: the overall order lifetime cap. Past it the
+	// order expires (holds released) instead of minting
+	// another link that extends it forever.
+	if order.CreatedAt > 0 &&
+		rt.now >= order.CreatedAt+maxOrderPaymentLifetimeSeconds {
+		if order.Status == "awaiting_payment" {
+			order.PaymentExpiresAt = rt.now
+			rt.expireAwaitingOrder(order)
+			rt.saveState()
+		}
+		return nil, "", "plan_unavailable"
+	}
 	if gatewayID == "" {
 		gatewayID = order.GatewayID
 	}
@@ -331,10 +343,17 @@ func (rt *salesBotRuntime) setAutoRenew(u *salesBotUser, clientID string, enable
 		return "no_sub"
 	}
 	if !enable {
+		prevOn, prevCap, prevAt := sub.AutoRenew, sub.AutoRenewMaxAmount, sub.UpdatedAt
 		sub.AutoRenew = false
 		sub.AutoRenewMaxAmount = 0
 		sub.UpdatedAt = rt.now
-		rt.saveState()
+		if err := rt.saveState(); err != nil {
+			// Round 84: never report success on a failed
+			// save; roll back so the idempotency defer
+			// cannot persist it behind the error.
+			sub.AutoRenew, sub.AutoRenewMaxAmount, sub.UpdatedAt = prevOn, prevCap, prevAt
+			return "state_unavailable"
+		}
 		return ""
 	}
 	if client.ExpiresAt.IsZero() {
@@ -350,10 +369,14 @@ func (rt *salesBotRuntime) setAutoRenew(u *salesBotUser, clientID string, enable
 	if confirmAmount != price {
 		return "price_changed"
 	}
+	prevOn, prevCap, prevAt := sub.AutoRenew, sub.AutoRenewMaxAmount, sub.UpdatedAt
 	sub.AutoRenew = true
 	sub.AutoRenewMaxAmount = price
 	sub.UpdatedAt = rt.now
-	rt.saveState()
+	if err := rt.saveState(); err != nil {
+		sub.AutoRenew, sub.AutoRenewMaxAmount, sub.UpdatedAt = prevOn, prevCap, prevAt
+		return "state_unavailable"
+	}
 	return ""
 }
 

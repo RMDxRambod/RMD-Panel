@@ -535,7 +535,11 @@ func (rt *salesBotRuntime) shopCallback(chatID int64, lang string, u *salesBotUs
 			return true
 		}
 		if sub.AutoRenew {
-			rt.setAutoRenew(u, clientID, false, 0)
+			if code := rt.setAutoRenew(u, clientID, false, 0); code != "" {
+				rt.presentHTML(chatID, "⚠️ "+checkoutErrText(lang, code),
+					inlineKeyboard(sbMainRow(lang)))
+				return true
+			}
 			rt.presentHTML(chatID, shopText(lang, "تمدید خودکار خاموش شد.", "Auto-renew turned off."),
 				inlineKeyboard(sbMainRow(lang)))
 			return true

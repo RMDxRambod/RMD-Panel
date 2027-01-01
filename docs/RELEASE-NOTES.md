@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.35
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.35
+
+- **آپدیت پنل هاست**: آپدیت داخلی دیگر بی‌صدا در آماده‌سازی و دانلود گیر نمی‌کند؛ چک، انتظار و دانلود یک سقف زمانی مشترک دارند و پیشرفت واقعی نشان داده می‌شود. اگر دانلود شکست بخورد، آماده‌سازی کش خودش با فاصله دوباره تلاش می‌کند و نصب خودکار دیگر بقیهٔ کارهای دوره‌ای را نمی‌بندد. اگر وسط آپدیت worker بمیرد، نتیجهٔ ناموفق ثبت می‌شود و بنر بی‌صدا ناپدید نمی‌شود.
+- **پنل سرور، ربات و مینی‌اپ**: محصول پنل دستی و Pay as you go در API عمومی دیده و ویرایش می‌شود و ویرایش جزئی بقیهٔ فیلدها را صفر نمی‌کند. محصول ماهانه با قیمت به‌ازای کاربر در ماه و پایان با ماه تقویمی آمد. تخفیف دیگر پنل Pay as you go صفر یا زیر حداقل موجودی تحویل نمی‌دهد. خرید پنل در مینی‌اپ کد تخفیف و مبلغ واقعی بعد از تخفیف دارد. کمپین زمان شروع و سقف عنوان گرفت، سقف کد تخفیف و قرارداد تعداد استفاده یکدست شد، تست رایگان پنل قابل خاموش‌کردن شد، خطای ذخیره در تمدید خودکار موفقیت دروغین نمی‌دهد، ادامهٔ پرداخت سقف عمر دارد، حذف همهٔ درگاه‌های نماینده تنظیمات قدیمی را برنمی‌گرداند و تم خود نماینده دکمهٔ فعال‌سازی دارد.
+- **بازی و نود**: دانلود حجیم PlayStation همچنان پیش‌فرض مستقیم است تا سرعت سقوط نکند و فقط با opt-in صریح جدا از راه رله می‌رود؛ پروفایل و آپلود همچنان پروکسی‌اند. راهنما صریح می‌گوید DNS نمی‌تواند NAT را باز کند یا محدودیت مسیر UDP بازی را دور بزند و بعد از ثبت IP تا یک دقیقه صبر لازم است. IP مشترک بین چند مستأجر دیگر بی‌صدا به اولی نمی‌رسد و در لاگ نود هشدار می‌خورد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید. خانهٔ دوم DNS همیشه خالی می‌ماند.
+
+v1.2.35: host panel update no longer stalls silently in prepare/download — check, mutex wait and download share one deadline with real progress, cache preparation retries with backoff after a failed download, auto-update runs on its own thread, and a dead worker leaves a recorded failure instead of a vanishing banner. On the server panel, manual and Pay-as-you-go panel products are visible and editable through the public API with true partial PATCH, monthly panel products with per-user monthly price and calendar-month term ends arrived, discounts can no longer deliver a zero or below-minimum Pay-as-you-go panel, mini-app panel purchase gained a coupon field and real discounted due, campaigns gained a start time and title cap, coupon caps and max-uses contract are unified, the free panel trial can be disabled, auto-renew save failures no longer report false success, continue-payment has a lifetime cap, deleting all reseller gateways no longer resurrects old settings, and a reseller's own theme has an activate button. PlayStation bulk downloads stay direct by default so speed does not collapse and only relay with an explicit separate opt-in, while profile and upload stay proxied; the guide now says plainly that DNS cannot open NAT or bypass game UDP-path limits and that IP registration can take up to a minute to reach the node; a shared IP across tenants now warns in the node log instead of silently serving the first tenant. The node install command is unchanged and the second DNS box always stays empty.
+
 # RMD PANEL v1.2.34
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

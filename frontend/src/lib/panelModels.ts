@@ -96,6 +96,12 @@ export interface PanelProduct {
   // Manual: required fixed term (> 0). PAYG: 0 = no fixed term
   // (balance-driven), > 0 = each purchase grants that many days.
   duration_days: number | null
+  // Calendar months (round 84): term end is calendar-based,
+  // months + days. 0 = none.
+  duration_months: number | null
+  // Manual monthly pricing: price = rate * max_users *
+  // duration_months. 0 = fixed price instead.
+  price_per_user_month: number | null
   // Both models: 0 = unlimited, null = incomplete draft.
   max_users: number | null
   // Manual only: 0 = unlimited. PAYG is always 0 (no volume cap).
@@ -110,6 +116,7 @@ export interface PanelProduct {
 export const PANEL_PRODUCT_LIMITS = {
   nameRunes: 80,
   durationDays: 36500,
+  durationMonths: 120,
   maxUsers: 1000000,
   trafficGB: 2 ** 33,
   price: 1000000000000,
@@ -128,6 +135,8 @@ export const normalizePanelProduct = (raw: unknown): PanelProduct => {
     billing_mode: mode,
     enabled: r.enabled === true,
     duration_days: numOr(r.duration_days, 0),
+    duration_months: numOr(r.duration_months, 0),
+    price_per_user_month: mode === 'manual' ? numOr(r.price_per_user_month, 0) : 0,
     max_users: numOr(r.max_users, 0),
     // omitempty: absent traffic_cap_gb / price means stored 0.
     traffic_cap_gb: mode === 'manual' ? numOr(r.traffic_cap_gb, 0) : 0,
@@ -141,15 +150,26 @@ export const normalizePanelProducts = (raw: unknown): PanelProduct[] =>
 // The exact wire row: only fields the backend stores, so nothing
 // the admin typed is silently dropped on save and no unsupported
 // field is ever sent.
+// Derived monthly total (0 when not monthly-priced).
+export const panelProductEffectivePrice = (p: PanelProduct): number =>
+  p.billing_mode === 'manual' &&
+  (p.price_per_user_month ?? 0) > 0 &&
+  (p.max_users ?? 0) > 0 &&
+  (p.duration_months ?? 0) > 0
+    ? (p.price_per_user_month as number) * (p.max_users as number) * (p.duration_months as number)
+    : (p.price ?? 0)
+
 export const serializePanelProduct = (p: PanelProduct) => ({
   id: p.id,
   name: p.name.trim(),
   billing_mode: p.billing_mode,
   enabled: p.enabled,
   duration_days: p.duration_days ?? 0,
+  duration_months: p.duration_months ?? 0,
   max_users: p.max_users ?? 0,
   traffic_cap_gb: p.billing_mode === 'manual' ? (p.traffic_cap_gb ?? 0) : 0,
-  price: p.billing_mode === 'manual' ? (p.price ?? 0) : 0,
+  price: p.billing_mode === 'manual' ? panelProductEffectivePrice(p) : 0,
+  price_per_user_month: p.billing_mode === 'manual' ? (p.price_per_user_month ?? 0) : 0,
 })
 
 // A fresh product starts incomplete on purpose: caps are empty
@@ -161,6 +181,8 @@ export const newPanelProduct = (mode: PanelBillingMode): PanelProduct => ({
   name: '',
   enabled: true,
   duration_days: mode === 'manual' ? 30 : null,
+  duration_months: 0,
+  price_per_user_month: 0,
   max_users: null,
   traffic_cap_gb: mode === 'manual' ? null : 0,
   price: mode === 'manual' ? null : 0,
@@ -174,20 +196,32 @@ const intIn = (v: number | null, min: number, max: number): boolean =>
 export const panelProductValid = (p: PanelProduct): boolean => {
   if ([...p.name.trim()].length > PANEL_PRODUCT_LIMITS.nameRunes) return false
   if (!intIn(p.max_users, 0, PANEL_PRODUCT_LIMITS.maxUsers)) return false
+  if (!intIn(p.duration_months, 0, PANEL_PRODUCT_LIMITS.durationMonths)) return false
   if (p.billing_mode === 'manual') {
+    const termOk =
+      intIn(p.duration_days, 0, PANEL_PRODUCT_LIMITS.durationDays) &&
+      ((p.duration_days ?? 0) > 0 || (p.duration_months ?? 0) > 0)
+    const monthly = (p.price_per_user_month ?? 0) > 0
+    const priceOk = monthly
+      ? intIn(p.price_per_user_month, 1, PANEL_PRODUCT_LIMITS.price) &&
+        (p.duration_months ?? 0) > 0 &&
+        (p.max_users ?? 0) > 0 &&
+        panelProductEffectivePrice(p) <= PANEL_PRODUCT_LIMITS.price
+      : intIn(p.price, 1, PANEL_PRODUCT_LIMITS.price) && (p.price_per_user_month ?? 0) === 0
     return (
-      intIn(p.duration_days, 1, PANEL_PRODUCT_LIMITS.durationDays) &&
+      termOk &&
       p.traffic_cap_gb !== null &&
       Number.isFinite(p.traffic_cap_gb) &&
       p.traffic_cap_gb >= 0 &&
       p.traffic_cap_gb <= PANEL_PRODUCT_LIMITS.trafficGB &&
-      intIn(p.price, 1, PANEL_PRODUCT_LIMITS.price)
+      priceOk
     )
   }
   return (
     intIn(p.duration_days, 0, PANEL_PRODUCT_LIMITS.durationDays) &&
     p.traffic_cap_gb === 0 &&
-    p.price === 0
+    p.price === 0 &&
+    (p.price_per_user_month ?? 0) === 0
   )
 }
 
@@ -215,11 +249,13 @@ export const panelProductPreview = (p: PanelProduct, fa: boolean, prices: PaygPr
         : `${num(v)} ${fa ? unitFa : unitEn}`
   const name = p.name.trim() ? `${p.name.trim()} · ` : ''
   if (p.billing_mode === 'manual') {
-    const days =
-      p.duration_days !== null && p.duration_days > 0
-        ? `${num(p.duration_days)} ${fa ? 'روز' : 'days'}`
-        : '—'
-    const price = p.price !== null && p.price > 0 ? `${num(p.price)} ${fa ? 'تومان' : 'Toman'}` : '—'
+    const termParts = [
+      (p.duration_months ?? 0) > 0 ? `${num(p.duration_months as number)} ${fa ? 'ماه' : 'month(s)'}` : '',
+      (p.duration_days ?? 0) > 0 ? `${num(p.duration_days as number)} ${fa ? 'روز' : 'days'}` : '',
+    ].filter(Boolean)
+    const days = termParts.length ? termParts.join(' + ') : '—'
+    const eff = panelProductEffectivePrice(p)
+    const price = eff > 0 ? `${num(eff)} ${fa ? 'تومان' : 'Toman'}` : '—'
     return fa
       ? `${name}دستی · ${days} · حداکثر ${cap(p.max_users, 'کاربر', 'users')} · حجم ${cap(p.traffic_cap_gb, 'گیگ', 'GB')} · ${price}`
       : `${name}Manual · ${days} · up to ${cap(p.max_users, 'کاربر', 'users')} · volume ${cap(p.traffic_cap_gb, 'گیگ', 'GB')} · ${price}`

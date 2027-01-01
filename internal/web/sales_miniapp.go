@@ -831,6 +831,33 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 				"message": shopText(lang, "اول کد تخفیف را وارد کنید.", "Enter a discount code first.")})
 			return
 		}
+		if req.ProductID != "" {
+			// Panel coupon check (round 84): quote the panel
+			// product exactly as panel_buy charges it, PAYG
+			// floor included.
+			product, ok := ws.panelProductByID(req.ProductID)
+			if !ok {
+				fail("plan_unavailable")
+				return
+			}
+			list := panelProductEffectivePrice(product)
+			if product.BillingMode != database.BillingManual {
+				list = ws.loadPaygSettings().PanelMinBalance
+			}
+			quote, reason := rt.quotePanel(u.ID, product, list, req.CouponCode)
+			if reason != "" {
+				fail("coupon:" + reason)
+				return
+			}
+			writeJSON(http.StatusOK, map[string]any{
+				"ok": true, "discount": quote.Discount, "due": quote.Due,
+				"coupon_discount": quote.CouponDiscount,
+				"extra_discount":  quote.ExtraDiscount,
+				"extra_percent":   quote.ExtraPercent,
+				"list_price":      list,
+			})
+			return
+		}
 		plan, ok := rt.planByID(req.PlanID)
 		if !ok {
 			fail("plan_unavailable")
@@ -906,15 +933,15 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 			if product.BillingMode == database.BillingManual {
 				// Fixed price; a stale page quoting another
 				// amount refreshes instead of charging wrong.
-				if amount != 0 && amount != product.Price {
+				if amount != 0 && amount != panelProductEffectivePrice(product) {
 					writeJSON(http.StatusOK, map[string]any{
 						"ok": false, "error": "price_changed",
 						"message": checkoutErrText(lang, "price_changed"),
-						"due":     product.Price, "state": rt.miniAppState(u),
+						"due":     panelProductEffectivePrice(product), "state": rt.miniAppState(u),
 					})
 					return
 				}
-				amount = product.Price
+				amount = panelProductEffectivePrice(product)
 			} else if min := ws.loadPaygSettings().PanelMinBalance; amount == 0 {
 				amount = min // unspecified: the displayed minimum
 			} else if amount < min {
@@ -938,8 +965,10 @@ func (ws *WebServer) handleMiniAppAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		dueAmount := amount
 		if kind == "panel" {
-			if q, reason := rt.quotePlan(u.ID, amount, req.CouponCode); reason == "" {
-				dueAmount = q.Due
+			if product, ok := ws.panelProductByID(req.ProductID); ok {
+				if q, reason := rt.quotePanel(u.ID, product, amount, req.CouponCode); reason == "" {
+					dueAmount = q.Due
+				}
 			}
 		}
 		if kind == "panel" && isSplitPayMethod(req.PayMethod) &&
@@ -1336,10 +1365,11 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 			"id": o.ID, "code": sbOrderCode(o.ID), "kind": o.Kind,
 			"status": o.Status, "price": o.Price, "created_at": o.CreatedAt,
 			"pay_method": o.PayMethod, "wallet_used": o.WalletUsed,
-			"external_due":     orderExternalDue(o),
-			"can_continue_pay": (o.Status == "pending" || o.Status == "awaiting_payment") && (o.PayMethod == "online" || o.PayMethod == "wallet_online"),
-			"can_resend":       o.Status == "rejected" && o.Kind != "topup" && o.Kind != "panel_wallet" && (o.PayMethod == "card" || o.PayMethod == "wallet_card") && o.ReceiptResubmits < sbMaxReceiptResubmits && !o.ExternalRefunded,
-			"online_id":        o.GatewayID,
+			"external_due": orderExternalDue(o),
+			"can_continue_pay": (o.Status == "pending" || o.Status == "awaiting_payment") && (o.PayMethod == "online" || o.PayMethod == "wallet_online") &&
+				(o.CreatedAt == 0 || rt.now < o.CreatedAt+maxOrderPaymentLifetimeSeconds),
+			"can_resend": o.Status == "rejected" && o.Kind != "topup" && o.Kind != "panel_wallet" && (o.PayMethod == "card" || o.PayMethod == "wallet_card") && o.ReceiptResubmits < sbMaxReceiptResubmits && !o.ExternalRefunded,
+			"online_id":  o.GatewayID,
 		})
 	}
 	txns := []map[string]any{}
@@ -1392,13 +1422,27 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 		// fixed price — all shown before purchase.
 		products := []map[string]any{}
 		for _, product := range rt.ws.enabledPanelProducts() {
+			// Round 84: due/discount are this buyer's real
+			// payable amount after the automatic discount
+			// (campaign/first-buy, PAYG floor included) —
+			// the page displays and charges exactly this.
+			list := panelProductEffectivePrice(product)
+			if product.BillingMode != database.BillingManual {
+				list = settings.PanelMinBalance
+			}
+			quote := rt.quotePanelDiscount(u.ID, product, list, 0)
 			products = append(products, map[string]any{
 				"id": product.ID, "name": sbScrubBuyerText(product.Name),
-				"billing_mode":   product.BillingMode,
-				"duration_days":  product.DurationDays,
-				"max_users":      product.MaxUsers,
-				"traffic_cap_gb": product.TrafficCapGB,
-				"price":          product.Price,
+				"billing_mode":         product.BillingMode,
+				"duration_days":        product.DurationDays,
+				"duration_months":      product.DurationMonths,
+				"max_users":            product.MaxUsers,
+				"traffic_cap_gb":       product.TrafficCapGB,
+				"price":                panelProductEffectivePrice(product),
+				"price_per_user_month": product.PricePerUserMonth,
+				"list_price":           list,
+				"due":                  quote.Due,
+				"discount":             quote.Discount,
 			})
 		}
 		panel["products"] = products

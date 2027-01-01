@@ -46,7 +46,8 @@ test('1 server product rows normalize: name, omitempty zeros, no crash', () => {
   assert.deepEqual(normalizePanelProducts(null), [])
   // Serialize sends only backend fields.
   assert.deepEqual(Object.keys(serializePanelProduct(manual)).sort(), [
-    'billing_mode', 'duration_days', 'enabled', 'id', 'max_users', 'name', 'price', 'traffic_cap_gb',
+    'billing_mode', 'duration_days', 'duration_months', 'enabled', 'id',
+    'max_users', 'name', 'price', 'price_per_user_month', 'traffic_cap_gb',
   ])
   const bot = read('src/pages/BotWebPanel.tsx')
   assert.ok(!bot.includes('x.title'))

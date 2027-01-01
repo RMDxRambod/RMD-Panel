@@ -1,5 +1,7 @@
 package matcher
 
+import "strings"
+
 // The bulk-download plane: the content and patch CDNs a game store pulls its
 // multi-gigabyte payloads from.
 //
@@ -65,8 +67,12 @@ const RuleDownloads = "Game & App Downloads"
 //     apart (NAT Type 3 both ways). Bulk packages/speed-test
 //     ride the direct leg by default again; profile/avatar and
 //     upload names inside the tree stay proxied via
-//     downloadVetoExempt, and a client whose direct leg is
-//     blocked can still enable downloads per-client.
+//     downloadVetoExempt. enable_downloads does NOT lift this
+//     tree (round 61: every client-creation path defaults that
+//     switch on, which silently re-relayed the speed test); a
+//     client whose direct leg is genuinely blocked needs the
+//     separate, explicit PolicyPSBulkDownloads opt-in below,
+//     which no creation path defaults on.
 //   - rbxcdn.com beyond setup. — per-play asset streaming, which is latency work,
 //     not an install.
 //   - riotcdn.net beyond dyn. — the client's own images and the web store.
@@ -185,8 +191,36 @@ var downloadVetoExempt = []string{
 	"*.upload.dl.playstation.net",
 }
 
+// PolicyPSBulkDownloads is the explicit per-client opt-in that
+// lifts the veto for the PlayStation bulk/update trees only
+// (round 84). It is deliberately NOT enable_downloads: that
+// switch is defaulted ON by every client-creation path, so
+// honouring it for dl/update.playstation.net put the console
+// speed test back on the relay at 23 kbps (round 61). Nothing
+// defaults this key on, it is not a catalogue category and has
+// no global toggle; an operator adds it to one client's
+// custom_policies only when that client's direct leg to Sony's
+// CDN is blocked outright and relaying multi-gigabyte packages
+// (at relay speed, on the operator's bandwidth) is the lesser
+// evil. Default remains direct so download speed cannot
+// collapse. Like enable_downloads it only lifts the veto where
+// the PlayStation preset already proxies the name.
+const PolicyPSBulkDownloads = "enable_ps_bulk_downloads"
+
+// hasPSBulkDownloadOptIn reports whether a client's policy
+// selection carries the explicit PlayStation bulk opt-in.
+func hasPSBulkDownloadOptIn(policies []string) bool {
+	for _, p := range policies {
+		if strings.TrimSpace(p) == PolicyPSBulkDownloads {
+			return true
+		}
+	}
+	return false
+}
+
 // isPlayStationBulkName reports the PlayStation package/update
-// trees whose veto enable_downloads must not lift (round 61).
+// trees whose veto enable_downloads must not lift (round 61);
+// only PolicyPSBulkDownloads lifts it (round 84).
 // The profile/upload exemption is checked before this in the
 // matcher, so account-plane names inside dl.* stay proxied.
 func isPlayStationBulkName(d string) bool {

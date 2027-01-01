@@ -71,6 +71,11 @@ label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
       <div class="muted" id="panelCaps"></div>
       <div id="panelProducts" role="radiogroup" aria-label="panel products"></div>
       <label for="panelAmount" data-i18n="panelAmount"></label><input id="panelAmount" inputmode="numeric" class="hide" placeholder="مبلغ شارژ پنل به تومان">
+      <div id="panelCouponBox" class="hide">
+        <label for="panelCoupon" data-i18n="coupon"></label><input id="panelCoupon" placeholder="🎟 کد تخفیف (اختیاری)">
+        <div class="row"><button class="ghost" id="panelCouponCheck" data-i18n="checkCoupon">بررسی کد</button></div>
+        <div id="panelDueLine" class="muted"></div>
+      </div>
       <div id="panelError" role="alert"></div>
       <div id="panelButtons"></div>
       <div id="panelCardBox" class="hide">
@@ -175,7 +180,7 @@ const tg = window.Telegram && window.Telegram.WebApp;
 if (tg) { tg.ready(); tg.expand(); }
 const initData = tg ? tg.initData : "";
 let S = null, selectedPlan = null, renewClient = "", renewName = "";
-let currentDue = null, cardMethod = "card";
+let currentDue = null, panelCouponDue = null, cardMethod = "card";
 
 const $ = id => document.getElementById(id);
 const esc = v => String(v == null ? "" : v).replace(/[&<>"']/g, c =>
@@ -501,14 +506,22 @@ function panelCapsText(days, cap, mode, expired){
 function panelProductText(p){
   const P = S.panel||{};
   let line = (p.name ? p.name+" ("+panelModeText(p.billing_mode)+")" : panelModeText(p.billing_mode))
-    + " · " + panelCapsText(p.duration_days, p.max_users, p.billing_mode, false);
+    + " · " + panelCapsText(p.duration_days, p.max_users, p.billing_mode, false)
+    + (p.duration_months ? " · " + p.duration_months + " " + t("months") : "");
   if (p.billing_mode==="manual"){
     line += " · " + t("panelTraffic",{cap:p.traffic_cap_gb>0 ? p.traffic_cap_gb+" "+t("gb") : t("unlimited")});
-    line += " · " + t("panelPrice",{price:fmt(p.price)});
+    line += " · " + t("panelPrice",{price:fmt(p.due ?? p.price)});
+    if (p.discount) line += " · " + t("discountLine",{discount:fmt(p.discount),due:fmt(p.due)});
   } else {
     line += " · " + t("panelCost",{fixed:fmt(P.fixed_hourly),user:fmt(P.user_hourly),min:fmt(P.min_balance)});
   }
   return line;
+}
+function panelListAmount(){
+  const P = S.panel||{};
+  const product = selectedPanelProductObj();
+  if (!product) return null;
+  return product.list_price ?? (product.billing_mode==="manual" ? (product.price||null) : (P.min_balance||null));
 }
 function panelDue(){
   const P = S.panel||{};
@@ -519,7 +532,10 @@ function panelDue(){
   }
   const product = selectedPanelProductObj();
   if (!product) return null;
-  return product.billing_mode==="manual" ? (product.price||null) : (P.min_balance||null);
+  // Round 84: the real payable amount — checked coupon due,
+  // else the server-quoted due after automatic discount.
+  if (panelCouponDue !== null) return panelCouponDue;
+  return product.due ?? panelListAmount();
 }
 function renderPanelProducts(){
   const P = S.panel||{};
@@ -536,7 +552,7 @@ function renderPanelProducts(){
     (sel&&sel.id===p.id?" sel":"")+'" data-panel-product="'+esc(p.id)+'"><span>'+
     esc(panelProductText(p))+'</span></button>').join("");
   document.querySelectorAll("[data-panel-product]").forEach(el=>{
-    el.onclick=()=>{ selectedPanelProduct = el.dataset.panelProduct; hideCardBoxes(); renderPanel(); bindPay();
+    el.onclick=()=>{ selectedPanelProduct = el.dataset.panelProduct; panelCouponDue = null; $("panelDueLine").textContent=""; hideCardBoxes(); renderPanel(); bindPay();
       // Re-render replaced the button: hand keyboard focus back
       // to the selected product instead of dropping it to body.
       document.querySelectorAll("[data-panel-product]").forEach(b=>{
@@ -569,14 +585,22 @@ function renderPanel(){
   } else {
     panelRenewMode = false;
     $("panelInfo").textContent = "";
-    $("panelCaps").textContent = t("panelCapsTrial") + panelCapsText(P.trial_days, P.trial_max_users, "trial", false);
+    $("panelCaps").textContent = P.trial_days > 0
+      ? t("panelCapsTrial") + panelCapsText(P.trial_days, P.trial_max_users, "trial", false) : "";
     $("panelAmount").classList.add("hide");
-    $("panelTrial").classList.remove("hide");
+    $("panelTrial").classList.toggle("hide", !(P.trial_days > 0));
     $("panelRenewToggle").classList.add("hide");
     const trialDays = P.trial_days > 0 ? P.trial_days : 1;
     $("panelTrial").textContent = t("panelTrial",{days:trialDays.toLocaleString(LANG==="en"?"en-US":"fa-IR")});
   }
   renderPanelProducts();
+  const buyingPanel = !P.has_panel || panelRenewMode;
+  $("panelCouponBox").classList.toggle("hide", !buyingPanel);
+  if (buyingPanel && panelCouponDue === null){
+    const prod = selectedPanelProductObj();
+    $("panelDueLine").textContent = prod && prod.discount
+      ? t("discountLine",{discount:fmt(prod.discount),due:fmt(prod.due)}) : "";
+  }
   $("panelButtons").innerHTML = payButtonsHTML("panel");
   validatePanel();
   $("panelCardNumber").textContent = S.card_number||"";
@@ -920,13 +944,14 @@ async function doPay(scope, method, gw, receipt){
     const buying = !P.has_panel || panelRenewMode;
     const product = buying ? selectedPanelProductObj() : null;
     if (buying && !product){ msg(t("panelSelectProduct")); return; }
-    const amount = panelDue();
+    const amount = buying ? panelListAmount() : panelDue();
     if (!amount){ msg(P.has_panel && !panelRenewMode ? t("enterPanelAmount") : t("panelAmountUnknown")); return; }
     if (P.has_panel && !panelRenewMode && P.min_charge && amount < P.min_charge){
       msg(t("panelBad",{min:fmt(P.min_charge)})); $("panelAmount").setAttribute("aria-invalid","true"); $("panelAmount").focus(); return;
     }
     r = await api(P.has_panel && !panelRenewMode ? "panel_charge" : "panel_buy", {
       product_id: product ? product.id : "", amount:amount, pay_method:method, online_id:gw, receipt:receipt,
+      coupon_code: buying ? $("panelCoupon").value.trim() : "",
       expected_wallet_share: method.indexOf("wallet_")===0 ? S.balance : undefined});
   } else {
     if (!validateTopup()){ msg(t("topupBad",{min:fmt(S.topup_min),max:fmt(S.topup_max)})); return; }
@@ -1052,6 +1077,32 @@ $("couponCheck").onclick = async()=>{
     msg(serverMsg(r)||t("couponInvalid"));
   }
 };
+$("panelCouponCheck").onclick = async()=>{
+  const product = selectedPanelProductObj();
+  if (!product){ msg(t("panelSelectProduct")); return; }
+  if (!$("panelCoupon").value.trim()){ msg(t("enterCoupon")); $("panelCoupon").setAttribute("aria-invalid","true"); $("panelCoupon").focus(); return; }
+  $("panelCoupon").removeAttribute("aria-invalid");
+  const r = await api("coupon_check", {product_id:product.id, coupon_code:$("panelCoupon").value.trim()});
+  $("panelCardBox").classList.add("hide"); $("panelCardAmount").textContent = "";
+  if (r.ok){
+    panelCouponDue = r.due;
+    $("panelDueLine").textContent = t("discountLine",{discount:fmt(r.discount),due:fmt(r.due)});
+    $("panelButtons").innerHTML = payButtonsHTML("panel"); bindPay();
+    msg(t("couponValid"), true);
+  } else {
+    panelCouponDue = null;
+    $("panelDueLine").textContent = "";
+    $("panelCoupon").setAttribute("aria-invalid","true");
+    $("panelButtons").innerHTML = payButtonsHTML("panel"); bindPay();
+    msg(serverMsg(r)||t("couponInvalid"));
+  }
+};
+$("panelCoupon").addEventListener("input", ()=>{
+  $("panelCoupon").removeAttribute("aria-invalid");
+  panelCouponDue = null; $("panelDueLine").textContent = "";
+  $("panelCardBox").classList.add("hide");
+  if (S){ renderPanel(); bindPay(); }
+});
 $("coupon").addEventListener("input", ()=>{
   $("coupon").removeAttribute("aria-invalid");
   currentDue = null; $("dueLine").textContent = "";

@@ -5409,6 +5409,19 @@ class PanelApp:
                     startup=True)
             except Exception:
                 logger.exception("update journal recovery failed")
+            # Round 84: an update run that died with the
+            # previous worker leaves a durable intent;
+            # record its failure at boot instead of the
+            # banner silently vanishing.
+            try:
+                _reconcile_dead_update_intent(self, conn)
+            except Exception:
+                logger.exception(
+                    "dead update intent reconcile failed")
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
             # Legacy/restored users without an IP-registration
             # password (or subscription token) get one now, so
             # the portal never dead-ends and the admin can see /
@@ -8732,6 +8745,18 @@ _AUTO_UPDATE_RETRY_SECONDS = 900
 
 
 def process_auto_update(app, conn, opener=None):
+    # Round 84: the auto attempt's check leg and its
+    # download share one prepare budget from here (the
+    # claim inside keeps this earlier deadline).
+    _budget_token = _begin_prepare_budget()
+    try:
+        return _process_auto_update_budgeted(
+            app, conn, opener=opener)
+    finally:
+        _end_prepare_budget(_budget_token)
+
+
+def _process_auto_update_budgeted(app, conn, opener=None):
     """Install the official update when auto_update_enabled is on.
 
     Throttled to one attempt per 6 hours (the update check itself is
@@ -8771,6 +8796,7 @@ def process_auto_update(app, conn, opener=None):
                 app, conn, opener=opener, inline_refresh=True)
         except Exception:
             _short_backoff()
+            _schedule_update_cache_retry(app)
             raise
     if not status.get("available"):
         # Round 47: GitHub cut now, but a prefetched verified
@@ -8781,6 +8807,7 @@ def process_auto_update(app, conn, opener=None):
             if status.get("check_failed") or status.get(
                     "check_failed_raw"):
                 _short_backoff()
+                _schedule_update_cache_retry(app)
             return False
     # A cached available update still applies even when the
     # latest check failed; that is a real apply attempt and
@@ -8795,32 +8822,142 @@ def process_auto_update(app, conn, opener=None):
         _short_backoff()
         return False
     ctx_token = _UPDATE_RUN_CTX.set(run)
+    # Round 84: the outcome is stored (auto result AND
+    # the update-page result) BEFORE the run finishes and
+    # its durable intent clears, so a death in between
+    # reconciles as a recorded failure instead of the
+    # banner silently vanishing.
+    _intent_done = False
     try:
         ok, message = apply_panel_update(
             app, conn, opener=opener)
+    except Exception as exc:
+        try:
+            _short_backoff()
+            set_setting(conn, "auto_update_last_result",
+                        "failed: " + str(exc)[:300])
+            conn.commit()
+            _store_update_result(
+                app, conn, False,
+                "آپدیت خودکار ناموفق بود (%s)؛ چیزی "
+                "به‌عنوان موفقیت ثبت نشد." % exc)
+            _intent_done = True
+        except Exception:
+            logger.exception(
+                "storing auto-update failure failed")
+        finally:
+            _UPDATE_RUN_CTX.reset(ctx_token)
+            _finish_update_run(
+                app, run, clear_intent=_intent_done)
+        raise
+    try:
+        if not ok and ("دانلود" in str(message)
+                       or "download" in
+                       str(message).lower()):
+            # Round 47: GitHub cut mid-download (partial
+            # bytes are cached for resume) retries soon,
+            # not in 6 hours.
+            _short_backoff()
+            set_setting(conn, "auto_update_last_result",
+                        "failed: " + message[:300])
+            conn.commit()
+            _store_update_result(app, conn, False, message)
+            _intent_done = True
+            return False
+        if not ok and ("در حال انجام است" in str(message)
+                       or "already running" in
+                       str(message)):
+            # Another update/rollback holds the lock: this
+            # attempt never ran, so it must not eat the
+            # 6-hour slot or overwrite the live run's
+            # banner; its intent simply clears.
+            _short_backoff()
+            _intent_done = True
+            return False
+        set_setting(conn, "auto_update_last_result",
+                    ("pending: " if ok else "failed: ")
+                    + message[:300])
+        conn.commit()
+        _store_update_result(app, conn, ok, message)
+        _intent_done = True
+        return ok
     finally:
         _UPDATE_RUN_CTX.reset(ctx_token)
-        _finish_update_run(app, run)
-    if not ok and ("دانلود" in str(message)
-                   or "download" in str(message).lower()):
-        # Round 47: GitHub cut mid-download (partial bytes are
-        # cached for resume) retries soon, not in 6 hours.
-        _short_backoff()
-        set_setting(conn, "auto_update_last_result",
-                    "failed: " + message[:300])
-        conn.commit()
+        _finish_update_run(
+            app, run, clear_intent=_intent_done)
+
+
+def _kick_auto_update(app, conn=None):
+    """Run auto-update on its own daemon thread (round 84).
+
+    It used to run inline inside process_periodic, so a
+    check+download+apply (minutes on a cut/slow GitHub)
+    blocked every later periodic step -- sales reminders,
+    monitoring, backup, notifications, webhooks, retention
+    -- for its whole duration. Like a manual click it now
+    kicks a separate thread with its own DB connection;
+    single-flight per app (the cross-worker run claim in
+    process_auto_update still arbitrates against manual
+    clicks and other workers). Returns True when started
+    (or, in periodic_sync mode, the inline result)."""
+    if app.cfg.get("periodic_sync"):
+        if conn is not None:
+            return process_auto_update(app, conn)
+        conn = app.db()
+        try:
+            return process_auto_update(app, conn)
+        finally:
+            conn.close()
+    lock = getattr(app, "_auto_update_kick_lock", None)
+    if lock is None:
+        lock = app._auto_update_kick_lock = threading.Lock()
+    with lock:
+        if getattr(app, "_auto_update_running", False):
+            return False
+        app._auto_update_running = True
+        token = object()
+        app._auto_update_token = token
+
+    def _thread():
+        thread_conn = None
+        try:
+            thread_conn = app.db(
+                busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
+            process_auto_update(app, thread_conn)
+        except Exception as exc:
+            logger.exception("background auto-update failed")
+            # Not a periodic-step error anymore: record the
+            # outcome where auto-update results live.
+            try:
+                if thread_conn is not None:
+                    set_setting(
+                        thread_conn,
+                        "auto_update_last_result",
+                        "failed: " + str(exc)[:300])
+                    thread_conn.commit()
+            except Exception:
+                pass
+        finally:
+            if thread_conn is not None:
+                try:
+                    thread_conn.close()
+                except Exception:
+                    pass
+            with lock:
+                if getattr(app, "_auto_update_token",
+                           None) is token:
+                    app._auto_update_running = False
+
+    try:
+        threading.Thread(target=_thread, daemon=True).start()
+    except Exception:
+        logger.exception("auto-update thread start failed")
+        with lock:
+            if getattr(app, "_auto_update_token",
+                       None) is token:
+                app._auto_update_running = False
         return False
-    if not ok and ("در حال انجام است" in str(message)
-                   or "already running" in str(message)):
-        # Another update/rollback holds the lock: this attempt
-        # never ran, so it must not eat the 6-hour slot.
-        _short_backoff()
-        return False
-    set_setting(conn, "auto_update_last_result",
-                ("pending: " if ok else "failed: ")
-                + message[:300])
-    conn.commit()
-    return ok
+    return True
 
 
 # Retention: log/queue tables that otherwise grow forever on a
@@ -8984,6 +9121,11 @@ def process_periodic(app, conn, transport=None):
         conn, app.now()))
     run("update_health",
         lambda: _check_pending_update_health(app, conn))
+    # Round 84: a dead update run's leftover intent becomes
+    # a recorded failure here too, not only on the page.
+    run("update_intent",
+        lambda: _reconcile_dead_update_intent(app, conn),
+        default=False)
     # Round 81: cfg opt-out for the periodic auto-update step
     # only (tests / embedded installs). Direct
     # process_auto_update calls are unaffected. Without it, a
@@ -8991,9 +9133,16 @@ def process_periodic(app, conn, transport=None):
     # had the background periodic thread auto-apply that zip
     # over the real install tree (BASE_DIR) mid-suite.
     if not app.cfg.get("disable_periodic_auto_update"):
-        run("auto_update",
-            lambda: process_auto_update(app, conn),
+        # Round 84: kick auto-update on its own thread
+        # like a manual click; inline it blocked every
+        # later periodic step for the whole check +
+        # download + apply.
+        result["auto_update_started"] = run(
+            "auto_update",
+            lambda: _kick_auto_update(app, conn),
             default=False)
+        result["auto_update"] = \
+            result["auto_update_started"]
     result["sales_reminders"] = run(
         "sales", lambda: _sales_periodic(app, conn, transport),
         default=0)
@@ -23408,7 +23557,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.34"
+PANEL_VERSION = "1.2.35"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -24813,6 +24962,51 @@ _UPDATE_DOWNLOAD_THROUGHPUT_WINDOW_SECONDS = 20.0
 # and the 300s overall deadline + throughput floor bound a
 # genuine trickle. Metadata fetches keep the short limit.
 _UPDATE_DOWNLOAD_READ_TIMEOUT_SECONDS = 60.0
+# Round 84: ONE prepare budget from the click (manual) / the
+# auto-update attempt / the background check kick to the end
+# of the zip download. The legs used to stack: check 120s +
+# download-mutex wait 330s + download 300s, with no overall
+# cap and no heartbeat while waiting for the mutex, so a
+# click could sit silent for ~12 minutes. Now check, mutex
+# wait and download all draw from this single deadline
+# (420s = the 120s check cap + the 300s download cap); a
+# download that starts after a long wait only gets what is
+# left, and the partial/cache-retry machinery resumes it.
+_UPDATE_PREPARE_DEADLINE_SECONDS = 420.0
+_UPDATE_PREPARE_DEADLINE_CTX = contextvars.ContextVar(
+    "rmd_update_prepare_deadline", default=None)
+
+
+def _prepare_deadline_at():
+    """This thread's prepare deadline (monotonic) or None."""
+    return _UPDATE_PREPARE_DEADLINE_CTX.get()
+
+
+def _prepare_remaining_seconds():
+    deadline = _prepare_deadline_at()
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
+def _begin_prepare_budget(seconds=None):
+    """Start the unified prepare budget on this thread.
+
+    Returns a reset token, or None when a budget is already
+    running (the earlier deadline wins: an auto-update check
+    that started the clock must not be re-armed by the apply
+    it leads to)."""
+    if _UPDATE_PREPARE_DEADLINE_CTX.get() is not None:
+        return None
+    budget = _UPDATE_PREPARE_DEADLINE_SECONDS \
+        if seconds is None else float(seconds)
+    return _UPDATE_PREPARE_DEADLINE_CTX.set(
+        time.monotonic() + budget)
+
+
+def _end_prepare_budget(token):
+    if token is not None:
+        _UPDATE_PREPARE_DEADLINE_CTX.reset(token)
 
 
 def _refresh_resp_timeout(resp, read_timeout, deadline_at):
@@ -25506,7 +25700,8 @@ def _fetch_update_bytes(url, limit, opener=None, attempts=2,
         stall_profile="metadata")
 
 
-def _download_update_zip(status, opener=None, initial=b""):
+def _download_update_zip(status, opener=None, initial=b"",
+                         deadline_at=None):
     """Download the official zip via candidate URLs, pinned
     by the expected SHA256 when known (round 37).
 
@@ -25514,7 +25709,10 @@ def _download_update_zip(status, opener=None, initial=b""):
     already received; they resume via HTTP Range and also
     carry across candidate URLs, so a host whose GitHub
     connection drops mid-zip makes progress on every try
-    instead of restarting from zero forever."""
+    instead of restarting from zero forever.
+    Round 84: ``deadline_at`` is the unified prepare
+    deadline; the download only gets the budget the check
+    and the mutex wait left behind, never a fresh 300s."""
     last = None
     partial = bytes(initial or b"")
     # Round 46: one shared overall deadline across every
@@ -25522,6 +25720,13 @@ def _download_update_zip(status, opener=None, initial=b""):
     # hold the update lock for three budgets.
     _deadline_at = time.monotonic() + \
         _UPDATE_DOWNLOAD_DEADLINE_SECONDS
+    if deadline_at is not None:
+        _deadline_at = min(_deadline_at, float(deadline_at))
+    if time.monotonic() >= _deadline_at:
+        raise _UpdateDownloadError(
+            "update prepare budget exhausted before the "
+            "zip download could start",
+            download_deadline=True, partial=partial)
     _candidates = _update_zip_candidate_urls(status)
     _mirror_url = ("https://github.com/%s/releases/latest/"
                    "download/%s" % (UPDATE_REPO,
@@ -25533,11 +25738,13 @@ def _download_update_zip(status, opener=None, initial=b""):
         # Round 65: each candidate gets its own budget slice
         # of the overall deadline. The first candidate used to
         # burn all 300s stalling received=0 and the tagged /
-        # mirror candidates were never tried.
+        # mirror candidates were never tried. Round 84: the
+        # slice is of what REMAINS of the prepare budget, so
+        # a late-starting download cannot re-arm 300s.
         _cand_deadline = min(
             _deadline_at,
             time.monotonic() +
-            _UPDATE_DOWNLOAD_DEADLINE_SECONDS /
+            max(0.0, _deadline_at - time.monotonic()) /
             max(1, len(_candidates) - _cand_idx))
         try:
             return _download_update_bytes(
@@ -25687,10 +25894,14 @@ class _update_download_mutex:
     It fails retryable instead; the next click hits the
     verified cache the holder filled."""
 
-    def __init__(self, app):
+    def __init__(self, app, deadline_at=None):
         self.path = os.path.join(
             _update_cache_dir(app), ".download.mutex")
         self._fh = None
+        # Round 84: the wait draws from the unified prepare
+        # budget instead of stacking its own 330s on top of
+        # the check and the download.
+        self._deadline_at = deadline_at
 
     def __enter__(self):
         try:
@@ -25706,22 +25917,49 @@ class _update_download_mutex:
             return self
         deadline = time.monotonic() + \
             _UPDATE_DOWNLOAD_DEADLINE_SECONDS + 30
+        if self._deadline_at is not None:
+            deadline = min(deadline,
+                           float(self._deadline_at))
+        _wait_started = time.monotonic()
+        _detail_at = 0.0
         while True:
             try:
                 fcntl.flock(self._fh.fileno(),
                             fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return self
             except OSError:
-                if time.monotonic() >= deadline:
+                _now = time.monotonic()
+                if _now >= deadline:
                     self._fh.close()
                     self._fh = None
                     raise _UpdateDownloadError(
                         "another update download is still "
-                        "running; retry in a minute")
-                # Round 67: waiting for the mutex is NOT
-                # download progress. Touching here kept
-                # progress fresh forever, so the waiter was
-                # immortal and every click joined it.
+                        "running and the update prepare "
+                        "budget ran out waiting for the "
+                        "download mutex; retry in a minute",
+                        download_deadline=True)
+                # Round 84: heartbeat while waiting, with
+                # the real remaining prepare budget as the
+                # progress detail. Round 67 removed the
+                # touch because an unbounded wait made the
+                # waiter immortal; the wait is now capped
+                # by the prepare deadline (and the run's
+                # absolute phase/deadline liveness cap), so
+                # a fresh heartbeat here is honest: this
+                # run IS alive and waiting, and the page
+                # says exactly that instead of looking
+                # frozen with a stale progress stamp.
+                if _now - _detail_at >= 5.0 or \
+                        _detail_at == 0.0:
+                    _detail_at = _now
+                    _update_run_touch(
+                        detail_code="download_mutex_wait",
+                        detail_remaining=max(
+                            0, int(deadline - _now)),
+                        detail_waited=int(
+                            _now - _wait_started))
+                else:
+                    _touch_update_lock()
                 time.sleep(0.25)
 
     def __exit__(self, *exc):
@@ -25737,27 +25975,39 @@ class _update_download_mutex:
         return False
 
 
-def _download_update_zip_cached(app, status, opener=None):
+def _download_update_zip_cached(app, status, opener=None,
+                                deadline_at=None):
     """Cache-first zip download with persistent resume.
 
     Raises _UpdateDownloadError exactly like
     _download_update_zip; partial bytes are persisted before
-    re-raising so the next click/auto attempt resumes."""
+    re-raising so the next click/auto attempt resumes.
+    Round 84: mutex wait + transfer share the caller's
+    prepare deadline (explicit, else this thread's budget,
+    else a fresh prepare budget for a direct call)."""
     cached = _read_update_cache(app, status)
     if cached is not None:
         return cached
-    with _update_download_mutex(app):
+    if deadline_at is None:
+        deadline_at = _prepare_deadline_at()
+    if deadline_at is None:
+        deadline_at = time.monotonic() + \
+            _UPDATE_PREPARE_DEADLINE_SECONDS
+    with _update_download_mutex(app, deadline_at=deadline_at):
         # Another worker may have filled the cache while
         # this one waited for the single transfer slot.
         cached = _read_update_cache(app, status)
         if cached is not None:
+            _update_run_touch(detail_code="")
             return cached
         return _download_update_zip_cached_locked(
-            app, status, opener=opener)
+            app, status, opener=opener,
+            deadline_at=deadline_at)
 
 
 def _download_update_zip_cached_locked(app, status,
-                                       opener=None):
+                                       opener=None,
+                                       deadline_at=None):
     cached = _read_update_cache(app, status)
     if cached is not None:
         return cached
@@ -25773,9 +26023,13 @@ def _download_update_zip_cached_locked(app, status,
                 os.remove(part_path)
         except OSError:
             initial = b""
+    # The transfer itself starts now: the mutex-wait detail
+    # no longer describes this run.
+    _update_run_touch(detail_code="")
     try:
         payload = _download_update_zip(
-            status, opener=opener, initial=initial)
+            status, opener=opener, initial=initial,
+            deadline_at=deadline_at)
     except _UpdateDownloadError as exc:
         if part_path and exc.partial and \
                 not exc.sha_mismatch:
@@ -25944,6 +26198,20 @@ def fetch_panel_update(opener=None, error_out=None):
     _check_started = time.monotonic()
     _check_deadline = _check_started + \
         _UPDATE_CHECK_DEADLINE_SECONDS
+    # Round 84: the check leg draws from the unified
+    # prepare budget when one is running (click / auto /
+    # background check kick), so check + mutex wait +
+    # download together stay inside 420s.
+    _prepare_deadline = _prepare_deadline_at()
+    if _prepare_deadline is not None:
+        _check_deadline = min(_check_deadline,
+                              _prepare_deadline)
+        if _check_deadline <= _check_started:
+            if error_out is not None:
+                error_out.append(
+                    "update prepare budget exhausted "
+                    "before the version check could run")
+            return None
 
     def _pre_sums_deadline():
         _now = time.monotonic()
@@ -26160,6 +26428,185 @@ def fetch_panel_update(opener=None, error_out=None):
                 type(exc).__name__, exc))
     return None
 
+# Round 84: background cache-prepare retry. A failed
+# prefetch/download used to wait for the next successful
+# check (prefetch only ran after one) or the 6h periodic
+# check, so one GitHub cut at the wrong moment left the
+# cache empty for hours and the next click paid the whole
+# download again. A failure now schedules a cache-only
+# retry with backoff (2, 5, 15 minutes), independent of
+# the auto-install toggle: it only fills the verified zip
+# cache, it NEVER installs -- installing still takes a
+# manual click or auto-update.
+_UPDATE_CACHE_RETRY_DELAYS = (120, 300, 900)
+
+
+def _schedule_update_cache_retry(app, status=None):
+    """Schedule the backoff cache-prepare retry series.
+
+    Single-flight per app: a second failure while a series
+    is pending only refreshes its target status. Returns
+    True when a new series was scheduled."""
+    try:
+        if app.cfg.get("disable_update_cache_retry"):
+            return False
+    except Exception:
+        return False
+    if status and status.get("blacklisted"):
+        return False
+    if status and status.get("sha256"):
+        try:
+            if _read_update_cache(app, status) is not None:
+                return False
+        except Exception:
+            pass
+    lock = getattr(app, "_update_cache_retry_lock", None)
+    if lock is None:
+        lock = app._update_cache_retry_lock = \
+            threading.Lock()
+    with lock:
+        if getattr(app, "_update_cache_retry_token",
+                   None) is not None:
+            pending = getattr(
+                app, "_update_cache_retry_status", None)
+            if status and (not pending or _version_tuple(
+                    status.get("version")) >= _version_tuple(
+                    pending.get("version"))):
+                app._update_cache_retry_status = dict(status)
+            return False
+        token = object()
+        event = threading.Event()
+        app._update_cache_retry_token = token
+        app._update_cache_retry_event = event
+        app._update_cache_retry_status = \
+            dict(status) if status else None
+
+    def _thread():
+        try:
+            for delay in _UPDATE_CACHE_RETRY_DELAYS:
+                if event.wait(delay):
+                    return
+                with lock:
+                    if getattr(
+                            app,
+                            "_update_cache_retry_token",
+                            None) is not token:
+                        return
+                    target = getattr(
+                        app, "_update_cache_retry_status",
+                        None)
+                if _retry_update_cache_once(app, target):
+                    return
+        except Exception:
+            logger.exception(
+                "update cache retry thread failed")
+        finally:
+            with lock:
+                if getattr(app, "_update_cache_retry_token",
+                           None) is token:
+                    app._update_cache_retry_token = None
+                    app._update_cache_retry_event = None
+                    app._update_cache_retry_status = None
+
+    try:
+        threading.Thread(target=_thread, daemon=True).start()
+    except Exception:
+        logger.exception(
+            "update cache retry thread start failed")
+        with lock:
+            if getattr(app, "_update_cache_retry_token",
+                       None) is token:
+                app._update_cache_retry_token = None
+                app._update_cache_retry_event = None
+                app._update_cache_retry_status = None
+        return False
+    return True
+
+
+def _cancel_update_cache_retry(app):
+    """Cache is ready / no update: stop a pending series."""
+    lock = getattr(app, "_update_cache_retry_lock", None)
+    if lock is None:
+        return
+    with lock:
+        event = getattr(app, "_update_cache_retry_event",
+                        None)
+        app._update_cache_retry_token = None
+        app._update_cache_retry_event = None
+        app._update_cache_retry_status = None
+    if event is not None:
+        event.set()
+
+
+def _retry_update_cache_once(app, status=None):
+    """One cache-prepare attempt. True = done (cache ready,
+    up to date, or blacklisted -- stop the series); False =
+    failed, try again after the next backoff. Never
+    installs anything."""
+    conn = None
+    budget_token = _begin_prepare_budget()
+    try:
+        if _live_update_run_record(app):
+            # A real update run is downloading; do not
+            # compete with it. Its failure keeps this
+            # series alive for the next backoff slot.
+            return False
+        conn = app.db(
+            busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
+        target = None
+        if status and _version_tuple(
+                status.get("version")) > _version_tuple(
+                PANEL_VERSION) and re.fullmatch(
+                r"[0-9a-f]{64}",
+                str(status.get("sha256") or "")):
+            target = dict(status)
+        if target is not None:
+            if str(target.get("version")) in \
+                    _blacklisted_versions(conn):
+                return True
+            if _read_update_cache(app, target) is not None:
+                return True
+        else:
+            fresh = panel_update_status(
+                app, conn, force=True)
+            if fresh.get("check_failed") or fresh.get(
+                    "check_failed_raw"):
+                return False
+            if not fresh.get("available") or not fresh.get(
+                    "sha256") or fresh.get("blacklisted"):
+                return True
+            target = fresh
+            if _read_update_cache(app, target) is not None:
+                return True
+        # The check leg (if any) already drew from this
+        # attempt's prepare budget; the download gets the
+        # remainder. Close the DB connection before the
+        # minutes-long transfer (round 77 rule).
+        try:
+            conn.close()
+        except Exception:
+            pass
+        conn = None
+        _download_update_zip_cached(app, target)
+        logger.info(
+            "update zip cache prepared by background retry "
+            "(version %s); install still needs a click or "
+            "auto-update", target.get("version"))
+        return True
+    except Exception:
+        logger.warning(
+            "update cache retry attempt failed; partial "
+            "bytes kept for resume", exc_info=True)
+        return False
+    finally:
+        _end_prepare_budget(budget_token)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _kick_update_check(app, force=False):
     """Refresh the cached update status on a daemon thread.
 
@@ -26193,6 +26640,9 @@ def _kick_update_check(app, force=False):
 
     def _thread():
         conn = None
+        # Round 84: check + prefetch share one prepare
+        # budget (120s check cap + 300s download cap).
+        _budget_token = _begin_prepare_budget()
         try:
             conn = app.db(
                 busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
@@ -26234,10 +26684,23 @@ def _kick_update_check(app, force=False):
                 # only duplicates the transfer.
                 try:
                     _download_update_zip_cached(app, status)
+                    _cancel_update_cache_retry(app)
                 except Exception:
                     logger.warning(
                         "update zip prefetch failed; partial "
                         "bytes kept for resume", exc_info=True)
+                    # Round 84: retry preparing the cache
+                    # with backoff instead of waiting for
+                    # the next check/periodic cycle.
+                    _schedule_update_cache_retry(app, status)
+            elif status.get("check_failed") or status.get(
+                    "check_failed_raw"):
+                # Round 84: a failed check also retries
+                # cache preparation (check + prefetch) on
+                # the backoff, not only in 30min/6h.
+                _schedule_update_cache_retry(app)
+            elif not status.get("available"):
+                _cancel_update_cache_retry(app)
         except Exception:
             logger.exception("background update check failed")
             if conn is not None:
@@ -26246,6 +26709,7 @@ def _kick_update_check(app, force=False):
                 except Exception:
                     pass
         finally:
+            _end_prepare_budget(_budget_token)
             if conn is not None:
                 try:
                     conn.close()
@@ -27603,8 +28067,16 @@ def _update_phase_label(phase, lang="fa"):
         str(phase or ""), str(phase or "در حال انجام"))
 
 
-def _update_run_touch(phase=None, version=None):
-    """Record progress on this thread's single-flight run."""
+def _update_run_touch(phase=None, version=None,
+                      detail_code=None, detail_remaining=None,
+                      detail_waited=None):
+    """Record progress on this thread's single-flight run.
+
+    Round 84: ``detail_code`` carries the real sub-state the
+    page/busy message shows (e.g. waiting for the download
+    mutex with N seconds of prepare budget left); an empty
+    string clears it. A phase change clears it too -- the
+    old sub-state no longer describes the run."""
     run = _UPDATE_RUN_CTX.get()
     if run is None:
         return
@@ -27621,15 +28093,24 @@ def _update_run_touch(phase=None, version=None):
     run["progress_wall"] = int(time.time())
     changed = bool(
         (phase and run.get("phase") != phase) or
-        (version and run.get("version") != str(version)))
+        (version and run.get("version") != str(version)) or
+        (detail_code is not None and
+         run.get("detail_code", "") != detail_code))
     if phase:
         if run.get("phase") != phase:
             # Round 62: the phase budget runs from the phase
             # start, not the run start (see below).
             run["phase_started_wall"] = int(time.time())
+            run["detail_code"] = ""
+            run["detail_remaining"] = None
+            run["detail_waited"] = None
         run["phase"] = phase
     if version:
         run["version"] = str(version)
+    if detail_code is not None:
+        run["detail_code"] = detail_code
+        run["detail_remaining"] = detail_remaining
+        run["detail_waited"] = detail_waited
     # Round 51: persist (throttled) so other workers see the
     # same run -- phase and start time -- instead of each
     # starting/showing its own.
@@ -27707,9 +28188,17 @@ def _pid_alive(pid):
 # run from each phase's own start and cover each phase's
 # real worst case (prepare metadata legs; download mutex
 # wait + download deadline + margin).
+# Round 84: check + mutex wait + download share ONE 420s
+# prepare deadline from the click, so the phase budgets
+# shrink to that reality (prepare = the 120s check cap +
+# margin; download = the whole prepare budget + margin for
+# a run that reaches download at once). The run record's
+# prepare_deadline_wall additionally caps liveness at
+# deadline + margin whatever the heartbeat says.
 _UPDATE_PHASE_BUDGET_SECONDS = {
-    "prepare": 600, "download": 720,
+    "prepare": 240, "download": 480,
 }
+_UPDATE_PREPARE_LIVENESS_MARGIN_SECONDS = 60
 
 
 def _update_target_superseded(version, phase):
@@ -27725,8 +28214,22 @@ def _update_target_superseded(version, phase):
 
 def _update_run_provably_live(phase, started_wall,
                               progress_wall, stale, now=None,
-                              phase_started_wall=None):
+                              phase_started_wall=None,
+                              prepare_deadline_wall=None):
     now = time.time() if now is None else now
+    # Round 84: a prepare/download run past its unified
+    # deadline (+ margin for the failure bookkeeping) is
+    # finished/wedged, however fresh its heartbeat is --
+    # the mutex-wait heartbeat must not resurrect the
+    # round-67 immortal waiter.
+    if str(phase or "") in ("prepare", "download"):
+        try:
+            _deadline = float(prepare_deadline_wall or 0)
+        except (TypeError, ValueError):
+            _deadline = 0
+        if _deadline and now > _deadline + \
+                _UPDATE_PREPARE_LIVENESS_MARGIN_SECONDS:
+            return False
     budget = _UPDATE_PHASE_BUDGET_SECONDS.get(str(phase or ""))
     try:
         started = float(phase_started_wall or started_wall or 0)
@@ -27768,7 +28271,9 @@ def _live_update_run_record(app):
             record.get("phase"), record.get("started_wall"),
             record.get("progress_wall"), stale,
             phase_started_wall=record.get(
-                "phase_started_wall")):
+                "phase_started_wall"),
+            prepare_deadline_wall=record.get(
+                "prepare_deadline_wall")):
         return None
     if not _pid_alive(record.get("pid")):
         return None
@@ -27810,6 +28315,14 @@ def _write_update_run_record_locked(run, force=False):
         "started_wall": run.get("started_wall"),
         "phase_started_wall": run.get("phase_started_wall"),
         "progress_wall": run.get("progress_wall"),
+        # Round 84: unified prepare deadline + real
+        # sub-state detail, so every worker's page shows
+        # the same waiting/budget truth.
+        "prepare_deadline_wall":
+            run.get("prepare_deadline_wall"),
+        "detail_code": run.get("detail_code") or "",
+        "detail_remaining": run.get("detail_remaining"),
+        "detail_waited": run.get("detail_waited"),
         "pid": os.getpid(), "app_id": run.get("_app_id"),
     }
     tmp = "%s.tmp-%s-%d" % (path, run["token"],
@@ -27837,6 +28350,201 @@ def _write_update_run_record(run):
             _write_update_run_record_locked(run)
     except Exception:
         pass
+
+
+# Round 84: durable update intent. A run that dies with its
+# worker (Restart, OOM, LiteSpeed kill) used to leave no
+# result at all: the operation banner simply vanished and
+# the admin never learned the update had failed. The claim
+# now writes an intent file BEFORE the work starts; normal
+# completion clears it after the result is stored, and a
+# leftover intent whose run is provably dead is reconciled
+# into a stored failed result (page / periodic / boot), so
+# the banner can never silently disappear. A journal
+# (syncing / pending_health) outranks the intent: journal
+# recovery governs that outcome and writes its own result,
+# after which the intent clears as already-recorded.
+def _update_intent_path(app):
+    return os.path.join(_update_data_dir(app),
+                        ".rmd-update-intent.json")
+
+
+def _update_dead_intent_path(app):
+    return os.path.join(_update_data_dir(app),
+                        ".rmd-update-intent.dead.json")
+
+
+def _read_update_intent_file(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            intent = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return intent if isinstance(intent, dict) and \
+        intent.get("token") else None
+
+
+def _write_update_intent_locked(app, run):
+    """Write the intent; caller holds the run takeover
+    mutex (claim) so intent + run record land together."""
+    path = _update_intent_path(app)
+    payload = {
+        "token": run["token"],
+        "action": run.get("action") or "update",
+        "started_wall": int(run.get("started_wall")
+                            or time.time()),
+        "pid": os.getpid(),
+        "panel_version": PANEL_VERSION,
+    }
+    tmp = "%s.tmp-%s-%d" % (path, run["token"],
+                            threading.get_ident())
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _atomic_replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _write_update_intent(app, token, action):
+    """Intent for a run without a claim record
+    (periodic_sync inline apply/rollback)."""
+    run = {"token": token, "action": action,
+           "started_wall": int(time.time())}
+    try:
+        with _update_takeover_mutex(
+                _update_run_path(app), timeout=0.2):
+            _preserve_dead_update_intent_locked(app)
+            _write_update_intent_locked(app, run)
+    except Exception:
+        pass
+
+
+def _preserve_dead_update_intent_locked(app):
+    """Caller holds the run takeover mutex and is about to
+    claim a NEW run: any leftover intent belongs to a run
+    that never finished (a live run would have joined /
+    refused the claim). Preserve it as the dead intent so
+    reconciliation still records its failure instead of
+    the new claim silently overwriting the evidence."""
+    path = _update_intent_path(app)
+    if _read_update_intent_file(path) is None:
+        return
+    try:
+        _atomic_replace(path, _update_dead_intent_path(app))
+    except OSError:
+        pass
+
+
+def _clear_update_intent(app, token):
+    """Clear our intent (result already stored). A
+    takeover owner's newer intent is never cleared.
+    Best-effort: an app without a data dir (embedded /
+    test doubles) simply has no intent to clear."""
+    try:
+        path = _update_intent_path(app)
+    except Exception:
+        return
+    try:
+        with _update_takeover_mutex(
+                _update_run_path(app), timeout=0.2):
+            intent = _read_update_intent_file(path)
+            if intent and intent.get("token") == token:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+def _reconcile_one_update_intent(app, conn, path, dead):
+    intent = _read_update_intent_file(path)
+    if intent is None:
+        return False
+    if str(intent.get("panel_version") or "") and \
+            str(intent.get("panel_version")) != PANEL_VERSION:
+        # A manual install moved the panel past the version
+        # that started this run; its failure is history,
+        # not a banner on the new code (round 57 rule).
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return False
+    if _peek_update_journal(app):
+        # Journal recovery governs; it writes the result
+        # when it settles, then this intent clears below
+        # as already-recorded.
+        return False
+    try:
+        result_at = int(get_setting(
+            conn, "panel_update_last_result_at", "0") or 0)
+    except (TypeError, ValueError):
+        result_at = 0
+    started = int(intent.get("started_wall") or 0)
+    if result_at >= started and started:
+        # Outcome already recorded; the run died between
+        # storing the result and clearing the intent.
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return False
+    if not dead:
+        # Main intent: only a provably dead run reconciles.
+        # A live run record (any worker) or a fresh intent
+        # whose thread may still be starting is left alone;
+        # a dead pid (Restarted worker) is proof at once.
+        if _live_update_run_record(app):
+            return False
+        run = getattr(app, "_panel_update_run", None)
+        if isinstance(run, dict) and \
+                run.get("token") == intent.get("token"):
+            return False
+        pid = int(intent.get("pid") or 0)
+        age = int(time.time()) - started
+        if pid == os.getpid() or _pid_alive(pid):
+            if age < 180:
+                return False
+    action = str(intent.get("action") or "update")
+    if action == "rollback":
+        message = (
+            "برگشت قبلی ناتمام ماند و نتیجه‌ای ثبت نشد "
+            "(اجرا متوقف شده بود)؛ چیزی به‌عنوان موفقیت "
+            "ثبت نشد. وضعیت پنل را بررسی و در صورت نیاز "
+            "دوباره تلاش کنید.")
+    else:
+        message = (
+            "آپدیت قبلی ناتمام ماند و نتیجه‌ای ثبت نشد "
+            "(اجرا متوقف شده بود)؛ چیزی به‌عنوان موفقیت "
+            "ثبت نشد. دوباره تلاش کنید؛ اگر زیپ در کش "
+            "آماده باشد همان استفاده می‌شود و نیازی به "
+            "آپلود دستی در cPanel نیست.")
+    _store_update_result(app, conn, False, message)
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    return True
+
+
+def _reconcile_dead_update_intent(app, conn):
+    """Record a failed result for a dead update/rollback
+    run whose intent survived it. Returns True when a
+    failure was recorded. Best-effort callers wrap it."""
+    recorded = _reconcile_one_update_intent(
+        app, conn, _update_dead_intent_path(app), dead=True)
+    recorded = _reconcile_one_update_intent(
+        app, conn, _update_intent_path(app),
+        dead=False) or recorded
+    return recorded
 
 
 def _update_phase(phase, action=None, version=None):
@@ -28532,7 +29240,9 @@ def _update_operation_info(app):
                     app, "update_lock_stale_seconds",
                     120, 5, 3600),
                 phase_started_wall=run.get(
-                    "phase_started_wall")):
+                    "phase_started_wall"),
+                prepare_deadline_wall=run.get(
+                    "prepare_deadline_wall")):
         info.update({
             "action": str(run.get("action") or
                           info.get("action") or "update"),
@@ -28547,6 +29257,12 @@ def _update_operation_info(app):
             "progress_wall": int(run.get("progress_wall")
                                  or info.get("progress_wall")
                                  or 0),
+            "detail_code": run.get("detail_code") or "",
+            "detail_remaining":
+                run.get("detail_remaining"),
+            "detail_waited": run.get("detail_waited"),
+            "prepare_deadline_wall":
+                run.get("prepare_deadline_wall"),
             "source": "run",
         })
     if not journal_priority and info.get("source") != "run":
@@ -28572,6 +29288,14 @@ def _update_operation_info(app):
                 "progress_wall": int(
                     record.get("progress_wall")
                     or info.get("progress_wall") or 0),
+                "detail_code":
+                    record.get("detail_code") or "",
+                "detail_remaining":
+                    record.get("detail_remaining"),
+                "detail_waited":
+                    record.get("detail_waited"),
+                "prepare_deadline_wall":
+                    record.get("prepare_deadline_wall"),
                 "source": "run",
             })
     return info
@@ -28611,6 +29335,17 @@ def _update_busy_message(app, info=None, lang="fa"):
         if info.get("progress_wall"):
             parts.append("last progress %s"
                          % _age(info["progress_wall"]))
+        # Round 84: real sub-state (mutex wait + remaining
+        # prepare budget), not a frozen progress stamp.
+        if info.get("detail_code") == \
+                "download_mutex_wait":
+            _rem = info.get("detail_remaining")
+            parts.append(
+                "waiting for the background download to "
+                "finish%s" % (
+                    "; %d seconds of the prepare budget "
+                    "left" % int(_rem)
+                    if _rem is not None else ""))
         detail = ("; " + ", ".join(parts)) if parts else ""
         return (
             "%s%s in progress (phase: %s)%s; already running "
@@ -28631,6 +29366,13 @@ def _update_busy_message(app, info=None, lang="fa"):
     if info.get("progress_wall"):
         parts.append("آخرین پیشرفت %s پیش بوده"
                      % _fa_age(now - info["progress_wall"]))
+    if info.get("detail_code") == "download_mutex_wait":
+        _rem = info.get("detail_remaining")
+        parts.append(
+            "در انتظار پایان دانلود پس‌زمینه است%s" % (
+                " و %s از بودجهٔ آماده‌سازی مانده"
+                % _fa_age(int(_rem))
+                if _rem is not None else ""))
     detail = ("؛ " + "، ".join(parts)) if parts else ""
     return (
         "%s%s همین حالا در حال انجام است (مرحله: %s%s)؛ "
@@ -29757,6 +30499,20 @@ def _update_disk_shortfall(app, install_dir, payload):
 
 
 def _update_download_error_message(exc):
+    # Round 84: unified prepare budget spent (check + mutex
+    # wait + download) -- say so plainly; the background
+    # cache retry keeps preparing the zip meanwhile.
+    if getattr(exc, "download_deadline", False) and (
+            "prepare budget" in str(exc)
+            or "download mutex" in str(exc)):
+        return (
+            "دانلود زیپ رسمی در بودجهٔ آماده‌سازی آپدیت "
+            "(بررسی نسخه + انتظار برای دانلود پس‌زمینه + "
+            "دانلود) تمام نشد؛ چیزی تغییر نکرد و بخش "
+            "دریافت‌شده نگه داشته شد. آماده‌سازی کش در "
+            "پس‌زمینه با فاصله دوباره تلاش می‌شود؛ کمی "
+            "بعد دوباره آپدیت را بزنید تا از کش آماده "
+            "نصب شود.")
     if exc.sha_mismatch:
         return ("SHA256 زیپ با چک‌سام رسمی یکی نیست؛ "
                 "آپدیت متوقف شد و چیزی تغییر نکرد.")
@@ -29826,6 +30582,7 @@ def _prepare_panel_update(app, conn, opener=None,
                       version=cached.get("version"))
         payload = _read_update_cache(app, cached)
         if payload is not None:
+            _cancel_update_cache_retry(app)
             return cached, payload, ""
     # Round 52: a complete DB-cached status (newer version +
     # official sha + safe zip URL, not blacklisted) is enough
@@ -29876,6 +30633,20 @@ def _prepare_panel_update(app, conn, opener=None,
             status["available"] = True
             status["blacklisted"] = False
     if status is None:
+        # Round 84: no budget left for the check leg --
+        # fail honestly now (and let the background cache
+        # retry prepare it) instead of stacking a fresh
+        # check on top of the spent prepare budget. The
+        # cache-first path above needs no budget at all.
+        _remaining = _prepare_remaining_seconds()
+        if _remaining is not None and _remaining <= 0:
+            _schedule_update_cache_retry(app)
+            return None, None, (
+                "بودجهٔ آماده‌سازی آپدیت (بررسی نسخه + "
+                "انتظار + دانلود) تمام شد و زیپ آماده‌ای "
+                "در کش نیست؛ چیزی تغییر نکرد. آماده‌سازی "
+                "کش در پس‌زمینه با فاصله دوباره تلاش "
+                "می‌شود؛ کمی بعد دوباره آپدیت را بزنید.")
         status = panel_update_status(app, conn, force=True,
                                      opener=opener)
     if status.get("blacklisted"):
@@ -29895,6 +30666,7 @@ def _prepare_panel_update(app, conn, opener=None,
             status = cached
         elif status.get("check_failed") and \
                 not status.get("available"):
+            _schedule_update_cache_retry(app)
             return None, None, (
                 "بررسی نسخهٔ تازه ناموفق بود (دریافت از "
                 "GitHub انجام نشد) و زیپ آماده‌ای هم در "
@@ -29920,17 +30692,40 @@ def _prepare_panel_update(app, conn, opener=None,
         payload = _download_update_zip_cached(
             app, status, opener=opener)
     except _UpdateDownloadError as exc:
+        # Round 84: fill the cache in the background with
+        # backoff; the next click then applies from cache
+        # instead of paying the whole download again. This
+        # never installs by itself.
+        _schedule_update_cache_retry(app, status)
         return None, None, _update_download_error_message(exc)
     except Exception as exc:
+        _schedule_update_cache_retry(app, status)
         return None, None, (
             "دانلود زیپ رسمی ناموفق بود (%s: %s)؛ "
             "چیزی تغییر نکرد."
             % (type(exc).__name__, exc))
+    _cancel_update_cache_retry(app)
     return status, payload, ""
 
 
 def apply_panel_update(app, conn, opener=None, install_dir=None,
                        probe_host=""):
+    # Round 84: one prepare budget from the click/attempt
+    # to the end of the download. A budget already running
+    # (auto-update check leg, claim-time deadline armed in
+    # the run thread) wins; a direct call starts its own.
+    _budget_token = _begin_prepare_budget()
+    try:
+        return _apply_panel_update_budgeted(
+            app, conn, opener=opener,
+            install_dir=install_dir, probe_host=probe_host)
+    finally:
+        _end_prepare_budget(_budget_token)
+
+
+def _apply_panel_update_budgeted(app, conn, opener=None,
+                                 install_dir=None,
+                                 probe_host=""):
     """Download, verify, back up, install, rollback on failure.
 
     Only code files from the official zip are replaced; panel-data
@@ -30382,7 +31177,9 @@ def _claim_update_run(app, action, lang="fa"):
                     run.get("phase"), run.get("started_wall"),
                     run.get("progress_wall"), stale,
                     phase_started_wall=run.get(
-                        "phase_started_wall"))
+                        "phase_started_wall"),
+                    prepare_deadline_wall=run.get(
+                        "prepare_deadline_wall"))
             else:
                 # Legacy flag shape (no run record): the old
                 # lock-lease evidence is all there is.
@@ -30421,6 +31218,15 @@ def _claim_update_run(app, action, lang="fa"):
                         return joined, ""
                     return None, _update_busy_message(app, lang=lang)
                 now_mono = time.monotonic()
+                # Round 84: the unified prepare deadline
+                # starts at the click/claim. An auto-update
+                # attempt that already started its budget
+                # (its check leg) keeps that earlier
+                # deadline instead of re-arming here.
+                _remaining = _prepare_remaining_seconds()
+                _deadline_wall = int(time.time()) + int(
+                    _remaining if _remaining is not None
+                    else _UPDATE_PREPARE_DEADLINE_SECONDS)
                 run = {
                     "token": secrets.token_hex(8),
                     "action": action,
@@ -30432,12 +31238,22 @@ def _claim_update_run(app, action, lang="fa"):
                     "phase_started_wall": int(time.time()),
                     "progress_mono": now_mono,
                     "progress_wall": int(time.time()),
+                    "prepare_deadline_wall": _deadline_wall,
+                    "detail_code": "",
+                    "detail_remaining": None,
+                    "detail_waited": None,
                     "_path": run_path,
                     "_app_id": id(app),
                     "_file_touch_mono": now_mono,
                 }
                 _write_update_run_record_locked(
                     run, force=True)
+                # Round 84: durable intent BEFORE the work
+                # starts; a leftover intent from a run that
+                # never finished is preserved for failure
+                # reconciliation, never overwritten silently.
+                _preserve_dead_update_intent_locked(app)
+                _write_update_intent_locked(app, run)
         except _UpdateBusy:
             return None, _update_busy_message(app, lang=lang)
         app._panel_update_running = True
@@ -30447,7 +31263,12 @@ def _claim_update_run(app, action, lang="fa"):
         return run, ""
 
 
-def _finish_update_run(app, run):
+def _finish_update_run(app, run, clear_intent=True):
+    # Round 84: the durable intent clears only once the
+    # outcome is stored; a finish without a stored result
+    # leaves it for dead-run reconciliation.
+    if clear_intent:
+        _clear_update_intent(app, run["token"])
     lock = getattr(app, "_panel_update_kick_lock", None)
     if lock is None:
         return
@@ -30477,11 +31298,24 @@ def _run_update_thread(app, run, work, fail_message):
     phase), result stored for the update page."""
     def _thread():
         ctx_token = _UPDATE_RUN_CTX.set(run)
+        # Round 84: threads do not inherit contextvars; arm
+        # the prepare budget from the claim-time deadline
+        # so the click-to-download cap survives the hop.
+        _deadline_wall = run.get("prepare_deadline_wall")
+        _budget_token = None
+        if _deadline_wall:
+            _budget_token = \
+                _UPDATE_PREPARE_DEADLINE_CTX.set(
+                    time.monotonic() + max(
+                        0.0, float(_deadline_wall)
+                        - time.time()))
         conn = None
+        _result_stored = False
         try:
             conn = app.db(busy_timeout_ms=BACKGROUND_BUSY_TIMEOUT_MS)
             ok, message = work(conn)
             _store_update_result(app, conn, ok, message)
+            _result_stored = True
         except Exception as exc:
             logger.exception("background panel %s failed",
                              run["action"])
@@ -30491,6 +31325,7 @@ def _run_update_thread(app, run, work, fail_message):
                 _store_update_result(
                     app, conn, False,
                     fail_message % exc)
+                _result_stored = True
             except Exception:
                 logger.exception(
                     "storing background update result failed")
@@ -30500,15 +31335,19 @@ def _run_update_thread(app, run, work, fail_message):
                     conn.close()
                 except Exception:
                     pass
+            _end_prepare_budget(_budget_token)
             _UPDATE_RUN_CTX.reset(ctx_token)
-            _finish_update_run(app, run)
+            _finish_update_run(
+                app, run, clear_intent=_result_stored)
 
     try:
         threading.Thread(target=_thread, daemon=True).start()
     except Exception:
         logger.exception("background panel %s start failed",
                          run["action"])
-        _finish_update_run(app, run)
+        # No result was stored: keep the intent so the
+        # failure is recorded instead of vanishing.
+        _finish_update_run(app, run, clear_intent=False)
         return False
     return True
 
@@ -30534,10 +31373,13 @@ def _kick_panel_update(app, probe_host="", lang="fa"):
     installs) keeps the old inline behaviour."""
     if app.cfg.get("periodic_sync"):
         conn = app.db()
+        _intent_token = secrets.token_hex(8)
+        _write_update_intent(app, _intent_token, "update")
         try:
             ok, message = apply_panel_update(
                 app, conn, probe_host=probe_host)
             _store_update_result(app, conn, ok, message)
+            _clear_update_intent(app, _intent_token)
             return ok, message
         finally:
             conn.close()
@@ -30592,9 +31434,12 @@ def _kick_panel_rollback(app, lang="fa"):
     as the update kick."""
     if app.cfg.get("periodic_sync"):
         conn = app.db()
+        _intent_token = secrets.token_hex(8)
+        _write_update_intent(app, _intent_token, "rollback")
         try:
             ok, message = rollback_panel_update(app, conn)
             _store_update_result(app, conn, ok, message)
+            _clear_update_intent(app, _intent_token)
             return ok, message
         finally:
             conn.close()
@@ -30725,6 +31570,18 @@ def handle_panel_update(app, req, conn):
     message = ""
     message_ok = True
     _check_refresh = False
+    # Round 84: a dead run's leftover intent records its
+    # failure before this page (or a fresh click on it)
+    # can make the banner silently disappear.
+    try:
+        _reconcile_dead_update_intent(app, conn)
+    except Exception:
+        logger.exception(
+            "dead update intent reconcile failed")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
     _remember_probe_host(app, conn, getattr(req, "host", ""))
     if req.method == "POST":
         action = (req.form.get("action") or "").strip()
@@ -38982,12 +39839,12 @@ def _sub_guide_html(en, primary="", secondary="", guide=None,
             "را باز کن و دکمهٔ «ثبت IP من» را بزن. اگر سقف IP پر "
             "بود، IP تازه خودکار جایگزین قدیمی‌ترین IP می‌شود. "
             "هر وقت اینترنت یا IP‌ات عوض شد، دوباره همین کار را "
-            "بکن.",
+            "بکن. بعد از ثبت تا یک دقیقه صبر کن تا روی نود اعمال شود، بعد وصل شو.",
             "Open this page on the same internet your device "
             "uses and tap «Register my IP». If your IP limit is "
             "full, the new IP automatically replaces the oldest "
             "one. Repeat "
-            "whenever your internet or IP changes.")
+            "whenever your internet or IP changes. After registering, wait up to a minute for it to reach the node, then connect.")
     else:
         ip_step = step(
             "ip", "۱. اول IP خودت را ثبت کن",
@@ -38996,13 +39853,13 @@ def _sub_guide_html(en, primary="", secondary="", guide=None,
             "را باز کن، رمز ثبت IP را که از فروشنده گرفته‌ای وارد "
             "کن و دکمهٔ «ثبت IP من» را بزن. اگر سقف IP پر بود، "
             "IP تازه خودکار جایگزین قدیمی‌ترین IP می‌شود. هر وقت "
-            "اینترنت یا IP‌ات عوض شد، دوباره همین کار را بکن.",
+            "اینترنت یا IP‌ات عوض شد، دوباره همین کار را بکن. بعد از ثبت تا یک دقیقه صبر کن تا روی نود اعمال شود، بعد وصل شو.",
             "Open this page on the same internet your device "
             "uses, enter the registration password you received "
             "from the seller, and tap «Register my IP». If your IP "
             "limit is full, the new IP automatically replaces "
             "the oldest one. "
-            "Repeat whenever your internet or IP changes.")
+            "Repeat whenever your internet or IP changes. After registering, wait up to a minute for it to reach the node, then connect.")
     steps = "".join([
         ip_step,
         step("copy", "۲. DNS را کپی کن", "2. Copy the DNS",
@@ -41474,20 +42331,20 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
             % current_ip),
         "replaced": (
             "✅ Your new IP (%s) is registered and replaced "
-            "your oldest IP. Wait about 30 seconds for it to "
+            "your oldest IP. Wait up to a minute for it to "
             "reach the node, then connect with the DNS "
             "Changer / Private DNS guide on this page."
             % current_ip if en else
             "✅ IP تازهٔ شما (%s) ثبت شد و جایگزین "
-            "قدیمی‌ترین IP شد. حدود ۳۰ ثانیه صبر کن تا روی "
+            "قدیمی‌ترین IP شد. تا یک دقیقه صبر کن تا روی "
             "نود اعمال شود، بعد با راهنمای DNS Changer / "
             "Private DNS همین صفحه وصل شو." % current_ip),
     }.get(outcome, (
-        "✅ Your IP (%s) is registered. Wait about 30 "
-        "seconds for it to reach the node, then connect "
+        "✅ Your IP (%s) is registered. Wait up to a minute "
+        "for it to reach the node, then connect "
         "with the DNS Changer / Private DNS guide on this "
         "page." % current_ip if en
-        else "✅ IP شما (%s) ثبت شد. حدود ۳۰ ثانیه صبر کن "
+        else "✅ IP شما (%s) ثبت شد. تا یک دقیقه صبر کن "
         "تا روی نود اعمال شود، بعد با راهنمای DNS "
         "Changer / Private DNS همین صفحه وصل شو."
         % current_ip))

@@ -581,7 +581,8 @@ func (rt *salesBotRuntime) shopAdminInput(chatID int64, lang string, u *salesBot
 			guide, "adm:coupons", code)
 	case "coupon_value":
 		value, ok := sbParseAmount(body)
-		if !ok || value <= 0 || (target == "percent" && value > 100) {
+		if !ok || value <= 0 || (target == "percent" && value > 100) ||
+			(target != "percent" && value > paygMaxAmountToman) {
 			retry(admText(lang, "🎟 ساخت کد", "🎟 New code"), admText(lang,
 				"⚠️ مقدار معتبر نیست؛ فقط عدد بفرستید.", "⚠️ Invalid value; send a number only."))
 			return true
@@ -621,9 +622,10 @@ func (rt *salesBotRuntime) shopAdminInput(chatID int64, lang string, u *salesBot
 			MaxUses: int(maxUses), PerUserLimit: 1,
 			Enabled: true, CreatedAt: rt.now,
 		}
-		if target == "gift" && maxUses == 0 {
-			// A gift code is money: never unlimited by accident.
-			coupon.MaxUses = 1
+		if err := normalizeCouponForSave(coupon); err != nil {
+			u.clearSession()
+			rt.admResult(chatID, lang, "⚠️ "+err.Error(), "adm:coupons")
+			return true
 		}
 		if days > 0 {
 			coupon.ExpiresAt = rt.now + days*86400

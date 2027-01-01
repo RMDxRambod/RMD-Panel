@@ -135,8 +135,9 @@ test('live status after submit, in list and detail; no fake success', () => {
   assert.ok(src.includes('{reinstallStatusLine(g)}'), 'expanded detail')
   assert.ok(src.includes('reinstallStatusLine(reinstallLive, true)'), 'modal status step')
   assert.match(src, /gateways\.data\?\.gateways\.find\(\(g\) => g\.id === reinstallFor\.id\)/)
-  // Faster polling while a reinstall is active.
-  assert.match(src, /isReinstallActive\(nodeReinstallView\(g\)\.phase\)\)\n        \? 3000/)
+  // Faster polling while a reinstall is active (round 83 widened
+  // the same 3s cadence to benchmark and update-directive work).
+  assert.match(src, /isBenchmarkActive\(nodeBenchmarkView\(g\)\.state\)\n        \|\| isReinstallActive\(nodeReinstallView\(g\)\.phase\)\n        \|\| !!\(g\.update_version \|\| g\.update_url\)\)\n        \? 3000\n        : 15000/)
   // Backend failure lands in the modal; success only records + polls.
   assert.match(src, /onError: \(e: Error\) => setReinstallError\(e\.message\)/)
   assert.match(src, /onSuccess: \(\) => \{\n      setReinstallError\(''\)\n      setReinstallStep\('status'\)/)

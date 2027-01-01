@@ -339,7 +339,7 @@ var portalFa = portalText{
 
 	CardGuide: "راهنمای تنظیم، قدم‌به‌قدم",
 	GuideSteps: []string{
-		"۱. اول رمز ثبت (Registration Secret) را در همین صفحه وارد کن و دکمهٔ «ثبت آی‌پی من» را بزن؛ هر وقت اینترنتت عوض شد دوباره با همان رمز ثبتش کن.",
+		"۱. اول رمز ثبت (Registration Secret) را در همین صفحه وارد کن و دکمهٔ «ثبت آی‌پی من» را بزن؛ هر وقت اینترنتت عوض شد دوباره با همان رمز ثبتش کن. بعد از ثبت تا یک دقیقه صبر کن تا روی نود اعمال شود، بعد وصل شو.",
 		"۲. آدرس DNS بالای صفحه را کپی کن.",
 		"۳. در تنظیمات اینترنت دستگاهت، DNS را دستی کن و آدرس کپی‌شده را وارد کن (راهنمای هر دستگاه پایین است).",
 		"۴. ذخیره کن و یک بار اینترنت یا دستگاه را ری‌استارت کن.",
@@ -463,8 +463,8 @@ var portalFa = portalText{
 	BtnRegister:          "ثبت آی‌پی من",
 	HintSecret:           "رمز ثبت روی کارت تحویل اشتراک (کنار لینک) نوشته شده است؛ اگر آن را ندارید از فروشنده بگیرید. با هر بار ری‌استارت مودم، همین صفحه را باز کنید، رمز را وارد کنید و دکمه را بزنید. اگر آی‌پی عوض شد فقط آی‌پی جدید را ثبت کنید؛ خودکار جای آی‌پی قدیمی می‌نشیند و حذف دستی لازم نیست.",
 	HintNoPassword:       "برای ثبت آی‌پی همین دستگاه، دکمهٔ «ثبت آی‌پی من» را بزنید. اگر دستگاه بازی IP دیگری دارد، آن را در فیلد IP دستی وارد کنید. با هر بار ری‌استارت مودم، همین صفحه را باز کنید و دوباره دکمه را بزنید. اگر آی‌پی عوض شد فقط آی‌پی جدید را ثبت کنید؛ خودکار جای آی‌پی قدیمی می‌نشیند و حذف دستی لازم نیست.",
-	MsgRegisterOK:        "✅ آی‌پی جدید با موفقیت ثبت شد! حدود ۳۰ ثانیه صبر کن تا روی نود اعمال شود، بعد با راهنمای DNS Changer / Private DNS همین صفحه وصل شو.",
-	MsgRegisterReplaced:  "✅ آی‌پی جدید ثبت شد و جای آی‌پی قدیمی نشست؛ نیازی به حذف دستی نیست. حدود ۳۰ ثانیه صبر کن تا روی نود اعمال شود، بعد وصل شو.",
+	MsgRegisterOK:        "✅ آی‌پی جدید با موفقیت ثبت شد! تا یک دقیقه صبر کن تا روی نود اعمال شود، بعد با راهنمای DNS Changer / Private DNS همین صفحه وصل شو.",
+	MsgRegisterReplaced:  "✅ آی‌پی جدید ثبت شد و جای آی‌پی قدیمی نشست؛ نیازی به حذف دستی نیست. تا یک دقیقه صبر کن تا روی نود اعمال شود، بعد وصل شو.",
 	MsgRegisterAlready:   "✅ این آی‌پی از قبل روی اشتراک شما ثبت بود.",
 	MsgRegisterFail:      "ثبت آی‌پی انجام نشد؛ اینترنت‌تان را بررسی و دوباره تلاش کنید. اگر باز هم نشد به فروشنده پیام بدهید.",
 	MsgSecretEmpty:       "رمز ثبت را وارد کنید؛ رمز روی کارت تحویل اشتراک کنار لینک است و اگر آن را ندارید از فروشنده بگیرید.",
@@ -549,7 +549,7 @@ var portalEn = portalText{
 
 	CardGuide: "Setup guide, step by step",
 	GuideSteps: []string{
-		"1. Enter your registration secret on this page and press “Register my IP” first; repeat with the same secret whenever your internet changes.",
+		"1. Enter your registration secret on this page and press “Register my IP” first; repeat with the same secret whenever your internet changes. After registering, wait up to a minute for it to reach the node, then connect.",
 		"2. Copy the DNS address shown above.",
 		"3. In your device's internet settings, set DNS to manual and paste the copied address (per-device steps below).",
 		"4. Save, then restart your internet or the device once.",
@@ -669,8 +669,8 @@ var portalEn = portalText{
 	BtnRegister:          "Register my IP",
 	HintSecret:           "The registration secret is on your delivery card, next to the link; if you do not have it, ask your seller. After a modem reset, open this page, paste the secret, and press the button. If your IP changed, just register the new one; it replaces the old IP automatically and no manual delete is needed.",
 	HintNoPassword:       "Press “Register my IP” to register this device’s IP. If the gaming device has a different IP, enter it in the manual IP field. After a modem reset, open this page again and press the button. If your IP changed, just register the new one; it replaces the old IP automatically and no manual delete is needed.",
-	MsgRegisterOK:        "✅ Your new IP address was registered! Wait about 30 seconds for it to reach the node, then connect with the DNS Changer / Private DNS guide on this page.",
-	MsgRegisterReplaced:  "✅ Your new IP is registered and replaced the old one; no manual delete is needed. Wait about 30 seconds for it to reach the node, then connect.",
+	MsgRegisterOK:        "✅ Your new IP address was registered! Wait up to a minute for it to reach the node, then connect with the DNS Changer / Private DNS guide on this page.",
+	MsgRegisterReplaced:  "✅ Your new IP is registered and replaced the old one; no manual delete is needed. Wait up to a minute for it to reach the node, then connect.",
 	MsgRegisterAlready:   "✅ This IP was already registered on your subscription.",
 	MsgRegisterFail:      "Registration did not go through; check your connection and try again. If it still fails, message your seller.",
 	MsgSecretEmpty:       "Enter your registration secret; it is on the delivery card next to the link. If you do not have it, ask your seller for it.",
@@ -709,7 +709,7 @@ func portalBundleFor(lang string, noPassword bool) portalText {
 		t.HintModem = "Your IP changes every time your modem or connection restarts. " +
 			"When that happens, open this page again and press “Register my IP”."
 		t.GuideSteps = append([]string(nil), t.GuideSteps...)
-		t.GuideSteps[0] = "1. Press “Register my IP” on this page first; repeat whenever your internet changes."
+		t.GuideSteps[0] = "1. Press “Register my IP” on this page first; repeat whenever your internet changes. After registering, wait up to a minute for it to reach the node, then connect."
 		t.HelpSteps = append([]string(nil), t.HelpSteps...)
 		t.HelpSteps[0] = "Open this page again and register your IP; if your internet or modem changed, the old IP no longer works."
 		t.MsgRegisterDenied = "This subscription link is not valid."
@@ -717,7 +717,7 @@ func portalBundleFor(lang string, noPassword bool) portalText {
 		t.HintModem = "هر بار که مودم یا اینترنت شما قطع و وصل شود، آی‌پی عوض می‌شود. " +
 			"در آن صورت کافی است همین صفحه را باز کنید و دکمهٔ «ثبت آی‌پی من» را بزنید."
 		t.GuideSteps = append([]string(nil), t.GuideSteps...)
-		t.GuideSteps[0] = "۱. اول دکمهٔ «ثبت آی‌پی من» را در همین صفحه بزن؛ هر وقت اینترنتت عوض شد دوباره ثبتش کن."
+		t.GuideSteps[0] = "۱. اول دکمهٔ «ثبت آی‌پی من» را در همین صفحه بزن؛ هر وقت اینترنتت عوض شد دوباره ثبتش کن. بعد از ثبت تا یک دقیقه صبر کن تا روی نود اعمال شود، بعد وصل شو."
 		t.HelpSteps = append([]string(nil), t.HelpSteps...)
 		t.HelpSteps[0] = "همین صفحه را دوباره باز کن و IP را ثبت کن؛ اگر اینترنت یا مودمت عوض شده باشد، IP قبلی دیگر کار نمی‌کند."
 		t.MsgRegisterDenied = "لینک اشتراک معتبر نیست."

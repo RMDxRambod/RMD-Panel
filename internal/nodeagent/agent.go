@@ -53,6 +53,12 @@ type Agent struct {
 
 	table      atomic.Pointer[routingTable]
 	refusedDNS atomic.Uint64
+	// sharedIPWarnSig is the signature of the cross-tenant
+	// shared-address set last warned about (round 84), guarded
+	// by mu: rebuildRoutingTableLocked logs only when the set
+	// changes, so a standing CGNAT overlap warns once instead
+	// of on every config apply / portal refresh.
+	sharedIPWarnSig string
 	// plainActivity is the gateway-wide unsampled plain-DNS
 	// (UDP/TCP 53) record: last query and last REFUSED source.
 	// Reported verbatim only to a single panel; on a
@@ -1360,6 +1366,17 @@ func (a *Agent) rebuildRoutingTableLocked() {
 		}
 		if len(st.registeredNets) > 0 {
 			table.registeredIDs = append(table.registeredIDs, key)
+		}
+	}
+	// Round 84: warn (once per changed set) when one source
+	// address is claimed by several tenants — across panels
+	// this never passed through one snapshot's normalize
+	// warnings, and route() serves the first tenant silently.
+	warnings := sharedIPWarnings(table.byIP)
+	if sig := strings.Join(warnings, "\n"); sig != a.sharedIPWarnSig {
+		a.sharedIPWarnSig = sig
+		for _, warning := range warnings {
+			log.Printf("[Node] WARNING: %s", warning)
 		}
 	}
 	a.table.Store(table)

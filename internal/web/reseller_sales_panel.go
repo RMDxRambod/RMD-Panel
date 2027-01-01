@@ -26,6 +26,7 @@ var resellerSalesPanelActions = map[string]bool{
 	"save_plans":         true,
 	"save_shop":          true,
 	"save_gateway":       true,
+	"gateway_delete":     true,
 	"bulk_price":         true,
 	"coupon_save":        true,
 	"coupon_delete":      true,

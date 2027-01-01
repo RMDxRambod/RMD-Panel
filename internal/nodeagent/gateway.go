@@ -59,6 +59,36 @@ type routingTable struct {
 	orderPos map[string]int
 }
 
+// sharedIPWarnings describes every source address claimed by
+// more than one tenant in the routing index (round 84).
+// Within one panel snapshot, normalize already warns; tenants
+// arriving from different panels never meet there, so a shared
+// CGNAT address silently routed to the first tenant (route(),
+// round 67) with nothing in the node log for the operator to
+// find. Deterministic order; the caller dedups by signature so
+// a standing overlap warns once, not per rebuild.
+func sharedIPWarnings(byIP map[string][]string) []string {
+	var ips []string
+	for ip, keys := range byIP {
+		if len(keys) > 1 {
+			ips = append(ips, ip)
+		}
+	}
+	sort.Strings(ips)
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		keys := append([]string(nil), byIP[ip]...)
+		sort.Strings(keys)
+		out = append(out, "allowed_ip "+ip+" claimed by tenants "+
+			strings.Join(keys, ", ")+
+			"; shared/CGNAT address: where both would proxy/block a name, "+
+			"the first tenant in table order serves it and the later "+
+			"tenant's subscriber gets that tenant's rules/quota — "+
+			"re-register one of them from a different address if that is wrong")
+	}
+	return out
+}
+
 // globalRateLimiter is a token bucket bounding aggregate
 // query rate before routing (round 12). Per-tenant per-source
 // limits live inside tenant handlers, i.e. AFTER route(): an
@@ -191,13 +221,16 @@ const (
 //   - An address registered under exactly one enabled tenant goes there.
 //   - Registered under several (shared/CGNAT address sold by two logical
 //     nodes): the destination disambiguates — the unique tenant whose
-//     plan/profile would proxy or block that domain wins; several such
-//     tenants is ambiguous and refuses rather than guessing into the
-//     wrong tenant's quota and rules. When no tenant would proxy/block
-//     it, every candidate would answer the same direct upstream result,
-//     so the first candidate (deterministic order, quota not spent)
-//     serves it — otherwise a shared address could not resolve ordinary
-//     direct names at all.
+//     plan/profile would proxy or block that domain wins. When several
+//     would (round 67), refusing both killed two paying subscribers, so
+//     the first holder in deterministic table order with quota left
+//     serves it and the later tenant's subscriber gets that tenant's
+//     rules/quota; rebuildRoutingTableLocked logs a WARNING naming the
+//     shared address and tenants (round 84) so this is never silent.
+//     When no tenant would proxy/block it, every candidate would answer
+//     the same direct upstream result, so the first candidate serves it
+//     — otherwise a shared address could not resolve ordinary direct
+//     names at all.
 //   - Registered only under disabled tenants: refused as disabled; it
 //     never falls through to another tenant's allow_all/default.
 //   - A node-level registered IP/CIDR (logical-node list) routes to

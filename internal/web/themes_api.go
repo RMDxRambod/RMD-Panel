@@ -842,7 +842,17 @@ func (ws *WebServer) handleResellerThemes(w http.ResponseWriter, r *http.Request
 			return
 		case "activate":
 			// id "" reverts to the panel default / own background.
-			if req.ID != "" && !ws.themeAllowedForReseller(reseller, req.ID) {
+			// Round 84: the reseller's OWN imported theme is
+			// always activatable — the allowlist governs
+			// shared (built-in/admin) themes, and an own theme
+			// missing from it had no activate path at all.
+			ownTheme := false
+			for _, t := range st.Imported {
+				if t.ID == req.ID && t.OwnerResellerID == reseller.ID {
+					ownTheme = true
+				}
+			}
+			if req.ID != "" && !ownTheme && !ws.themeAllowedForReseller(reseller, req.ID) {
 				// Round 75: say which it is. A shared
 				// (built-in/admin) theme outside the
 				// allowlist is a precise 403; an unknown

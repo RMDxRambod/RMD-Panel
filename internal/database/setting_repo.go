@@ -241,12 +241,14 @@ func ValidateBackupSetting(key string, raw json.RawMessage) error {
 			PanelDurationDays    int    `json:"panel_duration_days"`
 			PanelMaxUsers        int    `json:"panel_max_users"`
 			PanelProducts        []struct {
-				ID           string  `json:"id"`
-				BillingMode  string  `json:"billing_mode"`
-				DurationDays int     `json:"duration_days"`
-				MaxUsers     int     `json:"max_users"`
-				TrafficCapGB float64 `json:"traffic_cap_gb"`
-				Price        int64   `json:"price"`
+				ID                string  `json:"id"`
+				BillingMode       string  `json:"billing_mode"`
+				DurationDays      int     `json:"duration_days"`
+				DurationMonths    int     `json:"duration_months"`
+				MaxUsers          int     `json:"max_users"`
+				TrafficCapGB      float64 `json:"traffic_cap_gb"`
+				Price             int64   `json:"price"`
+				PricePerUserMonth int64   `json:"price_per_user_month"`
 			} `json:"panel_products"`
 		}
 		if err := json.Unmarshal(raw, &s); err != nil {
@@ -284,15 +286,44 @@ func ValidateBackupSetting(key string, raw json.RawMessage) error {
 				return fmt.Errorf("payg_settings panel_products duplicate or empty id")
 			}
 			seenProducts[p.ID] = true
+			// Mirror validatePanelProducts (internal/web/payg.go),
+			// including the round-84 calendar-month fields: a
+			// months-only manual product (duration_days 0) is a
+			// legitimate saved product and must restore, while
+			// anything the save gate rejects stays rejected here.
 			if p.DurationDays < 0 || p.DurationDays > 36500 ||
+				p.DurationMonths < 0 || p.DurationMonths > 120 ||
 				p.MaxUsers < 0 || p.MaxUsers > 1000000 ||
-				p.TrafficCapGB < 0 || p.Price < 0 {
+				p.TrafficCapGB < 0 || p.TrafficCapGB > 1<<33 ||
+				p.Price < 0 || p.Price > 1000000000000 ||
+				p.PricePerUserMonth < 0 || p.PricePerUserMonth > 1000000000000 {
 				return fmt.Errorf("payg_settings panel product caps out of range")
 			}
 			switch p.BillingMode {
 			case BillingPayg:
+				if p.Price != 0 || p.TrafficCapGB != 0 || p.PricePerUserMonth != 0 {
+					return fmt.Errorf("payg_settings payg panel product has no fixed price or traffic cap")
+				}
 			case BillingManual:
-				if p.DurationDays <= 0 || p.Price <= 0 {
+				if p.DurationDays <= 0 && p.DurationMonths <= 0 {
+					return fmt.Errorf("payg_settings manual panel product needs duration and price")
+				}
+				if p.PricePerUserMonth > 0 {
+					if p.DurationMonths <= 0 || p.MaxUsers <= 0 {
+						return fmt.Errorf("payg_settings monthly panel product needs duration_months and max_users")
+					}
+					users := int64(p.MaxUsers)
+					months := int64(p.DurationMonths)
+					if p.PricePerUserMonth > 1000000000000/users/months {
+						return fmt.Errorf("payg_settings monthly panel product price out of range")
+					}
+					// The save gate stores the derived total in
+					// price; 0 (pre-derivation) or exactly that
+					// total restores, a differing fixed price does not.
+					if derived := p.PricePerUserMonth * users * months; p.Price != 0 && p.Price != derived {
+						return fmt.Errorf("payg_settings panel product price disagrees with price_per_user_month")
+					}
+				} else if p.Price <= 0 {
 					return fmt.Errorf("payg_settings manual panel product needs duration and price")
 				}
 			default:

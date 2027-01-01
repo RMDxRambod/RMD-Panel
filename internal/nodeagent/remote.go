@@ -197,6 +197,11 @@ type RemoteClient struct {
 	// True keeps enable_downloads in CustomPolicies (the matcher
 	// lifts its download veto for this client only); the category
 	// is otherwise locked, so the policy filters would strip it.
+	// It never lifts the PlayStation bulk/update trees
+	// (dl/update.playstation.net stay direct, round 61); only an
+	// explicit matcher.PolicyPSBulkDownloads entry in
+	// CustomPolicies does (round 84), and the filters below
+	// preserve that key untouched.
 	DownloadEnabled *bool   `json:"download_enabled,omitempty"`
 	TrafficLimitGB  float64 `json:"traffic_limit_gb,omitempty"`
 	// MaxClients caps this account's registered IPs/devices
@@ -484,11 +489,15 @@ func (rc *RemoteConfig) normalize(fallbackTenantID string, mode Mode) (*normaliz
 						continue
 					}
 					// Cross-tenant shared IP is the gateway design
-					// (domain/SNI disambiguates); keep it, but warn:
-					// overlapping rules resolve deterministically to
-					// the first tenant, never ambiguously to both.
+					// (domain/SNI disambiguates where only one
+					// tenant would proxy/block); keep it, but warn
+					// plainly: where both would, route() serves the
+					// first tenant in table order (round 67), so the
+					// later tenant's subscriber silently gets the
+					// first tenant's rules/quota unless the operator
+					// acts on this warning (round 84).
 					if other, dup := seenGlobalIPs[ip]; dup && !strings.HasPrefix(other, id+"/") {
-						out.warnings = append(out.warnings, fmt.Sprintf("allowed_ip %s shared by %s and tenant %s client %s; domain routing disambiguates", ip, other, id, c.ID))
+						out.warnings = append(out.warnings, fmt.Sprintf("allowed_ip %s shared by %s and tenant %s client %s; shared/CGNAT address: where both tenants would proxy/block a name, the first tenant in table order serves it — re-register one from a different address if that is wrong", ip, other, id, c.ID))
 					} else if !dup {
 						seenGlobalIPs[ip] = id + "/" + c.ID
 					}

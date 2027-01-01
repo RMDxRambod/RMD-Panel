@@ -191,7 +191,7 @@ domainGuide:'برای تأیید مالکیت: یک رکورد CNAME از دام
 domainTxtName:'نام رکورد TXT',domainTxtValue:'مقدار TXT',domainCheckBtn:'بررسی دامنه',domainChecked:'بررسی انجام شد',checkTxt:'رکورد TXT',checkDns:'اشارهٔ DNS به پنل',checkTls:'گواهی HTTPS',pass:'موفق',fail:'ناموفق',pendingWord:'در انتظار',
 chargeWallet:'شارژ کیف پول پنل',chargeAmount:'مبلغ شارژ (تومان)',chargeMethod:'روش پرداخت',chargeCard:'کارت‌به‌کارت با عکس رسید',chargeOnline:'پرداخت آنلاین',chargeReceipt:'عکس رسید (PNG/JPEG/WebP حداکثر ۶۰۰ کیلوبایت)',chargeSubmit:'ثبت شارژ',chargeManual:'پنل شما دستی است و کیف پول ندارد؛ شارژ ممکن نیست.',chargeNone:'فعلاً روش پرداختی برای شارژ فعال نیست.',chargePending:'سفارش شارژ ثبت شد و منتظر تأیید مدیر است.',chargeCardTo:'مبلغ را به این کارت بزنید:',gateway:'درگاه',
 botPanel:'پنل ربات فروش',plans:'پلن‌های فروش',planName:'نام پلن',planDays:'روز',planMonths:'ماه',planGb:'حجم (گیگ)',planPrice:'قیمت (تومان)',planEnabled:'فعال',planAdd:'افزودن پلن',planInherited:'پلن‌ها از مدیر به ارث می‌رسند؛ با ذخیرهٔ فهرست خالی به ارث برگردید.',plansSave:'ذخیرهٔ پلن‌ها',planRemove:'حذف این پلن',
-paySettings:'تنظیمات پرداخت ربات',payCard:'پرداخت کارت‌به‌کارت',payWallet:'پرداخت از کیف پول خریدار',minChargeBot:'حداقل شارژ کیف پول خریدار (تومان)',gateways:'درگاه‌های پرداخت',gwSave:'ذخیرهٔ درگاه',gwConfigured:'تنظیم‌شده',gwNotConfigured:'تنظیم‌نشده',webhookUrl:'آدرس کال‌بک درگاه',
+paySettings:'تنظیمات پرداخت ربات',payCard:'پرداخت کارت‌به‌کارت',payWallet:'پرداخت از کیف پول خریدار',minChargeBot:'حداقل شارژ کیف پول خریدار (تومان)',gateways:'درگاه‌های پرداخت',gwSave:'ذخیرهٔ درگاه',gwDelete:'حذف درگاه',gwDeleteQ:'پیکربندی این درگاه کامل حذف شود؟',gwConfigured:'تنظیم‌شده',gwNotConfigured:'تنظیم‌نشده',webhookUrl:'آدرس کال‌بک درگاه',
 approveOrder:'تأیید سفارش',rejectOrder:'رد سفارش',receipt:'مشاهدهٔ رسید',exportCsv:'خروجی CSV سفارش‌ها',pendingOrders:'سفارش‌های در انتظار',
 tickets:'تیکت‌ها',noTickets:'تیکتی نیست.',ticketReply:'پاسخ',ticketClose:'بستن تیکت',ticketOpen:'باز',ticketAnswered:'پاسخ‌داده‌شده',ticketClosed:'بسته',
 broadcast:'پیام همگانی',broadcastText:'متن پیام',broadcastSend:'ارسال همگانی',broadcastDelay:'زمان‌بندی (ساعت بعد؛ خالی یعنی ارسال فوری)',broadcastCancel:'لغو زمان‌بندی',broadcastQueued:'پیام همگانی در صف ارسال قرار گرفت.',broadcastNone:'هیچ گیرنده‌ای در صف قرار نگرفت؛ چیزی ارسال نشد.',broadcastDropped:'بخشی از گیرندگان به‌خاطر پر بودن صف جا ماندند و پیام را نگرفتند.',orderNotDone:'انجام نشد؛ وضعیت سفارش عوض نشد. بررسی کنید و دوباره تلاش کنید.',scheduled:'زمان‌بندی‌شده‌ها',recipients:'گیرنده',
@@ -250,7 +250,7 @@ domainGuide:'To verify ownership: point a CNAME from your domain to this panel d
 domainTxtName:'TXT record name',domainTxtValue:'TXT value',domainCheckBtn:'Check domain',domainChecked:'Check finished',checkTxt:'TXT record',checkDns:'DNS points to panel',checkTls:'HTTPS certificate',pass:'Pass',fail:'Fail',pendingWord:'Pending',
 chargeWallet:'Charge panel wallet',chargeAmount:'Charge amount (Toman)',chargeMethod:'Payment method',chargeCard:'Card-to-card with receipt photo',chargeOnline:'Online payment',chargeReceipt:'Receipt photo (PNG/JPEG/WebP up to 600 KB)',chargeSubmit:'Submit charge',chargeManual:'Your panel is manual and has no wallet; charging is not available.',chargeNone:'No payment method is enabled for charging right now.',chargePending:'Charge order recorded; awaiting admin approval.',chargeCardTo:'Send the amount to this card:',gateway:'Gateway',
 botPanel:'Sales bot panel',plans:'Sales plans',planName:'Plan name',planDays:'Days',planMonths:'Months',planGb:'Volume (GB)',planPrice:'Price (Toman)',planEnabled:'Enabled',planAdd:'Add plan',planInherited:'Plans are inherited from the admin; saving an empty list returns to inherited plans.',plansSave:'Save plans',planRemove:'Remove this plan',
-paySettings:'Bot payment settings',payCard:'Card-to-card payment',payWallet:'Pay from buyer wallet',minChargeBot:'Buyer wallet minimum charge (Toman)',gateways:'Payment gateways',gwSave:'Save gateway',gwConfigured:'Configured',gwNotConfigured:'Not configured',webhookUrl:'Gateway callback URL',
+paySettings:'Bot payment settings',payCard:'Card-to-card payment',payWallet:'Pay from buyer wallet',minChargeBot:'Buyer wallet minimum charge (Toman)',gateways:'Payment gateways',gwSave:'Save gateway',gwDelete:'Delete gateway',gwDeleteQ:'Delete this gateway config entirely?',gwConfigured:'Configured',gwNotConfigured:'Not configured',webhookUrl:'Gateway callback URL',
 approveOrder:'Approve order',rejectOrder:'Reject order',receipt:'View receipt',exportCsv:'Export orders CSV',pendingOrders:'Pending orders',
 tickets:'Tickets',noTickets:'No tickets.',ticketReply:'Reply',ticketClose:'Close ticket',ticketOpen:'Open',ticketAnswered:'Answered',ticketClosed:'Closed',
 broadcast:'Broadcast message',broadcastText:'Message text',broadcastSend:'Send broadcast',broadcastDelay:'Schedule (hours later; empty = send now)',broadcastCancel:'Cancel schedule',broadcastQueued:'Broadcast queued for delivery.',broadcastNone:'No recipients were queued; nothing was sent.',broadcastDropped:'Some recipients were dropped (queue full) and did not get it.',orderNotDone:'Not done — the order status did not change. Check it and try again.',scheduled:'Scheduled',recipients:'recipients',
@@ -636,7 +636,7 @@ function themeListAll(){var th=S.themes;if(!th)return null;
   var allow=th.allowed_theme_ids||[];
   var out=(th.builtin||[]).map(function(x){return {id:x.id,name:S.lang==='fa'?x.name_fa:x.name_en,owner:'builtin',allowed:!allow.length||allow.indexOf(x.id)>=0};});
   (th.imported||[]).forEach(function(x){out.push({id:x.id,name:x.name,owner:x.owner_reseller_id?'reseller':'admin',
-    allowed:!allow.length||allow.indexOf(x.id)>=0});});
+    allowed:!!x.owner_reseller_id||!allow.length||allow.indexOf(x.id)>=0});});
   return out;}
 function themesCardHtml(s){var th=S.themes;if(!th)return '';
   var h='<div class="card"><h2>'+t('themes')+'</h2><p class="muted">'+t('themeAllowedNote')+'</p>';
@@ -746,6 +746,7 @@ function paySettingsHtml(){var shop=(S.panel&&S.panel.shop)||{};
     h+='</div>'+(g.webhook_url?'<div class="muted">'+t('webhookUrl')+':</div><code>'+esc(g.webhook_url)+'</code>':'')+
     '<button type="submit" class="ghost">'+t('gwSave')+'</button> '+
     (g.configured?'<button type="button" class="ghost" data-act="gateway-test" data-id="'+esc(g.id)+'">'+t(g.id==='rialit'?'gwTestRialit':'gwTest')+'</button>':'')+
+    '<button type="button" class="ghost danger" data-act="gateway-delete" data-id="'+esc(g.id)+'">'+t('gwDelete')+'</button>'+
     '</form>';});
   h+='</div>';
   var joins=shop.join_channels||[];
@@ -1023,6 +1024,7 @@ document.addEventListener('click',function(e){var b=e.target.closest?e.target.cl
   else if(act==='callback-reset'){panelAction('callback_reset',{id:id});}
   else if(act==='join-test'){panelAction('join_test',{}).then(function(r){
     if(r&&r.ok){S.joinTest=(r.data.result&&r.data.result.results)||[];render(true);}});}
+  else if(act==='gateway-delete'){if(confirm(t('gwDeleteQ')))panelAction('gateway_delete',{id:id});}
   else if(act==='gateway-test'){var win=window.open('','_blank');if(win)win.opener=null;
     panelAction('gateway_test',{id:id}).then(function(r){
       var url=r&&r.ok&&r.data.result&&r.data.result.pay_url;
