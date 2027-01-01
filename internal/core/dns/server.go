@@ -51,6 +51,14 @@ const (
 	maxTCPConns   = 512
 	maxDoTConns   = 1024
 	maxHTTPSConns = 512
+
+	// Round 86 per-source ceilings, sized for shared CGNAT:
+	// many households behind one carrier address each hold a
+	// connection or two (DoT) or retry briefly (TCP/53), so
+	// the cap sits far above legitimate shared use while one
+	// hostile source still cannot take the whole global pool.
+	maxTCPConnsPerSource = 128
+	maxDoTConnsPerSource = 256
 )
 
 // streamReadTimeout/streamWriteTimeout bound the FIRST read on a
@@ -366,7 +374,7 @@ func (s *Server) start(strict bool) error {
 	}
 	s.tcpLn = tcpLn
 	s.tcpServer = &dns.Server{
-		Listener:      netutil.LimitListener(tcpLn, maxTCPConns),
+		Listener:      netutil.LimitListenerPerSource(tcpLn, maxTCPConns, maxTCPConnsPerSource),
 		Handler:       s.handler,
 		IdleTimeout:   idle(tcpIdleTimeout),
 		ReadTimeout:   streamReadTimeout,
@@ -504,7 +512,7 @@ func (s *Server) startExtraBindHosts() {
 		}
 		udpSrv := &dns.Server{PacketConn: pc, Handler: s.handler, UDPSize: 1232}
 		tcpSrv := &dns.Server{
-			Listener:      netutil.LimitListener(ln, maxTCPConns),
+			Listener:      netutil.LimitListenerPerSource(ln, maxTCPConns, maxTCPConnsPerSource),
 			Handler:       s.handler,
 			IdleTimeout:   idle(tcpIdleTimeout),
 			ReadTimeout:   streamReadTimeout,
@@ -806,7 +814,7 @@ func (s *Server) startDoT() error {
 	s.dotBindErr = ""
 	s.dotLn = dotLn
 	s.dotServer = &dns.Server{
-		Listener:      netutil.LimitListener(dotLn, maxDoTConns),
+		Listener:      netutil.LimitListenerPerSource(dotLn, maxDoTConns, maxDoTConnsPerSource),
 		Net:           "tcp-tls",
 		TLSConfig:     dotCfg,
 		Handler:       s.handler.ServeWithProto("DoT"),
@@ -860,7 +868,7 @@ func (s *Server) startExtraDoTLocked() bool {
 		}
 		delete(s.dotExtraBindErrs, addr)
 		srv := &dns.Server{
-			Listener:      netutil.LimitListener(ln, maxDoTConns),
+			Listener:      netutil.LimitListenerPerSource(ln, maxDoTConns, maxDoTConnsPerSource),
 			Net:           "tcp-tls",
 			TLSConfig:     dotCfg,
 			Handler:       s.handler.ServeWithProto("DoT"),

@@ -43,7 +43,7 @@ umask 077
 # the resolve+download consistently on mismatch.
 RELEASE_TAG=""
 # Stamped by the release workflow (round 58).
-INSTALLER_VERSION="1.2.36"
+INSTALLER_VERSION="1.2.37"
 RELEASE_URL="https://github.com/RMDxRambod/RMD-Panel/releases/latest/download/rmd-panel-linux-{arch}"
 RELEASE_SHA256_AMD64="d821254b622d7a2894d4cd87f697f0e677164b092de1b5740b07e86148b0eb40"
 RELEASE_SHA256_ARM64="f14f9bb0e29fc892058249f5e8fb02b00cd1a433262240175bd86244f23ff43a"

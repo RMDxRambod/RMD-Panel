@@ -5728,8 +5728,28 @@ def approve_order_ex(app, conn, order_id, decided_by, lang="fa",
         raise ProvisionError("سفارش پیدا نشد.")
     if order["status"] == "approved":
         return order, _redelivery_text(app, conn, order, lang), True
-    if order["status"] != "pending":
+    if order["status"] not in ("pending", "awaiting_payment"):
         raise ProvisionError("این سفارش در انتظار تأیید نیست.")
+    if order["status"] == "awaiting_payment":
+        # Round 86 (defense in depth): a legacy/imported
+        # awaiting_payment order settles exactly like a
+        # pending one. Normalize atomically first so every
+        # conditional UPDATE below keeps its pending claim;
+        # losing this race just means a concurrent settler
+        # normalized it, and the decided_by claim decides.
+        conn.execute(
+            "UPDATE sales_orders SET status='pending' "
+            "WHERE id=? AND status='awaiting_payment'",
+            (order_id,))
+        order = get_order(conn, order_id)
+        if order is None:
+            raise ProvisionError("سفارش پیدا نشد.")
+        if order["status"] == "approved":
+            return order, _redelivery_text(
+                app, conn, order, lang), True
+        if order["status"] != "pending":
+            raise ProvisionError(
+                "این سفارش در انتظار تأیید نیست.")
     claim = conn.execute(
         "UPDATE sales_orders SET decided_by=? WHERE id=? AND "
         "status='pending' AND (decided_by='' OR decided_by IS NULL)",
@@ -5956,7 +5976,7 @@ def reject_order(conn, order_id, decided_by, reason="other",
         "UPDATE sales_orders SET status='rejected',reject_reason=?,"
         "decided_by=?,decided_at=?,updated_at=?,discount_reserved=0,"
         "wallet_reserved=0 "
-        "WHERE id=? AND status='pending'",
+        "WHERE id=? AND status IN ('pending','awaiting_payment')",
         (reason, decided_by, now, now, order_id))
     if cur.rowcount and order is not None:
         if order["discount_code"] and \
@@ -11855,7 +11875,8 @@ class DnsSalesBot:
                          kb([btn(tr(lang, "back"), "ds:adm")]),
                          message_id)
             return
-        if approve and order["status"] != "pending":
+        if approve and order["status"] not in (
+                "pending", "awaiting_payment"):
             # Already decided: never re-deliver from approve;
             # redelivery is its own explicit action.
             self.present(token, chat_id, esc(
@@ -16469,7 +16490,7 @@ def handle_order_action(app, req, conn, owner, base, order_id,
                             "Order not found." if en else
                             "سفارش پیدا نشد.", status=404)
     if action == "approve":
-        if order["status"] != "pending":
+        if order["status"] not in ("pending", "awaiting_payment"):
             return _sales_error(
                 req, owner, base,
                 "Order already decided." if en else
@@ -17299,7 +17320,9 @@ def handle_gateway_callback(app, req, conn, gateway_id, order_id):
         return respond_page(page_fail, 400)
     if not ok:
         return respond_page(page_fail)
-    if order["status"] != "pending":
+    # Round 86: awaiting_payment (legacy/imported) settles
+    # like pending; approve_order normalizes it atomically.
+    if order["status"] not in ("pending", "awaiting_payment"):
         # Paid after the order was rejected/expired: never lose
         # the money silently and never auto-deliver over an
         # admin's rejection. An EXPIRED order (nobody rejected

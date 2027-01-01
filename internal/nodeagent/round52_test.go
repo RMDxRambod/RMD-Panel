@@ -11,7 +11,8 @@ func TestRound52RevalidateSkipsPreRouteBudget(t *testing.T) {
 		tenants: map[string]*tenantRuntime{},
 	})
 	limiter := newGlobalRateLimiter(0, 0)
-	a.preRouteLimiter.Store(limiter)
+	// Round 86: unregistered source -> unknown bucket.
+	a.preRouteUnknownLimiter.Store(limiter)
 	if _, ok := a.Route("203.0.113.7", "example.com", true, 443); ok {
 		t.Fatal("drained budget must refuse new route")
 	}

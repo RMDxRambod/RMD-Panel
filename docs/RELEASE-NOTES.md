@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.37
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.37
+
+- **نود و DNS ساده**: نود دیگر CIDR خیلی پهن ثبت‌شده را قبول نمی‌کند تا با `0.0.0.0/0` به DNS و رلهٔ عمومی تبدیل نشود؛ سقف ترافیک مستأجر برای ترافیک ناشناس هم اعمال می‌شود؛ هر درخواست به آپ‌استریم شناسهٔ تصادفی مستقل می‌گیرد تا پاسخ جعلی کش را مسموم نکند؛ رله از راه زنجیرهٔ CNAME نام blockشده را دیگر قبول نمی‌کند؛ تغییر فقط مستأجر پیش‌فرض هم روی نود اعمال می‌شود؛ سیل درخواست ناشناس دیگر بودجهٔ مشترک‌های ثبت‌شده را خالی نمی‌کند؛ اتصال TCP DNS سقف هر منبع گرفت و dial دوباره روی همان آدرس مرده ورود بازی را بی‌دلیل دو برابر معطل نمی‌کند.
+- **پنل هاست**: سفارش درگاهی `awaiting_payment` داخل مهلت دیگر پول نمی‌گیرد و بی‌تحویل نمی‌ماند؛ توکن اشتراک مستر روی دامنهٔ مشترک نماینده‌ها از API و ثبت IP و تست DNS هم دیگر کار نمی‌کند و برند و دادهٔ مستر لو نمی‌رود؛ صفحهٔ نتیجهٔ پرداخت درگاه دیگر خراب یا بریده برنمی‌گردد؛ برداشتن قفل تم از فرم تخصیص تم واقعاً کار می‌کند و سقف تعداد دستگاه در ویرایش API مثل ساخت حداکثر ۱۶ شد.
+- **پنل سرور، ربات و مینی‌اپ**: سفارش پرداخت‌شده دیگر لینک پرداخت دوم نمی‌سازد و پرداخت دوم تأییدشده روی سفارش تأییدشده خودکار به کیف پول خریدار برمی‌گردد؛ ارسال مجدد رسید دیگر توقف فروش را دور نمی‌زند؛ شارژ همگانی شکست شارژ هر کاربر را صادقانه نشان می‌دهد و اجرای دوباره فقط همان‌ها را تلاش می‌کند؛ تمدید خودکار بعد از ری‌استارت وسط کار آن چرخه را از دست نمی‌دهد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید. خانهٔ دوم DNS همیشه خالی می‌ماند.
+
+v1.2.37: on the node, an over-wide registered CIDR such as 0.0.0.0/0 can no longer turn the node into a public DNS resolver and relay, tenant traffic caps now also bind anonymous allow-all traffic, every upstream attempt carries an independent random query ID so a forged reply cannot poison the tenant cache, the relay no longer admits a blocked name through a CNAME chain, a default-tenant-only change is applied instead of being treated as a duplicate snapshot, unknown-source floods no longer drain the registered subscribers' rate budget, TCP DNS gained a per-source connection cap, and a dead destination is no longer dialed twice on the same addresses, halving the stall on game entry. On the host panel, an in-lifetime awaiting_payment gateway order can no longer take money and never deliver, a master subscription token no longer works through the API, IP registration or DNS test on the shared reseller domain, the gateway result page is no longer broken or truncated, unlocking a reseller theme from the assignment form really works, and the API device cap on edit matches create at 16. On the server panel, a paid order no longer mints a second payment link and a second verified payment on an approved order is refunded to the buyer's wallet automatically, receipt resend can no longer bypass a sales pause, bulk charging reports per-user failures honestly and a retry only redoes those users, and auto-renew survives a crash between claim and order creation. The node install command is unchanged and the second DNS box always stays empty.
+
 # RMD PANEL v1.2.36
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

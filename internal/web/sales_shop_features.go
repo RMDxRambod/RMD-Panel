@@ -105,6 +105,34 @@ func (rt *salesBotRuntime) salesPaused(panel bool) bool {
 	return rt.shop().PauseDNS
 }
 
+// resendReceiptPaused reports whether re-registering a rejected
+// order's receipt is blocked by a sales pause (round 86):
+// resubmitting re-enters pending exactly like a fresh checkout,
+// so it must not bypass the pause that checkout enforces. The
+// pause follows the order kind (panel/panel_trial -> PausePanel,
+// everything else -> PauseDNS), wallet charges (topup /
+// panel_wallet) stay exempt as before, admins are exempt, and
+// the round-82 exemption is preserved: an existing panel owner's
+// panel renewal (kind "panel" on their own panel) still goes
+// through during a panel pause, matching order creation.
+func (rt *salesBotRuntime) resendReceiptPaused(order *salesBotOrder) bool {
+	if order == nil || rt.isAdmin(order.TelegramUserID) {
+		return false
+	}
+	switch order.Kind {
+	case "topup", "panel_wallet":
+		return false
+	case "panel", "panel_trial":
+		if !rt.salesPaused(true) {
+			return false
+		}
+		return !(order.Kind == "panel" &&
+			rt.ws.resellerByTelegramID(order.TelegramUserID) != nil)
+	default:
+		return rt.salesPaused(false)
+	}
+}
+
 func (rt *salesBotRuntime) showPaused(chatID int64, lang string) {
 	rt.presentHTML(chatID, sbEsc(rt.catalogText("pause_message", lang)),
 		inlineKeyboard(sbMainRow(lang)))

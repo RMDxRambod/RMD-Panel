@@ -662,6 +662,11 @@ type salesBotSubscription struct {
 	AutoRenew            bool  `json:"auto_renew,omitempty"`
 	AutoRenewMaxAmount   int64 `json:"auto_renew_max_amount,omitempty"`
 	AutoRenewClaimExpiry int64 `json:"auto_renew_claim_expiry,omitempty"`
+	// AutoRenewClaimAt stamps when the claim was taken (round 86)
+	// so a claim orphaned by a crash between saving the claim and
+	// creating the order can age out instead of burning the whole
+	// cycle. Zero on pre-round-86 claims (legacy: no timestamp).
+	AutoRenewClaimAt int64 `json:"auto_renew_claim_at,omitempty"`
 }
 
 type salesBotRequest struct {
@@ -2856,6 +2861,16 @@ func (rt *salesBotRuntime) finishResendReceipt(chatID int64, lang string, u *sal
 		rt.presentHTML(chatID, sbTr(lang, "resend_unavailable"), inlineKeyboard(
 			[]map[string]any{kbButton(sbTr(lang, "menu_orders"), "menu:orders")},
 			sbMainRow(lang)))
+		return
+	}
+	// Round 86: resubmitting re-enters pending like a fresh
+	// checkout, so the sales pause for this order kind applies
+	// here too (mini-app parity; exemptions in
+	// resendReceiptPaused). The order stays rejected and
+	// resendable once sales resume.
+	if rt.resendReceiptPaused(order) {
+		u.clearSession()
+		rt.showPaused(chatID, lang)
 		return
 	}
 	// Resubmitting re-enters pending: the pending limit, the

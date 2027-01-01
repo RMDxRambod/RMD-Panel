@@ -1373,7 +1373,7 @@ func (rt *salesBotRuntime) miniAppState(u *salesBotUser) map[string]any {
 			"status": o.Status, "price": o.Price, "created_at": o.CreatedAt,
 			"pay_method": o.PayMethod, "wallet_used": o.WalletUsed,
 			"external_due": orderExternalDue(o),
-			"can_continue_pay": (o.Status == "pending" || o.Status == "awaiting_payment") && (o.PayMethod == "online" || o.PayMethod == "wallet_online") &&
+			"can_continue_pay": !o.Paid && (o.Status == "pending" || o.Status == "awaiting_payment") && (o.PayMethod == "online" || o.PayMethod == "wallet_online") &&
 				(o.CreatedAt == 0 || rt.now < o.CreatedAt+maxOrderPaymentLifetimeSeconds),
 			"can_resend": o.Status == "rejected" && o.Kind != "topup" && o.Kind != "panel_wallet" && (o.PayMethod == "card" || o.PayMethod == "wallet_card") && o.ReceiptResubmits < sbMaxReceiptResubmits && !o.ExternalRefunded,
 			"online_id":  o.GatewayID,

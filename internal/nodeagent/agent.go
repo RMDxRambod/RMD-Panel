@@ -69,8 +69,11 @@ type Agent struct {
 	// Pre-route / refused-response global ceilings (round 12),
 	// lazily built by allowPreRoute/allowRefused.
 	preRouteLimiter atomic.Pointer[globalRateLimiter]
-	refusedLimiter  atomic.Pointer[globalRateLimiter]
-	droppedPreRoute atomic.Uint64
+	// preRouteUnknownLimiter is the smaller unknown-source
+	// bucket (round 86, see allowPreRouteFor).
+	preRouteUnknownLimiter atomic.Pointer[globalRateLimiter]
+	refusedLimiter         atomic.Pointer[globalRateLimiter]
+	droppedPreRoute        atomic.Uint64
 
 	// portalLimiter is the failure-based rate limit on the node's
 	// subscription portal, shared by every listener/handler instance.
@@ -1096,11 +1099,17 @@ func (a *Agent) applyRemoteConfigStagedFor(conn *panelConnection, rc *RemoteConf
 			hashTenants[i].Clients = clients
 		}
 	}
+	// Round 86: default_tenant_id is routing content — a
+	// snapshot that only moved the default tenant (same
+	// version, same tenants) hashed identical and was
+	// ignored as a re-send, so unknown sources kept routing
+	// to the old default forever.
 	if raw, err := json.Marshal(struct {
-		Enabled   bool
-		ExpiresAt int64
-		Tenants   []RemoteTenant
-	}{norm.enabled, norm.expiresAt, hashTenants}); err == nil {
+		Enabled         bool
+		ExpiresAt       int64
+		DefaultTenantID string
+		Tenants         []RemoteTenant
+	}{norm.enabled, norm.expiresAt, norm.defaultTenantID, hashTenants}); err == nil {
 		sum := sha256.Sum256(raw)
 		contentHash = hex.EncodeToString(sum[:])
 	}

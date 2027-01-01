@@ -11331,6 +11331,13 @@ def respond(req, status, body, content_type="text/html; charset=utf-8",
     # stacking a second header: browsers enforce the
     # intersection of both, which silently re-blocked what the
     # caller's policy deliberately allowed.
+    # Round 86: callers may hand over a str body (the gateway
+    # callback page did); WSGI needs bytes and Content-Length
+    # must be the byte length, not the character count.
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    elif isinstance(body, bytearray):
+        body = bytes(body)
     caller_csp = bool(extra_headers) and any(
         name.lower() == "content-security-policy"
         for name, _ in extra_headers)
@@ -23557,7 +23564,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.36"
+PANEL_VERSION = "1.2.37"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -40318,9 +40325,15 @@ def _gallery_html(lang, base, csrf, active_id, resellers=None,
                "Full preview" if en else "پیش‌نمایش کامل"))
     assign = ""
     if resellers is not None:
+        def _locked(r):
+            try:
+                return 1 if r["sub_locked"] else 0
+            except (KeyError, IndexError, TypeError):
+                return 0
         options = "".join(
-            '<option value="%s">%s (%s)</option>'
-            % (esc(r["id"]), esc(r["brand_name"] or r["username"]),
+            '<option value="%s" data-locked="%d">%s (%s)</option>'
+            % (esc(r["id"]), _locked(r),
+               esc(r["brand_name"] or r["username"]),
                esc(r["username"])) for r in resellers)
         theme_options = "".join(
             '<option value="builtin:%s">%s</option>'
@@ -40339,16 +40352,26 @@ def _gallery_html(lang, base, csrf, active_id, resellers=None,
             '<div class="card"><h2>%s</h2>'
             '<form method="post" action="/admin/themes/assign">%s'
             '<input type="hidden" name="allowed_present" value="1">'
-            '<label>%s</label><select name="reseller_id">%s</select>'
+            '<input type="hidden" name="lock_present" value="1">'
+            '<label>%s</label><select name="reseller_id" '
+            'id="theme-assign-reseller">%s</select>'
             '<label>%s</label><select name="theme_id">'
             '<option value="">%s</option>%s</select>'
             '<label>%s</label><select name="allowed_theme_ids" '
             'multiple size="6">%s</select>'
             '<p class="muted small">%s</p>'
             '<label class="check"><input type="checkbox" '
-            'name="lock" value="1"><span>%s</span></label>'
+            'name="lock" value="1" id="theme-assign-lock"%s>'
+            '<span>%s</span></label>'
             '<div class="form-foot"><button class="btn" '
-            'type="submit">%s</button></div></form></div>'
+            'type="submit">%s</button></div></form>'
+            '<script>(function(){var s=document.getElementById('
+            '"theme-assign-reseller"),c=document.getElementById('
+            '"theme-assign-lock");if(!s||!c)return;'
+            'function sync(){var o=s.options[s.selectedIndex];'
+            'c.checked=!!(o&&o.dataset.locked==="1");}'
+            's.addEventListener("change",sync);sync();})();'
+            '</script></div>'
             % ("Assign theme to a reseller" if en else
                "اختصاص تم به نماینده", csrf_field(csrf),
                "Reseller" if en else "نماینده", options,
@@ -40365,6 +40388,8 @@ def _gallery_html(lang, base, csrf, active_id, resellers=None,
                "تم اختصاصی همان است که در صفحهٔ اشتراک کاربران "
                "این نماینده دیده می‌شود؛ فهرست مجاز مشخص می‌کند "
                "نماینده خودش چه تم‌هایی را می‌تواند فعال کند.",
+               " checked" if resellers and _locked(resellers[0])
+               else "",
                "Lock so the reseller cannot change it" if en else
                "قفل شود تا نماینده نتواند عوض کند",
                "Assign" if en else "اختصاص"))
@@ -42054,6 +42079,24 @@ def _sub_error_response(req, status):
         "status": "not_found" if status == 404 else "rate_limited"})
 
 
+def _sub_token_blocked_on_host(app, req, conn, user, reseller,
+                               host_reseller):
+    """Round 86: one guard for every subscription-token entry
+    point (page, register-ip, dns-test, API). A dedicated
+    reseller domain only ever serves its own reseller's users;
+    the shared reseller domain serves reseller customers only
+    -- a master customer's token (no reseller) there gets the
+    same neutral 404 everywhere, never the master brand, a
+    registered IP, or a DNS-test result."""
+    if host_reseller is not None:
+        return reseller is None or \
+            reseller["id"] != host_reseller["id"]
+    shared = getattr(req, "reseller_domain", "") or \
+        reseller_domain(app, conn)
+    return bool(shared and getattr(req, "host", "") == shared
+                and reseller is None)
+
+
 def handle_subscription(app, req, conn, token, host_reseller=None):
     if not sub_portal_settings(conn)["enabled"]:
         return _sub_error_response(req, 404)
@@ -42070,19 +42113,8 @@ def handle_subscription(app, req, conn, token, host_reseller=None):
         return _sub_error_response(req, 404)
     reseller = get_reseller(conn, user["reseller_id"]) \
         if user["reseller_id"] else None
-    if host_reseller is not None and (
-            reseller is None or reseller["id"] != host_reseller["id"]):
-        # A custom domain only ever serves its own reseller's users.
-        return _sub_error_response(req, 404)
-    # Round 80: the shared reseller domain serves reseller
-    # customers only. A master customer's token there must
-    # not render the master brand -- same neutral 404 as a
-    # dedicated reseller domain gives a foreign token.
-    _shared = getattr(req, "reseller_domain", "") or \
-        reseller_domain(app, conn)
-    if host_reseller is None and _shared and \
-            getattr(req, "host", "") == _shared and \
-            reseller is None:
+    if _sub_token_blocked_on_host(
+            app, req, conn, user, reseller, host_reseller):
         return _sub_error_response(req, 404)
     return subscription_page(req, conn, user, reseller,
                              now=app.now(), sub_token=token)
@@ -42215,8 +42247,8 @@ def handle_register_ip(app, req, conn, token, host_reseller=None):
         return _sub_error_response(req, 404)
     reseller = get_reseller(conn, user["reseller_id"]) \
         if user["reseller_id"] else None
-    if host_reseller is not None and (
-            reseller is None or reseller["id"] != host_reseller["id"]):
+    if _sub_token_blocked_on_host(
+            app, req, conn, user, reseller, host_reseller):
         return _sub_error_response(req, 404)
     password = req.form.get("reg_password") or ""
     expected = user["reg_password_hash"] or ""
@@ -49121,9 +49153,8 @@ def handle_dns_test(app, req, conn, token, host_reseller=None):
         return _sub_error_response(req, 404)
     reseller = get_reseller(conn, user["reseller_id"]) \
         if user["reseller_id"] else None
-    if host_reseller is not None and (
-            reseller is None
-            or reseller["id"] != host_reseller["id"]):
+    if _sub_token_blocked_on_host(
+            app, req, conn, user, reseller, host_reseller):
         return _sub_error_response(req, 404)
     # Round 49: rate-limit bookkeeping must never 503 the
     # test itself (busy-snapshot between the count SELECT
@@ -49162,8 +49193,8 @@ def handle_api_sub(app, req, conn, token, host_reseller=None):
         return json_respond(req, 404, {"status": "not_found"})
     reseller = get_reseller(conn, user["reseller_id"]) \
         if user["reseller_id"] else None
-    if host_reseller is not None and (
-            reseller is None or reseller["id"] != host_reseller["id"]):
+    if _sub_token_blocked_on_host(
+            app, req, conn, user, reseller, host_reseller):
         return json_respond(req, 404, {"status": "not_found"})
     now = app.now()
     status = user_status_key(user, now)
@@ -53071,7 +53102,8 @@ def _handle_rest_api_legacy(app, req, conn, version, rest,
         if _limit is None:
             _limit = data.get("max_clients")
         if _limit is not None:
-            _limit = _rest_bounded_int(_limit, 0, 1000000)
+            # Round 86: same 0..16 cap as client creation.
+            _limit = _rest_bounded_int(_limit, 0, 16)
             if _limit is None:
                 return _rest_error(req, 400, "bad_request",
                                    "max_clients out of range")
@@ -54238,8 +54270,7 @@ def _dispatch_inner(app, req):
                         "allowed_theme_ids=?,sub_locked=?,"
                         "updated_at=? WHERE id=?",
                         (theme_id, json.dumps(allowed_ids),
-                         1 if req.form.get("lock") else
-                         target["sub_locked"], app.now(),
+                         _lock_value, app.now(),
                          target["id"]))
                 else:
                     conn.execute(

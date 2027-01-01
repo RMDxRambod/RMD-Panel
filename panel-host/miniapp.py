@@ -2402,6 +2402,27 @@ class MiniApp:
                             raise MiniAppError(
                                 "وضعیت سفارش عوض شده است؛ "
                                 "صفحه را تازه کنید.")
+                        if fresh["status"] == "awaiting_payment":
+                            # Round 86: a legacy awaiting_payment
+                            # order paid through this link must
+                            # be deliverable -- normalize it to
+                            # pending atomically (the callback /
+                            # approve / reject paths only settle
+                            # pending orders).
+                            conn.execute(
+                                "UPDATE sales_orders SET "
+                                "status='pending',updated_at=? "
+                                "WHERE id=? AND "
+                                "status='awaiting_payment'",
+                                (self.app.now(), order["id"]))
+                            fresh = dns_sales.get_order(
+                                conn, order["id"])
+                            if fresh is None or \
+                                    fresh["status"] != "pending":
+                                conn.rollback()
+                                raise MiniAppError(
+                                    "وضعیت سفارش عوض شده است؛ "
+                                    "صفحه را تازه کنید.")
                         try:
                             cached = json.loads(
                                 row["response_json"] or "{}")
@@ -2410,7 +2431,7 @@ class MiniApp:
                         if not isinstance(cached, dict):
                             cached = {}
                         cached.update({
-                            "status": "pending",
+                            "status": fresh["status"],
                             "order_code": dns_sales.order_code(
                                 order["id"]),
                             "payment_url": url,
@@ -2494,8 +2515,15 @@ class MiniApp:
                     "ساخت لینک پرداخت ناموفق بود؛ سفارش شما "
                     "سر جایش است، کمی بعد دوباره «ادامه پرداخت» "
                     "را بزنید.")
+            # Round 86: normalize a legacy awaiting_payment
+            # order to pending in the same atomic UPDATE that
+            # stores the fresh gateway ref, so a successful
+            # callback can actually deliver it (it only
+            # settles pending orders). The response status
+            # below is then the real stored status.
             cur = conn.execute(
-                "UPDATE sales_orders SET gateway_ref=?,"
+                "UPDATE sales_orders SET status='pending',"
+                "gateway_ref=?,"
                 "gateway_rate=?,updated_at=? WHERE id=? "
                 "AND status IN ('pending','awaiting_payment')",
                 (ref, gateway_rate, self.app.now(), order["id"]))

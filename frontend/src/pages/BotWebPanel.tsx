@@ -156,13 +156,15 @@ export default function BotWebPanel() {
         const charged = Number(r.result?.charged ?? 0)
         const extended = Number(r.result?.extended ?? 0)
         const failed = Number(r.result?.failed ?? 0)
+        const failedUsers = Number(r.result?.failed_users_count ?? r.result?.failed_users?.length ?? 0)
+        const failedSubs = Number(r.result?.failed_subs_count ?? Math.max(0, failed - failedUsers))
         if (failed > 0) {
-          // Round 80: failed renewals are not done — warn with
-          // the real counts; retrying the same action resumes
-          // and retries only the failed subscriptions.
+          // Round 80/86: failed renewals and failed charges are
+          // not done — warn with the real counts; retrying the
+          // same action resumes and retries only the failed ones.
           void message.warning(
-            L(`Bulk partly failed — charged ${charged} users, extended ${extended} subscriptions, but ${failed} renewals failed and were not extended. Run it again to retry only the failed ones.`,
-              `عملیات همگانی کامل نشد — ${fmt(true, charged)} کاربر شارژ و ${fmt(true, extended)} اشتراک تمدید شد، ولی تمدید ${fmt(true, failed)} اشتراک ناموفق بود و انجام نشد. دوباره اجرا کنید تا فقط ناموفق‌ها تلاش شوند.`),
+            L(`Bulk partly failed — charged ${charged} users, extended ${extended} subscriptions, but ${failedUsers} charges and ${failedSubs} renewals failed and were not applied. Run it again to retry only the failed ones.`,
+              `عملیات همگانی کامل نشد — ${fmt(true, charged)} کاربر شارژ و ${fmt(true, extended)} اشتراک تمدید شد، ولی شارژ ${fmt(true, failedUsers)} کاربر و تمدید ${fmt(true, failedSubs)} اشتراک ناموفق بود و انجام نشد. دوباره اجرا کنید تا فقط ناموفق‌ها تلاش شوند.`),
           )
         } else {
           void message.success(
@@ -890,10 +892,10 @@ function Users({ ctx }: { ctx: Ctx }) {
               ctx.doAct(
                 'bulk_users',
                 { ...bulk, confirm: true, idempotency_key: bulkIdempotencyKey() },
-                // Round 80: keep the key while renewals failed,
-                // so running again resumes the same batch and
-                // retries only the failed subs instead of
-                // charging/extending everyone a second time.
+                // Round 80/86: keep the key while renewals or
+                // charges failed, so running again resumes the
+                // same batch and retries only the failed ones
+                // instead of charging/extending everyone again.
                 (r) => { if (Number(r.result?.failed ?? 0) === 0) bulkKey.current = null },
               )
             }}

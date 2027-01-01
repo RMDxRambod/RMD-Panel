@@ -3,6 +3,8 @@ package upstream
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -358,7 +360,9 @@ func (p *UpstreamPool) BenchmarkAll() {
 			}
 			defer release()
 			start := time.Now()
-			resp, _, err := p.udpClient.Exchange(m, addr)
+			// Round 86: never share one message (one transaction
+			// ID) across concurrent attempts.
+			resp, _, err := p.udpClient.Exchange(attemptQuery(m), addr)
 			dur := time.Since(start)
 			p.recordStat(addr, dur, err == nil && usableRcode(resp) && answersTheQuestion(m, resp))
 		}(s)
@@ -811,12 +815,38 @@ func (p *UpstreamPool) acquireAttempt(ctx context.Context) (func(), error) {
 	}
 }
 
+// attemptQuery copies req with a fresh random transaction ID
+// (round 86). The client's own ID used to ride upstream
+// verbatim on every racing/sequential/TCP-retry attempt: an
+// off-path attacker who could see or guess one client's ID
+// (it is chosen by the stub, often sequentially) knew the
+// exact ID every upstream answer had to carry, halving the
+// spoofing search space for cache poisoning. Each attempt
+// now carries an independent random ID; queryOne restores
+// the caller's ID on the answer before handing it back, so
+// racing, TCP retry and the SRV/CNAME lookups built on
+// exchange() all inherit it.
+func attemptQuery(req *dns.Msg) *dns.Msg {
+	q := req.Copy()
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		q.Id = binary.BigEndian.Uint16(b[:])
+	} else {
+		q.Id = dns.Id()
+	}
+	if q.Id == req.Id {
+		q.Id++
+	}
+	return q
+}
+
 func (p *UpstreamPool) queryOne(ctx context.Context, req *dns.Msg, addr string) (*dns.Msg, time.Duration, error) {
 	release, err := p.acquireAttempt(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
-	resp, rtt, err := p.udpClient.ExchangeContext(ctx, req, addr)
+	attempt := attemptQuery(req)
+	resp, rtt, err := p.udpClient.ExchangeContext(ctx, attempt, addr)
 	release()
 	// Round 79: a UDP *error* (ICMP refused, malformed reply,
 	// UDP/53 filtered on the path to this upstream) retries
@@ -831,12 +861,18 @@ func (p *UpstreamPool) queryOne(ctx context.Context, req *dns.Msg, addr string) 
 		(err == nil && resp != nil && resp.Truncated) {
 		// The TCP retry is a second socket: its own slot.
 		if releaseTCP, aerr := p.acquireAttempt(ctx); aerr == nil {
-			tcpResp, tcpRTT, tcpErr := p.tcpClient.ExchangeContext(ctx, req, addr)
+			tcpResp, tcpRTT, tcpErr := p.tcpClient.ExchangeContext(ctx, attemptQuery(req), addr)
 			releaseTCP()
 			if tcpErr == nil && tcpResp != nil {
 				resp, rtt, err = tcpResp, tcpRTT, nil
 			}
 		}
+	}
+	if err == nil && resp != nil {
+		// Restore the caller's transaction ID: the answer
+		// carries this attempt's random upstream ID, which
+		// must never reach the client (or the cache).
+		resp.Id = req.Id
 	}
 	if err == nil && !answersTheQuestion(req, resp) {
 		// Returned as an error rather than as a fallback so that neither exchange path

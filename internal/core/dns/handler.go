@@ -1326,13 +1326,18 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 	// while a refusal clears itself the moment the limit is raised or the counter
 	// is reset. An unidentified "Public" source has no allowance to exceed, so
 	// this only ever applies to a client the access provider recognised.
+	// Round 86: an anonymous allow_all source (activeClient nil)
+	// still answers to the TENANT traffic cap — tenantAccess
+	// QuotaExceeded(nil) is capExceeded, while the internal
+	// panel's ClientService returns false for nil, so the
+	// single-tenant shape is untouched. Degrade stays
+	// direct-only below.
 	// Round 64: quota is enforced after the matcher, below.
 	// Refusing here killed the WHOLE device DNS (Secondary is
 	// empty by design) including direct names that cost the
 	// node nothing; an exhausted allowance must degrade to
 	// direct-only, not blackhole the console.
-	quotaExceeded := activeClient != nil && h.quota != nil &&
-		h.quota.QuotaExceeded(activeClient)
+	quotaExceeded := h.quota != nil && h.quota.QuotaExceeded(activeClient)
 
 	q := r.Question[0]
 	qName := strings.ToLower(q.Name)

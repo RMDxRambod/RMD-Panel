@@ -187,7 +187,13 @@ type salesBulkRun struct {
 	// retries exactly them, and the run stays unfinished while
 	// any remain.
 	FailedSubs []string `json:"failed_subs,omitempty"`
-	Finished   bool     `json:"finished,omitempty"`
+	// FailedUsers are bulk charges that did not land (round 86),
+	// the charge-side twin of FailedSubs: kept apart from
+	// DoneUsers so a resume retries exactly them and the run
+	// stays unfinished while any remain. An expected panel-mode
+	// skip (no panel wallet) is done, never failed.
+	FailedUsers []int64 `json:"failed_users,omitempty"`
+	Finished    bool    `json:"finished,omitempty"`
 }
 
 // intPtr84 boxes an int for pointer shop fields.
@@ -1444,6 +1450,112 @@ func (rt *salesBotRuntime) settleLateExpiredPayment(order *salesBotOrder, txID s
 	return nil
 }
 
+// dupRefundOutcome is the result of refundDuplicateApprovedPayment.
+type dupRefundOutcome int
+
+const (
+	// dupRefundNone: not a proven second payment (same/empty tx,
+	// no recorded tx to differ from, or nothing external to return).
+	dupRefundNone dupRefundOutcome = iota
+	// dupRefundRefunded: the extra external share just landed in
+	// the buyer's wallet.
+	dupRefundRefunded
+	// dupRefundAlready: this tx's extra share was already returned
+	// (repeat callback) — a no-op success, never a second credit.
+	dupRefundAlready
+	// dupRefundPending: verified extra money could not be returned
+	// automatically; MoneyPending + admin alert, buyer told the
+	// payment is under review.
+	dupRefundPending
+)
+
+// refundDuplicateApprovedPayment handles a verified gateway payment
+// whose tx differs from the tx that settled an already-approved
+// order (round 86): the buyer paid a second live link for the same
+// order, so the extra external share returns to their wallet —
+// the same tombstone-ledger mechanism as the late-payment refund
+// (settleLateExpiredPayment / refundToMasterWallet), keyed by the
+// duplicate tx so a repeat callback with the same tx credits
+// nothing twice. The recorded GatewayTxID is never overwritten:
+// it names the payment that provisioned the order. A callback
+// with the original tx (or no tx, or an order with no recorded tx
+// to prove a second payment against) is dupRefundNone and stays
+// the old already-confirmed no-op. Caller holds salesBotMu and
+// has already verified the payment server-to-server.
+func (rt *salesBotRuntime) refundDuplicateApprovedPayment(order *salesBotOrder, txID string) dupRefundOutcome {
+	if order == nil || order.Status != "approved" || txID == "" ||
+		order.GatewayTxID == "" ||
+		gatewayTxSame(order.GatewayID, order.GatewayTxID, txID) {
+		return dupRefundNone
+	}
+	external := orderExternalDue(order)
+	if external <= 0 {
+		return dupRefundNone
+	}
+	tombstone := order.ID + ":dup-refund:" + txID
+	for _, txn := range rt.state.WalletTxns {
+		if txn.TelegramUser == order.TelegramUserID && txn.Kind == "refund" &&
+			txn.OrderID == tombstone {
+			return dupRefundAlready
+		}
+	}
+	pending := func(reason string) dupRefundOutcome {
+		// Alert admins once, on the transition into review;
+		// repeat callbacks must not spam them.
+		alert := !order.MoneyPending
+		order.MoneyPending = true
+		order.UpdatedAt = rt.now
+		_ = rt.saveState()
+		rt.noteError("duplicate payment on order %s held for review: %s",
+			sbOrderCode(order.ID), reason)
+		if alert {
+			text := "⚠️ <b>پرداخت دوم روی سفارش تأییدشده</b>\n\n" +
+				"کد سفارش: <code>" + sbOrderCode(order.ID) + "</code>\n" +
+				"💰 مبلغ اضافه: <b>" + sbFormatPrice(external, "fa") + "</b>\n" +
+				"برگشت خودکار به کیف پول خریدار انجام نشد؛ سفارش برای بررسی دستی علامت خورد."
+			for _, target := range rt.alertTargets() {
+				_ = rt.sendHTML(target, text, nil)
+			}
+		}
+		return dupRefundPending
+	}
+	// The same tx already settled a different order on this
+	// gateway: it cannot also be this order's extra payment, so
+	// never auto-refund it here.
+	for _, other := range rt.state.Orders {
+		if other == nil || other.ID == order.ID || other.GatewayTxID == "" {
+			continue
+		}
+		if other.GatewayID != "" && order.GatewayID != "" &&
+			other.GatewayID != order.GatewayID {
+			continue
+		}
+		if gatewayTxSame(order.GatewayID, other.GatewayTxID, txID) {
+			return pending("tx already settled another order")
+		}
+	}
+	if _, ok := rt.walletMove(order.TelegramUserID, external, "refund", tombstone); !ok {
+		return pending("wallet refund could not be applied")
+	}
+	order.MoneyPending = false
+	order.UpdatedAt = rt.now
+	if err := rt.saveState(); err != nil {
+		// The credit + tombstone stay in memory (a repeat callback
+		// sees the tombstone and credits nothing twice, and the
+		// next save persists both); tell the buyer it is under
+		// review instead of claiming a saved refund.
+		rt.noteError("duplicate payment refund save failed for order %s: %v",
+			sbOrderCode(order.ID), err)
+		return dupRefundPending
+	}
+	lang := rt.langOf(order.TelegramUserID)
+	_ = rt.sendHTML(order.TelegramUserID, shopText(lang,
+		"✅ پرداخت دوم سفارش "+sbOrderCode(order.ID)+" تأیید شد؛ چون این سفارش قبلاً پرداخت شده بود، مبلغ اضافه به کیف پول شما برگشت.",
+		"✅ A second payment for order "+sbOrderCode(order.ID)+" was confirmed; since the order was already paid, the extra amount was returned to your wallet."),
+		inlineKeyboard(sbMainRow(lang)))
+	return dupRefundRefunded
+}
+
 // --- checkout core (bot + mini app share this) ---------------------------------------
 
 // checkoutError carries a stable code; callers localise it.
@@ -1465,6 +1577,9 @@ func checkoutErrText(lang, code string) string {
 		return shopText(lang, "⚠️ ثبت پرداخت کامل نشد و لینک پرداختی صادر نشد؛ مبلغی از شما گرفته نشده است. چند لحظه صبر کنید و دوباره تلاش کنید.", "⚠️ The payment could not be registered and no pay link was issued; no money was taken. Wait a moment and try again.")
 	case code == "online_unavailable":
 		return shopText(lang, "پرداخت آنلاین در حال حاضر فعال نیست.", "Online payment is not available right now.")
+	case code == "already_paid":
+		// Round 86: continue-payment on an already-paid order.
+		return shopText(lang, "✅ پرداخت این سفارش قبلاً انجام شده است؛ نیازی به پرداخت دوباره نیست.", "✅ This order is already paid; no second payment is needed.")
 	case code == "https_required":
 		if lang == "fa" {
 			return shopNoDomainFA
@@ -2070,10 +2185,18 @@ func (rt *salesBotRuntime) gatewayTxConflict(order *salesBotOrder, txID string) 
 }
 
 // completeOnlineOrder settles a verified online payment exactly
-// once; a repeat callback on an approved order is a no-op success.
+// once; a repeat callback on an approved order is a no-op success,
+// and a verified second payment (different tx) on an approved
+// order refunds its external share to the buyer's wallet (round 86).
 func (rt *salesBotRuntime) completeOnlineOrder(order *salesBotOrder, txID string) error {
 	if order.Status == "approved" && (txID == "" || order.GatewayTxID == "" ||
 		gatewayTxSame(order.GatewayID, order.GatewayTxID, txID)) {
+		return nil
+	}
+	if order.Status == "approved" {
+		if rt.refundDuplicateApprovedPayment(order, txID) == dupRefundPending {
+			return fmt.Errorf("duplicate payment refund pending admin review")
+		}
 		return nil
 	}
 	if err := rt.gatewayTxConflict(order, txID); err != nil {

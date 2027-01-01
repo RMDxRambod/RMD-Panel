@@ -1349,8 +1349,12 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		}
 		if seen && run.Finished {
 			return map[string]any{"charged": run.Charged, "extended": run.Extended,
-				"failed": len(run.FailedSubs), "failed_subs": run.FailedSubs,
-				"replayed": true}, nil
+				"failed":             len(run.FailedSubs) + len(run.FailedUsers),
+				"failed_subs":        run.FailedSubs,
+				"failed_subs_count":  len(run.FailedSubs),
+				"failed_users":       run.FailedUsers,
+				"failed_users_count": len(run.FailedUsers),
+				"replayed":           true}, nil
 		}
 		if !seen {
 			run = salesBulkRun{CreatedAt: rt.now, Fingerprint: fingerprint}
@@ -1378,6 +1382,26 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 		failedSubs := map[string]bool{}
 		for _, id := range run.FailedSubs {
 			failedSubs[id] = true
+		}
+		failedUsers := map[int64]bool{}
+		for _, id := range run.FailedUsers {
+			failedUsers[id] = true
+		}
+		// clearFailedUser drops a user from FailedUsers once
+		// their charge lands (or becomes an expected skip) on a
+		// resume, mirroring the FailedSubs recovery below.
+		clearFailedUser := func(id int64) {
+			if !failedUsers[id] {
+				return
+			}
+			delete(failedUsers, id)
+			kept := run.FailedUsers[:0]
+			for _, fid := range run.FailedUsers {
+				if fid != id {
+					kept = append(kept, fid)
+				}
+			}
+			run.FailedUsers = kept
 		}
 		persistRun := func() error {
 			shop.BulkRuns[in.IdempotencyKey] = run
@@ -1445,16 +1469,44 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 				}
 				orderID := "bulk:" + in.IdempotencyKey + ":" + strconv.FormatInt(u.ID, 10)
 				chargedUser := false
+				// Round 86: a charge that does not land is a
+				// failure (FailedUsers, retried on resume), never
+				// silently DoneUsers. panelSkip is the one
+				// expected non-charge in panel mode: the user has
+				// no panel wallet to charge (no panel at all, or a
+				// manual panel), so they are done, not failed.
+				chargeFailed := false
+				panelSkip := false
 				if in.Mode == "panel" || in.Mode == "smart" {
 					if resellerID, ok := panelByTelegram[strconv.FormatInt(u.ID, 10)]; ok {
-						_, _, event, err := ws.creditResellerWalletPending(resellerID, in.Amount,
+						wallet, credited, event, err := ws.creditResellerWalletPending(resellerID, in.Amount,
 							"admin_adjust", orderID, time.Now().Unix(), "شارژ همگانی")
-						chargedUser = err == nil
+						// credited with an error means the credit
+						// committed and only the re-read failed:
+						// charged, and smart must not fall back to
+						// a second bot-wallet charge.
+						chargedUser = err == nil || credited
 						if event != nil {
 							panelEvents = append(panelEvents, *event)
 						}
+						if !chargedUser {
+							switch {
+							case wallet != nil && wallet.BillingMode == database.BillingManual:
+								// Manual panel = no panel wallet:
+								// expected skip in panel mode,
+								// bot-wallet fallback in smart.
+								panelSkip = in.Mode == "panel"
+							case in.Mode == "panel":
+								chargeFailed = true
+							}
+							// Smart mode falls back to the bot
+							// wallet below for any panel failure.
+						}
+					} else if in.Mode == "panel" {
+						panelSkip = true
 					}
-					if !chargedUser && in.Mode == "panel" {
+					if panelSkip {
+						clearFailedUser(u.ID)
 						run.DoneUsers = append(run.DoneUsers, u.ID)
 						doneUsers[u.ID] = true
 						if err := maybePersist(); err != nil {
@@ -1463,16 +1515,22 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 						continue
 					}
 				}
-				if !chargedUser {
+				if !chargedUser && !chargeFailed {
 					if _, ok := rt.walletMove(u.ID, in.Amount, "admin_adjust", orderID); ok {
 						chargedUser = true
+					} else {
+						chargeFailed = true
 					}
 				}
 				if chargedUser {
 					run.Charged++
+					clearFailedUser(u.ID)
+					run.DoneUsers = append(run.DoneUsers, u.ID)
+					doneUsers[u.ID] = true
+				} else if !failedUsers[u.ID] {
+					run.FailedUsers = append(run.FailedUsers, u.ID)
+					failedUsers[u.ID] = true
 				}
-				run.DoneUsers = append(run.DoneUsers, u.ID)
-				doneUsers[u.ID] = true
 				if err := maybePersist(); err != nil {
 					return nil, err
 				}
@@ -1578,10 +1636,11 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 				}
 			}
 		}
-		// Round 80: unfinished while failures remain, so the
-		// same idempotency key resumes and retries them instead
-		// of replaying a fake-complete result.
-		run.Finished = len(run.FailedSubs) == 0
+		// Round 80/86: unfinished while failures remain (failed
+		// renewals or failed charges), so the same idempotency
+		// key resumes and retries them instead of replaying a
+		// fake-complete result.
+		run.Finished = len(run.FailedSubs) == 0 && len(run.FailedUsers) == 0
 		if len(shop.BulkRuns) > 100 {
 			var oldest string
 			var oldestAt int64 = 1 << 62
@@ -1598,7 +1657,11 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			return nil, err
 		}
 		return map[string]any{"charged": run.Charged, "extended": run.Extended,
-			"failed": len(run.FailedSubs), "failed_subs": run.FailedSubs}, nil
+			"failed":             len(run.FailedSubs) + len(run.FailedUsers),
+			"failed_subs":        run.FailedSubs,
+			"failed_subs_count":  len(run.FailedSubs),
+			"failed_users":       run.FailedUsers,
+			"failed_users_count": len(run.FailedUsers)}, nil
 
 	case "ticket_reply":
 		var in struct {

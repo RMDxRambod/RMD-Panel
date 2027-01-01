@@ -1276,6 +1276,26 @@ func (ws *WebServer) handleGatewayCallbackScoped(w http.ResponseWriter, r *http.
 				return
 			}
 			order.CallbackAttempts = 0
+			// Round 86: verified is not enough — a second
+			// payment (different tx than the one that settled
+			// this order) is extra money and returns to the
+			// buyer's wallet instead of a bare already-confirmed
+			// page that stranded it. The original tx stays a
+			// no-op success below.
+			switch rt.refundDuplicateApprovedPayment(order, txID) {
+			case dupRefundRefunded, dupRefundAlready:
+				rt.saveState()
+				page(true,
+					"پرداخت دوم شما تأیید شد؛ چون این سفارش قبلاً پرداخت شده بود، مبلغ اضافه به کیف پول شما برگشت.",
+					"Your second payment was confirmed; since this order was already paid, the extra amount was returned to your wallet.")
+				return
+			case dupRefundPending:
+				rt.saveState()
+				page(true,
+					"پرداخت شما تأیید شد و در حال بررسی است؛ نتیجه در ربات به شما اطلاع داده می‌شود.",
+					"Your payment was confirmed and is under review; the result will be sent to you in the bot.")
+				return
+			}
 			rt.saveState()
 			page(true, "پرداخت شما قبلاً تأیید شده است.", "Your payment was already confirmed.")
 			return

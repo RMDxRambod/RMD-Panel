@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
@@ -562,6 +563,17 @@ const maxRegisteredUserIPs = 500
 // de-duplicates, caps at the panel's 500 and drops unparseable
 // entries with a warning — one bad entry must not freeze the whole
 // snapshot, and a dropped entry simply authorizes nobody.
+//
+// Round 86: the panel's own policy is mirrored node-side (defense
+// in depth — a buggy/compromised panel snapshot must not turn the
+// node into an open resolver): a CIDR may be at most /24 (IPv4) or
+// /64 (IPv6), and private/loopback/link-local/CGNAT/reserved
+// addresses are dropped, exactly as normalizeLogicalRegisteredIPs
+// rejects them panel-side (CGNAT included: the panel does NOT
+// accept a bare CGNAT address here either). Documentation ranges
+// stay accepted, mirroring sinkholeAddr's round-85 carve-out:
+// they are this codebase's test-fixture "public" addresses and no
+// real source ever arrives from them.
 func normalizeRegisteredUserIPs(tenantID string, in []string, warnings *[]string) []string {
 	if len(in) > maxRegisteredUserIPs {
 		*warnings = append(*warnings, fmt.Sprintf("tenant %s: %d registered_user_ips over limit %d; truncated", tenantID, len(in), maxRegisteredUserIPs))
@@ -578,12 +590,28 @@ func normalizeRegisteredUserIPs(tenantID string, in []string, warnings *[]string
 				*warnings = append(*warnings, fmt.Sprintf("tenant %s: registered_user_ip %q is not an IP/CIDR; dropped", tenantID, raw))
 				continue
 			}
-			ones, _ := network.Mask.Size()
+			ones, bits := network.Mask.Size()
+			minOnes := 64
+			if bits == 32 {
+				minOnes = 24
+			}
+			if ones < minOnes {
+				*warnings = append(*warnings, fmt.Sprintf("tenant %s: registered_user_ip %q is broader than /%d; dropped", tenantID, raw, minOnes))
+				continue
+			}
+			if !isGlobalRegisteredIP(network.IP) {
+				*warnings = append(*warnings, fmt.Sprintf("tenant %s: registered_user_ip %q is private/reserved; dropped", tenantID, raw))
+				continue
+			}
 			canonical = fmt.Sprintf("%s/%d", network.IP.String(), ones)
 		} else {
 			ip := net.ParseIP(value)
 			if ip == nil {
 				*warnings = append(*warnings, fmt.Sprintf("tenant %s: registered_user_ip %q is not an IP/CIDR; dropped", tenantID, raw))
+				continue
+			}
+			if !isGlobalRegisteredIP(ip) {
+				*warnings = append(*warnings, fmt.Sprintf("tenant %s: registered_user_ip %q is private/reserved; dropped", tenantID, raw))
 				continue
 			}
 			canonical = ip.String()
@@ -594,6 +622,51 @@ func normalizeRegisteredUserIPs(tenantID string, in []string, warnings *[]string
 		}
 	}
 	return out
+}
+
+// nonGlobalRegisteredPrefixes mirrors the panel's
+// nonGlobalPrefixes (internal/web) minus the documentation
+// ranges (see normalizeRegisteredUserIPs).
+var nonGlobalRegisteredPrefixes = func() []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range []string{
+		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+		"169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+		"192.31.196.0/24", "192.52.193.0/24",
+		"192.88.99.0/24", "192.168.0.0/16", "192.175.48.0/24",
+		"198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
+		"::/128", "::1/128", "64:ff9b::/96", "64:ff9b:1::/48",
+		"100::/64", "2001::/32", "2001:2::/48",
+		"2001:20::/28", "2002::/16", "2620:4f:8000::/48",
+		"5f00::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
+	} {
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	return out
+}()
+
+// isGlobalRegisteredIP is the panel's isGlobalIP, node-side.
+func isGlobalRegisteredIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsUnspecified() || addr.IsLoopback() ||
+		addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() ||
+		addr.IsInterfaceLocalMulticast() {
+		return false
+	}
+	for _, p := range nonGlobalRegisteredPrefixes {
+		if p.Addr().Is4() == addr.Is4() && p.Contains(addr) {
+			return false
+		}
+	}
+	return ip.IsGlobalUnicast()
 }
 
 func validateDomains(tenantID, field string, domains []string) error {

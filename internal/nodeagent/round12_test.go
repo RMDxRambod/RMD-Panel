@@ -115,7 +115,9 @@ func TestRound12RouteIPIndexAndPreRouteCap(t *testing.T) {
 	cfg := labConfig(t, nil)
 	agent := newAgent(cfg, newCentralClient(""))
 	agent.table.Store(table)
-	agent.preRouteLimiter.Store(newGlobalRateLimiter(0, 2))
+	// Round 86: the flood source is unknown, so it draws
+	// the unknown bucket.
+	agent.preRouteUnknownLimiter.Store(newGlobalRateLimiter(0, 2))
 	agent.refusedLimiter.Store(newGlobalRateLimiter(0, 100))
 	gw := &gatewayDNSHandler{agent: agent}
 	writes := 0

@@ -131,30 +131,93 @@ func (l *globalRateLimiter) allow(now time.Time) bool {
 }
 
 // Pre-route and refused-response ceilings (vars for tests).
+// Round 86: two pre-route tiers. Registered sources keep the
+// full historical budget in their own reserved bucket;
+// unknown sources draw from a separate, smaller bucket, so
+// an unknown-source flood can no longer drain the budget
+// paying subscribers route through (one shared bucket meant
+// a spoofed-source flood silently dropped legitimate game
+// DNS/relay admissions at the same ceiling).
 var (
-	preRouteQPS   = 16384.0
-	preRouteBurst = 8192.0
-	refusedQPS    = 1024.0
-	refusedBurst  = 512.0
+	preRouteQPS          = 16384.0
+	preRouteBurst        = 8192.0
+	preRouteUnknownQPS   = 4096.0
+	preRouteUnknownBurst = 2048.0
+	refusedQPS           = 1024.0
+	refusedBurst         = 512.0
 )
 
-// allowPreRoute reports whether one more query/connection may
-// enter routing. The limiter is created lazily so hand-built
-// agents in tests work too.
-func (a *Agent) allowPreRoute() bool {
-	l := a.preRouteLimiter.Load()
+// allowPreRoute is the unknown-source tier (callers with no
+// source address at hand).
+func (a *Agent) allowPreRoute() bool { return a.allowPreRouteFor("") }
+
+// allowPreRouteFor reports whether one more query/connection
+// from clientIP may enter routing. The registered check is
+// the cheap byIP/registered-list index lookup — no full
+// route() scan — done BEFORE the bucket draw, so a flood
+// still costs one map hit. The limiters are created lazily
+// so hand-built agents in tests work too. A spoofed packet
+// claiming a registered address draws the registered
+// bucket, but that bucket's ceiling is the old global one,
+// so the worst case is no worse than the single bucket was;
+// the tenant per-source limiter still applies after route.
+func (a *Agent) allowPreRouteFor(clientIP string) bool {
+	registered := clientIP != "" && a.table.Load().isRegisteredSource(clientIP)
+	slot := &a.preRouteUnknownLimiter
+	rate, burst := preRouteUnknownQPS, preRouteUnknownBurst
+	if registered {
+		slot = &a.preRouteLimiter
+		rate, burst = preRouteQPS, preRouteBurst
+	}
+	l := slot.Load()
 	if l == nil {
-		fresh := newGlobalRateLimiter(preRouteQPS, preRouteBurst)
-		if a.preRouteLimiter.CompareAndSwap(nil, fresh) {
+		fresh := newGlobalRateLimiter(rate, burst)
+		if slot.CompareAndSwap(nil, fresh) {
 			l = fresh
 		} else {
-			l = a.preRouteLimiter.Load()
+			l = slot.Load()
 		}
 	}
 	if l.allow(time.Now()) {
 		return true
 	}
 	a.droppedPreRoute.Add(1)
+	return false
+}
+
+// isRegisteredSource is the cheap pre-route membership test:
+// the byIP index (subscriber addresses) plus the tenants
+// carrying a node-level registered IP/CIDR list, each
+// verified against its current snapshot. Hand-built tables
+// without the index fall back to scanning tenant snapshots.
+// It only picks a rate-limit bucket — route() still makes
+// the real admission decision — so a stale index entry can
+// at worst lend a source the registered bucket briefly.
+func (rt *routingTable) isRegisteredSource(ip string) bool {
+	if rt == nil || ip == "" {
+		return false
+	}
+	if rt.byIP != nil {
+		if len(rt.byIP[ip]) > 0 {
+			return true
+		}
+		for _, id := range rt.registeredIDs {
+			if t := rt.tenants[id]; t != nil && t.loadState().registeredIPMatches(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, id := range rt.order {
+		t := rt.tenants[id]
+		if t == nil {
+			continue
+		}
+		st := t.loadState()
+		if registeredClientInState(st, ip) != nil || st.registeredIPMatches(ip) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -421,16 +484,17 @@ func (g *gatewayDNSHandler) ServeWithProto(proto string) dns.Handler {
 }
 
 func (g *gatewayDNSHandler) serve(w dns.ResponseWriter, r *dns.Msg, proto string) {
-	// Global ceiling BEFORE routing (round 12): excess flood
-	// packets are dropped silently, no route scan and no
-	// REFUSED write to a possibly spoofed source.
-	if !g.agent.allowPreRoute() {
-		g.agent.refusedDNS.Add(1)
-		return
-	}
 	clientIP, _, _ := net.SplitHostPort(w.RemoteAddr().String())
 	if clientIP == "" {
 		clientIP = w.RemoteAddr().String()
+	}
+	// Global ceiling BEFORE routing (round 12): excess flood
+	// packets are dropped silently, no route scan and no
+	// REFUSED write to a possibly spoofed source. Round 86:
+	// registered sources draw their reserved bucket.
+	if !g.agent.allowPreRouteFor(clientIP) {
+		g.agent.refusedDNS.Add(1)
+		return
 	}
 	// Plain path activity, unsampled: proto "" is plain
 	// UDP/TCP 53 (DoT arrives tagged). The network names the
@@ -483,7 +547,7 @@ func (g *gatewayDNSHandler) serve(w dns.ResponseWriter, r *dns.Msg, proto string
 
 // processQuery is the DoH path: same routing, tenant handler directly.
 func (g *gatewayDNSHandler) processQuery(r *dns.Msg, clientIP string) *dns.Msg {
-	if !g.agent.allowPreRoute() {
+	if !g.agent.allowPreRouteFor(clientIP) {
 		g.agent.refusedDNS.Add(1)
 		resp := new(dns.Msg)
 		resp.SetRcode(r, dns.RcodeRefused)
@@ -537,7 +601,8 @@ func (h *dohHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Add("Vary", "Origin")
 		if r.Method == http.MethodOptions {
-			if !h.gateway.agent.allowPreRoute() {
+			optIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+			if !h.gateway.agent.allowPreRouteFor(optIP) {
 				http.Error(w, "Too many requests", http.StatusTooManyRequests)
 				return
 			}
@@ -673,6 +738,12 @@ type cnameChainLookup interface {
 // client may relay (enable_downloads lift) verdicts
 // ActionProxy in the matcher, so it never vetoes here.
 func relayAdmissionVeto(action matcher.Action, rule string) bool {
+	// Round 86: a BLOCK verdict vetoes too — a blocked name
+	// chaining into a proxied hop was admitted, walking
+	// around the block through any CNAME.
+	if action == matcher.ActionBlock {
+		return true
+	}
 	return action == matcher.ActionDirect &&
 		(matcher.IsForcedDirectRule(rule) ||
 			rule == matcher.RuleDownloads)
@@ -693,7 +764,16 @@ func chainProxied(match, veto func(string) bool, pool cnameChainLookup, host str
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	chain, err := pool.LookupCNAMEChain(ctx, host)
 	cancel()
+	// Round 86: walk the chain IN ORDER; the first decisive
+	// verdict wins. A block/forced-direct/downloads hop
+	// before the first proxied hop vetoes — previously any
+	// later proxied hop admitted the relay, so a name
+	// chaining through a blocked/forced-direct hop into a
+	// proxied zone bypassed that hop's verdict entirely.
 	for _, hop := range chain {
+		if veto != nil && veto(hop) {
+			return false
+		}
 		if match(hop) {
 			return true
 		}
@@ -705,7 +785,7 @@ func chainProxied(match, veto func(string) bool, pool cnameChainLookup, host str
 }
 
 func (a *Agent) route(clientIP, hostname string, isTLS bool, listenPort int, consumePreRoute, revalidate bool) (*proxy.Route, bool) {
-	if consumePreRoute && !a.allowPreRoute() {
+	if consumePreRoute && !a.allowPreRouteFor(clientIP) {
 		return nil, false
 	}
 	hostname = strings.ToLower(strings.TrimSuffix(hostname, "."))

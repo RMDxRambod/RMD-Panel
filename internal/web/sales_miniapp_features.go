@@ -68,6 +68,13 @@ func (rt *salesBotRuntime) continuePaymentOrder(u *salesBotUser, orderID, gatewa
 	if order.Status != "pending" && order.Status != "awaiting_payment" {
 		return nil, "", "plan_unavailable"
 	}
+	// Round 86: a pending order can already be Paid (verified
+	// payment, provisioning failed / awaiting admin decision).
+	// Minting a second payment link for it collects the money
+	// twice, so refuse explicitly instead of reusing/minting.
+	if order.Paid {
+		return nil, "", "already_paid"
+	}
 	if order.PayMethod != "online" && order.PayMethod != "wallet_online" {
 		return nil, "", "online_unavailable"
 	}
@@ -127,6 +134,14 @@ func (rt *salesBotRuntime) resendReceiptMini(u *salesBotUser, orderID, receipt s
 	}
 	if order.PayMethod != "card" && order.PayMethod != "wallet_card" {
 		return "resend_unavailable"
+	}
+	// Round 86: resubmitting re-enters pending like a fresh
+	// checkout, so the sales pause for this order kind applies
+	// (admin / existing-panel-owner renewal / wallet-charge
+	// exemptions live in resendReceiptPaused). The order stays
+	// rejected and resendable once sales resume.
+	if rt.resendReceiptPaused(order) {
+		return "paused"
 	}
 	receipt = strings.TrimSpace(receipt)
 	if len([]rune(receipt)) < 4 {
@@ -380,6 +395,48 @@ func (rt *salesBotRuntime) setAutoRenew(u *salesBotUser, clientID string, enable
 	return ""
 }
 
+// autoRenewClaimStaleSeconds bounds how long an auto-renew claim
+// may sit without a corresponding order before it is treated as
+// orphaned by a crash (round 86). Creating the order is
+// synchronous and takes seconds; five minutes is generous.
+const autoRenewClaimStaleSeconds = 5 * 60
+
+// releaseStaleAutoRenewClaim frees a claim on expiry that no
+// renewal order ever landed for, so the cycle can still charge
+// instead of being burned by a crash between saving the claim
+// and creating the order (round 86). A fresh claim, or one with a
+// corresponding renewal order (same client, not rejected, and
+// either stamped with this pre-expiry or created at/after the
+// claim), is kept. A legacy claim without a timestamp is treated
+// as stale when no order matches: a landed renewal would have
+// moved the client expiry past the claim, so claim == current
+// expiry with no order means it never charged. Returns true when
+// the claim was freed (and persisted) and processing may proceed.
+func (rt *salesBotRuntime) releaseStaleAutoRenewClaim(sub *salesBotSubscription, expiry int64) bool {
+	if sub.AutoRenewClaimAt > 0 &&
+		rt.now-sub.AutoRenewClaimAt < autoRenewClaimStaleSeconds {
+		return false
+	}
+	for _, o := range rt.state.Orders {
+		if o == nil || o.Kind != "renewal" ||
+			o.PanelClientID != sub.PanelClientID || o.Status == "rejected" {
+			continue
+		}
+		if o.PreExpiry == expiry ||
+			(sub.AutoRenewClaimAt > 0 && o.CreatedAt >= sub.AutoRenewClaimAt) {
+			return false
+		}
+	}
+	prevExpiry, prevAt, prevUpdated := sub.AutoRenewClaimExpiry, sub.AutoRenewClaimAt, sub.UpdatedAt
+	sub.AutoRenewClaimExpiry, sub.AutoRenewClaimAt = 0, 0
+	sub.UpdatedAt = rt.now
+	if err := rt.saveState(); err != nil {
+		sub.AutoRenewClaimExpiry, sub.AutoRenewClaimAt, sub.UpdatedAt = prevExpiry, prevAt, prevUpdated
+		return false
+	}
+	return true
+}
+
 // processAutoRenewals charges due auto-renew subs from the wallet.
 // Window: expiry within a day ahead to a week past. A price above
 // the buyer-confirmed cap disables auto-renew and notifies instead
@@ -403,7 +460,8 @@ func (rt *salesBotRuntime) processAutoRenewals() {
 		if expiry > rt.now+86400 || expiry < rt.now-7*86400 {
 			continue
 		}
-		if sub.AutoRenewClaimExpiry == expiry {
+		if sub.AutoRenewClaimExpiry == expiry &&
+			!rt.releaseStaleAutoRenewClaim(sub, expiry) {
 			continue
 		}
 		u := rt.state.Users[fmt.Sprintf("%d", sub.TelegramUserID)]
@@ -429,18 +487,21 @@ func (rt *salesBotRuntime) processAutoRenewals() {
 		if u.WalletBalance < price {
 			continue // retry while inside the window
 		}
-		// Claim this expiry before charging.
+		// Claim this expiry before charging, stamped (round 86)
+		// so a crash before the order exists ages out instead
+		// of burning the cycle.
 		sub.AutoRenewClaimExpiry = expiry
+		sub.AutoRenewClaimAt = rt.now
 		sub.UpdatedAt = rt.now
 		if err := rt.saveState(); err != nil {
-			sub.AutoRenewClaimExpiry = 0
+			sub.AutoRenewClaimExpiry, sub.AutoRenewClaimAt = 0, 0
 			continue
 		}
 		order, _, _, err := rt.createPlanOrder(u, "renewal", plan, sub.PanelClientID, "", "wallet", "", "")
 		if err != nil || order == nil || order.Status != "approved" {
 			// Release the claim so a later run can retry inside
 			// the window; createPlanOrder itself is atomic.
-			sub.AutoRenewClaimExpiry = 0
+			sub.AutoRenewClaimExpiry, sub.AutoRenewClaimAt = 0, 0
 			rt.saveState()
 			continue
 		}

@@ -199,7 +199,7 @@ coupons:'کوپن‌ها',couponCode:'کد کوپن',couponKind:'نوع',couponP
 botUsers:'کاربران ربات',block:'مسدود',unblock:'رفع مسدودی',blockedTag:'مسدود',walletAdjust:'تعدیل کیف پول خریدار (تومان؛ منفی یعنی کسر)',apply:'اعمال',spent:'خرید',subs:'اشتراک',
 stats:'آمار فروش',revenue:'درآمد',openTickets:'تیکت باز',
 bulkPrice:'تغییر همگانی قیمت پلن‌ها',bulkPercent:'درصد تغییر (مثلاً ۱۰ یا ‎-۱۰)',bulkEnabledOnly:'فقط پلن‌های فعال',bulkPriceQ:'قیمت پلن‌ها به همین درصد تغییر کند؟ اگر پلن‌ها ارثی باشند، با این کار فهرست پلن خودتان ساخته می‌شود.',bulkPriceDone:'قیمت پلن‌ها به‌روز شد',
-bulkUsers:'شارژ/تمدید همگانی کاربران ربات',bulkAmount:'مبلغ هر کاربر (تومان)',bulkDays:'تمدید اشتراک‌ها (روز)',bulkUsersQ:'روی همهٔ کاربران غیرمسدود ربات شما اعمال شود؟ کیف پول ربات هرکدام شارژ و اشتراک‌هایشان تمدید می‌شود.',bulkUsersDone:'عملیات همگانی انجام شد',
+bulkUsers:'شارژ/تمدید همگانی کاربران ربات',bulkAmount:'مبلغ هر کاربر (تومان)',bulkDays:'تمدید اشتراک‌ها (روز)',bulkUsersQ:'روی همهٔ کاربران غیرمسدود ربات شما اعمال شود؟ کیف پول ربات هرکدام شارژ و اشتراک‌هایشان تمدید می‌شود.',bulkUsersDone:'عملیات همگانی انجام شد',bulkUsersFailed:'عملیات همگانی کامل نشد؛ شارژ یا تمدید بعضی‌ها ناموفق بود و انجام نشد. دوباره اجرا کنید تا فقط ناموفق‌ها تلاش شوند.',
 gwTest:'تست درگاه (لینک ۱٬۰۰۰ تومانی)',gwTestRialit:'تست درگاه (لینک ۵۰٬۰۰۰ تومانی)',gwTestNoLink:'تست درگاه لینک پرداختی برنگرداند',joinChannels:'کانال‌های عضویت اجباری',joinNone:'کانال عضویت اجباری تنظیم نشده است.',joinTest:'تست کانال‌ها',joinOk:'سالم',joinFail:'ناموفق',
 callbackReset:'بازنشانی تلاش کال‌بک',callbackAttempts:'تلاش کال‌بک',customer:'مشتری',months:'ماه',expiryExact:'انقضای دقیق (اختیاری؛ خالی یعنی مدت بالا)',cycle:'چرخهٔ ریست حجم',cycleNone:'بدون ریست خودکار',cycleDaily:'روزانه',cycleWeekly:'هفتگی',cycleMonthly:'ماهانه',download:'دانلود و آپدیت بازی',downloadOpen:'باز — از مسیر سرویس رد شود',downloadClosed:'بسته — مستقیم برود',categories:'دسته‌های گیمینگ این کاربر',categoriesHint:'هیچ‌کدام تیک نخورد یعنی ارث‌بری از دسته‌های سراسری؛ تیک‌ها یعنی فقط همان دسته‌ها.',enabledField:'فعال'},
 en:{login:'Panel sign-in',username:'Username',password:'Password',enter:'Sign in',badLogin:'Wrong username or password.',netErr:'Connection failed; try again.',panel:'Your panel',refresh:'Refresh',logout:'Sign out',lang:'فارسی',
@@ -258,7 +258,7 @@ coupons:'Coupons',couponCode:'Coupon code',couponKind:'Kind',couponPercent:'Perc
 botUsers:'Bot users',block:'Block',unblock:'Unblock',blockedTag:'Blocked',walletAdjust:'Adjust buyer wallet (Toman; negative deducts)',apply:'Apply',spent:'Spent',subs:'Subscriptions',
 stats:'Sales stats',revenue:'Revenue',openTickets:'Open tickets',
 bulkPrice:'Bulk plan price change',bulkPercent:'Percent change (e.g. 10 or -10)',bulkEnabledOnly:'Enabled plans only',bulkPriceQ:'Change plan prices by this percent? If plans are inherited, this creates your own plan list.',bulkPriceDone:'Plan prices updated',
-bulkUsers:'Bulk charge/extend bot users',bulkAmount:'Amount per user (Toman)',bulkDays:'Extend subscriptions (days)',bulkUsersQ:'Apply to all non-blocked users of your bot? Each bot wallet is charged and subscriptions extended.',bulkUsersDone:'Bulk action done',
+bulkUsers:'Bulk charge/extend bot users',bulkAmount:'Amount per user (Toman)',bulkDays:'Extend subscriptions (days)',bulkUsersQ:'Apply to all non-blocked users of your bot? Each bot wallet is charged and subscriptions extended.',bulkUsersDone:'Bulk action done',bulkUsersFailed:'Bulk action partly failed; some charges/renewals were not applied. Run it again to retry only the failed ones.',
 gwTest:'Test gateway (1,000 Toman link)',gwTestRialit:'Test gateway (50,000 Toman link)',gwTestNoLink:'Gateway test returned no payment link',joinChannels:'Mandatory join channels',joinNone:'No mandatory join channel is configured.',joinTest:'Test channels',joinOk:'OK',joinFail:'failed',
 callbackReset:'Reset callback attempts',callbackAttempts:'callback attempts',customer:'Customer',months:'Months',expiryExact:'Exact expiry (optional; empty uses the duration above)',cycle:'Traffic reset cycle',cycleNone:'No automatic reset',cycleDaily:'Daily',cycleWeekly:'Weekly',cycleMonthly:'Monthly',download:'Game downloads and updates',downloadOpen:'Open — through the service',downloadClosed:'Closed — direct',categories:'Gaming categories for this user',categoriesHint:'None ticked inherits the global categories; ticked means only those categories.',enabledField:'Enabled'}
 };
@@ -289,6 +289,11 @@ function panelAction(action,data,msg){return api('sales-panel',{method:'POST',bo
       var queued=Number(res.queued!=null?res.queued:(res.sent||0)),dropped=Number(res.dropped||0);
       if(queued<=0){say(t('broadcastNone'),true);return loadAll().then(function(){return r;});}
       if(dropped>0){say(t('broadcastDropped'),true);return loadAll().then(function(){return r;});}}
+    if(action==='bulk_users'&&Number(res.failed||0)>0){
+      /* Round 86: failed charges/renewals are not done; warn
+         instead of the fake-complete done message. The caller
+         keeps the idempotency key so a rerun retries only them. */
+      say(t('bulkUsersFailed'),true);return loadAll().then(function(){return r;});}
     say(msg||t('done'));return loadAll().then(function(){return r;});}
   say(errText(r),true);render(true);return r;});}
 function readFileDataURL(file){return new Promise(function(res,rej){var fr=new FileReader();fr.onload=function(){res(fr.result);};fr.onerror=rej;fr.readAsDataURL(file);});}
@@ -971,7 +976,7 @@ document.addEventListener('submit',function(e){var f=e.target;if(!f.getAttribute
     if(amt<=0&&dys<=0){say(t('bulkUsers'),true);render(true);}
     else if(confirm(t('bulkUsersQ'))){var fp=amt+'|'+dys;
       if(!S.bulkKey||S.bulkKey.fp!==fp)S.bulkKey={fp:fp,key:'portal-'+Date.now()+'-'+Math.random().toString(36).slice(2,10)};
-      done(panelAction('bulk_users',{mode:'bot',amount:amt,days:dys,confirm:true,idempotency_key:S.bulkKey.key},t('bulkUsersDone')).then(function(r){if(r&&r.ok)S.bulkKey=null;return r;}));}}
+      done(panelAction('bulk_users',{mode:'bot',amount:amt,days:dys,confirm:true,idempotency_key:S.bulkKey.key},t('bulkUsersDone')).then(function(r){if(r&&r.ok&&!(r.data&&r.data.result&&Number(r.data.result.failed||0)>0))S.bulkKey=null;return r;}));}}
   else if(kind==='coupon'){done(panelAction('coupon_save',{code:val('cp-code'),kind:val('cp-kind'),
     value:numVal('cp-value'),max_uses:numVal('cp-max'),enabled:true}));}
 

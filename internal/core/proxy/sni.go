@@ -437,6 +437,12 @@ func (s *Server) stillAllowed(e *relayEntry) bool {
 		return true
 	}
 	// Anonymous allow-all relay: only while the name stays public.
+	// Round 86: and only while the tenant cap has room — an
+	// established anonymous relay used to outlive the cap
+	// because the sever sweep only quota-checked named clients.
+	if meter != nil && meter.QuotaExceeded(client) {
+		return false
+	}
 	return publicDomainAllowed != nil && publicDomainAllowed(e.hostname)
 }
 
@@ -1003,7 +1009,10 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 		// account keeps the block reversible: raising the limit or
 		// resetting the counter restores service without an operator
 		// re-enabling anything by hand.
-		if client != nil && meter != nil && meter.QuotaExceeded(client) {
+		// Round 86: client may be nil (anonymous allow_all);
+		// QuotaExceeded(nil) is the tenant cap on the node and
+		// false on the internal panel, so both shapes hold.
+		if meter != nil && meter.QuotaExceeded(client) {
 			s.refused.Add(1)
 			return false
 		}
@@ -1276,7 +1285,7 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	s.bytesSent.Add(uint64(n))
 
 	var report func(uint64)
-	if (client != nil && meter != nil) || onTraffic != nil || s.router != nil {
+	if meter != nil || onTraffic != nil || s.router != nil {
 		report = func(delta uint64) {
 			// Round 83: meter against the CURRENT route
 			// state, not the admission capture -- after a
@@ -1287,10 +1296,12 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 			if curOnTraffic != nil {
 				curOnTraffic(delta)
 			}
-			if client == nil || curMeter == nil {
+			if curMeter == nil {
 				return
 			}
-			curMeter.AddTraffic(client.ID, delta)
+			if client != nil {
+				curMeter.AddTraffic(client.ID, delta)
+			}
 
 			// Enforce mid-relay as well. The check at connection time cannot
 			// bound a single long-lived stream, so without this one connection
@@ -1298,8 +1309,11 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 			// re-resolved instead of reusing the pointer captured above: a flush
 			// replaces the entries in the access table, and the captured copy
 			// would keep reporting the total as it stood when the relay opened.
+			// Round 86: cur stays nil for an anonymous relay;
+			// QuotaExceeded(nil) enforces the tenant cap
+			// mid-relay exactly as admission/sever do.
 			cur := client
-			if curAccess != nil {
+			if curAccess != nil && client != nil {
 				if fresh, ok := curAccess.IsIPAllowed(clientIP); ok && fresh != nil {
 					cur = fresh
 				}
@@ -1422,6 +1436,25 @@ func drainDialResults(results <-chan dialResult, n int) {
 // The fresh answer goes through the same guard vetting; a
 // resolve failure is returned as-is (no retry), a second
 // dial failure returns (nil, nil) like the old loop.
+// sameAddrSet reports whether fresh names no address outside
+// prev (equal sets, or a subset): every fresh address was
+// already dialled and failed in this attempt.
+func sameAddrSet(prev, fresh []netip.Addr) bool {
+	if len(fresh) == 0 {
+		return true
+	}
+	seen := make(map[netip.Addr]bool, len(prev))
+	for _, a := range prev {
+		seen[a.Unmap()] = true
+	}
+	for _, a := range fresh {
+		if !seen[a.Unmap()] {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) dialCandidate(ctx context.Context, host string, port int,
 	lookupIP LookupIPFunc, invalidateIP func(string),
 	dial func(ctx context.Context, addrs []netip.Addr, port int) (net.Conn, error),
@@ -1443,10 +1476,19 @@ func (s *Server) dialCandidate(ctx context.Context, host string, port int,
 	if invalidateIP != nil {
 		invalidateIP(host)
 	}
-	addrs, err = resolve()
+	fresh, err := resolve()
 	if err != nil {
 		return nil, err
 	}
+	// Round 86: a fresh answer naming only addresses that
+	// just failed (the common case: the cache was not stale,
+	// the target is simply dead/down) must not be dialled a
+	// second time — every game-login attempt paid the full
+	// dial timeout twice for the same dead set.
+	if sameAddrSet(addrs, fresh) {
+		return nil, nil
+	}
+	addrs = fresh
 	conn, derr = dial(ctx, addrs, port)
 	if derr != nil {
 		return nil, nil
