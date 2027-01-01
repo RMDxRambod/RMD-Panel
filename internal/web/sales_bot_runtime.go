@@ -520,6 +520,9 @@ type salesBotOrder struct {
 	Months         int     `json:"duration_months,omitempty"`
 	QuotaGB        float64 `json:"quota_gb"`
 	TrafficReset   string  `json:"traffic_reset,omitempty"`
+	// MaxClients snapshots the plan device cap at order time
+	// (round 81) so a later plan edit cannot change a paid order.
+	MaxClients int `json:"max_clients,omitempty"`
 	ReceiptText    string  `json:"receipt_text,omitempty"`
 	ReceiptFileID  string  `json:"receipt_file_id,omitempty"`
 	// ReceiptData is a web-uploaded receipt image (data URL,
@@ -3521,6 +3524,12 @@ func (rt *salesBotRuntime) sessionPlan(u *salesBotUser) (service.SalesPlan, bool
 // since the summary re-asks confirmation at the live terms (the
 // receipt stays attached).
 func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUser) {
+	// Round 81: pause enforced at creation, not only on menus.
+	if rt.salesPaused(false) && !rt.isAdmin(u.ID) {
+		u.clearSession()
+		rt.showPaused(chatID, lang)
+		return
+	}
 	if rt.ws.ownNodeMissing() {
 		u.clearSession()
 		rt.presentHTML(chatID, ownNodeWarningText(lang), inlineKeyboard(sbMainRow(lang)))
@@ -3595,6 +3604,11 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 	kind := sess.Kind
 	if kind != "renewal" {
 		kind = "new"
+		if rt.planStockExhausted(plan) {
+			u.clearSession()
+			rt.presentHTML(chatID, sbTr(lang, "plan_unavailable"), inlineKeyboard(sbMainRow(lang)))
+			return
+		}
 	}
 	quote := rt.quotePlanDiscount(u.ID, plan.Price, rt.couponDiscount(sess, plan.Price))
 	discount := quote.Discount
@@ -3630,6 +3644,7 @@ func (rt *salesBotRuntime) createOrder(chatID int64, lang string, u *salesBotUse
 		FirstBuyReserved: quote.FirstBuyReserved,
 		PayMethod:        payMethod,
 		Days:             plan.Days, Months: plan.Months, QuotaGB: plan.TrafficGB, TrafficReset: plan.TrafficReset,
+		MaxClients:       plan.EffectiveMaxClients(rt.ws.salesScope != ""),
 		ReceiptText:   sess.ReceiptText,
 		ReceiptFileID: sess.ReceiptFileID, ReceiptKind: sess.ReceiptKind,
 		Status: "pending", PanelClientID: sess.PanelClientID,
@@ -4308,7 +4323,7 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		if err != nil || reseller == nil {
 			return nil, fmt.Errorf("reseller unavailable")
 		}
-		in := resellerClientInput{ProfilePlan: order.Profile, TrafficLimitGB: order.QuotaGB, MaxClients: 1}
+		in := resellerClientInput{ProfilePlan: order.Profile, TrafficLimitGB: order.QuotaGB, MaxClients: orderEffectiveMaxClients(order, true)}
 		if nodes := rt.ws.allowedNodeIDsFor(reseller); len(nodes) > 0 {
 			in.NodeID = nodes[0]
 		}
@@ -4323,6 +4338,7 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 			Note:              fmt.Sprintf("%s tg:%d profile:%s plan:%s", marker, order.TelegramUserID, order.Profile, order.PlanID),
 			CustomPolicies:    matcher.PlanPolicyKeys(order.Profile),
 			ProfilePlan:       order.Profile,
+			MaxClients:        orderEffectiveMaxClients(order, true),
 		})
 		if err != nil {
 			return nil, err
@@ -4378,6 +4394,7 @@ func (rt *salesBotRuntime) provisionOrder(order *salesBotOrder) (*database.Clien
 		Note:              fmt.Sprintf("%s tg:%d profile:%s plan:%s", marker, order.TelegramUserID, order.Profile, order.PlanID),
 		CustomPolicies:    matcher.PlanPolicyKeys(order.Profile),
 		ProfilePlan:       order.Profile,
+		MaxClients:        orderEffectiveMaxClients(order, false),
 	})
 }
 
@@ -4516,6 +4533,12 @@ func (rt *salesBotRuntime) sendDelivery(chatID int64, lang, titleKey, profile st
 // --- trial / link / support ---------------------------------------------------------------
 
 func (rt *salesBotRuntime) finishTrial(chatID int64, lang string, tg *tgUser) {
+	// Round 81: a stale trial button / mini-app claim must not
+	// bypass pause_dns (showTrial already gates the screen).
+	if rt.salesPaused(false) && !rt.isAdmin(tg.ID) {
+		rt.showPaused(chatID, lang)
+		return
+	}
 	// Round 17: re-check forced join at claim time, not only when
 	// the trial screen opened. A known non-member gets the join
 	// screen; an uncheckable membership never locks the buyer out
@@ -6229,4 +6252,43 @@ func (rt *salesBotRuntime) collectReminders() []reminderJob {
 		})
 	}
 	return jobs
+}
+
+// orderEffectiveMaxClients resolves the snapshotted device cap
+// (round 81): legacy orders without a snapshot deliver 1, a
+// reseller scope caps at 5 and master at 16.
+func orderEffectiveMaxClients(order *salesBotOrder, resellerScope bool) int {
+	n := order.MaxClients
+	if n < 1 {
+		n = 1
+	}
+	capN := 16
+	if resellerScope {
+		capN = 5
+	}
+	if n > capN {
+		n = capN
+	}
+	return n
+}
+
+// planStockExhausted reports whether a plan's stock cap is used
+// up by reserving orders (round 81). Awaiting-payment gateway
+// orders reserve too, so stock cannot be bypassed through an
+// unpaid checkout; rejected/expired orders free their slot.
+func (rt *salesBotRuntime) planStockExhausted(plan service.SalesPlan) bool {
+	if plan.StockLimit <= 0 {
+		return false
+	}
+	used := 0
+	for _, o := range rt.state.Orders {
+		if o.PlanID != plan.ID {
+			continue
+		}
+		switch o.Status {
+		case "pending", "awaiting_payment", "provisioning", "approved":
+			used++
+		}
+	}
+	return used >= plan.StockLimit
 }

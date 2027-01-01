@@ -713,7 +713,7 @@ function plansHtml(){var plans=planDraft();
     h+='<div class="row" style="border-bottom:1px solid var(--line);padding:6px 0">'+
     '<span><label for="pl-name-'+i+'">'+t('planName')+'</label><input id="pl-name-'+i+'" value="'+esc(pl.name||pl.label_fa||'')+'"></span>'+
     '<span><label for="pl-days-'+i+'">'+t('planDays')+'</label><input id="pl-days-'+i+'" type="number" min="0" value="'+esc(pl.days||0)+'"></span>'+
-    '<span><label for="pl-months-'+i+'">'+t('planMonths')+'</label><input id="pl-months-'+i+'" type="number" min="0" value="'+esc(pl.months||0)+'"></span>'+
+    '<span><label for="pl-months-'+i+'">'+t('planMonths')+'</label><input id="pl-months-'+i+'" type="number" min="0" value="'+esc(pl.duration_months||0)+'"></span>'+
     '<span><label for="pl-gb-'+i+'">'+t('planGb')+'</label><input id="pl-gb-'+i+'" type="number" min="0" step="any" value="'+esc(pl.traffic_gb||0)+'"></span>'+
     '<span><label for="pl-price-'+i+'">'+t('planPrice')+'</label><input id="pl-price-'+i+'" type="number" min="0" value="'+esc(pl.price||0)+'"></span>'+
     '<span><label for="pl-en-'+i+'">'+t('planEnabled')+'</label><select id="pl-en-'+i+'"><option value="1"'+(pl.enabled?' selected':'')+'>'+t('active')+'</option><option value="0"'+(!pl.enabled?' selected':'')+'>'+t('paused')+'</option></select></span>'+
@@ -943,7 +943,7 @@ document.addEventListener('submit',function(e){var f=e.target;if(!f.getAttribute
     else done(sendTheme(val('th-css')));}
   else if(kind==='plans'){var plans=planDraft().map(function(pl,i){var out=JSON.parse(JSON.stringify(pl));
       out.name=val('pl-name-'+i);out.label_fa=out.name;out.days=numVal('pl-days-'+i);
-      out.months=numVal('pl-months-'+i);out.traffic_gb=numVal('pl-gb-'+i);
+      out.duration_months=numVal('pl-months-'+i);delete out.months;out.traffic_gb=numVal('pl-gb-'+i);
       out.price=numVal('pl-price-'+i);out.enabled=val('pl-en-'+i)==='1';
       if(!out.id)out.id='plan-'+Date.now()+'-'+i;
       if(!out.profile_plan)out.profile_plan='gaming';

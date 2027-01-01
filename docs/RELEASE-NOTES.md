@@ -1,3 +1,17 @@
+# RMD PANEL v1.2.32
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.32
+
+- **آپدیت داخل پنل**: بکاپ قبل از آپدیت دیگر با سقف مطلق ۱۸۰ ثانیه روی هاست کند نمی‌میرد؛ فایل‌ها بدون فشرده‌سازی ذخیره می‌شوند، مهلت بر اساس پیشرفت واقعی است و خطای احتمالی دقیقاً می‌گوید چند بایت از چند فایل در چند ثانیه نوشته شده. اعتبارسنجی بکاپ هنگام ساخت سبک شد و بررسی کامل هنگام برگشت انجام می‌شود.
+- **بازی و DNS ساده**: حلقهٔ echo آی‌پی نود بسته شد؛ گزارش heartbeat دیگر آی‌پی عمومی ثبت‌شده را بازنویسی نمی‌کند تا اصلاح مدیر با heartbeat بعدی برنگردد و پاسخ‌های پروکسی به آی‌پی مرده نروند. آی‌پی تأییدشده در هر heartbeat روی handler جاری اعمال می‌شود تا بازسازی handler آن را کهنه نگه ندارد.
+- **فروش پنل سرور**: توقف فروش حالا هنگام ساخت سفارش هم اعمال می‌شود و دکمهٔ قدیمی یا مینی‌اپ نمی‌تواند از آن رد شود. کلید ماه پلن در پورتال نماینده درست شد تا پلن ماهانه بی‌صدا مادام‌العمر نشود و مینی‌اپ مدت ماه+روز را درست نشان می‌دهد. فیلدهای تعداد دستگاه، سقف موجودی و دسته‌بندی به پلن فروش سرور آمد؛ تعداد دستگاه روی سفارش snapshot می‌شود و تحویل همان را می‌دهد (اصلی حداکثر ۱۶، نماینده حداکثر ۵) و موجودی هنگام ساخت سفارش شمرده می‌شود. خطای ذخیرهٔ کد تخفیف در ربات دیگر موفقیت دروغین نمی‌دهد.
+- **پنل هاست**: یادآوری پایان ترم پنل دستی و Pay as you go واقعاً فرستاده می‌شود. تمدید کاربر مادام‌العمر دیگر موفقیت دروغین نمی‌دهد. متن و خروجی تم نماینده برند مستر را نشان نمی‌دهد. در تساوی تخفیف کمپین، کد تخفیف خریدار بی‌مورد مصرف نمی‌شود.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید.
+
+v1.2.32: the pre-update backup no longer dies on an absolute 180s cap on a slow shared host — entries are stored uncompressed, the deadline is progress/stall-based with a generous ceiling, and a failure names bytes/files/elapsed. The node public-IP echo loop is closed: a heartbeat report never overwrites an existing public server_ip, so an admin correction sticks and proxied answers stop rewriting to a dead address; the confirmed IP is applied idempotently on every heartbeat so a rebuilt handler cannot keep it stale. On the server panel, sales pause is enforced at order creation (stale buttons and the mini-app cannot buy through it), the reseller portal plan-months key is fixed so a monthly plan no longer silently becomes lifetime, the mini-app shows months+days correctly, and sales plans gain max_clients/stock_limit/category with an order-time device-cap snapshot (16 master, 5 reseller) and stock counted at order creation. Coupon creation in the bot no longer reports success when the save fails. On the host panel, manual/PAYG panel-term reminders actually send, lifetime renew/extend is no longer a false success, reseller theme text/export carries no master brand, and a campaign-tie discount no longer consumes the buyer's coupon. The node install command is unchanged.
+
 # RMD PANEL v1.2.31
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

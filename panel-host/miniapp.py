@@ -1844,7 +1844,9 @@ class MiniApp:
             used = discount["code"]
         camp = dns_sales.campaign_off(settings, base,
                                       now=self.app.now())
-        if camp > off:
+        # Round 81: on a tie the campaign wins, so the
+        # buyer's coupon is not consumed for the same discount.
+        if camp >= off and camp > 0:
             off, used = camp, ""
         first = dns_sales.first_buy_off(conn, settings,
                                         user["id"], base)

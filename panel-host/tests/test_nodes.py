@@ -1239,9 +1239,11 @@ class SubscriptionThemeDomainTest(unittest.TestCase):
         page = self.client.get("/sub/" + self.sub_token)
         self.assertIn("ru1", page["body"])
         self.assertNotIn("evil.example", page["body"])
-        # Export carries the RMD format marker.
+        # Round 81: reseller export is brand-neutral (no
+        # master brand leak); format marker is plain THEME-1.
         export = self.rc.get("/reseller/themes/%s/export" % theme["id"])
-        self.assertIn("RMD-THEME-1", export["body"])
+        self.assertIn('"format": "THEME-1"', export["body"])
+        self.assertNotIn("RMD", export["body"])
         # Another reseller cannot preview/activate this theme.
         self.make_reseller([self.node_a], username="reseller2",
                            brand_name="BrandTwo")

@@ -8984,8 +8984,16 @@ def process_periodic(app, conn, transport=None):
         conn, app.now()))
     run("update_health",
         lambda: _check_pending_update_health(app, conn))
-    run("auto_update", lambda: process_auto_update(app, conn),
-        default=False)
+    # Round 81: cfg opt-out for the periodic auto-update step
+    # only (tests / embedded installs). Direct
+    # process_auto_update calls are unaffected. Without it, a
+    # test that caches a fake release zip in its temp data dir
+    # had the background periodic thread auto-apply that zip
+    # over the real install tree (BASE_DIR) mid-suite.
+    if not app.cfg.get("disable_periodic_auto_update"):
+        run("auto_update",
+            lambda: process_auto_update(app, conn),
+            default=False)
     result["sales_reminders"] = run(
         "sales", lambda: _sales_periodic(app, conn, transport),
         default=0)
@@ -23330,7 +23338,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.31"
+PANEL_VERSION = "1.2.32"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -26599,7 +26607,13 @@ _UPDATE_MANAGED_ROOT_FILES = ("requirements.txt",
 # code -- fail fast with the reason instead of zipping for
 # minutes and dying on the deadline/disk.
 _UPDATE_BACKUP_MAX_BYTES = 100 * 1024 * 1024
-_UPDATE_BACKUP_DEADLINE_SECONDS = 180
+# Round 81: the live 1.2.30 -> 1.2.31 backup died on the old
+# absolute 180s cap on a throttled shared host. The deadline is
+# now stall-based (no bytes written for this long = wedged)
+# with a generous absolute ceiling, and entries are STORED
+# (no compression CPU competing with the disk).
+_UPDATE_BACKUP_STALL_SECONDS = 120
+_UPDATE_BACKUP_DEADLINE_SECONDS = 3600
 
 
 def _is_update_managed_rel(rel):
@@ -28567,7 +28581,14 @@ def _valid_update_backup(path, require_core=True):
         if not path or os.path.getsize(path) == 0:
             return False
         with zipfile.ZipFile(path) as zf:
-            if zf.testzip() is not None:
+            # Round 81: creation-time validation is light
+            # (directory readable, entries present); the full
+            # CRC + compile check runs when a backup is
+            # selected for rollback (require_core=True), not
+            # while the update lock is held on a slow host.
+            if require_core and zf.testzip() is not None:
+                return False
+            if not require_core and not zf.infolist():
                 return False
             if require_core:
                 names = {info.filename.replace("\\", "/")
@@ -28682,8 +28703,8 @@ def _create_update_backup(app, install_dir):
         break
     if not backup_path:
         raise OSError("could not allocate a unique backup name")
-    _backup_deadline = time.monotonic() + \
-        _UPDATE_BACKUP_DEADLINE_SECONDS
+    _backup_started = time.monotonic()
+    _backup_last_progress = _backup_started
     protected = _update_protected_paths(app, install_dir)
     backup_rel = _rel_inside(backup_dir, install_dir)
     try:
@@ -28735,18 +28756,31 @@ def _create_update_backup(app, install_dir):
                 "managed runtime files total %d bytes, over "
                 "the %d-byte backup cap (junk inside assets/?)"
                 % (total_bytes, _UPDATE_BACKUP_MAX_BYTES))
-        # compresslevel=1: rollback only needs the bytes back,
-        # and level 6 on a slow shared host burned most of the
-        # backup deadline for a few percent of zip size.
+        # Round 81: STORED entries -- rollback only needs the
+        # bytes back, and deflate CPU on a throttled shared
+        # host was most of the old backup deadline.
         with zipfile.ZipFile(backup_path, "w",
-                             zipfile.ZIP_DEFLATED,
-                             compresslevel=1) as zf:
+                             zipfile.ZIP_STORED) as zf:
             written = 0
-            for full, rel in entries:
-                if time.monotonic() > _backup_deadline:
+            files_written = 0
+
+            def _backup_check():
+                now_mono = time.monotonic()
+                if now_mono - _backup_last_progress > \
+                        _UPDATE_BACKUP_STALL_SECONDS or \
+                        now_mono - _backup_started > \
+                        _UPDATE_BACKUP_DEADLINE_SECONDS:
                     raise TimeoutError(
-                        "pre-update backup exceeded %ds"
-                        % _UPDATE_BACKUP_DEADLINE_SECONDS)
+                        "pre-update backup stalled: %d bytes of "
+                        "%d total, %d files written of %d, "
+                        "%.0fs elapsed"
+                        % (written, total_bytes, files_written,
+                           len(entries),
+                           now_mono - _backup_started))
+                return now_mono
+
+            for full, rel in entries:
+                _backup_check()
                 _assert_update_fence()
                 _touch_update_lock()
                 # Stream large files so the lease heartbeat
@@ -28763,18 +28797,16 @@ def _create_update_backup(app, install_dir):
                         if not _chunk:
                             break
                         written += len(_chunk)
+                        _backup_last_progress = _backup_check()
                         if written > _UPDATE_BACKUP_MAX_BYTES:
                             raise ValueError(
                                 "managed runtime files grew "
                                 "past the %d-byte backup cap "
                                 "while zipping"
                                 % _UPDATE_BACKUP_MAX_BYTES)
-                        if time.monotonic() > _backup_deadline:
-                            raise TimeoutError(
-                                "pre-update backup exceeded %ds"
-                                % _UPDATE_BACKUP_DEADLINE_SECONDS)
                         _dst.write(_chunk)
                         _touch_update_lock()
+                files_written += 1
         if not _valid_update_backup(backup_path,
                                     require_core=False):
             raise ValueError("backup validation failed")
@@ -41529,11 +41561,11 @@ def _theme_import_form(lang, action, scope_note=""):
          "بگذارید؛ یکی از این سه کافی است. حداکثر ۱ مگابایت."),
         ("Press Convert & preview. Template variables "
          "(user, traffic, expiry, configs...) are converted to "
-         "RMD data (user, plan, traffic, expiry, DNS servers, "
+         "panel data (user, plan, traffic, expiry, DNS servers, "
          "subscription link, IP registration). External scripts "
          "and JavaScript are stripped and never run." if en else
          "«تبدیل و پیش‌نمایش» را بزنید. متغیرهای تم "
-         "(کاربر، حجم، انقضا، کانفیگ‌ها...) به دادهٔ RMD تبدیل "
+         "(کاربر، حجم، انقضا، کانفیگ‌ها...) به دادهٔ پنل تبدیل "
          "می‌شوند (کاربر، پلن، حجم، انقضا، DNSها، لینک اشتراک، "
          "ثبت IP). اسکریپت خارجی و جاوااسکریپت حذف می‌شود و هرگز "
          "اجرا نمی‌شود."),
@@ -41737,8 +41769,8 @@ def _themes_list_html(lang, conn, owner_type, reseller_id, base,
                                 "این تم فعال شود؟"),
                        confirm_ok="Activate" if en else "فعال‌سازی"),
                    menu_link("%s/%s/export" % (base, tid),
-                             "Export RMD theme" if en else
-                             "خروجی تم RMD"),
+                             "Export theme" if en else
+                             "خروجی تم"),
                    "",
                    menu_action(
                        csrf, "%s/%s/delete" % (base, tid),
@@ -42156,7 +42188,7 @@ def handle_reseller_theme_action(app, req, conn, reseller, theme_id,
         return redirect(req, "/reseller/themes?tab=import")
     if action == "export":
         payload = json.dumps(
-            {"format": "RMD-THEME-1", "name": theme["name"],
+            {"format": "THEME-1", "name": theme["name"],
              "tokens": list(SUB_THEME_TOKENS), "html": theme["html"]},
             ensure_ascii=False).encode("utf-8")
         return respond(
@@ -45948,6 +45980,16 @@ def _record_gateway_report(conn, gateway, fields, now):
             and _old_server_ip \
             and not is_private_ip(_old_server_ip):
         _effective_ip = ""
+    # Round 81 echo loop: the node reports back the address
+    # the panel last confirmed, so a heartbeat must never
+    # overwrite an existing public server_ip -- an admin
+    # correction was silently reverted by the next heartbeat
+    # and proxied answers kept rewriting to the dead address.
+    # The report is still recorded in last_reported_ip; only
+    # an empty/private stored address is filled from a report.
+    if _effective_ip and _old_server_ip \
+            and not is_private_ip(_old_server_ip):
+        _effective_ip = ""
     conn.execute(
         "UPDATE gateways SET last_heartbeat_at=?,"
         "domain=CASE WHEN ?<>'' THEN ? ELSE domain END,"
@@ -45983,7 +46025,7 @@ def _record_gateway_report(conn, gateway, fields, now):
          fields["domain"], fields["domain"],
          _effective_ip, _effective_ip,
          fields["domain"], fields["domain"],
-         _effective_ip, _effective_ip,
+         _reported_ip, _reported_ip,
          fields.get("secondary_public_ip", ""),
          fields["version"], fields["version"],
          fields.get("arch", ""), fields.get("arch", ""),
@@ -50357,6 +50399,15 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
                     req, 400, "bad_request",
                     "days/months must be positive and total at "
                     "most 3650 days")
+            if not user["expires_at"]:
+                # Round 81: renewing a lifetime client used to
+                # report success (and, under a panel term, even
+                # cap it down to the term end). Plain error.
+                conn.rollback()
+                return _rest_fail(
+                    req, 400, "bad_request",
+                    "client is lifetime; there is no expiry "
+                    "to renew (این کاربر مادام‌العمر است)")
             settle_reseller_billing(conn, user["reseller_id"], now)
             expires = None
             if user["expires_at"]:

@@ -203,7 +203,7 @@ const STR = {
 fa:{shop:"فروشگاه",balance:"موجودی کیف پول: ",guideTitle:"🛒 خرید اشتراک DNS گیمینگ",buyIntro:"برای بازی آنلاین، یک اشتراک آماده و بی‌دردسر بگیرید؛ بسته را انتخاب کنید، پرداخت کنید و لینک اشتراک در ربات برایتان ارسال می‌شود.",servers:"سرورها:",online:"آنلاین",offline:"آفلاین",noNode:"⚠️ این فروشگاه هنوز نود ندارد و فروش اشتراک ممکن نیست؛ اول نود بزن (مدیر فروشگاه: از پنل، بخش نودها، سرور را وصل کنید). مبلغی گرفته نمی‌شود.",copyPrimary:"📋 کپی Primary DNS",singleDNS:"این اشتراک فقط یک آدرس DNS دارد. در همهٔ دستگاه‌ها و شبکه‌ها (روتر، گوشی، کنسول و برنامهٔ DNS Changer) فقط Primary/DNS 1 را وارد کنید و خانهٔ دوم (Secondary/DNS 2) را همیشه خالی بگذارید؛ Primary را در خانهٔ دوم تکرار نکنید و DNS عمومی یا آدرس دیگری نگذارید. اگر برنامه یا روتر خانهٔ دوم را خودکار با همان آدرس یا DNS عمومی پر کرده است، آن را پاک کنید.",dnsCopied:"آدرس DNS کپی شد.",
 cancelRenew:"لغو تمدید",renewing:"در حال تمدید اشتراک «{name}» — بسته را انتخاب و پرداخت را کامل کنید؛ این خرید جدید نیست.",
 renewConfirm:"تمدید اشتراک «{name}» انجام شود؟",renewOff:"فروش و تمدید اشتراک DNS فعلاً غیرفعال است؛ برای تمدید با پشتیبانی تماس بگیرید.",selectPlan:"اول یک پلن انتخاب کنید.",noPay:"روش پرداختی فعال نیست؛ برای خرید با پشتیبانی تماس بگیرید.",
-noPlan:"پلنی برای فروش فعال نیست.",days:"روز",lifetime:"مادام‌العمر",gb:"گیگ",unlimited:"نامحدود",
+noPlan:"پلنی برای فروش فعال نیست.",days:"روز",months:"ماه",lifetime:"مادام‌العمر",gb:"گیگ",unlimited:"نامحدود",
 coupon:"کد تخفیف (اختیاری)",receipt:"رسید پرداخت",panelAmount:"مبلغ شارژ پنل به تومان",topupAmount:"مبلغ شارژ به تومان",
 gift:"کد هدیه",ticketText:"متن تیکت",copyCard:"📋 کپی شماره کارت",cardCopied:"شماره کارت کپی شد.",holder:"به نام: ",
 active:"فعال",inactive:"غیرفعال",expired:"منقضی شده",quotaDone:"حجم تمام شده",expiry:"انقضا: ",used:"مصرف: ",renew:"♻️ تمدید",copyLink:"📋 کپی لینک اشتراک",copySecret:"📋 کپی رمز ثبت",secretLabel:"🔑 رمز ثبت آی‌پی (داخل لینک واردش کنید):",secretCopied:"رمز ثبت کپی شد.",
@@ -248,7 +248,7 @@ continuePay:"🌐 ادامه پرداخت",resendReceipt:"🧾 ارسال مجد
 en:{shop:"Shop",balance:"Wallet balance: ",guideTitle:"🛒 Buy a gaming DNS subscription",buyIntro:"Get set up for online gaming in a few taps: pick a package, pay, and your subscription link is sent in the bot.",servers:"Servers:",online:"Online",offline:"Offline",noNode:"⚠️ This shop has no node yet, so subscriptions cannot be sold; add a node first (shop owner: connect your server from the panel Nodes section). No money is taken.",copyPrimary:"📋 Copy Primary DNS",singleDNS:"This subscription has only one DNS address. On every device and network (router, phone, console and DNS Changer apps) enter only the Primary/DNS 1 and always leave the second field (Secondary/DNS 2) blank; do not repeat the Primary in the second field and do not enter a public DNS or any other address. If an app or router auto-filled the second field with the same address or a public DNS, clear it.",dnsCopied:"DNS address copied.",
 cancelRenew:"Cancel renewal",renewing:"Renewing subscription “{name}” — pick a package and complete the payment; this is not a new purchase.",
 renewConfirm:"Renew subscription “{name}”?",renewOff:"DNS subscription sales and renewal are currently unavailable; please contact support to renew.",selectPlan:"Select a plan first.",noPay:"No payment method is available; please contact support to buy.",
-noPlan:"No plan is available for sale.",days:"days",lifetime:"Lifetime",gb:"GB",unlimited:"Unlimited",
+noPlan:"No plan is available for sale.",days:"days",months:"months",lifetime:"Lifetime",gb:"GB",unlimited:"Unlimited",
 coupon:"Discount code (optional)",receipt:"Payment receipt",panelAmount:"Panel top-up amount (Toman)",topupAmount:"Top-up amount (Toman)",
 gift:"Gift code",ticketText:"Ticket text",copyCard:"📋 Copy card number",cardCopied:"Card number copied.",holder:"Account holder: ",
 active:"Active",inactive:"Inactive",expired:"Expired",quotaDone:"Quota used up",expiry:"Expires: ",used:"Used: ",renew:"♻️ Renew",copyLink:"📋 Copy subscription link",copySecret:"📋 Copy registration secret",secretLabel:"🔑 IP registration secret (enter it inside the link):",secretCopied:"Registration secret copied.",
@@ -664,7 +664,7 @@ function render(){
   const planTabId = (S.plans||[]).some(p=>p.id===selectedPlan) ? selectedPlan : ((S.plans||[])[0]||{}).id;
   $("plans").innerHTML = (S.plans||[]).map(p =>
     '<button type="button" role="radio" tabindex="'+(p.id===planTabId?"0":"-1")+'" aria-checked="'+(selectedPlan===p.id)+'" class="card plan'+(selectedPlan===p.id?" sel":"")+'" data-plan="'+esc(p.id)+'">' +
-    "<span><b>"+esc(p.label)+"</b><span class='muted' style='display:block'>"+(p.days?esc(p.days)+" "+t("days"):t("lifetime"))+" · "+
+    "<span><b>"+esc(p.label)+"</b><span class='muted' style='display:block'>"+((p.duration_months||p.days)?[p.duration_months?esc(p.duration_months)+" "+t("months"):"",p.days?esc(p.days)+" "+t("days"):""].filter(Boolean).join(" + "):t("lifetime"))+" · "+
     (p.traffic_gb?esc(p.traffic_gb)+" "+t("gb"):t("unlimited"))+"</span></span><b>"+fmt(p.price)+"</b></button>").join("")
     || '<div class="card muted">'+esc(t("noPlan"))+'</div>';
   document.querySelectorAll("[data-plan]").forEach(el=>{

@@ -629,7 +629,18 @@ func (rt *salesBotRuntime) shopAdminInput(chatID int64, lang string, u *salesBot
 			coupon.ExpiresAt = rt.now + days*86400
 		}
 		rt.state.Coupons[coupon.Code] = coupon
-		rt.saveState()
+		// Round 81: a failed save must not read as success --
+		// the code would show in this session and vanish on
+		// restart.
+		if err := rt.saveState(); err != nil {
+			delete(rt.state.Coupons, coupon.Code)
+			u.clearSession()
+			rt.presentHTML(chatID, admText(lang,
+				"⚠️ ذخیرهٔ کد انجام نشد؛ کد ساخته نشد. دوباره تلاش کنید.",
+				"⚠️ The code could not be saved; it was not created. Please try again."),
+				inlineKeyboard(sbMainRow(lang)))
+			return true
+		}
 		u.clearSession()
 		rt.admShowCoupons(chatID, lang)
 	case "panel_offer_days":

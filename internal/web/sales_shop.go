@@ -1473,6 +1473,11 @@ func checkoutErrText(lang, code string) string {
 		return shopText(lang, "این تیکت به سقف پیام رسیده است؛ برای ادامه یک تیکت تازه باز کنید.", "This ticket reached its message limit; open a new ticket to continue.")
 	case code == "no_sub":
 		return sbTr(lang, "no_subs")
+	case code == "paused":
+		// Round 81: pause is enforced at order creation, not
+		// only when rendering menus -- a stale button or a
+		// direct mini-app request must not buy through it.
+		return shopText(lang, "⏸ فروش موقتاً متوقف است؛ کمی بعد دوباره سر بزنید.", "⏸ Sales are paused for now; please check back soon.")
 	}
 	return sbTr(lang, "plan_unavailable")
 }
@@ -1493,6 +1498,7 @@ func (rt *salesBotRuntime) newShopOrder(u *salesBotUser, kind string, plan servi
 		FirstBuyReserved: quote.FirstBuyReserved,
 		PayMethod:        payMethod, Days: plan.Days, Months: plan.Months, QuotaGB: plan.TrafficGB,
 		TrafficReset: plan.TrafficReset, PanelClientID: clientID,
+		MaxClients: plan.EffectiveMaxClients(rt.ws.salesScope != ""),
 		CreatedAt: rt.now, UpdatedAt: rt.now,
 	}
 	if kind == "topup" {
@@ -1767,6 +1773,12 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 	if !rt.ws.dnsSellEnabled() {
 		return nil, "", "", &checkoutError{"plan_unavailable"}
 	}
+	if rt.salesPaused(false) && !rt.isAdmin(u.ID) {
+		return nil, "", "", &checkoutError{"paused"}
+	}
+	if kind != "renewal" && rt.planStockExhausted(plan) {
+		return nil, "", "", &checkoutError{"plan_unavailable"}
+	}
 	if rt.ws.salesScope != "" && kind != "renewal" {
 		// Reseller bot: caps + suspension gate before any money
 		// moves. A missing/unreadable tenant fails closed (round
@@ -1775,7 +1787,7 @@ func (rt *salesBotRuntime) createPlanOrder(u *salesBotUser, kind string, plan se
 		if err != nil || reseller == nil {
 			return nil, "", "", &checkoutError{"plan_unavailable"}
 		}
-		in := resellerClientInput{ProfilePlan: plan.ProfilePlan, TrafficLimitGB: plan.TrafficGB, MaxClients: 1}
+		in := resellerClientInput{ProfilePlan: plan.ProfilePlan, TrafficLimitGB: plan.TrafficGB, MaxClients: plan.EffectiveMaxClients(true)}
 		if nodes := rt.ws.allowedNodeIDsFor(reseller); len(nodes) > 0 {
 			in.NodeID = nodes[0]
 		}

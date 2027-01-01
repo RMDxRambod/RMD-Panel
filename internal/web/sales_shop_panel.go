@@ -1766,6 +1766,13 @@ func (rt *salesBotRuntime) createPanelOrderProductCoupon(u *salesBotUser, kind, 
 	if !ws.panelSellEnabled() {
 		return nil, "", "", &checkoutError{"plan_unavailable"}
 	}
+	// Round 81: enforce pause_panel at creation (stale buttons /
+	// mini-app), keeping the display rule's exemptions: bot
+	// admins, and an existing panel owner charging/renewing.
+	if rt.salesPaused(true) && !rt.isAdmin(u.ID) &&
+		!(kind == "panel_wallet" && ws.resellerByTelegramID(u.ID) != nil) {
+		return nil, "", "", &checkoutError{"paused"}
+	}
 	if payMethod == "free" && !(kind == "panel_trial" && amount == 0) {
 		return nil, "", "", &checkoutError{"plan_unavailable"}
 	}

@@ -1485,7 +1485,7 @@ def _tetraminator_verify(config, amount, order, params, http):
     pay_id, _, cb_token = ref.partition(":")
     if not pay_id or not cb_token:
         return False, ""
-    if str(params.get("cb") or "") != cb_token:
+    if not hmac.compare_digest(str(params.get("cb") or ""), cb_token):
         return False, ""
     status, data = http(
         "GET", "https://api.tetraminator.com/v1/payment/inquiry/"

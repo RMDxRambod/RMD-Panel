@@ -1844,10 +1844,14 @@ func (a *Agent) applyConfirmedAddressFor(conn *panelConnection, publicIP, domain
 	}
 	newPublicIP := conn.cfg.PublicIP
 	a.mu.Unlock()
-	if changed {
-		for _, tenant := range tenants {
-			tenant.currentHandler().SetPublicIP(newPublicIP)
-		}
+	_ = changed
+	// Round 81: apply idempotently on every heartbeat, not
+	// only on change. A handler rebuilt between the confirm
+	// and its publish kept the stale IP forever: cfg already
+	// held the new address, so later heartbeats saw
+	// changed=false and never re-applied it.
+	for _, tenant := range tenants {
+		tenant.currentHandler().SetPublicIP(newPublicIP)
 	}
 }
 

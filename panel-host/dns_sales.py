@@ -15566,10 +15566,18 @@ def process_sales_reminders(app, conn, transport=None):
                          int(user["expires_at"]),
                          user["username"]))
     for reseller in conn.execute(
-            "SELECT id,telegram_user_id,expires_at,username "
+            # Round 81: manual/PAYG panel terms live in
+            # panel_offer_expires_at (expires_at stays NULL),
+            # so those panels never got a term reminder.
+            "SELECT id,telegram_user_id,"
+            "COALESCE(panel_offer_expires_at,expires_at) "
+            "AS expires_at,username "
             "FROM resellers WHERE telegram_user_id<>'' AND "
-            "expires_at IS NOT NULL AND expires_at>? AND "
-            "expires_at<=? AND enabled=1 "
+            "COALESCE(panel_offer_expires_at,expires_at) "
+            "IS NOT NULL AND "
+            "COALESCE(panel_offer_expires_at,expires_at)>? AND "
+            "COALESCE(panel_offer_expires_at,expires_at)<=? "
+            "AND enabled=1 "
             "ORDER BY expires_at LIMIT 2000",
             (now, horizon)).fetchall():
         subjects.append(("reseller", reseller["id"], MAIN,

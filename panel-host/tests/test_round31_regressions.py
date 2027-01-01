@@ -688,7 +688,14 @@ class VerdictDbTest(unittest.TestCase):
         self.assertEqual(row["external_dot_probe_ok"], 1, row)
         self.assertEqual(
             row["external_probe_checked_at"], NOW, row)
-        # A real move resets the external verdict at once.
+        # Round 81 echo loop: a heartbeat report never
+        # overwrites an existing public server_ip (the node
+        # reports back the last panel-confirmed address, so
+        # overwriting silently reverted admin corrections).
+        # The report is recorded in last_reported_ip; the
+        # stored address and its verdict survive. A real move
+        # is confirmed through the panel address flow, which
+        # updates server_ip itself.
         conn = self.conn()
         try:
             panel._record_gateway_report(
@@ -697,11 +704,12 @@ class VerdictDbTest(unittest.TestCase):
         finally:
             conn.close()
         row = self.row()
-        self.assertEqual(row["server_ip"], "206.1.98.27", row)
-        self.assertEqual(row["external_dot_probe_ok"], 0, row)
-        self.assertEqual(row["external_doh_probe_ok"], 0, row)
-        self.assertEqual(row["external_probe_checked_at"], 0, row)
-        self.assertEqual(row["external_probe_error"], "", row)
+        self.assertEqual(row["server_ip"], NODE_IP, row)
+        self.assertEqual(row["last_reported_ip"],
+                         "206.1.98.27", row)
+        self.assertEqual(row["external_dot_probe_ok"], 1, row)
+        self.assertEqual(
+            row["external_probe_checked_at"], NOW, row)
 
     def test_future_timestamps_self_heal(self):
         self.seed(external_probe_checked_at=NOW + 100000,

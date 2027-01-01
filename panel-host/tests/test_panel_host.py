@@ -299,6 +299,10 @@ def make_client(test_case, **overrides):
         "setup_token": "",
         "cookie_secure": "1",
         "telegram_transport": FakeTelegramTransport(),
+        # Round 81: never let the background periodic thread
+        # auto-apply a cached (fake) release over the repo
+        # tree; direct process_auto_update tests still work.
+        "disable_periodic_auto_update": True,
     }
     cfg.update(overrides)
     wsgi_app = create_app(cfg)

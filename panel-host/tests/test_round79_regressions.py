@@ -178,16 +178,22 @@ class BackupAllowlistTest(unittest.TestCase):
         self.assertEqual(leftovers, [])
 
     def test_backup_uses_compresslevel_1(self):
+        # Round 81 superseded level-1 deflate: the live backup
+        # still died on its deadline, so entries are STORED
+        # (no compression CPU on a throttled shared host).
         seen = {}
         real_zipfile = zipfile.ZipFile
 
         def spy(*args, **kwargs):
-            seen.update(kwargs)
+            if "args" not in seen:  # creation, not validation
+                seen["args"] = args
+                seen.update(kwargs)
             return real_zipfile(*args, **kwargs)
 
         with mock.patch.object(zipfile, "ZipFile", spy):
             panel._create_update_backup(self.app, self.install)
-        self.assertEqual(seen.get("compresslevel"), 1)
+        self.assertIn(zipfile.ZIP_STORED, seen.get("args", ()))
+        self.assertNotIn("compresslevel", seen)
 
     def test_restore_from_allowlist_backup(self):
         self._junk_tree()

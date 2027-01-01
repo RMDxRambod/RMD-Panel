@@ -39,7 +39,14 @@ type SalesPlan struct {
 	Months       int     `json:"duration_months,omitempty"`
 	TrafficGB    float64 `json:"traffic_gb"` // 0 = unlimited
 	TrafficReset string  `json:"quota_reset_cycle,omitempty"`
-	Price        int64   `json:"price"` // as the operator prices (e.g. تومان)
+	// Round 81 (host parity): device cap, stock cap and
+	// category existed only in the host panel; a Go plan
+	// always delivered 1 device, could oversell, and silently
+	// dropped these fields on catalogue replace.
+	MaxClients int    `json:"max_clients,omitempty"` // 0 = legacy default 1; cap 16 master / 5 reseller at delivery
+	StockLimit int    `json:"stock_limit,omitempty"` // 0 = unlimited
+	Category   string `json:"category,omitempty"`
+	Price      int64  `json:"price"` // as the operator prices (e.g. تومان)
 	Currency     string  `json:"currency,omitempty"`
 	Enabled      bool    `json:"enabled"`
 }
@@ -133,6 +140,16 @@ func ValidateSalesPlans(plans []SalesPlan, allowed []string) ([]SalesPlan, error
 		}
 		if p.Days < 0 || p.Days > 3650 || p.Months < 0 || p.Months > 120 || p.TrafficGB < 0 || p.TrafficGB > 1000000000 || p.Price < 0 || p.Price > 1000000000000 {
 			return nil, fmt.Errorf("sales plan %q days/traffic/price out of range", p.ID)
+		}
+		if p.MaxClients < 0 || p.MaxClients > 16 || p.StockLimit < 0 || p.StockLimit > 1000000 {
+			return nil, fmt.Errorf("sales plan %q max_clients/stock_limit out of range", p.ID)
+		}
+		p.Category = strings.TrimSpace(p.Category)
+		if p.Category == "عمده" {
+			p.Category = "گیمینگ"
+		}
+		if len([]rune(p.Category)) > 40 {
+			return nil, fmt.Errorf("sales plan %q category is too long", p.ID)
 		}
 		if p.Enabled && p.Price <= 0 {
 			return nil, fmt.Errorf("enabled sales plan %q needs a positive price", p.ID)
@@ -353,4 +370,22 @@ func FinalizeSalesBotConfig(cfg SalesBotConfig) SalesBotConfig {
 	// to gaming too, so the bot only ever offers a gaming trial.
 	cfg.TrialProfile = matcher.PlanGaming
 	return cfg
+}
+
+// EffectiveMaxClients resolves a plan's device cap for an owner:
+// legacy 0 means 1, master plans cap at 16 and a reseller scope
+// at 5 (host parity, round 81).
+func (p SalesPlan) EffectiveMaxClients(resellerScope bool) int {
+	n := p.MaxClients
+	if n < 1 {
+		n = 1
+	}
+	capN := 16
+	if resellerScope {
+		capN = 5
+	}
+	if n > capN {
+		n = capN
+	}
+	return n
 }
