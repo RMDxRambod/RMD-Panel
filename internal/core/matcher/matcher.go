@@ -63,6 +63,28 @@ func IsForcedDirectRule(rule string) bool {
 	return isForcedDirect(rule)
 }
 
+// RelayAdmissionVeto reports whether a name's OWN verdict
+// bars it from the TCP relay even when a CNAME hop proxies
+// (rounds 78/86): a block verdict, or a forced-direct /
+// downloads-vetoed direct verdict. DNS served such a name
+// its real chain address, so a connection presenting it at
+// the relay is not one DNS steered there; admitting it via
+// a proxied hop walked around the block, put bulk download
+// bytes on the relay the veto keeps them off, and put
+// forced-direct realtime names on a TCP relay that cannot
+// carry them. A downloads name the client may relay
+// (enable_downloads lift) verdicts ActionProxy, so it
+// never vetoes. Shared by the node gateway and the
+// internal default node (round 87: the internal engine had
+// no veto at all, so the same name relayed there).
+func RelayAdmissionVeto(action Action, rule string) bool {
+	if action == ActionBlock {
+		return true
+	}
+	return action == ActionDirect &&
+		(isForcedDirect(rule) || rule == RuleDownloads)
+}
+
 // acceptAll is the zero policyFilter: no disable map, perClient false, so accept
 // returns true for everything. It turns a lookup into the question "is this name in
 // this set at all", separately from whether the rule that owns it is switched on —

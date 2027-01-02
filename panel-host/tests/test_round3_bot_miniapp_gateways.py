@@ -360,7 +360,9 @@ class Round3Test(unittest.TestCase):
             self.panel_app, conn, transport=self.transport), 1)
         self.assertEqual(
             dns_sales.wallet_balance(conn, "main", 111), 400000)
-        # Manual renewal of a disabled sub re-enables it.
+        # Round 87: paid renewal extends time/volume only; an
+        # operator-disabled sub stays disabled (the toggle is
+        # the operator's, not the payment's).
         conn.execute(
             "UPDATE node_users SET enabled=0 WHERE id=?",
             (user["id"],))
@@ -371,7 +373,7 @@ class Round3Test(unittest.TestCase):
         conn.commit()
         self.assertEqual(self.db(
             "SELECT enabled FROM node_users WHERE id=?",
-            (user["id"],))[0]["enabled"], 1)
+            (user["id"],))[0]["enabled"], 0)
         conn.close()
 
     # 10) secret clear / amount parse / min>max -------------------------

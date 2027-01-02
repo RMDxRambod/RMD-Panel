@@ -1710,9 +1710,20 @@ func (ws *WebServer) handleResellerLogin(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	loginKey := "reseller\x00" + clientIP + "\x00" + strings.ToLower(strings.TrimSpace(in.Username))
-	if ws.loginLimiter != nil && ws.loginLimiter.IsBlocked(loginKey) {
-		httpx.WriteJSONError(w, http.StatusTooManyRequests, "Too many failed login attempts")
-		return
+	// Round 87: same atomic reservation as the admin login — the
+	// slot is claimed before the KDF queue, so parallel guesses
+	// cannot all pass the lockout check before any failure lands.
+	if ws.loginLimiter != nil {
+		releaseAttempt, verdict := ws.loginLimiter.ReserveAttempt(loginKey)
+		switch verdict {
+		case service.LoginBlocked:
+			httpx.WriteJSONError(w, http.StatusTooManyRequests, "Too many failed login attempts")
+			return
+		case service.LoginBusy:
+			httpx.WriteJSONError(w, http.StatusServiceUnavailable, "Too many authentication attempts; try again shortly")
+			return
+		}
+		defer releaseAttempt()
 	}
 	reseller, err := ws.db.GetResellerByUsername(strings.TrimSpace(in.Username))
 	verifier := crypto.DummyPasswordVerifier

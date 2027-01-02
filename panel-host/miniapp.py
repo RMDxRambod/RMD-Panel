@@ -1245,6 +1245,8 @@ class MiniApp:
                     o, getattr(self, "lang", "fa"),
                     price=dns_sales.offer_price(conn, o))),
                 "price": dns_sales.offer_price(conn, o),
+                "price_per_user_month":
+                    dns_sales.offer_price_per_user_month(o),
                 "max_users": dns_sales._offer_max_users(o),
                 "traffic_cap_bytes": int(
                     o["traffic_cap_bytes"] or 0),

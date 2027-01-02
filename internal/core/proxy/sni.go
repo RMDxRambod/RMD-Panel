@@ -84,11 +84,31 @@ const (
 	// held idle for an unbounded (or deadline-overflowing) span.
 	maxIdleTimeout = time.Hour
 
-	// meterFlushBytes is how much one direction of a relay accumulates before it
-	// reports usage. Accounting only at close would leave a long-lived stream
-	// invisible until it ended, so a quota could be overshot by however much a
-	// single connection managed to carry.
+	// meterFlushBytes is how much one relay may carry
+	// unreported before its bytes are flushed to the quota
+	// ledger on their own. Accounting only at close would
+	// leave a long-lived stream invisible until it ended,
+	// so a quota could be overshot by however much a single
+	// connection managed to carry.
 	meterFlushBytes = 1 << 20
+
+	// aggregateFlushBytes bounds the WHOLE tenant's
+	// unreported bytes (round 87). The per-relay threshold
+	// alone multiplied by the relay caps: 256 relays from
+	// one source x 2 directions x 1 MiB held ~512 MiB
+	// unreported, and 512 tenant relays ~1 GiB, all of it
+	// invisible to the quota check in report and to the
+	// sever sweep (both saw only the ledger). Carried bytes
+	// now land in a per-entry pending counter the moment
+	// they are written, and whichever relay pushes the
+	// tenant aggregate past this threshold flushes EVERY
+	// relay's pending bytes into the ledger and runs the
+	// quota check before carrying more -- so enforcement
+	// overshoot stays near this threshold plus the chunks
+	// already in flight, whatever the relay count. The
+	// flush is one registry walk per threshold of tenant
+	// traffic; per-chunk accounting is two atomic adds.
+	aggregateFlushBytes = 256 << 10
 
 	// unreadableLogSample is how often a connection that named no destination is
 	// logged. One line per connection would let a port scanner — or a load
@@ -281,6 +301,29 @@ type Server struct {
 	tenantRelays  map[string]int
 	sourceRelays  map[string]int
 	sourcePending map[string]int
+	// tenantPending is each tenant's aggregate
+	// carried-but-unreported byte counter (round 87),
+	// created with the tenant's first relay and dropped
+	// with its last. Entries hold their own pointer, so a
+	// late chunk from a just-unregistered relay still
+	// accounts against the right aggregate.
+	tenantPending map[string]*tenantPending
+}
+
+// tenantPending is one tenant's unreported-byte aggregate
+// plus the mutex that serialises aggregate flushes: a
+// relay that crosses the threshold while a flush is
+// running waits for its quota verdict instead of carrying
+// on past it.
+type tenantPending struct {
+	pending atomic.Uint64
+	flushMu sync.Mutex
+	// entries is this tenant's registered relays, guarded
+	// by Server.relaysMu, so an aggregate flush walks at
+	// most the tenant's own relays (<= maxRelaysPerTenant)
+	// instead of the whole registry per threshold of
+	// traffic.
+	entries map[*relayEntry]struct{}
 }
 
 // relayEntry is one established relay's revalidation context.
@@ -305,6 +348,21 @@ type relayEntry struct {
 	clientDomainAllowed func(*database.Client, string) bool
 	publicDomainAllowed func(string) bool
 	clientConn          net.Conn
+	// client is the account captured at admission (nil =
+	// anonymous); the aggregate flush re-resolves it
+	// through access when it can and falls back to this
+	// copy for the quota check.
+	client *database.Client
+	// pending is this relay's carried-but-unreported bytes
+	// (round 87): both directions add every written chunk
+	// here, and a flush claims the whole counter with one
+	// Swap, so a byte is reported exactly once whoever
+	// flushes -- this relay, a sibling relay crossing the
+	// tenant aggregate, the sever sweep, or relay end.
+	pending atomic.Uint64
+	// tenantPending is the tenant aggregate this entry's
+	// pending feeds, assigned at registration.
+	tenantPending *tenantPending
 	// targetMu guards targetConn: the entry is registered (for
 	// the cap reservation) before the dial fills it in, while
 	// the sever sweep may read it concurrently.
@@ -467,6 +525,21 @@ func (s *Server) severLoop(ctx context.Context) {
 }
 
 func (s *Server) severSweep() {
+	// Round 87: flush every tenant's unreported bytes
+	// first, so the quota check below judges the ledger
+	// WITH what established relays have already carried,
+	// not only what earlier flushes happened to report.
+	// The flush itself severs over-quota relays; the
+	// stillAllowed walk then re-checks access/policy.
+	s.relaysMu.Lock()
+	pendings := make([]*tenantPending, 0, len(s.tenantPending))
+	for _, tp := range s.tenantPending {
+		pendings = append(pendings, tp)
+	}
+	s.relaysMu.Unlock()
+	for _, tp := range pendings {
+		s.flushTenantPending(tp, nil, true)
+	}
 	s.relaysMu.Lock()
 	entries := make([]*relayEntry, 0, len(s.relays))
 	for e := range s.relays {
@@ -475,6 +548,141 @@ func (s *Server) severSweep() {
 	s.relaysMu.Unlock()
 	for _, e := range entries {
 		if !s.stillAllowed(e) {
+			e.sever()
+		}
+	}
+}
+
+// accountCarried records delta bytes this relay just
+// wrote (round 87). The bytes enter the entry's pending
+// counter and the tenant aggregate immediately; crossing
+// either threshold flushes the tenant's whole pending
+// into the quota ledger and enforces quota before this
+// direction carries more. Under both thresholds this is
+// two atomic adds, so a healthy under-quota relay is
+// never slowed or cut by the accounting itself.
+func (s *Server) accountCarried(e *relayEntry, delta uint64) {
+	if delta == 0 {
+		return
+	}
+	own := e.pending.Add(delta)
+	tp := e.tenantPending
+	if tp == nil {
+		// Unregistered entry (tests, or a relay whose
+		// registration never assigned an aggregate):
+		// flush its own pending at the per-relay
+		// threshold through a throwaway aggregate.
+		if own >= meterFlushBytes {
+			s.flushTenantPending(&tenantPending{}, e, false)
+		}
+		return
+	}
+	if tp.pending.Add(delta) >= aggregateFlushBytes ||
+		own >= meterFlushBytes {
+		s.flushTenantPending(tp, e, false)
+	}
+}
+
+// flushTenantPending claims every pending byte of one
+// tenant's relays into the quota ledger (round 87) and
+// severs the relays of any client -- or, for the tenant
+// cap, the whole tenant -- whose quota the flushed bytes
+// spent. trigger is the relay that crossed the threshold
+// (nil from the sever sweep); it is flushed even if it
+// has just been unregistered, so its last bytes are never
+// stranded. Concurrent flushes serialise on tp.flushMu:
+// a relay crossing the threshold mid-flush waits for the
+// verdict, then re-checks the aggregate (the flush it
+// waited on may already have claimed its bytes).
+func (s *Server) flushTenantPending(tp *tenantPending, trigger *relayEntry, force bool) {
+	tp.flushMu.Lock()
+	defer tp.flushMu.Unlock()
+	if !force && trigger != nil &&
+		tp.pending.Load() < aggregateFlushBytes &&
+		trigger.pending.Load() < meterFlushBytes {
+		// The flush this relay waited on already claimed
+		// the aggregate (its bytes included); nothing is
+		// owed. The sever sweep (trigger nil) always
+		// flushes whatever is pending.
+		return
+	}
+	s.relaysMu.Lock()
+	entries := make([]*relayEntry, 0, len(tp.entries))
+	seen := map[*relayEntry]bool{}
+	for e := range tp.entries {
+		entries = append(entries, e)
+		seen[e] = true
+	}
+	s.relaysMu.Unlock()
+	if trigger != nil && !seen[trigger] {
+		entries = append(entries, trigger)
+	}
+	// Claim and report. Each entry's pending is claimed
+	// with one Swap, so concurrent chunk accounting lands
+	// either in this flush or the next, never both and
+	// never neither; the aggregate is decremented by
+	// exactly what was claimed.
+	var clients []*relayEntry
+	checked := map[string]bool{}
+	for _, e := range entries {
+		claimed := e.pending.Swap(0)
+		if claimed == 0 {
+			continue
+		}
+		tp.pending.Add(^claimed + 1) // subtract claimed
+		_, meter, onTraffic := e.meteringState()
+		if onTraffic != nil {
+			onTraffic(claimed)
+		}
+		if meter == nil {
+			continue
+		}
+		if e.clientID != "" {
+			meter.AddTraffic(e.clientID, claimed)
+		}
+		if !checked[e.clientID] {
+			checked[e.clientID] = true
+			clients = append(clients, e)
+		}
+	}
+	// Enforce. A named client over quota loses ITS relays;
+	// the tenant cap (QuotaExceeded(nil) on the node)
+	// loses the tenant's relays whole. A relay under quota
+	// is untouched: the flush only ever severs on a spent
+	// quota the flushed bytes themselves proved.
+	severTenant := false
+	severClients := map[string]bool{}
+	for _, e := range clients {
+		access, meter, _ := e.meteringState()
+		if meter == nil {
+			continue
+		}
+		if e.clientID == "" {
+			if meter.QuotaExceeded(nil) {
+				severTenant = true
+			}
+			continue
+		}
+		cur := e.client
+		if access != nil {
+			if fresh, ok := access.IsIPAllowed(e.clientIP); ok && fresh != nil {
+				cur = fresh
+			}
+		}
+		if meter.QuotaExceeded(cur) {
+			severClients[e.clientID] = true
+		}
+	}
+	// The tenant cap also binds named clients' relays
+	// (tenantAccess.QuotaExceeded folds it into the named
+	// check), and an idle relay the flush had nothing to
+	// claim from is still caught by the sever sweep's
+	// stillAllowed quota check.
+	if !severTenant && len(severClients) == 0 {
+		return
+	}
+	for _, e := range entries {
+		if severTenant || severClients[e.clientID] {
 			e.sever()
 		}
 	}
@@ -500,6 +708,19 @@ func (s *Server) registerRelay(e *relayEntry) bool {
 		s.tenantRelays = map[string]int{}
 		s.sourceRelays = map[string]int{}
 	}
+	if s.tenantPending == nil {
+		s.tenantPending = map[string]*tenantPending{}
+	}
+	tp := s.tenantPending[e.tenantKey]
+	if tp == nil {
+		tp = &tenantPending{}
+		s.tenantPending[e.tenantKey] = tp
+	}
+	e.tenantPending = tp
+	if tp.entries == nil {
+		tp.entries = map[*relayEntry]struct{}{}
+	}
+	tp.entries[e] = struct{}{}
 	s.relays[e] = struct{}{}
 	s.tenantRelays[e.tenantKey]++
 	s.sourceRelays[e.clientIP]++
@@ -508,17 +729,38 @@ func (s *Server) registerRelay(e *relayEntry) bool {
 
 func (s *Server) unregisterRelay(e *relayEntry) {
 	s.relaysMu.Lock()
-	defer s.relaysMu.Unlock()
 	if _, ok := s.relays[e]; ok {
 		delete(s.relays, e)
+		if e.tenantPending != nil {
+			delete(e.tenantPending.entries, e)
+		}
 		s.tenantRelays[e.tenantKey]--
 		if s.tenantRelays[e.tenantKey] <= 0 {
 			delete(s.tenantRelays, e.tenantKey)
+			// The aggregate object lives on in the
+			// entries that hold it; dropping the map
+			// entry keeps a churn of tenant keys from
+			// accumulating counters forever. A relay
+			// registered later under the same key
+			// starts a fresh aggregate -- its pending
+			// is its own, and the old entries flush
+			// through their held pointer.
+			delete(s.tenantPending, e.tenantKey)
 		}
 		s.sourceRelays[e.clientIP]--
 		if s.sourceRelays[e.clientIP] <= 0 {
 			delete(s.sourceRelays, e.clientIP)
 		}
+	}
+	s.relaysMu.Unlock()
+	// Safety net (round 87): bytes still pending at
+	// unregister -- a relay severed mid-flight whose
+	// handler path never reached the relay-end flush --
+	// are claimed and reported now, not stranded in the
+	// aggregate where they would inflate every later
+	// flush trigger and never reach the ledger.
+	if e.pending.Load() > 0 && e.tenantPending != nil {
+		s.flushTenantPending(e.tenantPending, e, true)
 	}
 }
 
@@ -1161,6 +1403,7 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 	}
 	if client != nil {
 		entry.clientID = client.ID
+		entry.client = client
 	}
 	if !s.registerRelay(entry) {
 		s.refused.Add(1)
@@ -1286,49 +1529,36 @@ func (s *Server) handleConnection(ctx context.Context, clientConn net.Conn, isTL
 
 	var report func(uint64)
 	if meter != nil || onTraffic != nil || s.router != nil {
+		// Round 87: every written chunk is accounted the
+		// moment it is carried (accountCarried), not
+		// accumulated privately per direction until a
+		// 1 MiB flush. The flush that reports pending
+		// bytes into the ledger -- this relay crossing
+		// its own threshold, any sibling crossing the
+		// tenant aggregate, the sever sweep, or relay
+		// end -- meters against the CURRENT route state
+		// (round 83: a tenant delete+recreate adopts the
+		// new incarnation's access/meter/callback into
+		// the entry and billing follows it), re-resolves
+		// the account for the quota check (a flush
+		// replaces access-table entries, so the captured
+		// copy would report the total as it stood when
+		// the relay opened), and severs on a spent quota
+		// -- the anonymous tenant cap included (round
+		// 86: QuotaExceeded(nil)).
 		report = func(delta uint64) {
-			// Round 83: meter against the CURRENT route
-			// state, not the admission capture -- after a
-			// tenant delete+recreate the sweep adopts the
-			// new incarnation's access/meter/callback
-			// into the entry and billing follows it.
-			curAccess, curMeter, curOnTraffic := entry.meteringState()
-			if curOnTraffic != nil {
-				curOnTraffic(delta)
-			}
-			if curMeter == nil {
-				return
-			}
-			if client != nil {
-				curMeter.AddTraffic(client.ID, delta)
-			}
-
-			// Enforce mid-relay as well. The check at connection time cannot
-			// bound a single long-lived stream, so without this one connection
-			// could carry an unlimited amount past the limit. The account is
-			// re-resolved instead of reusing the pointer captured above: a flush
-			// replaces the entries in the access table, and the captured copy
-			// would keep reporting the total as it stood when the relay opened.
-			// Round 86: cur stays nil for an anonymous relay;
-			// QuotaExceeded(nil) enforces the tenant cap
-			// mid-relay exactly as admission/sever do.
-			cur := client
-			if curAccess != nil && client != nil {
-				if fresh, ok := curAccess.IsIPAllowed(clientIP); ok && fresh != nil {
-					cur = fresh
-				}
-			}
-			if curMeter.QuotaExceeded(cur) {
-				// Closing both sockets makes the next read and write in each
-				// direction fail, so both copies unwind on their own.
-				_ = clientConn.Close()
-				_ = targetConn.Close()
-			}
+			s.accountCarried(entry, delta)
 		}
 		report(uint64(n))
 	}
 
 	s.relay(clientConn, targetConn, idle, report)
+	// Relay end: claim whatever is still pending below
+	// the thresholds so usage is exact at close and the
+	// tenant aggregate never carries a dead relay's bytes.
+	if report != nil && entry.tenantPending != nil {
+		s.flushTenantPending(entry.tenantPending, entry, true)
+	}
 }
 
 // serveLocalHTTP answers one plain-HTTP request locally. head is the
@@ -1623,8 +1853,10 @@ func (s *Server) relay(clientConn, targetConn net.Conn, idle time.Duration, repo
 }
 
 // copyIdle is io.CopyBuffer with an inactivity deadline refreshed per chunk. It
-// reports progress to report every meterFlushBytes so that accounting for a
-// long-lived connection does not wait for the connection to end.
+// reports every written chunk to report the moment it is carried (round 87):
+// accumulating privately per direction until a flush threshold let parallel
+// relays hold hundreds of MiB invisible to quota enforcement. The report
+// callback itself decides when pending bytes flush to the ledger.
 //
 // The deadline is the SHARED relayActivity clock (see relay):
 // a read timeout here only ends the copy when the other
@@ -1633,14 +1865,7 @@ func (s *Server) relay(clientConn, targetConn net.Conn, idle time.Duration, repo
 // simply re-arms and keeps waiting, so a one-way download is
 // never half-closed out from under the server.
 func copyIdle(dst, src net.Conn, buf []byte, idle time.Duration, report func(uint64), activity *relayActivity) uint64 {
-	var total, unreported uint64
-	// Whatever is still unreported when the copy ends has to be handed over, on
-	// every exit path.
-	defer func() {
-		if report != nil && unreported > 0 {
-			report(unreported)
-		}
-	}()
+	var total uint64
 
 	for {
 		if idle > 0 {
@@ -1655,10 +1880,8 @@ func copyIdle(dst, src net.Conn, buf []byte, idle time.Duration, report func(uin
 			written, werr := dst.Write(buf[:n])
 			if written > 0 {
 				total += uint64(written)
-				unreported += uint64(written)
-				if report != nil && unreported >= meterFlushBytes {
-					report(unreported)
-					unreported = 0
+				if report != nil {
+					report(uint64(written))
 				}
 			}
 			if werr != nil {

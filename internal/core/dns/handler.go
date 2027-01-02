@@ -1628,8 +1628,22 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 	// served the same partial to every client for a full TTL, and a TC=1 over
 	// a connection transport is a protocol violation. The racer now refuses to
 	// hand one back as a winner; this gate is the second fence.
+	// Round 87: judge suspect BEFORE the strip. A sinkhole
+	// in Additional (SRV/CNAME target, round 87 upstream)
+	// made the answer suspect, the strip then removed the
+	// private address, and the cache gate below re-judged
+	// the cleaned remainder as trustworthy and cached an
+	// answer only a filtered upstream vouched for. The
+	// stripped answer still serves as the fallback it is;
+	// it just never enters the cache. Custom Direct is
+	// exempt, as with the strip itself: the operator
+	// pointed that name at a private address on purpose,
+	// so its answer is theirs to cache.
+	suspectOrigin := false
 	if resp != nil {
 		h.filterBailiwickFor(resp, r, activeClient, directOverride)
+		suspectOrigin = upstream.SuspectAnswer(resp) &&
+			ruleName != matcher.RuleCustomDirect
 		stripSuspectSinkholes(resp, ruleName)
 	}
 	// Round 83: a suspect negative answer may enter the
@@ -1644,7 +1658,7 @@ func (h *Handler) processQueryInner(r *dns.Msg, clientIP string, preRateLimited 
 	consensusNegative := meta.ConsensusNegative &&
 		upstream.SuspectAnswer(resp) && negativeWithSOA(resp)
 	if !shared && h.cache != nil && resp != nil && !resp.Truncated &&
-		(!upstream.SuspectAnswer(resp) || consensusNegative) &&
+		(!suspectOrigin || consensusNegative) &&
 		(resp.Rcode == dns.RcodeSuccess || resp.Rcode == dns.RcodeNameError) {
 		// PutRequest keys the entry by this request's DO/CD variant and
 		// strips the OPT record (ECS echo included) from the stored copy.

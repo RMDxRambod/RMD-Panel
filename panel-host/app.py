@@ -1861,6 +1861,10 @@ CREATE TABLE IF NOT EXISTS sales_offers (
     max_users INTEGER NOT NULL DEFAULT 0,
     max_clients INTEGER NOT NULL DEFAULT 0,
     price INTEGER NOT NULL DEFAULT 0,
+    -- Per-product monthly rate (manual panel products only):
+    -- effective price = rate * max_users * duration_months,
+    -- stored derived in price on save. 0 = fixed price.
+    price_per_user_month INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     sort INTEGER NOT NULL DEFAULT 0,
     stock_limit INTEGER NOT NULL DEFAULT 0,
@@ -3215,7 +3219,9 @@ def _migrate_db_inner(conn):
             ("sales_offers", (
                 ("stock_limit", "INTEGER NOT NULL DEFAULT 0"),
                 ("billing_mode", "TEXT NOT NULL DEFAULT ''"),
-                ("category", "TEXT NOT NULL DEFAULT ''"),)),
+                ("category", "TEXT NOT NULL DEFAULT ''"),
+                ("price_per_user_month",
+                 "INTEGER NOT NULL DEFAULT 0"),)),
             ("sales_tickets", (
                 ("answered_by", "TEXT NOT NULL DEFAULT ''"),
                 ("department", "TEXT NOT NULL DEFAULT ''"),
@@ -23587,7 +23593,7 @@ UPDATE_REPO = "RMDxRambod/RMD-Panel"
 # release. Bump PANEL_VERSION on every published build and ship a
 # panel-version.json asset with the same version, so older panels
 # see the update button.
-PANEL_VERSION = "1.2.37"
+PANEL_VERSION = "1.2.38"
 PANEL_ZIP_ASSET = "RMD-PANEL-Host-cPanel.zip"
 _UPDATE_HOSTS = ("github.com", "objects.githubusercontent.com",
                  "release-assets.githubusercontent.com",
@@ -49618,7 +49624,9 @@ REST_ENDPOINTS = (
      "definitions + PAYG prices [read]"),
     ("POST", "plans", "Create a plan/offer {owner,kind,title_fa,"
      "title_en,duration_months/days,price,traffic_cap_gb/bytes,"
-     "max_clients,max_users,enabled} [plans:write]"),
+     "max_clients,max_users,enabled}; manual panel product may "
+     "omit price and set price_per_user_month (price derived "
+     "rate*max_users*duration_months) [plans:write]"),
     ("GET", "plans/{id}", "One plan [read]"),
     ("PUT", "plans/{id}", "Update a plan (partial) [plans:write]"),
     ("PATCH", "plans/{id}", "Update a plan (partial) [plans:write]"),
@@ -50384,6 +50392,11 @@ def _rest_plan_json(offer):
         "max_users": int(offer["max_users"] or 0),
         "max_clients": int(offer["max_clients"] or 0),
         "price": int(offer["price"] or 0),
+        # Round 87 (Go round-84 parity): per-product monthly
+        # rate; price is the derived rate*max_users*months.
+        "price_per_user_month":
+            int(offer["price_per_user_month"] or 0)
+            if "price_per_user_month" in offer.keys() else 0,
         "enabled": bool(offer["enabled"]),
         "sort": int(offer["sort"] or 0),
         "stock_limit": int(offer["stock_limit"] or 0)
@@ -51802,6 +51815,14 @@ def _handle_rest_new(app, req, conn, version, rest, identity):
             # keeps the current one, never the parser's PAYG
             # default (which also zeroes the traffic cap).
             form["billing_mode"] = merged.get("billing_mode") or ""
+        if int(merged.get("price_per_user_month") or 0) > 0 \
+                and "price" not in data \
+                and "price_toman" not in data:
+            # Round 87 (Go mergePanelProductPatch parity): a
+            # monthly product whose rate/cap/months changed
+            # without an explicit price re-derives its total
+            # instead of failing the stored-price match.
+            form["price"] = "0"
         _cap, _cap_error = _rest_cap_bytes(data)
         if _cap_error:
             return _rest_fail(req, 400, "bad_request",

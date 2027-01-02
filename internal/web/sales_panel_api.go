@@ -1777,7 +1777,22 @@ func (ws *WebServer) salesPanelDo(ctx context.Context, req salesPanelAction) (an
 			data = "ord:rj:" + in.ID + ":" + pick
 		}
 		rt.decideOrder(rt.managerChatID(), cb, data)
-		return map[string]any{"status": st.Orders[in.ID].Status}, nil
+		// Round 87: decideOrder refuses some decisions without
+		// changing the order (provisioning reject, partially
+		// settled panel order, stock exhausted, failed
+		// provision/settle). Answering ok:true with the unchanged
+		// status was a false success; report the refusal as a
+		// conflict carrying the real status instead.
+		finalStatus := st.Orders[in.ID].Status
+		wantStatus := "approved"
+		if in.Action == "reject" {
+			wantStatus = "rejected"
+		}
+		if finalStatus != wantStatus {
+			return nil, panelErr(http.StatusConflict,
+				"تصمیم روی سفارش اعمال نشد؛ وضعیت سفارش همچنان «"+finalStatus+"» است (order decision was not applied; status remains "+finalStatus+")")
+		}
+		return map[string]any{"status": finalStatus}, nil
 
 	case "callback_reset":
 		var in struct {

@@ -347,7 +347,11 @@ func (ws *WebServer) handleSubscriptionPage(w http.ResponseWriter, r *http.Reque
 		} else {
 			ws.portalAttempts().RecordFailure(clientIP, token, service.PortalScopeRead)
 		}
-		ws.renderIPResultPage(w, r, status, clientIP, nil, "")
+		// Round 87: pass the expired client through (nil only for
+		// an unknown token) so the error page can carry its
+		// owner's branding; discarding it rendered the page with
+		// no owner context at all.
+		ws.renderIPResultPage(w, r, status, clientIP, client, "")
 		return
 	}
 	ws.portalAttempts().RecordSuccess(clientIP, token, service.PortalScopeRead)
@@ -1071,6 +1075,59 @@ func readableAccentTextOn(hex, bg string) string {
 	return "#ffffff"
 }
 
+// applyNeutralPortalBrand strips every master-brand value from
+// the page data: title, subtitle (product name + version),
+// slogan, neon, theme CSS, logo and the footer version. The
+// neutral title is the only brand line left.
+func applyNeutralPortalBrand(data *portalData, lang string, t portalText) {
+	if lang == portalLangFa {
+		data.T.Subtitle = "سرویس دامنه‌شکن کم‌تأخیر"
+	} else {
+		data.T.Subtitle = "Low-Latency Gaming DNS Engine"
+	}
+	data.NeutralBrand = true
+	data.HasLogo = false
+	data.LogoURL = ""
+	data.Title = t.NeutralTitle
+	data.Slogan = ""
+	data.NeonCSS = ""
+	data.ThemeCSS = ""
+	data.Version = ""
+}
+
+// applyResellerPortalBrand starts from neutral, then layers only
+// the reseller's own branding. A deleted/unreadable reseller
+// record leaves the neutral page — never the master brand.
+func (ws *WebServer) applyResellerPortalBrand(data *portalData, resellerID, lang string, t portalText) {
+	applyNeutralPortalBrand(data, lang, t)
+	if ws.db == nil {
+		return
+	}
+	reseller, err := ws.db.GetReseller(resellerID)
+	if err != nil || reseller == nil {
+		return
+	}
+	if css := ws.resellerThemeCSS(reseller); css != "" {
+		data.ThemeCSS = wrapThemeCSS(css)
+	}
+	data.Slogan = reseller.SubSlogan
+	if neon := normalizeNeon(reseller.NeonColor); neon != "" {
+		data.NeonCSS = portalNeonCSS(neon)
+	}
+	if reseller.BrandName != "" {
+		data.Title = reseller.BrandName
+	}
+	if reseller.SubLogoData != "" {
+		// Re-validate at render: a legacy/corrupt stored value
+		// never reaches the page.
+		if logo, err := validateImageDataURL(
+			reseller.SubLogoData, maxResellerLogoBytes); err == nil {
+			data.HasLogo = true
+			data.LogoURL = template.URL(logo)
+		}
+	}
+}
+
 // renderIPResultPage writes either the subscriber portal or the error page.
 //
 // Language and theme are resolved here, before either template runs, because the error
@@ -1140,51 +1197,28 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 	data.ServerDNSSecondary = ""
 
 	// A reseller-owned client NEVER sees master branding — title,
-	// slogan, neon, theme CSS or logo — even when the reseller
-	// record is gone (deleted reseller: the old code skipped this
-	// whole block and rendered the master brand) and even when
-	// the reseller set a brand name but no slogan/neon/theme
-	// (master values used to leak through the gaps). Start from
-	// neutral, then layer only the reseller's own branding.
-	if client != nil && client.OwnerResellerID != "" {
-		// Subtitle names the master product + version: neutralise.
-		if lang == portalLangFa {
-			data.T.Subtitle = "سرویس دامنه‌شکن کم‌تأخیر"
-		} else {
-			data.T.Subtitle = "Low-Latency Gaming DNS Engine"
-		}
-		data.NeutralBrand = true
-		data.HasLogo = false
-		data.LogoURL = ""
-		data.Title = t.NeutralTitle
-		data.Slogan = ""
-		data.NeonCSS = ""
-		data.ThemeCSS = ""
-		if ws.db != nil {
-			if reseller, err := ws.db.GetReseller(client.OwnerResellerID); err == nil && reseller != nil {
-				if css := ws.resellerThemeCSS(reseller); css != "" {
-					data.ThemeCSS = wrapThemeCSS(css)
-				}
-				data.Slogan = reseller.SubSlogan
-				if neon := normalizeNeon(reseller.NeonColor); neon != "" {
-					data.NeonCSS = portalNeonCSS(neon)
-				}
-				if reseller.BrandName != "" {
-					data.Title = reseller.BrandName
-				}
-				if reseller.SubLogoData != "" {
-					// Re-validate at render: a legacy/corrupt
-					// stored value never reaches the page.
-					if logo, err := validateImageDataURL(
-						reseller.SubLogoData, maxResellerLogoBytes); err == nil {
-						data.HasLogo = true
-						data.LogoURL = template.URL(logo)
-					}
-				}
-			}
-		}
+	// slogan, neon, theme CSS, logo or version — even when the
+	// reseller record is gone (deleted reseller: the old code
+	// skipped this whole block and rendered the master brand) and
+	// even when the reseller set a brand name but no
+	// slogan/neon/theme (master values used to leak through the
+	// gaps). Round 87: the same rule covers the error pages. An
+	// expired reseller client keeps its owner's brand (the handler
+	// passes the client through), and an unknown token opened on a
+	// reseller's dedicated domain carries that domain owner's
+	// brand — the master brand must not appear on a reseller
+	// domain just because the token did not resolve.
+	brandOwner := ""
+	if client != nil {
+		brandOwner = client.OwnerResellerID
 	}
-
+	if domainOwner := ws.customDomainOwner(landingHostKey(r.Host)); domainOwner != "" &&
+		(client == nil || client.OwnerResellerID != domainOwner) {
+		brandOwner = domainOwner
+	}
+	if brandOwner != "" {
+		ws.applyResellerPortalBrand(&data, brandOwner, lang, t)
+	}
 	// The one Private DNS contract: hostname only with a valid
 	// certificate and a ready listener, dot_domain respected,
 	// no master name for a reseller buyer.
@@ -1221,24 +1255,14 @@ func (ws *WebServer) renderIPResultPage(w http.ResponseWriter, r *http.Request, 
 	}
 
 	if !status.ok() || client == nil {
-		if client == nil {
-			// Unknown/expired token: the owner is unknowable, and this
-			// link is routinely a reseller's buyer's. Default to the
-			// neutral brand — never the master title/logo/slogan/neon/
-			// theme, which leaked here because the reseller block above
-			// only runs for a resolved client.
-			data.NeutralBrand = true
-			data.HasLogo = false
-			data.LogoURL = ""
-			data.Title = t.NeutralTitle
-			if lang != portalLangFa {
-				data.T.Subtitle = "Low-Latency Gaming DNS Engine"
-			} else {
-				data.T.Subtitle = "سرویس دامنه‌شکن کم‌تأخیر"
-			}
-			data.Slogan = ""
-			data.NeonCSS = ""
-			data.ThemeCSS = ""
+		if client == nil && brandOwner == "" {
+			// Unknown token with no reseller domain owner: the
+			// owner is unknowable, and this link is routinely a
+			// reseller's buyer's. Default to the neutral brand —
+			// never the master title/logo/slogan/neon/theme/version.
+			// (With a domain owner, applyResellerPortalBrand above
+			// already set that reseller's brand; do not clobber it.)
+			applyNeutralPortalBrand(&data, lang, t)
 		}
 		data.ErrTitle, data.ErrNote = status.errText(t)
 		renderPortal(w, status.httpStatus(), portalErrorTpl, data)

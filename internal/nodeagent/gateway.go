@@ -284,7 +284,9 @@ const (
 //   - An address registered under exactly one enabled tenant goes there.
 //   - Registered under several (shared/CGNAT address sold by two logical
 //     nodes): the destination disambiguates — the unique tenant whose
-//     plan/profile would proxy or block that domain wins. When several
+//     plan/profile would proxy or block that domain wins, including
+//     through its CNAME chain when no tenant is strong on the name
+//     itself (round 87). When several
 //     would (round 67), refusing both killed two paying subscribers, so
 //     the first holder in deterministic table order with quota left
 //     serves it and the later tenant's subscriber gets that tenant's
@@ -394,6 +396,33 @@ func (rt *routingTable) route(ip, domain string) (*tenantRuntime, *tenantState, 
 				strong = append(strong, cand)
 			}
 		}
+		if len(strong) == 0 && domain != "" {
+			// Round 87: no candidate is strong on the
+			// presented name itself, but the name may
+			// chain (CNAME) into a name only ONE
+			// candidate proxies/blocks -- DNS truncates
+			// the chain there and steers the client to
+			// the node, and the relay then presents the
+			// ORIGINAL name. Judging only that name
+			// picked the first candidate with quota, so
+			// the shared/CGNAT subscriber was served
+			// (and billed) under the wrong tenant
+			// whenever the proxy verdict lived in the
+			// chain. Walk each candidate's chain in
+			// order: the first decisive hop decides,
+			// exactly as relay admission judges it -- a
+			// vetoed name/hop (block is decisive-strong
+			// here, forced-direct/downloads is
+			// decisive-not-strong) stops the walk. A
+			// chain lookup error proves nothing and
+			// leaves the candidate not strong; the
+			// fallback below still serves the name.
+			for _, cand := range enabled {
+				if chainStrong(cand.state, cand.client, domain) {
+					strong = append(strong, cand)
+				}
+			}
+		}
 		if len(strong) == 1 {
 			return strong[0].tenant, strong[0].state, routeOK
 		}
@@ -465,6 +494,46 @@ func (rt *routingTable) route(ip, domain string) (*tenantRuntime, *tenantState, 
 		return nil, nil, routeAmbiguous
 	}
 	return nil, nil, routeUnknown
+}
+
+// chainStrong reports whether domain's CNAME chain makes
+// this candidate strong for routing (round 87): walking
+// the chain in order under this client's verdicts, the
+// first decisive hop wins -- proxy or block is strong, a
+// forced-direct/downloads veto hop is decisively not (DNS
+// served that leg its real address; this tenant does not
+// steer it to the node). The presented name's own veto
+// likewise disqualifies the chain, mirroring relay
+// admission. The chain resolves through the tenant's own
+// pool (60s cached there), so the shared-address path
+// pays at most one cached lookup per candidate; a lookup
+// error or a missing pool is simply not strong.
+func chainStrong(state *tenantState, client *database.Client, domain string) bool {
+	if state == nil || state.matcher == nil || state.pool == nil {
+		return false
+	}
+	verdict := func(name string) (matcher.Action, string) {
+		return state.matcher.MatchForClientProfile(name, client.ProfilePlan, client.CustomPolicies)
+	}
+	if action, rule := verdict(domain); matcher.RelayAdmissionVeto(action, rule) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	chain, err := state.pool.LookupCNAMEChain(ctx, domain)
+	cancel()
+	if err != nil && len(chain) == 0 {
+		return false
+	}
+	for _, hop := range chain {
+		action, rule := verdict(hop)
+		switch {
+		case action == matcher.ActionProxy || action == matcher.ActionBlock:
+			return true
+		case matcher.RelayAdmissionVeto(action, rule):
+			return false
+		}
+	}
+	return false
 }
 
 // gatewayDNSHandler is the single DNS entry point (53 UDP/TCP, plus DoT
@@ -732,56 +801,25 @@ type cnameChainLookup interface {
 // chain cannot be verified admits nothing, or any direct name
 // could relay during an upstream outage.
 
-// relayAdmissionVeto is the round-78 own-verdict veto: the
-// presented SNI/Host name itself verdicts forced-direct or
-// downloads-vetoed for this client. A downloads name the
-// client may relay (enable_downloads lift) verdicts
-// ActionProxy in the matcher, so it never vetoes here.
+// relayAdmissionVeto is the round-78/86 own-verdict veto,
+// shared with the internal default node since round 87
+// (matcher.RelayAdmissionVeto): the presented SNI/Host
+// name itself verdicts block, forced-direct or
+// downloads-vetoed for this client.
 func relayAdmissionVeto(action matcher.Action, rule string) bool {
-	// Round 86: a BLOCK verdict vetoes too — a blocked name
-	// chaining into a proxied hop was admitted, walking
-	// around the block through any CNAME.
-	if action == matcher.ActionBlock {
-		return true
-	}
-	return action == matcher.ActionDirect &&
-		(matcher.IsForcedDirectRule(rule) ||
-			rule == matcher.RuleDownloads)
+	return matcher.RelayAdmissionVeto(action, rule)
 }
 
-// chainProxied applies the veto, then the host/hop proxy check
-// described above.
+// chainProxied applies the veto, then the host/hop proxy
+// check described above. The rule itself lives in
+// proxy.ChainProxied (round 87) so the gateway and the
+// internal default node can never drift apart again.
 func chainProxied(match, veto func(string) bool, pool cnameChainLookup, host string, failOpenOnLookupError bool) bool {
-	if veto != nil && veto(host) {
-		return false
+	var lookup func(ctx context.Context, host string) ([]string, error)
+	if pool != nil {
+		lookup = pool.LookupCNAMEChain
 	}
-	if match(host) {
-		return true
-	}
-	if pool == nil {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	chain, err := pool.LookupCNAMEChain(ctx, host)
-	cancel()
-	// Round 86: walk the chain IN ORDER; the first decisive
-	// verdict wins. A block/forced-direct/downloads hop
-	// before the first proxied hop vetoes — previously any
-	// later proxied hop admitted the relay, so a name
-	// chaining through a blocked/forced-direct hop into a
-	// proxied zone bypassed that hop's verdict entirely.
-	for _, hop := range chain {
-		if veto != nil && veto(hop) {
-			return false
-		}
-		if match(hop) {
-			return true
-		}
-	}
-	if err != nil && failOpenOnLookupError {
-		return true
-	}
-	return false
+	return proxy.ChainProxied(match, veto, lookup, host, failOpenOnLookupError)
 }
 
 func (a *Agent) route(clientIP, hostname string, isTLS bool, listenPort int, consumePreRoute, revalidate bool) (*proxy.Route, bool) {

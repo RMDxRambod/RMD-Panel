@@ -577,17 +577,34 @@ func suspectAnswer(resp *dns.Msg) bool {
 	// cannot beat a real answer or enter the cache.
 	if len(resp.Question) == 1 &&
 		resp.Question[0].Qtype == dns.TypeSRV {
+		hasSRV := false
 		for _, rr := range resp.Answer {
 			switch rr.(type) {
 			case *dns.SRV, *dns.CNAME:
-				return false
+				hasSRV = true
 			}
 		}
-		return true
-	}
-	for _, rr := range resp.Answer {
-		if ip, ok := rrAddress(rr); ok && sinkholeAddr(ip) {
+		if !hasSRV {
 			return true
+		}
+	}
+	// Round 87: a sinkhole address in the ADDITIONAL
+	// section makes the answer suspect exactly like one in
+	// the answer section. The SRV/CNAME early return above
+	// used to declare the answer real without ever looking
+	// at Additional, so a filtered upstream's SRV answer
+	// carrying a private/CGNAT target address in Additional
+	// won the race, was cached, and handed the console a
+	// blackhole endpoint beside a perfectly real SRV
+	// record -- the handler's strip only ran on answers
+	// already judged suspect, which this never was. The
+	// same held for a CNAME-only A answer and for a public
+	// A answer with a private Additional riding along.
+	for _, section := range [][]dns.RR{resp.Answer, resp.Extra} {
+		for _, rr := range section {
+			if ip, ok := rrAddress(rr); ok && sinkholeAddr(ip) {
+				return true
+			}
 		}
 	}
 	return false
@@ -653,26 +670,44 @@ func SuspectAnswer(resp *dns.Msg) bool { return suspectAnswer(resp) }
 
 // StripSinkholeAddresses removes sinkhole A/AAAA records
 // (round 79) from a suspect fallback that also carries a
-// real public address: the mixed public+private answer was
-// served verbatim on the direct path, so the client was
-// handed a private address to dial beside the real one and
-// happy-eyeballs could pick the blackhole. Only the mixed
-// shape is touched -- a pure-sinkhole fallback keeps serving
-// as the consensus answer it is, and an answer with no
-// public address in the answer section is left alone.
+// real answer: the mixed public+private answer was served
+// verbatim on the direct path, so the client was handed a
+// private address to dial beside the real one and
+// happy-eyeballs could pick the blackhole. Round 87: a
+// real SRV/CNAME (or any non-address) answer counts as
+// the real part too -- its Additional section carrying a
+// private/CGNAT target address is stripped while the
+// SRV/CNAME itself is kept, where before the strip
+// required a public address in the answer section and
+// left the blackhole target untouched. Only the mixed
+// shape is touched -- a pure-sinkhole address fallback
+// keeps serving as the consensus answer it is.
 // Reports whether anything was stripped.
 func StripSinkholeAddresses(resp *dns.Msg) bool {
 	if resp == nil {
 		return false
 	}
-	hasPublic := false
+	hasReal := false
 	for _, rr := range resp.Answer {
-		if ip, ok := rrAddress(rr); ok && !sinkholeAddr(ip) {
-			hasPublic = true
+		if ip, ok := rrAddress(rr); ok {
+			if !sinkholeAddr(ip) {
+				hasReal = true
+				break
+			}
+			continue
+		}
+		// A discovery/chain answer record is a real answer
+		// whose sinkhole Additional must not ride along.
+		switch rr.(type) {
+		case *dns.SRV, *dns.CNAME, *dns.MX, *dns.NS,
+			*dns.PTR, *dns.TXT, *dns.SOA:
+			hasReal = true
+		}
+		if hasReal {
 			break
 		}
 	}
-	if !hasPublic {
+	if !hasReal {
 		return false
 	}
 	strip := func(rrs []dns.RR) ([]dns.RR, bool) {

@@ -97,6 +97,56 @@ func serviceUnitForConfig(configPath string) string {
 	}
 }
 
+// defaultSNIProxySettings is the internal default node's
+// relay settings before config.json and the persisted
+// record override them field by field (0 disables a game
+// listener). Round 87: PlayStationPorts joins the
+// defaults -- the node agent binds TCP 3478-3480/8080
+// best-effort (agent.go), but this engine never set the
+// field, so the internal node silently lacked the
+// PlayStation relay ports while DNS steered PS names at
+// it exactly as on a node-agent node. A persisted record
+// without the field keeps these defaults (JSON unmarshal
+// leaves absent fields untouched); an explicitly stored
+// empty list still disables them.
+func defaultSNIProxySettings() *database.SNIProxySettings {
+	return &database.SNIProxySettings{
+		Enabled:   true,
+		HTTPPort:  80,
+		HTTPSPort: 443,
+		// The four extra game listeners (v2.2.0: settings, no longer literals in
+		// the relay). These are the historical hardcoded values.
+		GameChatTLSPort:     5223,
+		GameChatXMPPPort:    5222,
+		RiotRTMPort:         2099,
+		RiotPatcherPort:     8393,
+		PlayStationPorts:    []int{3478, 3479, 3480, 8080},
+		Timeout:             120 * time.Second,
+		EnableFragmentation: true,
+		FragmentSize:        2,
+		FragmentDelayMs:     5,
+	}
+}
+
+// internalChainAdmission is the internal default node's
+// relay chain admission (round 87): the shared
+// proxy.ChainProxied rule with the matcher veto, exactly
+// as the node gateway judges it. Extracted so the parity
+// is testable without booting the daemon.
+func internalChainAdmission(verdict func(string) (matcher.Action, string),
+	lookup func(ctx context.Context, host string) ([]string, error),
+	host string, failOpenOnLookupError bool) bool {
+	match := func(name string) bool {
+		action, _ := verdict(name)
+		return action == matcher.ActionProxy
+	}
+	veto := func(name string) bool {
+		action, rule := verdict(name)
+		return matcher.RelayAdmissionVeto(action, rule)
+	}
+	return proxy.ChainProxied(match, veto, lookup, host, failOpenOnLookupError)
+}
+
 func main() {
 	// Node mode is a separate process shape (outbound-managed, no panel,
 	// no database of its own at this level) and parses its own flags, so
@@ -231,22 +281,7 @@ func main() {
 		ServeStaleSeconds: 30,
 	}
 
-	sniSettings := &database.SNIProxySettings{
-		Enabled:   true,
-		HTTPPort:  80,
-		HTTPSPort: 443,
-		// The four extra game listeners (v2.2.0: settings, no longer literals in
-		// the relay). These are the historical hardcoded values; a config file or
-		// a persisted record overrides them field by field, and 0 disables one.
-		GameChatTLSPort:     5223,
-		GameChatXMPPPort:    5222,
-		RiotRTMPort:         2099,
-		RiotPatcherPort:     8393,
-		Timeout:             120 * time.Second,
-		EnableFragmentation: true,
-		FragmentSize:        2,
-		FragmentDelayMs:     5,
-	}
+	sniSettings := defaultSNIProxySettings()
 
 	tlsSettings := &database.TLSSettings{
 		Domain:        "",
@@ -606,43 +641,36 @@ func main() {
 	// same contract as the node gateway): an established
 	// relay survives a transient chain-lookup error; a new
 	// connection whose chain cannot be verified admits
-	// nothing.
-	proxiedViaChain := func(match func(string) bool, host string, failOpenOnLookupError bool) bool {
-		if match(host) {
-			return true
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		chain, err := u.LookupCNAMEChain(ctx, host)
-		cancel()
-		for _, hop := range chain {
-			if match(hop) {
-				return true
-			}
-		}
-		return err != nil && failOpenOnLookupError
+	// nothing. Round 87: the SAME chain rule as the node
+	// gateway, veto included (proxy.ChainProxied +
+	// matcher.RelayAdmissionVeto) -- this engine's own copy
+	// had no veto, so a blocked, forced-direct or
+	// downloads-vetoed name chaining into a proxied zone
+	// relayed on the internal node while the gateway
+	// refused the identical connection.
+	proxiedViaChain := func(verdict func(string) (matcher.Action, string), host string, failOpenOnLookupError bool) bool {
+		return internalChainAdmission(verdict, u.LookupCNAMEChain, host, failOpenOnLookupError)
 	}
-	publicMatch := func(name string) bool {
-		action, _ := m.Match(name)
-		return action == matcher.ActionProxy
+	publicVerdict := func(name string) (matcher.Action, string) {
+		return m.Match(name)
 	}
-	clientMatch := func(client *database.Client) func(string) bool {
-		return func(name string) bool {
-			action, _ := m.MatchForClientProfile(name, client.ProfilePlan, client.CustomPolicies)
-			return action == matcher.ActionProxy
+	clientVerdict := func(client *database.Client) func(string) (matcher.Action, string) {
+		return func(name string) (matcher.Action, string) {
+			return m.MatchForClientProfile(name, client.ProfilePlan, client.CustomPolicies)
 		}
 	}
 	sniServer.SetPublicDomainPolicy(func(host string) bool {
-		return proxiedViaChain(publicMatch, host, false)
+		return proxiedViaChain(publicVerdict, host, false)
 	})
 	sniServer.SetClientDomainPolicy(func(client *database.Client, host string) bool {
-		return proxiedViaChain(clientMatch(client), host, false)
+		return proxiedViaChain(clientVerdict(client), host, false)
 	})
 	sniServer.SetDomainRevalidatePolicies(
 		func(host string) bool {
-			return proxiedViaChain(publicMatch, host, true)
+			return proxiedViaChain(publicVerdict, host, true)
 		},
 		func(client *database.Client, host string) bool {
-			return proxiedViaChain(clientMatch(client), host, true)
+			return proxiedViaChain(clientVerdict(client), host, true)
 		})
 
 	statsService := service.NewStatsService(db, sniServer.GetStats, c.GetStats)

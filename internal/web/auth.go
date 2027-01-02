@@ -398,9 +398,26 @@ func (ws *WebServer) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	loginKey := "admin\x00" + clientIP + "\x00" + strings.ToLower(strings.TrimSpace(req.Username))
-	if ws.loginLimiter != nil && ws.loginLimiter.IsBlocked(loginKey) {
-		httpx.WriteJSONError(w, http.StatusTooManyRequests, "Too many failed login attempts. This address is locked for 10 minutes (the operator can unlock it sooner: Settings → Login Lockouts).")
-		return
+	// Round 87: reserve the attempt atomically BEFORE any verify
+	// (LDAP bind, KDF queue, panel-admin check). Checking IsBlocked
+	// here and recording the failure after verify let a parallel
+	// batch queue dozens of guesses behind the KDF/LDAP latency,
+	// all of which had "passed" the lockout check. The reservation
+	// is held for the whole request and released after the
+	// success/failure bookkeeping below; a busy verdict (slots
+	// held by in-flight attempts, none failed yet) is a retryable
+	// 503, never a fake 10-minute lockout for a legitimate user.
+	if ws.loginLimiter != nil {
+		releaseAttempt, verdict := ws.loginLimiter.ReserveAttempt(loginKey)
+		switch verdict {
+		case service.LoginBlocked:
+			httpx.WriteJSONError(w, http.StatusTooManyRequests, "Too many failed login attempts. This address is locked for 10 minutes (the operator can unlock it sooner: Settings → Login Lockouts).")
+			return
+		case service.LoginBusy:
+			httpx.WriteJSONError(w, http.StatusServiceUnavailable, "Too many authentication attempts; try again shortly")
+			return
+		}
+		defer releaseAttempt()
 	}
 
 	// Two credential sources, ordered by the auth record's login mode: the

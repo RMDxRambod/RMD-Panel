@@ -1,3 +1,16 @@
+# RMD PANEL v1.2.38
+
+پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.
+
+## تازه‌های v1.2.38
+
+- **نود و DNS ساده**: دورزدن سقف ترافیک با رله‌های موازی بسته شد و مصرف گزارش‌نشده دیگر از سقف رد نمی‌شود؛ آدرس sinkhole در بخش Additional پاسخ‌های SRV/CNAME حذف می‌شود و پاسخ مشکوک کش نمی‌شود؛ موتور داخلی پنل سرور هم مثل نود نام‌های vetoشده و forced-direct و blockشده را از راه زنجیرهٔ CNAME رله نمی‌کند و پورت‌های TCP پلی‌استیشن 3478 و 3479 و 3480 و 8080 را bind می‌کند؛ در آی‌پی مشترک CGNAT وقتی پروکسی فقط از زنجیرهٔ CNAME مشخص می‌شود مستأجر درست انتخاب می‌شود.
+- **پنل هاست**: گیت مرحله‌های تایپ‌دار ربات برای پیشنهاد ترافیک تازه، هر چهار فیلد Pay as you go و نرخ ماهانه بسته شد و ادمین اضافه بعد از تنزل دیگر محصول دستی نمی‌سازد و قیمت Pay as you go را عوض نمی‌کند؛ تمدید پولی اشتراک دیگر تعلیق اپراتور را برنمی‌دارد؛ نرخ «قیمت هر کاربر در ماه» برای محصول دستی هم‌سطح پنل سرور آمد (فرم وب، ویزارد ربات، API، مینی‌اپ و بکاپ) و محصول‌های قدیمی قیمت ثابت دست‌نخورده ماندند.
+- **پنل سرور، ربات و مینی‌اپ**: دورزدن قفل ورود با درخواست‌های موازی بسته شد و در هر دستهٔ موازی دقیقاً ۳ حدس ممکن است؛ نشت برند مستر در پورتال خریدار نماینده با توکن نامعتبر یا اشتراک منقضی بسته شد؛ شناسهٔ منفی تلگرام در کیف پول عمومی رد می‌شود و تصمیم ناموفق سفارش دیگر موفقیت دروغین نمی‌دهد.
+- دستور نصب نود همان قبلی است و عوض نشده؛ پنل را آپدیت کنید و نود را از داخل پنل به‌روز کنید. خانهٔ دوم DNS همیشه خالی می‌ماند.
+
+v1.2.38: on the node, parallel relays can no longer bypass the tenant traffic cap because unreported bytes are aggregated before flush and sever, sinkhole addresses are stripped from SRV/CNAME Additional sections and suspect-origin answers are not cached, the server panel's built-in engine now applies the same CNAME-chain veto as the node agent and binds the PlayStation TCP ports 3478, 3479, 3480 and 8080, and on a shared CGNAT address the correct tenant is chosen when proxying is only decided by the CNAME chain. On the host panel, the bot typed-step gate now covers the new-traffic offer, all four Pay-as-you-go fields and the monthly rate, so a demoted extra admin can no longer create manual products or change Pay-as-you-go prices, a paid renewal no longer lifts an operator suspension, and per-product monthly per-user pricing reached parity with the server panel across the web form, bot wizard, REST, mini-app and backup while legacy fixed-price products stay untouched. On the server panel, parallel login attempts can no longer bypass the lockout (exactly three guesses per parallel batch), master-brand leakage in the reseller buyer portal with an invalid token or expired subscription is closed, negative Telegram IDs are rejected in the public wallet, and a failed order decision returns an honest 409 instead of false success. The node install command is unchanged and the second DNS box always stays empty.
+
 # RMD PANEL v1.2.37
 
 پنل اوپن‌سورس DNS فقط گیمینگ، با نود، نماینده و ربات فروش تلگرام.

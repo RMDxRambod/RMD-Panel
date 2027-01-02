@@ -16,11 +16,18 @@ const (
 // LoginAttemptTracker is the daemon-owned login lockout state shared by every
 // management surface that can authenticate or clear an operator address.
 type LoginAttemptTracker struct {
-	mu          sync.Mutex
-	attempts    map[string][]time.Time
-	window      time.Duration
-	maxFailures int
-	maxTracked  int
+	mu       sync.Mutex
+	attempts map[string][]time.Time
+	// Round 87: in-flight reservations. A login that passed the
+	// lockout check but has not finished verifying (KDF queue,
+	// LDAP round-trip) holds one slot, so a parallel batch cannot
+	// turn "3 failures" into dozens of guesses that all checked
+	// the lock before any of them recorded a failure.
+	inflight         map[string]int
+	overflowInflight int
+	window           time.Duration
+	maxFailures      int
+	maxTracked       int
 	// Round 9: lastSweep amortises the expiry sweep (it ran
 	// O(N) on every failure once the cap was hit — quadratic
 	// under a flood), and overflow counts failures from keys
@@ -53,6 +60,7 @@ func NewLoginAttemptTrackerWithLimit(maxFailures int) *LoginAttemptTracker {
 func NewLoginAttemptTracker() *LoginAttemptTracker {
 	return &LoginAttemptTracker{
 		attempts:    make(map[string][]time.Time),
+		inflight:    make(map[string]int),
 		window:      DefaultLoginAttemptWindow,
 		maxFailures: DefaultMaxFailedAttempts,
 		maxTracked:  DefaultMaxTrackedIPs,
@@ -100,6 +108,96 @@ func (t *LoginAttemptTracker) IsBlocked(ip string) bool {
 	return false
 }
 
+// LoginReservation is the verdict of ReserveAttempt.
+type LoginReservation int
+
+const (
+	// LoginReserved: the caller holds one attempt slot and MUST
+	// call the release func when verification finishes (after
+	// RecordFailure/RecordSuccess, so the count never dips
+	// between the verdict and the bookkeeping).
+	LoginReserved LoginReservation = iota
+	// LoginBlocked: recorded failures already exhaust the budget.
+	LoginBlocked
+	// LoginBusy: the budget is spoken for by in-flight attempts
+	// that have not failed (yet). Not a lockout — a legitimate
+	// user racing their own tabs retries in a moment instead of
+	// being told the address is locked for the whole window.
+	LoginBusy
+)
+
+// ReserveAttempt atomically claims one verification slot for ip
+// BEFORE the caller runs any credential check (password KDF,
+// LDAP bind, panel-admin verify). Recorded failures plus
+// in-flight reservations may never exceed the failure budget, so
+// no parallel batch gets more guesses than the sequential limit.
+// A nil tracker reserves trivially, matching IsBlocked.
+func (t *LoginAttemptTracker) ReserveAttempt(ip string) (release func(), verdict LoginReservation) {
+	if t == nil {
+		return func() {}, LoginReserved
+	}
+	ip = lockoutKey(ip)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.inflight == nil {
+		t.inflight = make(map[string]int)
+	}
+	now := time.Now()
+	t.pruneLocked(ip, now)
+	failures := len(t.attempts[ip])
+	if failures >= t.maxFailures {
+		return nil, LoginBlocked
+	}
+	_, tracked := t.attempts[ip]
+	if !tracked && t.inflight[ip] == 0 {
+		// Untracked key: the same fail-closed overflow rule as
+		// IsBlocked/RecordFailure, reservations included, so a
+		// full map cannot be bypassed by guessing in parallel
+		// from fresh addresses.
+		if t.overflowFreshLocked(now) >= loginOverflowLimit {
+			return nil, LoginBlocked
+		}
+		if len(t.attempts)+len(t.inflight) >= t.maxTracked {
+			if now.Sub(t.lastSweep) >= t.window/20 {
+				t.lastSweep = now
+				t.sweepLocked(now)
+			}
+			if len(t.attempts)+len(t.inflight) >= t.maxTracked {
+				if len(t.overflow)+t.overflowInflight >= loginOverflowLimit {
+					return nil, LoginBusy
+				}
+				t.overflowInflight++
+				var once sync.Once
+				return func() {
+					once.Do(func() {
+						t.mu.Lock()
+						if t.overflowInflight > 0 {
+							t.overflowInflight--
+						}
+						t.mu.Unlock()
+					})
+				}, LoginReserved
+			}
+		}
+	}
+	if failures+t.inflight[ip] >= t.maxFailures {
+		return nil, LoginBusy
+	}
+	t.inflight[ip]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			if t.inflight[ip] <= 1 {
+				delete(t.inflight, ip)
+			} else {
+				t.inflight[ip]--
+			}
+			t.mu.Unlock()
+		})
+	}, LoginReserved
+}
+
 func (t *LoginAttemptTracker) overflowFreshLocked(now time.Time) int {
 	cutoff := now.Add(-t.window)
 	kept := t.overflow[:0]
@@ -120,7 +218,7 @@ func (t *LoginAttemptTracker) RecordFailure(ip string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
-	if _, tracked := t.attempts[ip]; !tracked && len(t.attempts) >= t.maxTracked {
+	if _, tracked := t.attempts[ip]; !tracked && t.inflight[ip] == 0 && len(t.attempts) >= t.maxTracked {
 		// Full: reclaim expired entries at most once per
 		// sweep interval, never evict a live entry.
 		if now.Sub(t.lastSweep) >= t.window/20 {

@@ -356,8 +356,10 @@ func (ws *WebServer) pubWallet(w http.ResponseWriter, r *http.Request, ident *pu
 		return
 	}
 	userID, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil || userID == 0 {
-		pubErr(w, http.StatusBadRequest, "invalid_request", "telegram_user_id must be a number")
+	// Round 87: a Telegram USER id is positive; a negative id
+	// (group/channel shape) must not open or move a wallet.
+	if err != nil || userID <= 0 {
+		pubErr(w, http.StatusBadRequest, "invalid_request", "telegram_user_id must be a positive number")
 		return
 	}
 	if len(parts) == 3 {
@@ -457,8 +459,8 @@ func (ws *WebServer) pubWalletAdjust(w http.ResponseWriter, r *http.Request, ide
 			pubErr(w, http.StatusBadRequest, "invalid_request", "delta out of range")
 			return
 		}
-		if userID == 0 || delta == 0 {
-			pubErr(w, http.StatusBadRequest, "invalid_request", "user_id and a non-zero delta/amount are required")
+		if userID <= 0 || delta == 0 {
+			pubErr(w, http.StatusBadRequest, "invalid_request", "user_id must be a positive telegram user id and a non-zero delta/amount is required")
 			return
 		}
 		kind := "api_adjust" // fixed API kind (host parity)
@@ -2057,8 +2059,8 @@ func (ws *WebServer) pubWallets(w http.ResponseWriter, r *http.Request, ident *p
 		return
 	}
 	userID, err := strconv.ParseInt(parts[2], 10, 64)
-	if err != nil || userID == 0 {
-		pubErr(w, http.StatusBadRequest, "invalid_request", "telegram_user_id must be a number")
+	if err != nil || userID <= 0 {
+		pubErr(w, http.StatusBadRequest, "invalid_request", "telegram_user_id must be a positive number")
 		return
 	}
 	ownerLabel := "master"

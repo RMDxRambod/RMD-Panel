@@ -3232,6 +3232,19 @@ def kind_allowed(conn, scope, kind):
     return kind == "reseller"
 
 
+def offer_price_per_user_month(offer):
+    """Per-product manual rate (round 87, Go round-84 parity):
+    price_per_user_month on the offer itself, 0 = fixed price.
+    Safe on rows/dicts from before the column existed."""
+    try:
+        raw = offer.get("price_per_user_month") \
+            if isinstance(offer, dict) \
+            else offer["price_per_user_month"]
+        return max(0, int(raw or 0))
+    except Exception:
+        return 0
+
+
 def panel_offer_price(conn, offer):
     """Per-user monthly panel pricing when configured:
     price = per_user_month x max_users x months, minus the
@@ -3239,6 +3252,16 @@ def panel_offer_price(conn, offer):
     Falls back to the offer's fixed price when unset."""
     if offer["kind"] == "reseller" and \
             offer_billing_mode(offer) == "manual":
+        # Per-product rate (manual only): the effective price
+        # is rate x max_users x duration_months, exactly like
+        # Go's panelProductEffectivePrice. The derived total
+        # is also stored in price on save; deriving here too
+        # keeps a stale stored price from being charged.
+        rate = offer_price_per_user_month(offer)
+        users = int(offer["max_users"] or 0)
+        months = int(offer["duration_months"] or 0)
+        if rate > 0 and users > 0 and months > 0:
+            return rate * users * months
         return int(offer["price"] or 0)  # fixed دستی price
     per = master.get_int_setting(
         conn, "dns_sales_panel_price_per_user_month", 0, 0, 10 ** 12)
@@ -4077,6 +4100,16 @@ def offer_summary(offer, lang="fa", price=None):
             parts.append(("هر کاربر %s" % fmt_price(per, lang))
                          if lang == "fa" else
                          ("%s per user" % fmt_price(per, lang)))
+        elif offer_billing_mode(offer) == "manual" and \
+                offer_price_per_user_month(offer) > 0:
+            # Monthly manual product: name the rate the total
+            # is derived from (Go shop line parity).
+            rate = offer_price_per_user_month(offer)
+            parts.append(
+                ("هر کاربر در ماه %s" % fmt_price(rate, lang))
+                if lang == "fa" else
+                ("%s per user per month"
+                 % fmt_price(rate, lang)))
     parts.append(fmt_price(
         int(offer["price"] or 0) if price is None else int(price),
         lang))
@@ -4135,7 +4168,14 @@ def parse_offer_form(form, owner, kind, conn=None):
         if not (kind == "reseller" and billing_mode == "payg"):
             return None, "duration"
     price = _int("price")
-    if price <= 0:
+    # Per-product monthly rate (round 87, Go round-84 parity):
+    # a manual product may price by rate instead of a fixed
+    # price, so price may be empty/0 when a rate is given; the
+    # derived total is computed once caps/months are known.
+    rate = _int("price_per_user_month")
+    if rate < 0:
+        return None, "price_per_user_month"
+    if price < 0 or (price == 0 and not rate):
         return None, "price"
     # Unlimited only via its switch: switch on -> 0, switch off
     # with an empty/zero number -> error, never silent unlimited.
@@ -4185,6 +4225,22 @@ def parse_offer_form(form, owner, kind, conn=None):
         # A PAYG product has no traffic cap: its price is the
         # starting wallet balance.
         cap_bytes = 0
+    if rate > 0:
+        # Monthly manual pricing (Go validatePanelProducts):
+        # manual only, needs a positive user cap and whole
+        # months, the derived total is capped like a fixed
+        # price, and a hand-set differing price is an error,
+        # never silently one or the other. Legacy fixed-price
+        # products (rate 0) are untouched.
+        if kind != "reseller" or billing_mode != "manual" or \
+                months <= 0 or max_users <= 0:
+            return None, "price_per_user_month"
+        if rate > 10 ** 12 // max_users // months:
+            return None, "price_per_user_month"
+        derived = rate * max_users * months
+        if price not in (0, derived):
+            return None, "price_per_user_month"
+        price = derived
     _stock_value, _stock_error = master.parse_cap_field(
         form, "stock_limit")
     if _stock_error:
@@ -4203,6 +4259,7 @@ def parse_offer_form(form, owner, kind, conn=None):
         "max_users": max_users,
         "max_clients": max_clients,
         "price": price,
+        "price_per_user_month": rate,
         "enabled": 1 if form.get("enabled") else 0,
         "sort": sort_value,
         "billing_mode": billing_mode,
@@ -4220,14 +4277,17 @@ def save_offer(conn, values, offer_id=None, now=None):
             "UPDATE sales_offers SET title_fa=?,title_en=?,plan=?,"
             "allowed_plans=?,duration_months=?,duration_days=?,"
             "traffic_cap_bytes=?,max_users=?,max_clients=?,price=?,"
-            "enabled=?,sort=?,stock_limit=?,category=?,"
+            "price_per_user_month=?,enabled=?,sort=?,"
+            "stock_limit=?,category=?,"
             "billing_mode=?,updated_at=? "
             "WHERE id=? AND owner=?",
             (values["title_fa"], values["title_en"], values["plan"],
              values["allowed_plans"], values["duration_months"],
              values["duration_days"], values["traffic_cap_bytes"],
              values["max_users"], values["max_clients"],
-             values["price"], values["enabled"], values["sort"],
+             values["price"],
+             int(values.get("price_per_user_month") or 0),
+             values["enabled"], values["sort"],
              int(values.get("stock_limit") or 0),
              values.get("category") or "",
              values.get("billing_mode") or "", now,
@@ -4237,14 +4297,16 @@ def save_offer(conn, values, offer_id=None, now=None):
     conn.execute(
         "INSERT INTO sales_offers(id,owner,kind,title_fa,title_en,"
         "plan,allowed_plans,duration_months,duration_days,"
-        "traffic_cap_bytes,max_users,max_clients,price,enabled,sort,"
+        "traffic_cap_bytes,max_users,max_clients,price,"
+        "price_per_user_month,enabled,sort,"
         "stock_limit,category,billing_mode,created_at,updated_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (offer_id, values["owner"], values["kind"],
          values["title_fa"], values["title_en"], values["plan"],
          values["allowed_plans"], values["duration_months"],
          values["duration_days"], values["traffic_cap_bytes"],
          values["max_users"], values["max_clients"], values["price"],
+         int(values.get("price_per_user_month") or 0),
          values["enabled"], values["sort"],
          int(values.get("stock_limit") or 0),
          values.get("category") or "",
@@ -4409,13 +4471,17 @@ def provision_dns(app, conn, owner, offer, telegram_user_id,
             expires = values["expires_at"]
         # Renewal deliberately does not touch download_enabled:
         # the user's existing open/closed choice survives renewal.
+        # Round 87: enabled is the operator's toggle, not the
+        # payment's -- a paid renewal only extends time/volume
+        # and must not lift an operator suspension (Go/REST/admin
+        # renewal already preserve it).
         # Settle billing under the old expiry first so the expired
         # gap is not charged; accrual resumes from the renewal.
         master.settle_reseller_billing(
             conn, user["reseller_id"], now)
         conn.execute(
             "UPDATE node_users SET plan=?,traffic_cap_bytes=?,"
-            "max_clients=?,expires_at=?,enabled=1,updated_at=? "
+            "max_clients=?,expires_at=?,updated_at=? "
             "WHERE id=?",
             (plan, values["traffic_cap_bytes"],
              max_clients or int(user["max_clients"] or 0), expires,
@@ -9459,10 +9525,10 @@ class DnsSalesBot:
             _payg = master.payg_prices(conn)
             lines.append(
                 "مدل فروش: Pay as you go\n"
-                "دی‌ان‌اس کاربری نمایشی: %s تومان\n"
-                "هزینه ثابت پنل: %s تومان/ساعت\n"
-                "هر کاربر فعال: %s تومان/ساعت (%s تومان/ماه)\n"
-                "حداقل شارژ کیف پول پنل: %s تومان" % (
+                "دی‌ان‌اس کاربری نمایشی: %s\n"
+                "هزینه ثابت پنل: %s/ساعت\n"
+                "هر کاربر فعال: %s/ساعت (%s/ماه)\n"
+                "حداقل شارژ کیف پول پنل: %s" % (
                     fmt_price(_payg["display_dns_price"]),
                     fmt_price(_payg["fixed_hourly"]),
                     fmt_price(_payg["user_hourly"]),
@@ -9482,7 +9548,7 @@ class DnsSalesBot:
             if _cap:
                 lines.append("جای خالی پنل تازه: %d تا" % _remain)
             lines.append(
-                "حداقل موجودی ساخت پنل: %s تومان (از کیف پول "
+                "حداقل موجودی ساخت پنل: %s (از کیف پول "
                 "ربات خریدار کم و به کیف پول پنلش اضافه می‌شود)"
                 % fmt_price(settings.get("panel_min_balance") or 0))
             lines.append(
@@ -10395,12 +10461,15 @@ class DnsSalesBot:
                             "ds:adm:offernew:reseller:payg")],
                        [btn("دستی",
                             "ds:adm:offernew:reseller:manual")],
+                       [btn("دستی ماهانه (هر کاربر/ماه)",
+                            "ds:adm:offernew:reseller:"
+                            "manual_monthly")],
                        [btn("⬅️ پلن‌ها", "ds:adm:sec:plans")]),
                     message_id)
                 return
             billing_mode = parts[4] if len(parts) > 4 else ""
             if kind == "reseller" and billing_mode not in (
-                    "payg", "manual"):
+                    "payg", "manual", "manual_monthly"):
                 done("plans", "نوع محصول پنل را انتخاب کنید: "
                               "Pay as you go یا دستی.")
                 return
@@ -11083,8 +11152,15 @@ class DnsSalesBot:
                     "cap_alert", "trial_days",
                     "discount_days", "offer_new_title",
                     "offer_new_price", "offer_new_months",
-                    "offer_new_max_users", "sched_text",
-                    "sched_hours", "edu_body"}
+                    "offer_new_max_users", "offer_new_traffic",
+                    "offer_new_rate", "sched_text",
+                    "sched_hours", "edu_body",
+                    # Round 87: typed-step parity for the PAYG
+                    # price fields the callback gate already
+                    # treats as primary-only -- a session opened
+                    # before demotion must not reprice PAYG.
+                    "payg_display", "payg_fixed",
+                    "payg_user", "payg_min"}
                 or field.startswith("panel_")):
             self.clear_session(conn, user_id)
             conn.commit()
@@ -11140,6 +11216,16 @@ class DnsSalesBot:
         if field == "offer_new_title":
             if not text:
                 return fail("عنوان پلن را بفرستید:")
+            if data.get("billing_mode") == "manual_monthly":
+                # Monthly manual product (round 87): the rate
+                # step replaces the fixed-price step; the total
+                # is derived rate x user cap x months on save.
+                self._adm_prompt(
+                    conn, token, chat_id, user_id,
+                    "offer_new_rate",
+                    "قیمت هر کاربر در ماه (تومان):",
+                    dict(data, title=text[:80]))
+                return True
             self._adm_prompt(
                 conn, token, chat_id, user_id, "offer_new_price",
                 ("قیمت ثابت محصول دستی (تومان):"
@@ -11148,6 +11234,16 @@ class DnsSalesBot:
                  if data.get("billing_mode") == "payg" else
                  "قیمت پلن (تومان):"),
                 dict(data, title=text[:80]))
+            return True
+        if field == "offer_new_rate":
+            rate = num()
+            if not rate or rate <= 0 or rate > 10 ** 12:
+                return fail("قیمت هر کاربر در ماه را درست "
+                            "بفرستید:")
+            self._adm_prompt(
+                conn, token, chat_id, user_id, "offer_new_months",
+                "مدت محصول دستی ماهانه چند ماه؟",
+                dict(data, price_per_user_month=rate))
             return True
         if field == "offer_new_price":
             price = num()
@@ -11184,8 +11280,13 @@ class DnsSalesBot:
                     self._adm_prompt(
                         conn, token, chat_id, user_id,
                         "offer_new_max_users",
-                        "سقف تعداد کاربر این محصول پنل "
-                        "چند نفر باشد؟ (۰=نامحدود):",
+                        ("سقف تعداد کاربر این محصول پنل "
+                         "چند نفر باشد؟ (بیشتر از صفر؛ قیمت "
+                         "ماهانه به‌ازای هر کاربر حساب می‌شود):"
+                         if billing_mode == "manual_monthly"
+                         else
+                         "سقف تعداد کاربر این محصول پنل "
+                         "چند نفر باشد؟ (۰=نامحدود):"),
                         dict(data, months=months))
                     return True
                 max_users = 0
@@ -11193,12 +11294,19 @@ class DnsSalesBot:
                 months = int(data.get("months") or 0)
                 max_users = num()
                 if max_users is None or max_users < 0 or \
-                        max_users > 1000000:
+                        max_users > 1000000 or \
+                        (billing_mode == "manual_monthly"
+                         and max_users <= 0):
                     return fail(
+                        "سقف کاربر باید عدد صحیح ۱ تا ۱۰۰۰۰۰۰ "
+                        "باشد:"
+                        if billing_mode == "manual_monthly"
+                        else
                         "سقف کاربر باید عدد صحیح ۰ تا ۱۰۰۰۰۰۰ "
                         "باشد (۰=نامحدود):")
                 if kind == "reseller" and \
-                        billing_mode == "manual":
+                        billing_mode in ("manual",
+                                         "manual_monthly"):
                     self._adm_prompt(
                         conn, token, chat_id, user_id,
                         "offer_new_traffic",
@@ -11215,13 +11323,19 @@ class DnsSalesBot:
                         "سقف حجم باید عدد نامنفی باشد "
                         "(۰=نامحدود):")
                 data = dict(data, traffic_gb=traffic_gb)
+            _monthly = billing_mode == "manual_monthly"
             values, error = parse_offer_form({
                 "title_fa": data.get("title", ""), "plan": "gaming",
-                "price": str(data.get("price") or 0),
+                "price": "0" if _monthly else
+                str(data.get("price") or 0),
+                "price_per_user_month": str(
+                    data.get("price_per_user_month") or 0)
+                if _monthly else "0",
                 "duration_months": str(months), "enabled": "1",
                 "max_users": str(max_users),
                 "traffic_cap_gb": str(data.get("traffic_gb") or 0),
-                "billing_mode": data.get("billing_mode") or "",
+                "billing_mode": "manual" if _monthly else
+                data.get("billing_mode") or "",
                 "billing_mode_ui": "1" if kind == "reseller"
                 else "",
                 "allowed_plans": "gaming",
@@ -11399,6 +11513,16 @@ class DnsSalesBot:
                     value is None or value < 0 or \
                     (field == "offer_price" and value <= 0):
                 return fail("مقدار درست بفرستید:")
+            if field == "offer_price" and \
+                    offer_price_per_user_month(offer) > 0:
+                # Monthly manual product: its price is derived
+                # from the rate; a hand-set quick price would
+                # break rate x cap x months. Change the rate
+                # in the web form instead.
+                return finish(
+                    "plans",
+                    "این محصول قیمت ماهانهٔ هر کاربر دارد؛ "
+                    "نرخ را از فرم وب تغییر دهید.")
             column = "price" if field == "offer_price" \
                 else "stock_limit"
             conn.execute(
@@ -14716,7 +14840,8 @@ def _validate_backup(payload):
             if not isinstance(item, dict):
                 bad()
             for field, value in item.items():
-                if field in ("price", "duration_months",
+                if field in ("price", "price_per_user_month",
+                             "duration_months",
                              "duration_days",
                              "traffic_cap_bytes", "max_users",
                              "max_clients", "sort",
@@ -14858,6 +14983,11 @@ def import_bot_settings(app, conn, scope, payload):
             "title_en": offer.get("title_en") or "",
             "plan": "gaming",
             "price": str(offer.get("price") or 0),
+            # Monthly manual rate survives the round-trip
+            # (export is dict(offer), so it is already there);
+            # without it the product silently became fixed.
+            "price_per_user_month": str(
+                _backup_int(offer.get("price_per_user_month"))),
             "duration_months": str(
                 offer.get("duration_months") or 0),
             "duration_days": str(offer.get("duration_days") or 0),
@@ -15818,7 +15948,13 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None,
             "'[data-panel-type]:checked');"
             "form.querySelectorAll('[data-panel-model]').forEach("
             "function(el){el.hidden=!sel||"
-            "el.getAttribute('data-panel-model')!==sel.value;});"
+            "el.getAttribute('data-panel-model')!==sel.value;"
+            # The hidden monthly rate must not submit: a
+            # monthly product switched to PAYG would otherwise
+            # send its rate and fail validation.
+            "el.querySelectorAll("
+            "'[name=price_per_user_month]')"
+            ".forEach(function(i){i.disabled=el.hidden;});});"
             "var rest=form.querySelector('[data-panel-rest]');"
             "if(rest)rest.hidden=!sel;}"
             "form.querySelectorAll('[data-panel-type]').forEach("
@@ -15869,6 +16005,45 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None,
             % ("Traffic cap (GB)" if en else "سقف حجم (گیگ)",
                master.cap_field_html(
                    "traffic_cap_gb", cap_gb_num, lang, step="any")))
+    # Monthly manual rate (round 87): manual products only.
+    # With a rate, the fixed price is derived
+    # (rate x user cap x months) and the price field is left
+    # empty; rate 0 keeps the legacy fixed price.
+    rate_field = ""
+    if kind == "reseller":
+        _manual_shown = (
+            v.get("billing_mode") == "manual" or
+            (not creating and "billing_mode" not in v
+             and offer_billing_mode(v) == "manual"))
+        rate_field = (
+            '<div data-panel-model="manual"%s>'
+            '<div class="grid2"><div><label>%s</label>'
+            '<input type="number" name="price_per_user_month" '
+            'min="0" dir="ltr" value="%s"></div></div>'
+            '<p class="muted small">%s</p></div>'
+            % ("" if _manual_shown else " hidden",
+               "Price per user per month (Toman, 0 = fixed price)"
+               if en else
+               "قیمت هر کاربر در ماه (تومان، ۰ = قیمت ثابت)",
+               val("price_per_user_month", 0)
+               if str(v.get("price_per_user_month")
+                      or "").strip() else 0,
+               "With a monthly rate the total is derived "
+               "automatically (rate x user cap x months); "
+               "leave the price field empty. A user cap and "
+               "whole months are required." if en else
+               "با نرخ ماهانه، قیمت نهایی خودکار حساب می‌شود "
+               "(نرخ × سقف کاربر × ماه)؛ فیلد قیمت را خالی "
+               "بگذارید. سقف کاربر و مدت ماهانه لازم است."))
+    _rate_now = offer_price_per_user_month(v)
+    _price_value = val("price", "")
+    _price_placeholder = ""
+    if _rate_now > 0 and "id" in v:
+        # Editing a monthly product: the stored price is the
+        # derived total; showing it as a hand-set price would
+        # make any rate/cap/months edit fail the match check.
+        _price_value = ""
+        _price_placeholder = str(int(v.get("price") or 0))
     return (
         '<input type="hidden" name="kind" value="%s">%s%s'
         '<div class="grid2"><div><label>%s</label>'
@@ -15880,8 +16055,8 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None,
         '<div class="grid2"><div><label>%s</label>'
         '<select name="plan">%s</select></div>'
         '<div><label>%s</label>'
-        '<input type="number" name="price" min="1" dir="ltr" '
-        'value="%s" required></div></div>'
+        '<input type="number" name="price" min="0" dir="ltr" '
+        'value="%s" placeholder="%s"></div></div>'
         '%s'
         '<div class="grid2"><div><label>%s</label>'
         '<input type="number" name="duration_months" min="0" '
@@ -15889,6 +16064,7 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None,
         '<div><label>%s</label>'
         '<input type="number" name="duration_days" min="0" '
         'max="3650" dir="ltr" value="%s"></div></div>'
+        '%s'
         '<div class="grid2">%s'
         '<div><label>%s</label>%s</div></div>'
         '<div class="grid2"><div><label>%s</label>'
@@ -15910,11 +16086,12 @@ def _offer_fields(lang, offer=None, kind="dns", allowed_plans=None,
            "Title (EN)" if en else "عنوان انگلیسی", val("title_en"),
            "Plan" if en else "پلن", plan_opts,
            ("Price (Toman)" if en else "قیمت (تومان)"),
-           val("price", ""), allowed_checks,
+           _price_value, _price_placeholder, allowed_checks,
            "Duration (months)" if en else "مدت (ماه)",
            val("duration_months", 1),
            "Duration (days)" if en else "مدت (روز)",
            val("duration_days", 0),
+           rate_field,
            traffic_field,
            "User cap" if en else "سقف کاربر",
            master.cap_field_html(
@@ -16270,6 +16447,8 @@ def _offer_form_submitted(req, creating):
         "title_en": form.get("title_en", ""),
         "plan": form.get("plan", ""),
         "price": form.get("price", ""),
+        "price_per_user_month":
+            form.get("price_per_user_month", ""),
         "duration_months": form.get("duration_months", ""),
         "duration_days": form.get("duration_days", ""),
         "traffic_cap_gb": cap("traffic_cap_gb"),
@@ -16297,6 +16476,15 @@ def _offer_form_error_text(error, en):
                 "Pay as you go or Manual." if en else
                 "اول نوع محصول پنل را انتخاب کنید: "
                 "Pay as you go یا دستی.")
+    if error == "price_per_user_month":
+        return ("Monthly per-user pricing needs a Manual "
+                "product with a user cap and whole months, "
+                "and the price field empty (or exactly "
+                "rate x user cap x months)." if en else
+                "قیمت ماهانهٔ هر کاربر فقط برای محصول دستی "
+                "با سقف کاربر و مدت ماهانه است و فیلد قیمت "
+                "باید خالی باشد (یا دقیقاً نرخ × سقف کاربر "
+                "× ماه).")
     if error in ("max_users", "traffic_cap", "stock_limit"):
         return ("Type a cap or turn Unlimited on; an empty "
                 "cap is not unlimited." if en else
